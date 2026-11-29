@@ -1416,6 +1416,8 @@ mod restore_tests {
                 capabilities: Vec::new(),
                 provider_profiles: Vec::new(),
                 daemon_version: None,
+                client_version: None,
+                min_compatible_client_version: None,
             };
             let route = RouteToken {
                 terminal_id: Uuid::new_v4().to_string(),
@@ -1494,6 +1496,8 @@ mod restore_tests {
                 capabilities: Vec::new(),
                 provider_profiles: Vec::new(),
                 daemon_version: None,
+                client_version: None,
+                min_compatible_client_version: None,
             };
             let route = RouteToken {
                 terminal_id: Uuid::new_v4().to_string(),

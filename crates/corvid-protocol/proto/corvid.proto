@@ -157,6 +157,8 @@ message Hello {
   optional string controller_id = 1;
   repeated uint32 supported_major_versions = 2;
   repeated string required_capabilities = 3;
+  // Version of the connecting client. Older clients omit this field.
+  optional string client_version = 4;
 }
 
 message HelloResult {
@@ -168,6 +170,8 @@ message HelloResult {
   repeated ProviderProfile provider_profiles = 4;
   // Version of the running daemon. Older daemons omit this field.
   optional string daemon_version = 5;
+  // Minimum client version compatible with this daemon. Older daemons omit this field.
+  optional string min_compatible_client_version = 6;
 }
 
 message Limits {
@@ -180,6 +184,9 @@ message RpcError {
   string message = 2;
   bool retryable = 3;
   repeated uint32 supported_major_versions = 4;
+  // Optional version metadata when rejecting a peer for compatibility reasons.
+  optional string daemon_version = 5;
+  optional string min_compatible_client_version = 6;
 }
 
 message Ping {}

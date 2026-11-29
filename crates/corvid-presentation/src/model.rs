@@ -227,6 +227,8 @@ pub(crate) mod tests {
             capabilities: Vec::new(),
             provider_profiles: Vec::new(),
             daemon_version: None,
+            client_version: None,
+            min_compatible_client_version: None,
         }
     }
 

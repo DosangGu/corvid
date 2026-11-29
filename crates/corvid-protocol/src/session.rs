@@ -1,6 +1,9 @@
 use std::fmt;
 use std::time::Duration;
 
+use semver::Version;
+
+use crate::RESTORE_AGENTS_CAPABILITY;
 use crate::frame::CONTROL_LIMIT;
 use crate::provider::valid_profiles;
 use crate::wire::envelope::Body;
@@ -10,6 +13,14 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CAPABILITY_QUERY: &str = "capabilities.v1";
+pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.1.4";
+pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.1.4";
+pub const CLIENT_UPGRADE_REQUIRED_CODE: &str = "ClientUpgradeRequired";
+
+// Legacy clients released before `Hello.client_version` was added (<= 0.10.1) omit
+// `client_version`. They remain accepted until `min_compatible_client_version` is
+// raised past this version.
+const LEGACY_CLIENT_CUTOFF_VERSION: &str = "0.10.1";
 
 const MAX_CAPABILITIES: usize = 64;
 const MAX_MAJOR_VERSIONS: usize = 16;
@@ -25,11 +36,36 @@ pub enum PeerRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    CompatibleCurrent,
+    CompatibleUpgradeAvailable {
+        running_version: String,
+        target_version: String,
+    },
+    IncompatibleDaemonTooOld {
+        running_version: Option<String>,
+        min_compatible_version: String,
+    },
+    IncompatibleClientTooOld {
+        client_version: String,
+        daemon_version: Option<String>,
+        min_compatible_version: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatibilityDetail {
+    pub daemon_version: Option<String>,
+    pub min_compatible_client_version: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolFault {
     pub code: String,
     pub message: String,
     pub retryable: bool,
     pub supported_major_versions: Vec<u32>,
+    pub compatibility: Option<Box<CompatibilityDetail>>,
 }
 
 impl fmt::Display for ProtocolFault {
@@ -55,7 +91,40 @@ impl ProtocolFault {
             message: message.to_owned(),
             retryable: false,
             supported_major_versions: Vec::new(),
+            compatibility: None,
         }
+    }
+
+    pub fn client_upgrade_required(
+        daemon_version: Option<&str>,
+        min_compatible_client: &str,
+    ) -> Self {
+        let message = match daemon_version {
+            Some(daemon) => format!(
+                "client is older than the minimum compatible version ({min_compatible_client}) for daemon {daemon}. Upgrade the client"
+            ),
+            None => format!(
+                "client is older than the minimum compatible version ({min_compatible_client}). Upgrade the client"
+            ),
+        };
+        let mut fault = Self::new(CLIENT_UPGRADE_REQUIRED_CODE, &message);
+        fault.compatibility = Some(Box::new(CompatibilityDetail {
+            daemon_version: daemon_version.map(str::to_owned),
+            min_compatible_client_version: Some(min_compatible_client.to_owned()),
+        }));
+        fault
+    }
+
+    pub fn daemon_version(&self) -> Option<&str> {
+        self.compatibility
+            .as_deref()
+            .and_then(|detail| detail.daemon_version.as_deref())
+    }
+
+    pub fn min_compatible_client_version(&self) -> Option<&str> {
+        self.compatibility
+            .as_deref()
+            .and_then(|detail| detail.min_compatible_client_version.as_deref())
     }
 
     fn invalid(message: &str) -> Self {
@@ -79,11 +148,17 @@ impl ProtocolFault {
     }
 
     pub fn into_wire(self) -> RpcError {
+        let compatibility = self.compatibility.map(|detail| *detail);
         RpcError {
             code: self.code,
             message: self.message,
             retryable: self.retryable,
             supported_major_versions: self.supported_major_versions,
+            daemon_version: compatibility
+                .as_ref()
+                .and_then(|detail| detail.daemon_version.clone()),
+            min_compatible_client_version: compatibility
+                .and_then(|detail| detail.min_compatible_client_version),
         }
     }
 
@@ -92,15 +167,33 @@ impl ProtocolFault {
             || error.message.len() > 1024
             || error.message.chars().any(char::is_control)
             || error.supported_major_versions.len() > MAX_MAJOR_VERSIONS
+            || error
+                .daemon_version
+                .as_deref()
+                .is_some_and(|v| !valid_id(v))
+            || error
+                .min_compatible_client_version
+                .as_deref()
+                .is_some_and(|v| !valid_id(v))
         {
             return Self::invalid("invalid error payload");
         }
+
+        let compatibility = (error.daemon_version.is_some()
+            || error.min_compatible_client_version.is_some())
+        .then(|| {
+            Box::new(CompatibilityDetail {
+                daemon_version: error.daemon_version.clone(),
+                min_compatible_client_version: error.min_compatible_client_version.clone(),
+            })
+        });
 
         Self {
             code: error.code.clone(),
             message: error.message.clone(),
             retryable: error.retryable,
             supported_major_versions: error.supported_major_versions.clone(),
+            compatibility,
         }
     }
 }
@@ -115,6 +208,8 @@ pub struct Session {
     pub capabilities: Vec<String>,
     pub provider_profiles: Vec<ProviderProfile>,
     pub daemon_version: Option<String>,
+    pub client_version: Option<String>,
+    pub min_compatible_client_version: Option<String>,
 }
 
 impl Session {
@@ -128,6 +223,7 @@ impl Session {
             writer_policy: WRITER_POLICY.to_owned(),
             provider_profiles: self.provider_profiles.clone(),
             daemon_version: self.daemon_version.clone(),
+            min_compatible_client_version: self.min_compatible_client_version.clone(),
         }
     }
 
@@ -271,6 +367,20 @@ pub fn hello(
     controller_id: Option<String>,
     required_capabilities: Vec<String>,
 ) -> Envelope {
+    hello_with_version(
+        request_id,
+        controller_id,
+        required_capabilities,
+        Some(env!("CARGO_PKG_VERSION").to_owned()),
+    )
+}
+
+pub fn hello_with_version(
+    request_id: String,
+    controller_id: Option<String>,
+    required_capabilities: Vec<String>,
+    client_version: Option<String>,
+) -> Envelope {
     Envelope {
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
@@ -279,6 +389,7 @@ pub fn hello(
             controller_id,
             supported_major_versions: vec![PROTOCOL_MAJOR],
             required_capabilities,
+            client_version,
         })),
         ..Default::default()
     }
@@ -311,9 +422,38 @@ pub fn accept_hello_with_profiles(
     provider_profiles: &[ProviderProfile],
     daemon_version: Option<&str>,
 ) -> Result<(Session, Envelope), ProtocolFault> {
+    accept_hello_with_compatibility(
+        request,
+        role,
+        host_id,
+        server_epoch,
+        capabilities,
+        provider_profiles,
+        daemon_version,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit compatibility parameters keep protocol negotiation self-contained"
+)]
+pub fn accept_hello_with_compatibility(
+    request: &Envelope,
+    role: PeerRole,
+    host_id: &str,
+    server_epoch: &str,
+    capabilities: &[&str],
+    provider_profiles: &[ProviderProfile],
+    daemon_version: Option<&str>,
+    min_compatible_client_version: Option<&str>,
+) -> Result<(Session, Envelope), ProtocolFault> {
     let request_id = require_request_id(request)?;
     let hello = validate_hello(request, role)?;
     check_identity(request, host_id, server_epoch, true)?;
+    if let Some(min_client) = min_compatible_client_version {
+        check_client_compatibility(hello.client_version.as_deref(), daemon_version, min_client)?;
+    }
     check_required(&hello.required_capabilities, capabilities)?;
 
     let session = Session {
@@ -325,12 +465,106 @@ pub fn accept_hello_with_profiles(
         capabilities: capabilities.iter().map(ToString::to_string).collect(),
         provider_profiles: provider_profiles.to_vec(),
         daemon_version: daemon_version.map(str::to_owned),
+        client_version: hello.client_version.clone(),
+        min_compatible_client_version: min_compatible_client_version.map(str::to_owned),
     };
     let reply = session.envelope(
         Some(request_id.to_owned()),
         Body::HelloResult(session.description()),
     );
     Ok((session, reply))
+}
+
+fn check_client_compatibility(
+    client_version: Option<&str>,
+    daemon_version: Option<&str>,
+    min_compatible_client_version: &str,
+) -> Result<(), ProtocolFault> {
+    let Ok(min_client) = Version::parse(min_compatible_client_version) else {
+        return Ok(());
+    };
+    match client_version {
+        Some(raw) => {
+            let Ok(client) = Version::parse(raw) else {
+                return Err(ProtocolFault::invalid("invalid client version"));
+            };
+            if client.cmp_precedence(&min_client).is_lt() {
+                return Err(ProtocolFault::client_upgrade_required(
+                    daemon_version,
+                    min_compatible_client_version,
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            // Clients built before `Hello.client_version` was introduced omit it.
+            // Reject omitted versions only when the daemon requires a version newer than 0.10.1.
+            let legacy_cutoff = Version::parse(LEGACY_CLIENT_CUTOFF_VERSION)
+                .expect("valid legacy client cutoff version");
+            if min_client.cmp_precedence(&legacy_cutoff).is_gt() {
+                return Err(ProtocolFault::client_upgrade_required(
+                    daemon_version,
+                    min_compatible_client_version,
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn evaluate_compatibility(
+    client_version: &str,
+    min_compatible_daemon_version: &str,
+    session: &Session,
+) -> CompatibilityStatus {
+    let Ok(client) = Version::parse(client_version) else {
+        return CompatibilityStatus::CompatibleCurrent;
+    };
+    if let Some(min_client_raw) = session.min_compatible_client_version.as_deref()
+        && let Ok(min_client) = Version::parse(min_client_raw)
+        && client.cmp_precedence(&min_client).is_lt()
+    {
+        return CompatibilityStatus::IncompatibleClientTooOld {
+            client_version: client_version.to_owned(),
+            daemon_version: session.daemon_version.clone(),
+            min_compatible_version: min_client_raw.to_owned(),
+        };
+    }
+
+    let running = match session.daemon_version.as_deref() {
+        Some(version) => Version::parse(version).ok(),
+        // v0.1.5 introduced agent restoration. It is the last release without daemon_version in HelloResult.
+        None if session
+            .capabilities
+            .iter()
+            .any(|cap| cap == RESTORE_AGENTS_CAPABILITY) =>
+        {
+            Some(Version::new(0, 1, 5))
+        }
+        None => Some(Version::new(0, 1, 4)),
+    };
+
+    if let Ok(min_daemon) = Version::parse(min_compatible_daemon_version)
+        && running
+            .as_ref()
+            .is_some_and(|version| version.cmp_precedence(&min_daemon).is_lt())
+    {
+        return CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version: session.daemon_version.clone(),
+            min_compatible_version: min_compatible_daemon_version.to_owned(),
+        };
+    }
+
+    if let Some(running) = running
+        && running.cmp_precedence(&client).is_lt()
+    {
+        return CompatibilityStatus::CompatibleUpgradeAvailable {
+            running_version: running.to_string(),
+            target_version: client_version.to_owned(),
+        };
+    }
+
+    CompatibilityStatus::CompatibleCurrent
 }
 
 pub fn check_hello_result(
@@ -360,6 +594,10 @@ pub fn check_hello_result(
             .daemon_version
             .as_deref()
             .is_some_and(|version| !valid_id(version))
+        || result
+            .min_compatible_client_version
+            .as_deref()
+            .is_some_and(|version| !valid_id(version))
         || result.writer_policy != WRITER_POLICY
         || !valid_limits(result.limits.as_ref())
         || reply.sequence.is_some()
@@ -384,6 +622,8 @@ pub fn check_hello_result(
         capabilities: result.capabilities.clone(),
         provider_profiles: result.provider_profiles.clone(),
         daemon_version: result.daemon_version.clone(),
+        client_version: hello.client_version.clone(),
+        min_compatible_client_version: result.min_compatible_client_version.clone(),
     })
 }
 
@@ -415,6 +655,13 @@ fn validate_hello(request: &Envelope, role: PeerRole) -> Result<&Hello, Protocol
     }
     if !hello.supported_major_versions.contains(&PROTOCOL_MAJOR) {
         return Err(ProtocolFault::incompatible());
+    }
+    if hello
+        .client_version
+        .as_deref()
+        .is_some_and(|version| !valid_id(version))
+    {
+        return Err(ProtocolFault::invalid("invalid client version"));
     }
     if role == PeerRole::Control || hello.controller_id.is_some() {
         require_id(

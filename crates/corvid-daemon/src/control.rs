@@ -13,8 +13,9 @@ use corvid_protocol::wire::{
     WorkspaceInfo, WorkspaceList,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    PeerRole, ProtocolFault, Session, accept_hello_with_profiles,
+    CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session,
+    accept_hello_with_compatibility,
 };
 use prost::Message;
 
@@ -285,7 +286,7 @@ pub(crate) async fn handshake(
     };
     #[cfg(windows)]
     let profiles = &[];
-    match accept_hello_with_profiles(
+    match accept_hello_with_compatibility(
         &request,
         role,
         &identity.host_id,
@@ -293,6 +294,7 @@ pub(crate) async fn handshake(
         capabilities,
         profiles,
         Some(env!("CARGO_PKG_VERSION")),
+        Some(MIN_COMPATIBLE_CLIENT_VERSION),
     ) {
         Ok((session, reply)) => {
             writer.envelope(&reply).await?;

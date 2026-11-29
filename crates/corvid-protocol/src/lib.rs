@@ -44,8 +44,11 @@ pub use frame::{
 #[cfg(feature = "borrowed-io")]
 pub use frame::{FrameReader, FrameWriter};
 pub use session::{
-    CAPABILITY_QUERY, COMMAND_TIMEOUT, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault,
-    Session, accept_hello, accept_hello_with_profiles, check_hello_result, hello,
+    CAPABILITY_QUERY, CLIENT_UPGRADE_REQUIRED_CODE, COMMAND_TIMEOUT, CompatibilityDetail,
+    CompatibilityStatus, MIN_COMPATIBLE_CLIENT_VERSION, MIN_COMPATIBLE_DAEMON_VERSION,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, accept_hello,
+    accept_hello_with_compatibility, accept_hello_with_profiles, check_hello_result,
+    evaluate_compatibility, hello, hello_with_version,
 };
 pub mod collector;
 pub mod controller;
