@@ -225,9 +225,17 @@ impl WorkspaceView {
     ) -> Stateful<Div> {
         let (id, label) = match destination {
             Destination::Local => ("local-terminal".to_owned(), "Local Terminal".to_owned()),
+            Destination::DirectLocal => (
+                "direct-local-terminal".to_owned(),
+                "Local Terminal (Direct)".to_owned(),
+            ),
             Destination::Ssh(alias) => {
                 (format!("ssh-{}", alias.as_str()), alias.as_str().to_owned())
             }
+            Destination::DirectSsh(alias) => (
+                format!("direct-ssh-{}", alias.as_str()),
+                format!("{} (Direct)", alias.as_str()),
+            ),
             #[cfg(windows)]
             Destination::Wsl(distribution) => (
                 format!("wsl-{}", distribution.as_str()),

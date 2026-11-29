@@ -1401,6 +1401,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "portable-pty",
  "qwertty-term-input",
  "raw-window-handle",
  "semver",

@@ -658,8 +658,10 @@ impl Picker {
 
 pub(super) fn machine_label(destination: &Destination) -> String {
     match destination {
-        Destination::Local => "Local".into(),
-        Destination::Ssh(alias) => format!("SSH · {}", alias.as_str()),
+        Destination::Local | Destination::DirectLocal => "Local".into(),
+        Destination::Ssh(alias) | Destination::DirectSsh(alias) => {
+            format!("SSH · {}", alias.as_str())
+        }
         #[cfg(windows)]
         Destination::Wsl(distribution) => format!("WSL · {}", distribution.as_str()),
     }
