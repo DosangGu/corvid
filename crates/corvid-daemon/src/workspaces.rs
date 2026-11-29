@@ -97,6 +97,7 @@ pub(crate) struct Active {
     pub(crate) terminal: TerminalHandle,
     pub(crate) events: mpsc::Receiver<Event>,
     pub(crate) resume_token: Option<Uuid>,
+    pub(crate) terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
 }
 
 #[derive(Clone, Copy)]
@@ -620,6 +621,7 @@ impl Workspaces {
             }
         };
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
+        let terminal_colors = target.terminal_colors.clone();
         let spec = AttachSpec {
             location,
             client_id: client,
@@ -643,6 +645,7 @@ impl Workspaces {
                         terminal,
                         events: receiver,
                         resume_token: None,
+                        terminal_colors,
                     },
                     Some(events),
                 )
@@ -1878,6 +1881,7 @@ async fn open_pane(
     receiver: mpsc::Receiver<Event>,
 ) -> Reply<Active> {
     let viewport = spec.viewport;
+    let terminal_colors = spec.terminal_colors.clone();
     let route = timeout(COMMAND_TIMEOUT, terminal.attach(spec))
         .await
         .map_err(|_| ProtocolFault::new("Timeout", "terminal attach timed out"))??;
@@ -1888,6 +1892,7 @@ async fn open_pane(
         terminal,
         events: receiver,
         resume_token: None,
+        terminal_colors,
     })
 }
 

@@ -1,10 +1,12 @@
 use std::fmt::Write as _;
 
 mod clipboard;
+mod colors;
 mod context;
 mod notifications;
 mod program_status;
 use clipboard::Clipboard;
+use colors::{DynamicColors, Event as ColorEvent};
 use context::{ContextStack, Event as ContextEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use program_status::{Event, Programs};
@@ -16,6 +18,7 @@ pub(super) struct Normalizer {
     programs: Programs,
     notifications: Notifications,
     context: ContextStack,
+    colors: DynamicColors,
 }
 
 impl Normalizer {
@@ -34,6 +37,7 @@ impl Normalizer {
             self.notifications
                 .advance(chunk, sgr.notification_event.take());
             self.context.advance(chunk, sgr.context_event.take());
+            self.colors.advance(chunk, sgr.color_event.take());
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
@@ -79,6 +83,14 @@ impl Normalizer {
     pub(super) fn execution_context(&self) -> Option<corvid_protocol::wire::ExecutionContext> {
         self.context.snapshot()
     }
+
+    pub(super) fn set_base_colors(&mut self, colors: &corvid_protocol::wire::TerminalColors) {
+        self.colors.set_base_colors(colors);
+    }
+
+    pub(super) fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
+        self.colors.effective_colors()
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +101,7 @@ struct Sgr {
     program_event: Option<Event>,
     notification_event: Option<NotificationEvent>,
     context_event: Option<ContextEvent>,
+    color_event: Option<ColorEvent>,
 }
 
 impl vte::Perform for Sgr {
@@ -139,6 +152,11 @@ impl vte::Perform for Sgr {
             _ => None,
         };
         self.context_event = matches!(params, [b"3008", ..]).then_some(ContextEvent::Osc);
+        self.color_event = matches!(
+            params,
+            [b"10" | b"11" | b"4" | b"110" | b"111" | b"104", ..]
+        )
+        .then_some(ColorEvent::Osc);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
@@ -146,6 +164,7 @@ impl vte::Perform for Sgr {
             self.program_event = Some(Event::Reset);
             self.notification_event = Some(NotificationEvent::Reset);
             self.context_event = Some(ContextEvent::Reset);
+            self.color_event = Some(ColorEvent::Reset);
         }
     }
 
@@ -155,6 +174,7 @@ impl vte::Perform for Sgr {
             || self.program_event.is_some()
             || self.notification_event.is_some()
             || self.context_event.is_some()
+            || self.color_event.is_some()
     }
 }
 

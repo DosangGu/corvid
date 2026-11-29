@@ -224,9 +224,11 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
             "pane".into(),
             &mut parser,
             b"before",
-            WheelEncoding::Sgr,
-            None,
-            Some(false),
+            FrameModes {
+                wheel_encoding: WheelEncoding::Sgr,
+                alternate_screen: Some(false),
+                ..Default::default()
+            },
         );
         assert!(session.wheel_target("other").is_none());
         let route = session.wheel_target("pane").unwrap();
@@ -239,9 +241,11 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
         let parsing = scope.spawn(move || {
             shared.apply_frame(
                 "pane".into(),
-                WheelEncoding::Disabled,
-                None,
-                Some(false),
+                FrameModes {
+                    wheel_encoding: WheelEncoding::Disabled,
+                    alternate_screen: Some(false),
+                    ..Default::default()
+                },
                 || {
                     parser.process(b"\x1b[2J\x1b[Hpartial");
                     parsing.send(()).unwrap();
@@ -289,9 +293,11 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
             "pane".into(),
             &mut parser,
             &"한".as_bytes()[1..],
-            WheelEncoding::Disabled,
-            None,
-            Some(false),
+            FrameModes {
+                wheel_encoding: WheelEncoding::Disabled,
+                alternate_screen: Some(false),
+                ..Default::default()
+            },
         );
         assert_eq!(
             session.screen("pane", Screen::contents).as_deref(),
@@ -476,9 +482,12 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
         "pane".into(),
         &mut parser,
         b"ready",
-        WheelEncoding::Sgr,
-        Some(corvid_protocol::wire::MouseTrackingMode::Any),
-        Some(true),
+        FrameModes {
+            wheel_encoding: WheelEncoding::Sgr,
+            mouse_tracking: Some(corvid_protocol::wire::MouseTrackingMode::Any),
+            alternate_screen: Some(true),
+            ..Default::default()
+        },
     );
 
     let route = session.wheel_target("pane").unwrap();

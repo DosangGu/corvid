@@ -75,6 +75,7 @@ const CAPABILITIES: &[&str] = &[
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RESPONSE_NOTIFICATION_CAPABILITY,
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
+    corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
     LEGACY_DEFAULT_LAUNCH_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -575,6 +576,10 @@ impl TuiConnection<'_> {
                 }
                 Err(fault) => self.fault(request.request_id, fault).await?,
             },
+            Body::UpdateTerminalColors(update) => match self.update_terminal_colors(update).await {
+                Ok(()) => {}
+                Err(fault) => self.fault(request.request_id, fault).await?,
+            },
             body => {
                 let action = command(client, body).unwrap_or_else(Action::Rejected);
                 self.active
@@ -918,6 +923,7 @@ impl TuiConnection<'_> {
             wheel_encoding: render.wheel_encoding.into(),
             alternate_screen: render.alternate_screen,
             mouse_tracking: Some(render.mouse_tracking.into()),
+            terminal_colors: render.terminal_colors,
         };
         let frame = RenderFrame {
             header,
@@ -978,6 +984,7 @@ impl TuiConnection<'_> {
             wheel_encoding: corvid_protocol::wire::WheelEncoding::Disabled.into(),
             alternate_screen: None,
             mouse_tracking: None,
+            terminal_colors: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {
@@ -1013,6 +1020,32 @@ impl TuiConnection<'_> {
         self.active
             .terminal
             .history(route, request.shell_only)
+            .await
+    }
+
+    async fn update_terminal_colors(
+        &mut self,
+        update: &corvid_protocol::wire::UpdateTerminalColors,
+    ) -> Result<(), ProtocolFault> {
+        let Some(token) = update.route_token.as_ref() else {
+            return Err(invalid("missing route token"));
+        };
+        if parse_route(token)? != self.active.route {
+            return Err(ProtocolFault::new(
+                "StaleRoute",
+                "terminal color update targeted an inactive route",
+            ));
+        }
+        let Some(colors) = update.terminal_colors.as_ref() else {
+            return Err(invalid("missing terminal colors"));
+        };
+        if !corvid_protocol::valid_terminal_colors(colors) {
+            return Err(invalid("invalid terminal colors"));
+        }
+        self.active.terminal_colors = Some(Box::new(colors.clone()));
+        self.active
+            .terminal
+            .set_colors(self.active.route, colors.clone())
             .await
     }
 
