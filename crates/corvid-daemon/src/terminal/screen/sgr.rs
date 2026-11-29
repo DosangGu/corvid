@@ -6,12 +6,14 @@ mod context;
 mod notifications;
 mod pointer;
 mod program_status;
+mod user_vars;
 use clipboard::Clipboard;
 use colors::{DynamicColors, Event as ColorEvent};
 use context::{ContextStack, Event as ContextEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use pointer::{Event as PointerEvent, PointerStack};
 use program_status::{Event, Programs};
+use user_vars::{Event as UserVarEvent, UserVars};
 
 #[derive(Default)]
 pub(super) struct Normalizer {
@@ -22,6 +24,7 @@ pub(super) struct Normalizer {
     context: ContextStack,
     colors: DynamicColors,
     pointer: PointerStack,
+    user_vars: UserVars,
 }
 
 impl Normalizer {
@@ -42,6 +45,7 @@ impl Normalizer {
             self.context.advance(chunk, sgr.context_event.take());
             self.colors.advance(chunk, sgr.color_event.take());
             self.pointer.advance(chunk, sgr.pointer_event.take());
+            self.user_vars.advance(chunk, sgr.user_var_event.take());
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
@@ -99,6 +103,10 @@ impl Normalizer {
     pub(super) fn pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
         self.pointer.current()
     }
+
+    pub(super) fn user_vars(&self) -> Vec<corvid_protocol::wire::UserVar> {
+        self.user_vars.snapshot()
+    }
 }
 
 #[derive(Default)]
@@ -111,6 +119,7 @@ struct Sgr {
     context_event: Option<ContextEvent>,
     color_event: Option<ColorEvent>,
     pointer_event: Option<PointerEvent>,
+    user_var_event: Option<UserVarEvent>,
 }
 
 impl vte::Perform for Sgr {
@@ -167,6 +176,9 @@ impl vte::Perform for Sgr {
         )
         .then_some(ColorEvent::Osc);
         self.pointer_event = matches!(params, [b"22", ..]).then_some(PointerEvent::Osc);
+        self.user_var_event =
+            matches!(params, [b"1337", rest, ..] if rest.starts_with(b"SetUserVar="))
+                .then_some(UserVarEvent::Osc);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
@@ -176,6 +188,7 @@ impl vte::Perform for Sgr {
             self.context_event = Some(ContextEvent::Reset);
             self.color_event = Some(ColorEvent::Reset);
             self.pointer_event = Some(PointerEvent::Reset);
+            self.user_var_event = Some(UserVarEvent::Reset);
         }
     }
 
@@ -187,6 +200,7 @@ impl vte::Perform for Sgr {
             || self.context_event.is_some()
             || self.color_event.is_some()
             || self.pointer_event.is_some()
+            || self.user_var_event.is_some()
     }
 }
 

@@ -1237,6 +1237,7 @@ impl WorkspaceView {
                                         inventory.execution_context(&target),
                                         inventory.reported_directory(&target),
                                         ui.remote_host.as_deref(),
+                                        inventory.user_vars(&target),
                                         &title,
                                     ))
                                     .children(program_status_line(
@@ -1414,6 +1415,7 @@ impl WorkspaceView {
                         inventory.execution_context(selected),
                         inventory.reported_directory(selected),
                         ui.remote_host.as_deref(),
+                        inventory.user_vars(selected),
                         inventory.program_status(selected),
                         inventory.pending_input_at(selected),
                     ))
@@ -1448,6 +1450,7 @@ impl WorkspaceView {
                             inventory.execution_context(&target),
                             inventory.reported_directory(&target),
                             ui.remote_host.as_deref(),
+                            inventory.user_vars(&target),
                             inventory.program_status(&target),
                             inventory.pending_input_at(&target),
                         ))
@@ -1480,6 +1483,7 @@ impl WorkspaceView {
                         inventory.execution_context(selected),
                         inventory.reported_directory(selected),
                         ui.remote_host.as_deref(),
+                        inventory.user_vars(selected),
                         inventory.program_status(selected),
                         inventory.pending_input_at(selected),
                     ))
@@ -1504,13 +1508,19 @@ fn reported_directory_badge(
     context: Option<&corvid_protocol::wire::ExecutionContext>,
     dir: Option<&corvid_protocol::wire::ReportedDirectory>,
     local_host: Option<&str>,
+    user_vars: &[corvid_protocol::wire::UserVar],
     title: &str,
 ) -> Option<Div> {
-    let formatted =
-        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 36)?;
-    if title.contains(&formatted) {
-        return None;
-    }
+    let formatted_dir =
+        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 36)
+            .filter(|formatted| !title.contains(formatted));
+    let formatted_vars = corvid_protocol::user_vars::format_user_vars(user_vars);
+    let text = match (formatted_dir, formatted_vars) {
+        (Some(dir), Some(vars)) => format!("{dir} · {vars}"),
+        (Some(dir), None) => dir,
+        (None, Some(vars)) => vars,
+        (None, None) => return None,
+    };
     Some(
         div()
             .flex_initial()
@@ -1519,7 +1529,7 @@ fn reported_directory_badge(
             .pl(ui_px(8.))
             .text_color(rgb(MUTED))
             .text_size(ui_px(11.))
-            .child(formatted),
+            .child(text),
     )
 }
 
@@ -1527,11 +1537,19 @@ fn single_pane_status_bar(
     context: Option<&corvid_protocol::wire::ExecutionContext>,
     dir: Option<&corvid_protocol::wire::ReportedDirectory>,
     local_host: Option<&str>,
+    user_vars: &[corvid_protocol::wire::UserVar],
     status: Option<&corvid_protocol::wire::ProgramStatus>,
     pending_input: bool,
 ) -> Option<Div> {
     let dir_text =
         corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 48);
+    let vars_text = corvid_protocol::user_vars::format_user_vars(user_vars);
+    let context_text = match (dir_text, vars_text) {
+        (Some(dir), Some(vars)) => Some(format!("{dir} · {vars}")),
+        (Some(dir), None) => Some(dir),
+        (None, Some(vars)) => Some(vars),
+        (None, None) => None,
+    };
     let status_text = status.map(|status| {
         let detail = status.detail();
         if pending_input {
@@ -1540,7 +1558,7 @@ fn single_pane_status_bar(
             detail
         }
     });
-    if dir_text.is_none() && status_text.is_none() {
+    if context_text.is_none() && status_text.is_none() {
         return None;
     }
     Some(
@@ -1554,7 +1572,7 @@ fn single_pane_status_bar(
             .py(ui_px(3.))
             .text_color(rgb(MUTED))
             .text_size(ui_px(12.))
-            .when_some(dir_text, |row, text| {
+            .when_some(context_text, |row, text| {
                 row.child(div().flex_1().min_w_0().truncate().child(text))
             })
             .when_some(status_text, |row, text| {

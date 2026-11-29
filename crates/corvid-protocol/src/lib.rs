@@ -19,6 +19,7 @@ mod session;
 pub mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod upgrade;
+pub mod user_vars;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;

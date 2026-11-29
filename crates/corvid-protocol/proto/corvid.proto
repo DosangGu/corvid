@@ -777,6 +777,12 @@ message TerminalState {
   ProgramStatus program_status = 3;
   ReportedDirectory reported_directory = 4;
   ExecutionContext execution_context = 5;
+  repeated UserVar user_vars = 6;
+}
+
+message UserVar {
+  string key = 1;
+  string value = 2;
 }
 
 message ExecutionContextEntry {
@@ -1377,6 +1383,13 @@ message TerminalHistory {
   repeated HistoryCommand commands = 8;
   // Explicit OSC 8 hyperlink spans ordered by row and UTF-8 byte offset.
   repeated HistoryHyperlink hyperlinks = 9;
+  // OSC 1337 SetMark / AddAnnotation row markers ordered oldest to newest.
+  repeated HistoryMark marks = 10;
+}
+
+message HistoryMark {
+  uint32 row = 1;
+  optional string label = 2;
 }
 
 message HistoryHyperlink {

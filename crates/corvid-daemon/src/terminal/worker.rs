@@ -1543,6 +1543,7 @@ struct Running {
     reported_program_status: Option<corvid_protocol::wire::ProgramStatus>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     reported_execution_context: Option<corvid_protocol::wire::ExecutionContext>,
+    reported_user_vars: Vec<corvid_protocol::wire::UserVar>,
     clipboard_route: Option<InputRoute>,
     exit: Option<ExitStatus>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1611,6 +1612,7 @@ impl Running {
             reported_program_status: None,
             reported_directory: None,
             reported_execution_context: None,
+            reported_user_vars: Vec::new(),
             clipboard_route: None,
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1769,6 +1771,7 @@ impl Running {
             reported_program_status: None,
             reported_directory: None,
             reported_execution_context: None,
+            reported_user_vars: Vec::new(),
             clipboard_route: None,
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1814,6 +1817,13 @@ impl Running {
             let context = self.reported_execution_context.clone();
             self.registry
                 .request(move |registry| registry.record_execution_context(id, context));
+        }
+        if tick.user_vars != self.reported_user_vars {
+            self.reported_user_vars = tick.user_vars;
+            let id = self.id;
+            let vars = self.reported_user_vars.clone();
+            self.registry
+                .request(move |registry| registry.record_user_vars(id, vars));
         }
         self.dirty |= tick.output;
         if let Some(status) = tick.exit {
@@ -2680,6 +2690,7 @@ impl Lease {
                 || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
                 || !Arc::ptr_eq(&old.reported_directories, &display.reported_directories)
                 || !Arc::ptr_eq(&old.execution_contexts, &display.execution_contexts)
+                || !Arc::ptr_eq(&old.user_vars, &display.user_vars)
                 || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
         });
         if cache.size != Some(size) && !terminal.session.paste_pending() && self.paste.is_none() {

@@ -269,12 +269,22 @@ impl Composition {
                     28,
                 )
                 .filter(|formatted| !title.contains(formatted.as_str()));
-                let label = match (status, dir) {
-                    (Some(status), Some(dir)) => format!("{marker}{status} · {title} · {dir}"),
-                    (Some(status), None) => format!("{marker}{status} · {title}"),
-                    (None, Some(dir)) => format!("{marker}{title} · {dir}"),
-                    (None, None) => format!("{marker}{title}"),
-                };
+                let vars = display
+                    .user_vars
+                    .get(&id)
+                    .and_then(|vars| corvid_protocol::user_vars::format_user_vars(vars));
+                let mut label_parts = Vec::new();
+                if let Some(status) = status {
+                    label_parts.push(status);
+                }
+                label_parts.push(title.to_owned());
+                if let Some(dir) = dir {
+                    label_parts.push(dir);
+                }
+                if let Some(vars) = vars {
+                    label_parts.push(vars);
+                }
+                let label = format!("{marker}{}", label_parts.join(" · "));
                 let label = clip(&label, usize::from(region.width));
                 let _ = write!(
                     ansi,
@@ -649,6 +659,7 @@ mod tests {
             program_statuses: Default::default(),
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
+            user_vars: Default::default(),
             pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
