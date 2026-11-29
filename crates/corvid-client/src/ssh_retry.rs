@@ -48,6 +48,7 @@ impl SshRetry {
                     | "ResyncRequired"
                     | "ConnectionRequired"
                     | "WriterResumePending"
+                    | "EpochMismatch"
             );
         }
         error.is::<corvid_async::time::Elapsed>()
@@ -87,11 +88,15 @@ mod tests {
         let reset = FrameError::Io(io::ErrorKind::ConnectionReset.into()).into();
         assert!(retry.next_attempt(&offline).unwrap() < retry.deadline());
         assert!(retry.next_attempt(&reset).unwrap() < retry.deadline());
+        assert!(
+            retry
+                .next_attempt(&ProtocolFault::new("EpochMismatch", "daemon restarted").into())
+                .is_some()
+        );
         for code in [
             "AuthenticationRequired",
             "HostKeyRequired",
             "HostMismatch",
-            "EpochMismatch",
             "ProtocolMismatch",
         ] {
             assert!(

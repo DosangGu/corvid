@@ -2321,8 +2321,7 @@ async fn run(
         AttachOutcome::Finished(message) => return Ok(message),
     };
     let monitor_host = Uuid::parse_str(&host)?;
-    let wake_monitor = std::mem::take(wake_monitor)
-        || (reconnect_attempt && matches!(endpoint, ControlEndpoint::Ssh(_)));
+    let wake_monitor = std::mem::take(wake_monitor) || reconnect_attempt;
     let mut monitor_reconnect = shared.ssh_control_reconnect.subscribe();
     let (focus_scope, mut focus_controller) = mpsc::channel(1);
     let mut monitor_tasks = corvid_async::task::JoinSet::new();

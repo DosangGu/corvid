@@ -182,8 +182,44 @@ impl SlotLayout {
         now: u64,
         priority: impl Fn(&RunKey) -> Priority,
     ) -> Result<()> {
+        let mut eligible_by_pane: BTreeMap<Uuid, RunKey> = BTreeMap::new();
+        for (&key, obs) in runs {
+            if obs.eligible
+                && !removed.contains(&key)
+                && let Some(pane) = obs.pane
+            {
+                eligible_by_pane.entry(pane).or_insert(key);
+            }
+        }
+        let mut preserved_slots: Vec<(usize, bool, RunKey)> = Vec::new();
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let Some(old_key) = slot.run
+                && removed.contains(&old_key)
+                && let Some(pane) = self
+                    .owners
+                    .iter()
+                    .find(|owner| owner.run == old_key)
+                    .map(|owner| owner.pane)
+                && let Some(&new_key) = eligible_by_pane.get(&pane)
+                && new_key != old_key
+            {
+                preserved_slots.push((index, slot.pinned, new_key));
+            }
+        }
+
         self.retire(removed)?;
         self.admit(runs)?;
+        for (index, pinned, new_key) in preserved_slots {
+            if self.order.contains(&new_key)
+                && !self.slots.iter().any(|slot| slot.run == Some(new_key))
+                && let Some(slot) = self.slots.get_mut(index)
+                && slot.run.is_none_or(|run| removed.contains(&run))
+            {
+                slot.revise()?;
+                slot.run = Some(new_key);
+                slot.pinned = pinned;
+            }
+        }
         for run in self.order.iter().chain(&self.suppressed) {
             if let Some(pane) = runs.get(run).and_then(|run| run.pane) {
                 if let Some(owner) = self.owners.iter_mut().find(|owner| owner.run == *run) {
@@ -448,5 +484,67 @@ mod tests {
         restored.reconcile(&runs, &removed).unwrap();
         assert_eq!(restored.slots()[0], first_slot);
         assert_eq!(restored.overflow().collect::<Vec<_>>(), [second]);
+    }
+
+    #[test]
+    fn preserves_slot_and_pin_across_epoch_change_for_same_pane() {
+        let host = Uuid::new_v4();
+        let old_epoch = Uuid::new_v4();
+        let new_epoch = Uuid::new_v4();
+        let pane_pinned = Uuid::new_v4();
+        let pane_closed = Uuid::new_v4();
+        let old_pinned = RunKey {
+            host,
+            epoch: old_epoch,
+            run: Uuid::from_u128(1),
+        };
+        let old_closed = RunKey {
+            host,
+            epoch: old_epoch,
+            run: Uuid::from_u128(2),
+        };
+        let obs = |pane: Uuid, seq: u64| RunObservation {
+            pane: Some(pane),
+            created_sequence: Some(seq),
+            eligible: true,
+            navigable: true,
+            ended: false,
+        };
+        let mut layout = SlotLayout::new(2).unwrap();
+        layout
+            .reconcile(
+                &BTreeMap::from([
+                    (old_closed, obs(pane_closed, 1)),
+                    (old_pinned, obs(pane_pinned, 2)),
+                ]),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let slot2_rev = layout.slots()[1].revision;
+        layout.pin(2, slot2_rev, Some(old_pinned), true).unwrap();
+
+        let new_closed = RunKey {
+            host,
+            epoch: new_epoch,
+            run: Uuid::from_u128(9),
+        };
+        let new_pinned = RunKey {
+            host,
+            epoch: new_epoch,
+            run: Uuid::from_u128(10),
+        };
+        let new_runs = BTreeMap::from([
+            (new_closed, obs(pane_closed, 1)),
+            (new_pinned, obs(pane_pinned, 2)),
+        ]);
+        let panes = BTreeSet::from([pane_closed, pane_pinned]);
+        let removed = layout.retired_runs(new_epoch, &panes);
+        layout.reconcile(&new_runs, &removed).unwrap();
+
+        assert!(layout.validate(2, host));
+        assert_eq!(layout.slots()[0].run, Some(new_closed));
+        assert!(!layout.slots()[0].pinned);
+        assert_eq!(layout.slots()[1].run, Some(new_pinned));
+        assert!(layout.slots()[1].pinned);
     }
 }
