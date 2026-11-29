@@ -1,9 +1,11 @@
 use std::fmt::Write as _;
 
 mod clipboard;
+mod context;
 mod notifications;
 mod program_status;
 use clipboard::Clipboard;
+use context::{ContextStack, Event as ContextEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use program_status::{Event, Programs};
 
@@ -13,6 +15,7 @@ pub(super) struct Normalizer {
     clipboard: Option<Clipboard>,
     programs: Programs,
     notifications: Notifications,
+    context: ContextStack,
 }
 
 impl Normalizer {
@@ -30,6 +33,7 @@ impl Normalizer {
             self.programs.advance(chunk, sgr.program_event.take());
             self.notifications
                 .advance(chunk, sgr.notification_event.take());
+            self.context.advance(chunk, sgr.context_event.take());
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
@@ -71,6 +75,10 @@ impl Normalizer {
     ) -> Vec<corvid_protocol::wire::TerminalNotification> {
         self.notifications.take()
     }
+
+    pub(super) fn execution_context(&self) -> Option<corvid_protocol::wire::ExecutionContext> {
+        self.context.snapshot()
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +88,7 @@ struct Sgr {
     clipboard_dispatched: bool,
     program_event: Option<Event>,
     notification_event: Option<NotificationEvent>,
+    context_event: Option<ContextEvent>,
 }
 
 impl vte::Perform for Sgr {
@@ -129,12 +138,14 @@ impl vte::Perform for Sgr {
             [b"777", b"notify", ..] | [b"99", ..] => Some(NotificationEvent::Osc),
             _ => None,
         };
+        self.context_event = matches!(params, [b"3008", ..]).then_some(ContextEvent::Osc);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         if !ignore && intermediates.is_empty() && byte == b'c' {
             self.program_event = Some(Event::Reset);
             self.notification_event = Some(NotificationEvent::Reset);
+            self.context_event = Some(ContextEvent::Reset);
         }
     }
 
@@ -143,6 +154,7 @@ impl vte::Perform for Sgr {
             || self.clipboard_dispatched
             || self.program_event.is_some()
             || self.notification_event.is_some()
+            || self.context_event.is_some()
     }
 }
 

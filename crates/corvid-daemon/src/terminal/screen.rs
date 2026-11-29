@@ -79,6 +79,10 @@ impl TerminalScreen {
         self.sgr.take_notifications()
     }
 
+    pub(super) fn execution_context(&self) -> Option<corvid_protocol::wire::ExecutionContext> {
+        self.sgr.execution_context()
+    }
+
     pub(super) fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
         self.sgr.program_status()
     }
@@ -944,5 +948,33 @@ mod tests {
             .unwrap();
         terminal.process(b"\x1bc").unwrap();
         assert!(terminal.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn tracks_osc3008_execution_context_stack_and_resets_safely() {
+        let mut terminal = terminal(80, 24);
+        assert_eq!(terminal.execution_context(), None);
+
+        terminal
+            .process(b"\x1b]3008;start=ssh1;type=ssh;user=dev;hostname=prod-box\x07")
+            .unwrap();
+        terminal
+            .process(b"\x1b]3008;start=ctr1;type=container;container=api\x1b\\")
+            .unwrap();
+        let ctx = terminal.execution_context().unwrap();
+        assert_eq!(ctx.entries.len(), 2);
+        assert_eq!(ctx.entries[0].host.as_deref(), Some("prod-box"));
+        assert_eq!(ctx.entries[1].container.as_deref(), Some("api"));
+
+        terminal.process(b"\x1b]3008;end=unknown\x07").unwrap();
+        assert_eq!(terminal.execution_context().unwrap().entries.len(), 2);
+
+        terminal.process(b"\x1b]3008;end=ssh1\x07").unwrap();
+        assert_eq!(terminal.execution_context(), None);
+
+        terminal
+            .process(b"\x1b]3008;start=c1;type=container;container=db\x07\x1bc")
+            .unwrap();
+        assert_eq!(terminal.execution_context(), None);
     }
 }

@@ -1234,6 +1234,7 @@ impl WorkspaceView {
                             .when(ui.connected && ui.inventory_ready, |header| {
                                 header
                                     .children(reported_directory_badge(
+                                        inventory.execution_context(&target),
                                         inventory.reported_directory(&target),
                                         ui.remote_host.as_deref(),
                                         &title,
@@ -1410,6 +1411,7 @@ impl WorkspaceView {
                 .min_h_0()
                 .when(ui.inventory_ready, |body| {
                     body.children(single_pane_status_bar(
+                        inventory.execution_context(selected),
                         inventory.reported_directory(selected),
                         ui.remote_host.as_deref(),
                         inventory.program_status(selected),
@@ -1443,6 +1445,7 @@ impl WorkspaceView {
                     .min_h_0()
                     .when(ui.connected && ui.inventory_ready, |body| {
                         body.children(single_pane_status_bar(
+                            inventory.execution_context(&target),
                             inventory.reported_directory(&target),
                             ui.remote_host.as_deref(),
                             inventory.program_status(&target),
@@ -1474,6 +1477,7 @@ impl WorkspaceView {
                 .min_h_0()
                 .when(ui.inventory_ready, |body| {
                     body.children(single_pane_status_bar(
+                        inventory.execution_context(selected),
                         inventory.reported_directory(selected),
                         ui.remote_host.as_deref(),
                         inventory.program_status(selected),
@@ -1497,13 +1501,13 @@ impl WorkspaceView {
 }
 
 fn reported_directory_badge(
+    context: Option<&corvid_protocol::wire::ExecutionContext>,
     dir: Option<&corvid_protocol::wire::ReportedDirectory>,
     local_host: Option<&str>,
     title: &str,
 ) -> Option<Div> {
-    let dir = dir?;
     let formatted =
-        corvid_protocol::reported_directory::format_reported_directory(dir, local_host, 36);
+        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 36)?;
     if title.contains(&formatted) {
         return None;
     }
@@ -1520,14 +1524,14 @@ fn reported_directory_badge(
 }
 
 fn single_pane_status_bar(
+    context: Option<&corvid_protocol::wire::ExecutionContext>,
     dir: Option<&corvid_protocol::wire::ReportedDirectory>,
     local_host: Option<&str>,
     status: Option<&corvid_protocol::wire::ProgramStatus>,
     pending_input: bool,
 ) -> Option<Div> {
-    let dir_text = dir.map(|dir| {
-        corvid_protocol::reported_directory::format_reported_directory(dir, local_host, 48)
-    });
+    let dir_text =
+        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 48);
     let status_text = status.map(|status| {
         let detail = status.detail();
         if pending_input {

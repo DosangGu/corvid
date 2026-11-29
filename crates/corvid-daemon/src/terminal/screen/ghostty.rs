@@ -93,8 +93,6 @@ impl Ghostty {
         if cfg!(windows) {
             terminal.set_resize_pull_scrollback(false)?;
         }
-        // TODO: Combine OSC 7 reported directory with OSC 3008 execution context stacks (#413)
-        // Tracked as a follow-up in https://github.com/DosangGu/corvid/issues/413.
         // TODO: Synchronize dynamic runtime OSC 10/11/4 color writes and mid-session theme changes across attached clients
         // Tracked alongside Desktop light appearance (#193) and the general OSC roadmap (#413).
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
