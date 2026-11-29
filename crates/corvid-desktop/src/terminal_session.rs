@@ -843,7 +843,6 @@ enum Action {
         bytes: Vec<u8>,
         paste: bool,
     },
-    #[allow(dead_code)]
     UpdateTerminalColors(corvid_protocol::wire::TerminalColors),
     Change {
         action: Box<Action>,
@@ -1237,7 +1236,6 @@ impl Session {
         Some((snapshot.view_epoch, snapshot.mouse_tracking_mode(pane)?))
     }
 
-    #[allow(dead_code)]
     pub fn terminal_colors(&self, pane: &str) -> Option<corvid_protocol::wire::TerminalColors> {
         let snapshot = self.shared.snapshot();
         if !in_pane(&snapshot.ui, pane) {
@@ -1246,7 +1244,6 @@ impl Session {
         snapshot.terminal_colors.clone()
     }
 
-    #[allow(dead_code)]
     pub fn update_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {
         if corvid_protocol::valid_terminal_colors(&colors) {
             let _ = self.actions.try_send(Action::UpdateTerminalColors(colors));

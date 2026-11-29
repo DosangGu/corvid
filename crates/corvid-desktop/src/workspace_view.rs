@@ -1210,15 +1210,16 @@ impl WorkspaceView {
                     .session
                     .clone()
                     .filter(|_| ui.connected && live && !active);
+                let theme = cx.global::<Appearance>().palette();
                 let region = region
                     .flex_col()
                     .border_1()
                     .border_color(rgb(if self.pane_highlight(pane) {
-                        NAVIGATION_HIGHLIGHT
+                        theme.accent
                     } else if active {
-                        ACTIVE_BORDER
+                        theme.active_border
                     } else {
-                        BORDER
+                        theme.border
                     }))
                     .child(
                         div()
@@ -1227,8 +1228,12 @@ impl WorkspaceView {
                             .items_center()
                             .px(ui_px(9.))
                             .py(ui_px(4.))
-                            .bg(rgb(if active { ACTIVE_FILL } else { PANEL }))
-                            .text_color(rgb(if active { ACTIVE } else { MUTED }))
+                            .bg(rgb(if active {
+                                theme.active_surface
+                            } else {
+                                theme.panel
+                            }))
+                            .text_color(rgb(if active { theme.text } else { theme.muted }))
                             .text_size(ui_px(12.))
                             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                             .when(ui.connected && ui.inventory_ready, |header| {

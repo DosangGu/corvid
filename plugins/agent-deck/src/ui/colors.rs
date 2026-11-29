@@ -63,23 +63,71 @@ impl Colors {
         }
 
         let _ = window;
-        Self {
-            background: rgb(0x111113),
-            panel: rgb(0x18181b),
-            bar: rgb(0x18181b),
-            empty_card: rgb(0x141416),
-            text: rgb(0xededf0),
-            muted: rgb(0x8b8b95),
-            border: rgb(0x27272c),
-            accent: rgb(0xe4e4e7),
-            hover: rgb(0x222226),
-            selection: rgb(0x2a2a30),
-            selection_hover: rgb(0x34343c),
-            scrim: rgba(0x00000088),
-            working: rgb(0x8bb8e8),
-            attention: rgb(0xe5a93c),
-            response: rgb(0x6bc48d),
-            error: rgb(0xe5737d),
+        match load_ui_theme().as_deref() {
+            Some("warm-graphite") => Self {
+                background: rgb(0x171615),
+                panel: rgb(0x1d1b19),
+                bar: rgb(0x1d1b19),
+                empty_card: rgb(0x141312),
+                text: rgb(0xebe7e0),
+                muted: rgb(0x948d83),
+                border: rgb(0x2e2b27),
+                accent: rgb(0xd99b52),
+                hover: rgb(0x2a2723),
+                selection: rgb(0x2a2723),
+                selection_hover: rgb(0x36322d),
+                scrim: rgba(0x00000088),
+                working: rgb(0x8bb8e8),
+                attention: rgb(0xe06c58),
+                response: rgb(0x6bc48d),
+                error: rgb(0xe06c58),
+            },
+            Some("corvid-ink") => Self {
+                background: rgb(0x111419),
+                panel: rgb(0x161920),
+                bar: rgb(0x161920),
+                empty_card: rgb(0x0e1014),
+                text: rgb(0xe6eaf0),
+                muted: rgb(0x8892a2),
+                border: rgb(0x262c37),
+                accent: rgb(0x7aa2d4),
+                hover: rgb(0x212632),
+                selection: rgb(0x212632),
+                selection_hover: rgb(0x2a3140),
+                scrim: rgba(0x00000088),
+                working: rgb(0x7aa2d4),
+                attention: rgb(0xe2a856),
+                response: rgb(0x6bc48d),
+                error: rgb(0xe5737d),
+            },
+            _ => Self {
+                background: rgb(0x111113),
+                panel: rgb(0x18181b),
+                bar: rgb(0x18181b),
+                empty_card: rgb(0x141416),
+                text: rgb(0xededf0),
+                muted: rgb(0x8b8b95),
+                border: rgb(0x27272c),
+                accent: rgb(0xe4e4e7),
+                hover: rgb(0x222226),
+                selection: rgb(0x2a2a30),
+                selection_hover: rgb(0x34343c),
+                scrim: rgba(0x00000088),
+                working: rgb(0x8bb8e8),
+                attention: rgb(0xe5a93c),
+                response: rgb(0x6bc48d),
+                error: rgb(0xe5737d),
+            },
         }
     }
+}
+
+fn load_ui_theme() -> Option<String> {
+    let state =
+        corvid_protocol::paths::state_directory(corvid_protocol::paths::StateRole::AgentDeck, None)
+            .ok()?;
+    let path = state.join("desktop-preferences/appearance.json");
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("theme")?.as_str().map(str::to_owned)
 }
