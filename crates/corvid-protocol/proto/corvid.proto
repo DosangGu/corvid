@@ -116,6 +116,7 @@ message Envelope {
     GracefulDetach graceful_detach = 134;
     SetPreviewTab set_preview_tab = 143;
     TerminalNotification terminal_notification = 146;
+    UpdateTerminalColors update_terminal_colors = 147;
   }
 }
 
@@ -1174,6 +1175,12 @@ message TerminalColors {
   repeated uint32 ansi_palette = 3;
 }
 
+// Runtime client terminal color update for OSC 10/11/4 synchronization.
+message UpdateTerminalColors {
+  RouteToken route_token = 1;
+  TerminalColors terminal_colors = 2;
+}
+
 message BrowseDirectories {
   string path = 1;
   bool complete = 2;
@@ -1473,6 +1480,8 @@ message RenderHeader {
   optional bool alternate_screen = 11;
   // Mouse tracking mode requested by the program in this rendered view.
   optional MouseTrackingMode mouse_tracking = 12;
+  // Effective dynamic OSC 10/11/4 color overrides active on this terminal.
+  optional TerminalColors terminal_colors = 13;
 }
 
 enum WheelEncoding {

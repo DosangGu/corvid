@@ -374,6 +374,7 @@ struct Snapshot {
     wheel_encoding: WheelEncoding,
     mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
     alternate_screen: Option<bool>,
+    terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     view_epoch: u64,
     revision: u64,
 }
@@ -481,6 +482,14 @@ struct Shared {
     view_change: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct FrameModes {
+    wheel_encoding: WheelEncoding,
+    mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
+    alternate_screen: Option<bool>,
+    terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+}
+
 impl Shared {
     fn new(destination: &Destination, runtime: &corvid_async::task::SharedWorker) -> Self {
         let mut state = Snapshot {
@@ -527,6 +536,7 @@ impl Shared {
             wheel_encoding: WheelEncoding::Disabled,
             mouse_tracking: None,
             alternate_screen: None,
+            terminal_colors: None,
             view_epoch: 0,
             revision: 0,
         };
@@ -599,41 +609,21 @@ impl Shared {
         })
     }
 
-    fn apply_ansi(
-        &self,
-        pane_id: String,
-        parser: &mut Decoder,
-        ansi: &[u8],
-        wheel_encoding: WheelEncoding,
-        mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
-        alternate_screen: Option<bool>,
-    ) {
-        self.apply_frame(
-            pane_id,
-            wheel_encoding,
-            mouse_tracking,
-            alternate_screen,
-            || {
-                parser.process(ansi);
-                parser.screen().clone()
-            },
-        );
+    fn apply_ansi(&self, pane_id: String, parser: &mut Decoder, ansi: &[u8], modes: FrameModes) {
+        self.apply_frame(pane_id, modes, || {
+            parser.process(ansi);
+            parser.screen().clone()
+        });
     }
 
-    fn apply_frame(
-        &self,
-        pane_id: String,
-        wheel_encoding: WheelEncoding,
-        mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
-        alternate_screen: Option<bool>,
-        decode: impl FnOnce() -> Screen,
-    ) {
+    fn apply_frame(&self, pane_id: String, modes: FrameModes, decode: impl FnOnce() -> Screen) {
         // Decode on the connection worker before editing the published state.
         let screen = Arc::new(decode());
         self.edit(move |state| {
-            state.wheel_encoding = wheel_encoding;
-            state.mouse_tracking = mouse_tracking;
-            state.alternate_screen = alternate_screen;
+            state.wheel_encoding = modes.wheel_encoding;
+            state.mouse_tracking = modes.mouse_tracking;
+            state.alternate_screen = modes.alternate_screen;
+            state.terminal_colors = modes.terminal_colors;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
@@ -853,6 +843,8 @@ enum Action {
         bytes: Vec<u8>,
         paste: bool,
     },
+    #[allow(dead_code)]
+    UpdateTerminalColors(corvid_protocol::wire::TerminalColors),
     Change {
         action: Box<Action>,
         view_epoch: u64,
@@ -1243,6 +1235,22 @@ impl Session {
             return None;
         }
         Some((snapshot.view_epoch, snapshot.mouse_tracking_mode(pane)?))
+    }
+
+    #[allow(dead_code)]
+    pub fn terminal_colors(&self, pane: &str) -> Option<corvid_protocol::wire::TerminalColors> {
+        let snapshot = self.shared.snapshot();
+        if !in_pane(&snapshot.ui, pane) {
+            return None;
+        }
+        snapshot.terminal_colors.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn update_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {
+        if corvid_protocol::valid_terminal_colors(&colors) {
+            let _ = self.actions.try_send(Action::UpdateTerminalColors(colors));
+        }
     }
 
     pub fn send_wheel(
@@ -2630,6 +2638,16 @@ async fn attach(
             .terminal_capabilities
             .push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
@@ -2912,6 +2930,26 @@ impl Client<'_> {
                 self.input(bytes, paste).await?;
             }
             Action::Input { .. } => {}
+            Action::UpdateTerminalColors(colors) => {
+                if self
+                    .link
+                    .session()
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY)
+                    && corvid_protocol::valid_terminal_colors(&colors)
+                {
+                    let _ = self
+                        .link
+                        .send(Body::UpdateTerminalColors(
+                            corvid_protocol::wire::UpdateTerminalColors {
+                                route_token: Some(self.route.clone()),
+                                terminal_colors: Some(colors),
+                            },
+                        ))
+                        .await?;
+                }
+            }
             Action::Select(selection, open) => self.begin_select(selection, open, None).await?,
             Action::Create(target, provider) => self.create(target, provider).await?,
             Action::Close(target) if target.workspace_id != self.selected.workspace_id => {
@@ -3480,9 +3518,12 @@ impl Client<'_> {
             self.selected.pane_id.clone(),
             &mut self.parser,
             &frame.ansi,
-            header.wheel_encoding(),
-            header.mouse_tracking.map(|_| header.mouse_tracking()),
-            header.alternate_screen,
+            FrameModes {
+                wheel_encoding: header.wheel_encoding(),
+                mouse_tracking: header.mouse_tracking.map(|_| header.mouse_tracking()),
+                alternate_screen: header.alternate_screen,
+                terminal_colors: header.terminal_colors,
+            },
         );
         self.applied = Some((header.render_generation, header.frame_id));
         self.link

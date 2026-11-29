@@ -95,6 +95,7 @@ pub const STATUS_BAR_CAPABILITY: &str = "status_bar.v1";
 pub const ADAPTIVE_VIEWPORT_CAPABILITY: &str = "adaptive_viewport.v1";
 pub const RESPONSE_NOTIFICATION_CAPABILITY: &str = "response_notification.v1";
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
+pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
 pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
 pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;
 pub const TERMINAL_NOTIFICATION_MAX_BODY_BYTES: usize = 1024;

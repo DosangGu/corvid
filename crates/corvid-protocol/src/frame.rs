@@ -98,6 +98,7 @@ pub enum FrameError {
 }
 
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Frame {
     /// Opaque bytes so a relay can retain fields from newer compatible peers.
     Structured(Vec<u8>),

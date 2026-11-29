@@ -34,6 +34,7 @@ fn render() -> RenderFrame {
             alternate_screen: Some(false),
             wheel_encoding: corvid_protocol::wire::WheelEncoding::Sgr.into(),
             mouse_tracking: None,
+            terminal_colors: None,
         },
         ansi,
     }

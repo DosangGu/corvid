@@ -225,6 +225,7 @@ pub(crate) struct Render {
     pub(crate) wheel_encoding: WheelEncoding,
     pub(crate) mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
     pub(crate) alternate_screen: Option<bool>,
+    pub(crate) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -254,6 +255,11 @@ enum Command {
         InputRoute,
         bool,
         oneshot::Sender<Reply<corvid_protocol::wire::TerminalHistory>>,
+    ),
+    SetColors(
+        InputRoute,
+        corvid_protocol::wire::TerminalColors,
+        oneshot::Sender<Reply<()>>,
     ),
     Retain(bool, oneshot::Sender<Reply<Option<RetainedTerminal>>>),
 }
@@ -400,6 +406,18 @@ impl TerminalHandle {
         let (send, receive) = oneshot::channel();
         self.commands
             .try_send(Command::History(route, shell_only, send))
+            .map_err(|_| overloaded())?;
+        timeout_reply(receive).await
+    }
+
+    pub(crate) async fn set_colors(
+        &self,
+        route: InputRoute,
+        colors: corvid_protocol::wire::TerminalColors,
+    ) -> Reply<()> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .try_send(Command::SetColors(route, colors, send))
             .map_err(|_| overloaded())?;
         timeout_reply(receive).await
     }
@@ -627,6 +645,11 @@ impl Worker {
                     let _ = reply.send(self.history(route, shell_only));
                 }
             }
+            Command::SetColors(route, colors, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.set_colors(route, colors));
+                }
+            }
             Command::Retain(retain, reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.retain(retain));
@@ -705,6 +728,29 @@ impl Worker {
         terminal
             .session
             .history(shell_only)
+            .map_err(|_| terminal_fault())
+    }
+
+    fn set_colors(
+        &mut self,
+        route: InputRoute,
+        colors: corvid_protocol::wire::TerminalColors,
+    ) -> Reply<()> {
+        if self
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.route != route || !lease.armed || lease.frozen)
+        {
+            return Err(stale_route());
+        }
+        let terminal = self
+            .terminal
+            .as_mut()
+            .filter(|terminal| terminal.exit.is_none())
+            .ok_or_else(terminal_fault)?;
+        terminal
+            .session
+            .set_colors(colors)
             .map_err(|_| terminal_fault())
     }
 
@@ -2565,6 +2611,11 @@ impl Lease {
                 terminal.session.rendered_mouse_tracking()
             } else {
                 corvid_protocol::wire::MouseTrackingMode::None
+            },
+            terminal_colors: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
+                terminal.session.rendered_terminal_colors()
+            } else {
+                None
             },
             ansi: ansi.into_bytes(),
         };
