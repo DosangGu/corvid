@@ -86,7 +86,7 @@ jobs:
         run: >
           bash .github/scripts/linux-routing-backtrace.sh
           cargo test --locked -p corvid-tui
-          --test control --test monitor --test routing --test scripted_attach
+          --test command_history --test control --test monitor --test routing --test scripted_attach
           --test workspace_directory -- --test-threads=4
       - name: Unix PTY qualification
         timeout-minutes: 10
