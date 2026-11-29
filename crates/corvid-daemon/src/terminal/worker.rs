@@ -189,6 +189,10 @@ pub(crate) enum Event {
         text: String,
         user_initiated: bool,
     },
+    TerminalNotification {
+        route: InputRoute,
+        notification: corvid_protocol::wire::TerminalNotification,
+    },
     Render(Render),
     ViewChanged {
         route: InputRoute,
@@ -1328,7 +1332,13 @@ impl Worker {
             bump_version(&self.screen_version);
         }
         let clipboard_route = self.lease.as_ref().and_then(Lease::clipboard_route);
-        let (failure, clipboard, output) = match terminal.advance(clipboard_route) {
+        let notifications_route = self.lease.as_ref().and_then(Lease::notifications_route);
+        let AdvanceResult {
+            failure,
+            clipboard,
+            notifications,
+            output,
+        } = match terminal.advance(clipboard_route) {
             Ok(result) => result,
             Err(_) => {
                 self.fail(terminal_fault(), true);
@@ -1377,6 +1387,22 @@ impl Worker {
                 text,
                 user_initiated: false,
             });
+        }
+        if let Some(lease) = &self.lease
+            && let Some(route) = notifications_route
+        {
+            for notification in notifications {
+                if lease
+                    .events
+                    .try_send(Event::TerminalNotification {
+                        route,
+                        notification,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
         if let Some(lease) = &mut self.lease
             && lease.render(terminal, &self.scope).is_err()
@@ -1481,6 +1507,14 @@ struct Running {
 struct TerminalProcess {
     managed: Option<ManagedLaunch>,
     probe: Option<Probe>,
+}
+
+#[derive(Default)]
+struct AdvanceResult {
+    failure: Option<WriteFailure>,
+    clipboard: Option<String>,
+    notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    output: bool,
 }
 
 impl Running {
@@ -1694,12 +1728,9 @@ impl Running {
         })
     }
 
-    fn advance(
-        &mut self,
-        clipboard_route: Option<InputRoute>,
-    ) -> Result<(Option<WriteFailure>, Option<String>, bool)> {
+    fn advance(&mut self, clipboard_route: Option<InputRoute>) -> Result<AdvanceResult> {
         if self.exit.is_some() {
-            return Ok((None, None, false));
+            return Ok(AdvanceResult::default());
         }
         let clipboard_reset = self.clipboard_route != clipboard_route;
         self.clipboard_route = clipboard_route;
@@ -1748,7 +1779,12 @@ impl Running {
                 });
             }
         }
-        Ok((tick.failure, tick.clipboard, tick.output))
+        Ok(AdvanceResult {
+            failure: tick.failure,
+            clipboard: tick.clipboard,
+            notifications: tick.notifications,
+            output: tick.output,
+        })
     }
 
     #[cfg(windows)]
@@ -2098,6 +2134,11 @@ impl Lease {
 
     fn clipboard_route(&self) -> Option<InputRoute> {
         (self.keymap.clipboard_write && self.armed && !self.frozen && !self.switch_pending)
+            .then_some(self.route)
+    }
+
+    fn notifications_route(&self) -> Option<InputRoute> {
+        (self.keymap.terminal_notifications && self.armed && !self.frozen && !self.switch_pending)
             .then_some(self.route)
     }
 

@@ -14,6 +14,7 @@ pub(crate) struct Keymap {
     pub(crate) pane_writer: bool,
     pub(crate) disconnect: bool,
     pub(crate) clipboard_write: bool,
+    pub(crate) terminal_notifications: bool,
     pub(crate) command_history: bool,
 }
 

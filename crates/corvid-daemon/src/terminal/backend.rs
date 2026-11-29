@@ -25,6 +25,7 @@ pub(super) struct Tick {
     pub(super) exit: Option<ExitStatus>,
     pub(super) failure: Option<WriteFailure>,
     pub(super) clipboard: Option<String>,
+    pub(super) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
 }
 
 impl Backend {
@@ -77,6 +78,7 @@ impl Backend {
                     exit,
                     failure,
                     clipboard: session.screen.take_clipboard(),
+                    notifications: session.screen.take_notifications(),
                 })
             }
             Self::Hosted(client) => {
@@ -92,6 +94,7 @@ impl Backend {
                     exit,
                     failure,
                     clipboard: response.clipboard,
+                    notifications: response.notifications,
                 })
             }
         }

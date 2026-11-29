@@ -51,6 +51,7 @@ pub struct TerminalView {
     history_request: Option<Task<()>>,
     copy_request: Option<Task<()>>,
     notice: Option<String>,
+    notice_id: Option<String>,
     notice_task: Option<Task<()>>,
     pending_wheel_back: usize,
     pending_wheel_copy: bool,
@@ -58,6 +59,7 @@ pub struct TerminalView {
     gesture: WheelGesture,
     _updates: Task<()>,
     _clipboard: Task<()>,
+    _notifications: Task<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,6 +262,55 @@ impl TerminalView {
                 });
             }
         });
+        let mut notifications = session.notification_changes();
+        let notifications_task = cx.spawn_in(window, async move |view, cx| {
+            while notifications.changed().await.is_ok() {
+                let _ = cx.update(|_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| {
+                            let Some(notification) = view.session.take_notification(&view.pane)
+                            else {
+                                return;
+                            };
+                            match notification.action() {
+                                corvid_protocol::wire::TerminalNotificationAction::Show => {
+                                    let text = match (
+                                        notification.title.trim().is_empty(),
+                                        notification.body.trim().is_empty(),
+                                    ) {
+                                        (false, false) => format!(
+                                            "{} — {}",
+                                            notification.title.trim(),
+                                            notification.body.trim().replace('\n', " ")
+                                        ),
+                                        (false, true) => notification.title.trim().to_string(),
+                                        (true, false) => {
+                                            notification.body.trim().replace('\n', " ")
+                                        }
+                                        (true, true) => return,
+                                    };
+                                    view.notice_id =
+                                        (!notification.id.is_empty()).then_some(notification.id);
+                                    view.set_notice(text, cx);
+                                }
+                                corvid_protocol::wire::TerminalNotificationAction::Close => {
+                                    if !notification.id.is_empty()
+                                        && view.notice_id.as_deref()
+                                            == Some(notification.id.as_str())
+                                    {
+                                        view.notice = None;
+                                        view.notice_id = None;
+                                        view.notice_task = None;
+                                        cx.notify();
+                                    }
+                                }
+                                corvid_protocol::wire::TerminalNotificationAction::Unspecified => {}
+                            }
+                        });
+                    }
+                });
+            }
+        });
         let mut changes = session.screen_changes();
         let updates = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -319,6 +370,7 @@ impl TerminalView {
             history_request: None,
             copy_request: None,
             notice: None,
+            notice_id: None,
             notice_task: None,
             pending_wheel_back: 0,
             pending_wheel_copy: false,
@@ -326,6 +378,7 @@ impl TerminalView {
             gesture: WheelGesture::default(),
             _updates: updates,
             _clipboard: clipboard_task,
+            _notifications: notifications_task,
         }
     }
 
@@ -759,6 +812,7 @@ impl TerminalView {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.notice = None;
+                view.notice_id = None;
                 view.notice_task = None;
                 cx.notify();
             });
