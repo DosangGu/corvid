@@ -120,8 +120,15 @@ pub(super) async fn handoff(process: &Running, runtime: &Path) -> Result<()> {
     ensure!(
         replacement.host_id == host.to_string()
             && replacement.server_epoch != epoch.to_string()
-            && replacement.daemon_version.as_deref() == Some(env!("CARGO_PKG_VERSION")),
-        "daemon replacement did not confirm the new version"
+            && matches!(
+                corvid_protocol::evaluate_compatibility(
+                    env!("CARGO_PKG_VERSION"),
+                    corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION,
+                    replacement,
+                ),
+                corvid_protocol::CompatibilityStatus::CompatibleCurrent
+            ),
+        "daemon replacement did not confirm a compatible current version"
     );
     Ok(())
 }

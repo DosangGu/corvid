@@ -20,7 +20,12 @@ pub(crate) fn find() -> Result<Option<PathBuf>> {
         return Ok(Some(executable));
     }
     let state = corvid_client::daemon_control::state_path(None)?;
-    daemon::find(&std::env::current_exe()?, &state, VERSION)
+    daemon::find_compatible(
+        &std::env::current_exe()?,
+        &state,
+        corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION,
+        VERSION,
+    )
 }
 
 pub fn daemon_is_installed() -> Result<bool> {

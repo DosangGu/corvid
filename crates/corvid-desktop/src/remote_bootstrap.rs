@@ -3,13 +3,15 @@ use std::io::Read;
 
 use anyhow::{Context, Result, ensure};
 use corvid_client::{DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost};
-use corvid_protocol::ProtocolFault;
+use corvid_protocol::{
+    CompatibilityStatus, MIN_COMPATIBLE_DAEMON_VERSION, ProtocolFault, evaluate_compatibility,
+};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::daemon_prompt::{Operation, Prompts, has_fault, needs_upgrade};
+use crate::daemon_prompt::{Operation, Prompts, client_too_old, has_fault, needs_upgrade};
 
 const MAX_BINARY: u64 = 32 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 4096;
@@ -35,36 +37,106 @@ pub async fn connect(
     )
     .await?;
     verify_host(link.session().host_id.as_str(), expected_host)?;
-    let Some(platform) = managed_platform(&host).filter(|_| explicit) else {
-        return Ok((host, link));
-    };
-
-    // Wire compatibility does not imply that the installed provider collectors
-    // include this Desktop release's fixes. Check even after a successful Hello.
-    progress("Checking the remote Corvid version…");
     let host_id = link.session().host_id.clone();
-    let upgrade = match available_upgrade(&host, platform, &host_id).await {
-        Ok(Some(upgrade)) => upgrade,
-        Ok(None) => return Ok((host, link)),
-        Err(error) => {
+    match evaluate_compatibility(
+        env!("CARGO_PKG_VERSION"),
+        MIN_COMPATIBLE_DAEMON_VERSION,
+        link.session(),
+    ) {
+        CompatibilityStatus::CompatibleCurrent
+        | CompatibilityStatus::CompatibleUpgradeAvailable { .. } => Ok((host, link)),
+        CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version,
+            min_compatible_version,
+        } => {
+            let running = running_version.as_deref().unwrap_or("unknown");
+            if !explicit {
+                return Err(ProtocolFault::new(
+                    "UpgradeRequired",
+                    &format!(
+                        "remote Corvid daemon ({running}) is below the minimum compatible version ({min_compatible_version})"
+                    ),
+                )
+                .into());
+            }
+            let Some(platform) = managed_platform(&host) else {
+                prompts
+                    .manual_upgrade(
+                        host.name(),
+                        &format!(
+                            "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}). Update the Corvid installation on PATH using its existing installation method, then reconnect."
+                        ),
+                    )
+                    .await;
+                return Err(ProtocolFault::new(
+                    "UpgradeRequired",
+                    "incompatible remote daemon requires manual upgrade",
+                )
+                .into());
+            };
+            let upgrade = match available_upgrade(&host, platform, &host_id).await {
+                Ok(Some(upgrade)) => upgrade,
+                Ok(None) => return Ok((host, link)),
+                Err(error) => {
+                    prompts
+                        .manual_upgrade(host.name(), &format!("{error:#}"))
+                        .await;
+                    return Err(error);
+                }
+            };
             prompts
-                .update_unavailable(host.name(), &format!("{error:#}"))
-                .await;
-            return Ok((host, link));
+                .confirm(Operation::Upgrade, host.name(), &upgrade_detail(&upgrade))
+                .await?;
+            drop(link);
+            apply_upgrade(&host, platform, &upgrade, &progress).await?;
+            let link = host.interactive(capabilities).await?;
+            verify_host(link.session().host_id.as_str(), Some(&host_id))?;
+            Ok((host, link))
         }
-    };
-    if !prompts
-        .offer_upgrade(host.name(), &upgrade_detail(&upgrade))
-        .await
-    {
-        return Ok((host, link));
+        CompatibilityStatus::IncompatibleClientTooOld {
+            client_version,
+            daemon_version,
+            min_compatible_version,
+        } => {
+            let daemon = daemon_version.as_deref().unwrap_or("newer");
+            let detail = format!(
+                "The remote Corvid daemon ({daemon}) requires client version {min_compatible_version} or newer (current Desktop: {client_version}). Upgrade Corvid Desktop."
+            );
+            if explicit {
+                prompts.client_upgrade_required(host.name(), &detail).await;
+            }
+            Err(ProtocolFault::client_upgrade_required(
+                daemon_version.as_deref(),
+                &min_compatible_version,
+            )
+            .into())
+        }
     }
+}
 
-    drop(link);
-    apply_upgrade(&host, platform, &upgrade, &progress).await?;
-    let link = host.interactive(capabilities).await?;
-    verify_host(link.session().host_id.as_str(), Some(&host_id))?;
-    Ok((host, link))
+pub async fn upgrade_connected(
+    host: &RemoteHost,
+    host_id: &str,
+    prompts: &Prompts,
+    progress: impl Fn(&str),
+) -> Result<()> {
+    let Some(platform) = managed_platform(host) else {
+        prompts
+            .manual_upgrade(
+                host.name(),
+                "Update the Corvid installation on PATH using its existing installation method, then reconnect.",
+            )
+            .await;
+        return Ok(());
+    };
+    progress("Checking the remote Corvid version…");
+    let Some(upgrade) = available_upgrade(host, platform, host_id).await? else {
+        return Ok(());
+    };
+    prompts
+        .confirm(Operation::Upgrade, host.name(), &upgrade_detail(&upgrade))
+        .await?;
+    apply_upgrade(host, platform, &upgrade, &progress).await
 }
 
 async fn connect_daemon(
@@ -82,6 +154,14 @@ async fn connect_daemon(
         Ok(link) => return Ok((host, link)),
         Err(error) => error,
     };
+    if client_too_old(&initial) {
+        if explicit {
+            prompts
+                .client_upgrade_required(host.name(), &format!("{initial:#}"))
+                .await;
+        }
+        return Err(initial);
+    }
     if !needs_upgrade(&initial)
         && !has_fault(&initial, "RelayUnavailable")
         && !has_fault(&initial, "DaemonUnavailable")
@@ -150,6 +230,12 @@ async fn connect_daemon(
             } else {
                 connection_error
             };
+            if client_too_old(&error) {
+                prompts
+                    .client_upgrade_required(host.name(), &format!("{error:#}"))
+                    .await;
+                return Err(error);
+            }
             if !needs_upgrade(&error) {
                 return Err(error);
             }

@@ -6,10 +6,11 @@ use anyhow::{Context, Result, ensure};
 use async_process::Command;
 use corvid_async::Mutex;
 use corvid_client::{ControlEndpoint, InteractiveConnection, daemon_missing, runtime_path};
-use corvid_protocol::{ProtocolFault, RESTORE_AGENTS_CAPABILITY, Session};
-use semver::Version;
+use corvid_protocol::{
+    CompatibilityStatus, MIN_COMPATIBLE_DAEMON_VERSION, ProtocolFault, evaluate_compatibility,
+};
 
-use crate::daemon_prompt::{Operation, Prompts, needs_upgrade};
+use crate::daemon_prompt::{Operation, Prompts, client_too_old, needs_upgrade};
 
 static LOCAL_CONNECTION: Mutex<()> = Mutex::new(());
 
@@ -40,6 +41,13 @@ pub async fn connect(
         connection => connection,
     };
     let link = match connection {
+        Err(error) if explicit && client_too_old(&error) => {
+            drop(connection_guard);
+            prompts
+                .client_upgrade_required("Local", &format!("{error:#}"))
+                .await;
+            return Err(error);
+        }
         Err(error) if explicit && needs_upgrade(&error) => {
             drop(connection_guard);
             upgrade(&runtime, prompts, &progress).await?;
@@ -50,35 +58,92 @@ pub async fn connect(
         connection => connection?,
     };
     verify_host(&link, expected_host)?;
-    if !explicit || !needs_handoff(link.session()) {
-        return Ok((endpoint, link));
-    }
-    if !prompts
-        .offer_upgrade(
-            "Local",
-            "A compatible Corvid daemon is running. Upgrade it and retain its terminals?",
-        )
-        .await
-    {
-        return Ok((endpoint, link));
-    }
-    install_if_needed(prompts, &progress).await?;
+    match evaluate_compatibility(
+        env!("CARGO_PKG_VERSION"),
+        MIN_COMPATIBLE_DAEMON_VERSION,
+        link.session(),
+    ) {
+        CompatibilityStatus::CompatibleCurrent
+        | CompatibilityStatus::CompatibleUpgradeAvailable { .. } => Ok((endpoint, link)),
+        CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version,
+            min_compatible_version,
+        } => {
+            let running = running_version.as_deref().unwrap_or("unknown");
+            if !explicit {
+                return Err(ProtocolFault::new(
+                    "UpgradeRequired",
+                    &format!(
+                        "local Corvid daemon ({running}) is below the minimum compatible version ({min_compatible_version})"
+                    ),
+                )
+                .into());
+            }
+            prompts
+                .confirm(
+                    Operation::Upgrade,
+                    "Local",
+                    &format!(
+                        "The running local Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}).\n\nUpgrade the daemon and retain its terminals?"
+                    ),
+                )
+                .await?;
+            install_if_needed(prompts, &progress).await?;
 
-    let host = link.session().host_id.clone();
-    let epoch = link.session().server_epoch.clone();
-    drop(link);
-    progress("Upgrading the local Corvid daemon…");
-    let handoff = handoff(&runtime, &host, &epoch).await;
-    progress("Connecting to Corvid…");
-    let link = match endpoint.interactive(capabilities).await {
-        Ok(link) => link,
-        Err(error) => {
-            handoff?;
-            return Err(error);
+            let host = link.session().host_id.clone();
+            let epoch = link.session().server_epoch.clone();
+            drop(link);
+            progress("Upgrading the local Corvid daemon…");
+            let handoff = handoff(&runtime, &host, &epoch).await;
+            progress("Connecting to Corvid…");
+            let link = match endpoint.interactive(capabilities).await {
+                Ok(link) => link,
+                Err(error) => {
+                    handoff?;
+                    return Err(error);
+                }
+            };
+            verify_host(&link, Some(&host))?;
+            Ok((endpoint, link))
         }
-    };
-    verify_host(&link, Some(&host))?;
-    Ok((endpoint, link))
+        CompatibilityStatus::IncompatibleClientTooOld {
+            client_version,
+            daemon_version,
+            min_compatible_version,
+        } => {
+            let daemon = daemon_version.as_deref().unwrap_or("newer");
+            let detail = format!(
+                "The running local Corvid daemon ({daemon}) requires client version {min_compatible_version} or newer (current Desktop: {client_version}). Upgrade Corvid Desktop."
+            );
+            if explicit {
+                prompts.client_upgrade_required("Local", &detail).await;
+            }
+            Err(ProtocolFault::client_upgrade_required(
+                daemon_version.as_deref(),
+                &min_compatible_version,
+            )
+            .into())
+        }
+    }
+}
+
+pub async fn upgrade_connected(
+    host: &str,
+    epoch: &str,
+    prompts: &Prompts,
+    progress: impl Fn(&str),
+) -> Result<()> {
+    let runtime = runtime_path(None)?;
+    prompts
+        .confirm(
+            Operation::Upgrade,
+            "Local",
+            "Upgrade the local Corvid daemon and retain its terminals?",
+        )
+        .await?;
+    install_if_needed(prompts, &progress).await?;
+    progress("Upgrading the local Corvid daemon…");
+    handoff(&runtime, host, epoch).await
 }
 
 fn verify_host(link: &InteractiveConnection, expected_host: Option<&str>) -> Result<()> {
@@ -90,23 +155,6 @@ fn verify_host(link: &InteractiveConnection, expected_host: Option<&str>) -> Res
         )
     );
     Ok(())
-}
-
-fn needs_handoff(session: &Session) -> bool {
-    let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("valid Cargo package version");
-    let running = match &session.daemon_version {
-        Some(version) => Version::parse(version).ok(),
-        // v0.1.5 introduced agent restoration. It is the last release without a version in Hello.
-        None if session
-            .capabilities
-            .iter()
-            .any(|cap| cap == RESTORE_AGENTS_CAPABILITY) =>
-        {
-            Some(Version::new(0, 1, 5))
-        }
-        None => Some(Version::new(0, 1, 4)),
-    };
-    running.is_some_and(|running| running.cmp_precedence(&current).is_lt())
 }
 
 async fn handoff(runtime: &Path, host: &str, epoch: &str) -> Result<()> {

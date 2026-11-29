@@ -19,6 +19,7 @@ pub(super) enum MenuAction {
     SplitDown,
     Zoom,
     Settings,
+    UpgradeDaemon,
     DisconnectOthers,
     Detach,
     ClosePane,
@@ -91,6 +92,9 @@ impl WorkspaceView {
             if ui.can_write() && ui.naming_supported && ui.inventory_ready {
                 items.push((MenuAction::Rename, "Rename tab…", "Ctrl+] → ."));
             }
+            if ui.daemon_upgrade_available.is_some() {
+                items.push((MenuAction::UpgradeDaemon, "Upgrade Corvid daemon…", ""));
+            }
             if ui.can_write() && ui.session_clients_supported {
                 items.push((
                     MenuAction::DisconnectOthers,
@@ -162,6 +166,11 @@ impl WorkspaceView {
             MenuAction::SplitDown => self.create(Target::SplitAxis(SplitAxis::Vertical as i32)),
             MenuAction::Zoom => self.zoom_pane = !self.zoom_pane,
             MenuAction::Settings => self.open_management(management::Page::Connections, window, cx),
+            MenuAction::UpgradeDaemon => {
+                if let Some(session) = &self.session {
+                    session.upgrade_daemon();
+                }
+            }
             MenuAction::DisconnectOthers => self.disconnect_others(window, cx),
             MenuAction::Detach => {
                 self.lifetime.stop();
@@ -304,6 +313,25 @@ impl WorkspaceView {
                     ),
                 )
             })
+            .when_some(
+                ui.filter(|ui| ui.connected && !ui.changing)
+                    .and_then(|ui| ui.daemon_upgrade_available.as_ref()),
+                |bar, (running, target)| {
+                    bar.child(
+                        button(
+                            "upgrade-daemon",
+                            format!("Upgrade v{running} → v{target}"),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.dismiss_overlay(window, cx);
+                            if let Some(session) = &view.session {
+                                session.upgrade_daemon();
+                            }
+                        })),
+                    )
+                },
+            )
             .when(ui.is_some_and(|ui| ui.connected), |bar| {
                 bar.child(
                     button(
