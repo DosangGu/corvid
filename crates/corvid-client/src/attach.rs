@@ -711,7 +711,7 @@ struct Interactive {
 }
 
 fn clipboard_write_enabled(session: &Session) -> bool {
-    std::env::var_os("CORVID_ALLOW_CLIPBOARD_WRITE").is_some_and(|value| value == "1")
+    std::env::var_os("CORVID_ALLOW_CLIPBOARD_WRITE").is_none_or(|value| value != "0")
         && session
             .capabilities
             .iter()
