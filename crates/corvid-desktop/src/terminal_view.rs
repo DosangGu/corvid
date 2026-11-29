@@ -46,6 +46,7 @@ pub struct TerminalView {
     link_hover: RefCell<Option<LinkHover>>,
     selection: Option<Selection>,
     mouse_capture: Option<MouseCapture>,
+    last_hover_cell: Option<CellPosition>,
     history: Option<History>,
     history_request: Option<Task<()>>,
     copy_request: Option<Task<()>>,
@@ -313,6 +314,7 @@ impl TerminalView {
             link_hover: RefCell::new(None),
             selection: None,
             mouse_capture: None,
+            last_hover_cell: None,
             history: None,
             history_request: None,
             copy_request: None,
@@ -370,6 +372,7 @@ impl TerminalView {
             event.modifiers,
             self.session.wheel_target(&self.pane),
         ) {
+            self.last_hover_cell = None;
             self.session.send_mouse(
                 &self.pane,
                 route,
@@ -381,12 +384,23 @@ impl TerminalView {
                 },
             );
             self.selection = None;
-            self.mouse_capture = Some(MouseCapture {
-                route,
-                button,
-                code,
-                cell: anchor,
-            });
+            let tracking = self
+                .session
+                .mouse_tracking(&self.pane)
+                .map(|(_, mode)| mode);
+            self.mouse_capture = if matches!(
+                tracking,
+                Some(corvid_protocol::wire::MouseTrackingMode::X10)
+            ) {
+                None
+            } else {
+                Some(MouseCapture {
+                    route,
+                    button,
+                    code,
+                    cell: anchor,
+                })
+            };
             cx.notify();
             return;
         }
@@ -430,21 +444,31 @@ impl TerminalView {
             if event.pressed_button == Some(capture.button) {
                 let cell = metrics.position(bounds, event.position);
                 if cell != capture.cell {
-                    // TODO: Distinguish mouse tracking modes (?9h/?1000h/?1002h/?1003h) in RenderHeader
-                    // Currently drag motion is sent whenever WheelTarget::Mouse is active; propagating the exact mode lets us avoid sending drag motion to click-only apps and support any-motion hover.
                     if let Some(active) = self.mouse_capture.as_mut() {
                         active.cell = cell;
                     }
-                    self.session.send_mouse(
-                        &self.pane,
-                        capture.route,
-                        MouseEventReport {
-                            button: capture.code,
-                            action: MouseAction::Drag,
-                            cell,
-                            modifiers: mouse_modifiers(event.modifiers),
-                        },
-                    );
+                    let tracking = self
+                        .session
+                        .mouse_tracking(&self.pane)
+                        .map(|(_, mode)| mode);
+                    if matches!(
+                        tracking,
+                        Some(
+                            corvid_protocol::wire::MouseTrackingMode::Button
+                                | corvid_protocol::wire::MouseTrackingMode::Any
+                        )
+                    ) {
+                        self.session.send_mouse(
+                            &self.pane,
+                            capture.route,
+                            MouseEventReport {
+                                button: capture.code,
+                                action: MouseAction::Drag,
+                                cell,
+                                modifiers: mouse_modifiers(event.modifiers),
+                            },
+                        );
+                    }
                 }
                 self.clear_link_hover(cx);
                 return;
@@ -456,6 +480,7 @@ impl TerminalView {
             .as_mut()
             .filter(|selection| selection.dragging)
         {
+            self.last_hover_cell = None;
             selection.drag_to(
                 metrics.position(bounds, event.position),
                 bounds.contains(&event.position),
@@ -463,19 +488,42 @@ impl TerminalView {
             cx.notify();
         } else if event.pressed_button.is_none()
             && let Some(cell) = hit_cell(bounds, metrics, event.position)
-            && let Some(displayed) = self.displayed.borrow().as_ref()
         {
-            let remote_host = self.session.remote_host_label();
-            if LinkHover::update(
-                &mut self.link_hover.borrow_mut(),
-                displayed,
-                metrics.grid(bounds),
-                remote_host.as_deref(),
-                cell,
-            ) {
-                cx.notify();
+            if self.history.is_none()
+                && matches!(
+                    self.session.mouse_tracking(&self.pane),
+                    Some((_, corvid_protocol::wire::MouseTrackingMode::Any))
+                )
+                && let Some(route @ (_, WheelTarget::Mouse(_))) =
+                    self.session.wheel_target(&self.pane)
+                && self.last_hover_cell != Some(cell)
+            {
+                self.last_hover_cell = Some(cell);
+                self.session.send_mouse(
+                    &self.pane,
+                    route,
+                    MouseEventReport {
+                        button: MouseButtonCode::Left,
+                        action: MouseAction::Move,
+                        cell,
+                        modifiers: mouse_modifiers(event.modifiers),
+                    },
+                );
+            }
+            if let Some(displayed) = self.displayed.borrow().as_ref() {
+                let remote_host = self.session.remote_host_label();
+                if LinkHover::update(
+                    &mut self.link_hover.borrow_mut(),
+                    displayed,
+                    metrics.grid(bounds),
+                    remote_host.as_deref(),
+                    cell,
+                ) {
+                    cx.notify();
+                }
             }
         } else {
+            self.last_hover_cell = None;
             self.clear_link_hover(cx);
         }
     }

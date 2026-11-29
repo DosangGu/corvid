@@ -219,6 +219,7 @@ pub(crate) struct Render {
     pub(crate) frame_id: u64,
     pub(crate) base_frame_id: Option<u64>,
     pub(crate) wheel_encoding: WheelEncoding,
+    pub(crate) mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
     pub(crate) alternate_screen: Option<bool>,
     pub(crate) ansi: Vec<u8>,
 }
@@ -2508,6 +2509,11 @@ impl Lease {
                 terminal.session.rendered_wheel_encoding()
             } else {
                 WheelEncoding::Disabled
+            },
+            mouse_tracking: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
+                terminal.session.rendered_mouse_tracking()
+            } else {
+                corvid_protocol::wire::MouseTrackingMode::None
             },
             ansi: ansi.into_bytes(),
         };

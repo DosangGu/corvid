@@ -225,6 +225,7 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
             &mut parser,
             b"before",
             WheelEncoding::Sgr,
+            None,
             Some(false),
         );
         assert!(session.wheel_target("other").is_none());
@@ -236,16 +237,22 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
         changes.borrow_and_update();
         let shared = &shared;
         let parsing = scope.spawn(move || {
-            shared.apply_frame("pane".into(), WheelEncoding::Disabled, Some(false), || {
-                parser.process(b"\x1b[2J\x1b[Hpartial");
-                parsing.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                let mut ansi = vec![0; corvid_protocol::RENDER_LIMIT - 1024];
-                ansi.extend_from_slice(b"\x1b[2J\x1b[Hafter ");
-                ansi.extend_from_slice(&"한".as_bytes()[..1]);
-                parser.process(&ansi);
-                parser.screen().clone()
-            });
+            shared.apply_frame(
+                "pane".into(),
+                WheelEncoding::Disabled,
+                None,
+                Some(false),
+                || {
+                    parser.process(b"\x1b[2J\x1b[Hpartial");
+                    parsing.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let mut ansi = vec![0; corvid_protocol::RENDER_LIMIT - 1024];
+                    ansi.extend_from_slice(b"\x1b[2J\x1b[Hafter ");
+                    ansi.extend_from_slice(&"한".as_bytes()[..1]);
+                    parser.process(&ansi);
+                    parser.screen().clone()
+                },
+            );
             parser
         });
 
@@ -283,6 +290,7 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
             &mut parser,
             &"한".as_bytes()[1..],
             WheelEncoding::Disabled,
+            None,
             Some(false),
         );
         assert_eq!(
@@ -469,11 +477,16 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
         &mut parser,
         b"ready",
         WheelEncoding::Sgr,
+        Some(corvid_protocol::wire::MouseTrackingMode::Any),
         Some(true),
     );
 
     let route = session.wheel_target("pane").unwrap();
     assert_eq!(route.1, WheelTarget::Mouse(WheelEncoding::Sgr));
+    assert_eq!(
+        session.mouse_tracking("pane"),
+        Some((route.0, corvid_protocol::wire::MouseTrackingMode::Any))
+    );
 
     assert!(session.send_mouse(
         "pane",
@@ -500,13 +513,28 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
         route,
         MouseEventReport {
             button: MouseButtonCode::Left,
+            action: MouseAction::Move,
+            cell: (3, 5),
+            modifiers: 0,
+        },
+    ));
+    assert!(session.send_mouse(
+        "pane",
+        route,
+        MouseEventReport {
+            button: MouseButtonCode::Left,
             action: MouseAction::Release,
             cell: (2, 4),
             modifiers: 0,
         },
     ));
 
-    for expected in [&b"\x1b[<0;3;2M"[..], b"\x1b[<32;5;3M", b"\x1b[<0;5;3m"] {
+    for expected in [
+        &b"\x1b[<0;3;2M"[..],
+        b"\x1b[<32;5;3M",
+        b"\x1b[<35;6;4M",
+        b"\x1b[<0;5;3m",
+    ] {
         assert!(matches!(
             incoming.try_recv().unwrap(),
             Action::Input { bytes, paste: false, .. } if bytes == expected

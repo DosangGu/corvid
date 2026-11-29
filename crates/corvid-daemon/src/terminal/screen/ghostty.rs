@@ -11,7 +11,8 @@ use corvid_protocol::ansi_screen::{
     Style as FrameStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
-    HistoryCommand, ReportedDirectory, TerminalColors, TerminalHistory, WheelEncoding,
+    HistoryCommand, MouseTrackingMode, ReportedDirectory, TerminalColors, TerminalHistory,
+    WheelEncoding,
 };
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
@@ -377,6 +378,20 @@ impl Ghostty {
             WheelEncoding::Utf8
         } else {
             WheelEncoding::Legacy
+        }
+    }
+
+    pub(super) fn mouse_tracking(&self) -> MouseTrackingMode {
+        if self.mode(Mode::ANY_MOUSE) {
+            MouseTrackingMode::Any
+        } else if self.mode(Mode::BUTTON_MOUSE) {
+            MouseTrackingMode::Button
+        } else if self.mode(Mode::NORMAL_MOUSE) {
+            MouseTrackingMode::Normal
+        } else if self.mode(Mode::X10_MOUSE) {
+            MouseTrackingMode::X10
+        } else {
+            MouseTrackingMode::None
         }
     }
 

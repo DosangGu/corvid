@@ -115,6 +115,8 @@ pub(super) struct Response {
     pub(super) program_status: Option<corvid_protocol::wire::ProgramStatus>,
     #[prost(message, optional, tag = "20")]
     pub(super) reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
+    #[prost(enumeration = "corvid_protocol::wire::MouseTrackingMode", tag = "21")]
+    mouse_tracking: i32,
 }
 
 impl Response {
@@ -150,6 +152,7 @@ pub(super) struct Client {
     pub(super) paste_pending: bool,
     pub(super) retained: bool,
     pub(super) rendered_wheel_encoding: WheelEncoding,
+    pub(super) rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
     pub(super) rendered_alternate_screen: Option<bool>,
 }
 
@@ -312,6 +315,7 @@ impl Client {
             paste_pending: false,
             retained: false,
             rendered_wheel_encoding: WheelEncoding::Disabled,
+            rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode::None,
             rendered_alternate_screen: None,
         };
         let response = client.call(Request {
@@ -389,6 +393,7 @@ impl Client {
         })?;
         ensure!(!response.rejected, "terminal host could not render");
         self.rendered_wheel_encoding = response.wheel_encoding();
+        self.rendered_mouse_tracking = response.mouse_tracking();
         self.rendered_alternate_screen = response.alternate_screen;
         Ok(String::from_utf8(response.bytes)?)
     }
@@ -734,6 +739,7 @@ impl Host {
                     .render(previous, size, footer)?
                     .into_bytes();
                 response.wheel_encoding = self.session.screen.wheel_encoding().into();
+                response.mouse_tracking = self.session.screen.mouse_tracking().into();
                 response.alternate_screen = Some(self.session.screen.alternate_screen());
                 self.previous = Some(self.session.screen.snapshot()?);
             }

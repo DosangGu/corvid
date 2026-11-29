@@ -215,6 +215,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn rendered_mouse_tracking(&self) -> corvid_protocol::wire::MouseTrackingMode {
+        match self {
+            Self::Local(session) => session.screen.mouse_tracking(),
+            Self::Hosted(client) => client.rendered_mouse_tracking,
+        }
+    }
+
     pub(super) fn set_colors(
         &mut self,
         colors: corvid_protocol::wire::TerminalColors,

@@ -904,6 +904,7 @@ impl TuiConnection<'_> {
             preview: None,
             wheel_encoding: render.wheel_encoding.into(),
             alternate_screen: render.alternate_screen,
+            mouse_tracking: Some(render.mouse_tracking.into()),
         };
         let frame = RenderFrame {
             header,
@@ -963,6 +964,7 @@ impl TuiConnection<'_> {
             ansi_bytes: ansi.len() as u32,
             wheel_encoding: corvid_protocol::wire::WheelEncoding::Disabled.into(),
             alternate_screen: None,
+            mouse_tracking: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {
