@@ -4,8 +4,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use corvid_async::watch;
 use corvid_core::agent::{
-    AgentRun, Badge, Collection, Confidence, EndReason, Evidence, Lifecycle, Observation,
-    ObservationKind, ProcessLiveness, Provider, RequestStatus, RunIdentity, Source,
+    Activity, AgentRun, Badge, Collection, Confidence, EndReason, Evidence, Lifecycle, Observation,
+    ObservationKind, ProcessLiveness, PromptObservation, Provider, RequestStatus, RunIdentity,
+    Source,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::ProtocolFault;
@@ -76,6 +77,16 @@ pub(crate) struct RetainedContext {
     gap: bool,
     #[serde(default)]
     delivery_gap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_observation: Option<PromptObservation>,
+    #[serde(default)]
+    response_for_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_observed_unix_ms: Option<u64>,
+    #[serde(default)]
+    local_turn_seq: u64,
 }
 
 impl RetainedContext {
@@ -247,6 +258,12 @@ impl Agents {
                     inputs: RetainedInput::collect(&run.state),
                     gap,
                     delivery_gap,
+                    activity: (run.state.activity.value != Activity::Unknown)
+                        .then_some(run.state.activity.value),
+                    prompt_observation: run.state.prompt_observation(),
+                    response_for_prompt: run.state.response_for_prompt(),
+                    last_observed_unix_ms: run.state.last_observed_unix_ms(),
+                    local_turn_seq: run.local_turn_seq,
                 })
             })
             .take(MAX_SHELL_RUNS)
@@ -785,6 +802,7 @@ impl Run {
     fn recover_context(&mut self, context: RetainedContext) {
         self.producer = Some(context.producer);
         self.sessions = context.sessions;
+        self.local_turn_seq = context.local_turn_seq;
         self.state.identity.provider_session = Some(context.session);
         let evidence = evidence(Source::Collector, Confidence::Confirmed);
         self.apply(
@@ -805,7 +823,14 @@ impl Run {
         self.apply(
             Uuid::new_v4(),
             ObservationKind::Collection(Collection::Degraded),
-            evidence,
+            evidence.clone(),
+        );
+        self.state.recover_handoff_state(
+            context.activity,
+            context.prompt_observation,
+            context.response_for_prompt,
+            context.last_observed_unix_ms,
+            &evidence,
         );
         self.retained_collection = Some(RetainedCoverage::from_record(
             context.gap,

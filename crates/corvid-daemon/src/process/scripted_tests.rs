@@ -617,3 +617,55 @@ fn broker_rejects_mixed_identity_samples_and_incomplete_arguments() {
         assert!(codex_broker(&Script::new([(102, Ok(sample))]), 102, PID).is_none());
     }
 }
+
+#[test]
+fn belongs_to_allows_subshell_descendants_and_rejects_unrelated_or_cyclic_trees() {
+    let boot = Uuid::new_v4();
+    let root = Incarnation {
+        boot_id: boot,
+        pid: 10,
+        birth: BirthIdentity::from_raw(1),
+        foreground_group: None,
+    };
+    let owner = ProcessImage {
+        incarnation: Incarnation {
+            boot_id: boot,
+            pid: 30,
+            birth: BirthIdentity::from_raw(3),
+            foreground_group: None,
+        },
+        executable: AGENT,
+    };
+    let sample = |parent_pid: u32, tty: i32, birth: u64| Sample {
+        stats: RefCell::new(VecDeque::from([Ok(Stat {
+            parent_pid,
+            tty,
+            birth: BirthIdentity::from_raw(birth),
+            ..stat()
+        })])),
+        ..Sample::running(AGENT)
+    };
+    // Grandchild on the same tty: 30 -> 20 -> 10 (root)
+    let script = Script::new([
+        (30, Ok(sample(20, 34816, 3))),
+        (10, Ok(sample(1, 34816, 1))),
+        (20, Ok(sample(10, 34816, 2))),
+    ]);
+    assert!(owner.belongs_to_with(&script, root, Some(boot)));
+
+    // Different tty on intermediate parent -> rejected
+    let bad_tty = Script::new([
+        (30, Ok(sample(20, 34816, 3))),
+        (10, Ok(sample(1, 34816, 1))),
+        (20, Ok(sample(10, 99999, 2))),
+    ]);
+    assert!(!owner.belongs_to_with(&bad_tty, root, Some(boot)));
+
+    // Cycle in parent_pid -> rejected without infinite loop
+    let cyclic = Script::new([
+        (30, Ok(sample(20, 34816, 3))),
+        (10, Ok(sample(1, 34816, 1))),
+        (20, Ok(sample(30, 34816, 2))),
+    ]);
+    assert!(!owner.belongs_to_with(&cyclic, root, Some(boot)));
+}

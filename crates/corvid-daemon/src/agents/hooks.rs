@@ -1360,4 +1360,60 @@ mod tests {
             Some((fixture.current().location, Provider::Antigravity))
         );
     }
+
+    #[test]
+    fn retained_agent_preserves_activity_prompt_observation_and_local_turn_seq() {
+        use corvid_core::agent::{Activity, PromptObservation};
+
+        // 1. LocalGeneration provider preserves prompt_observation and local_turn_seq.
+        let mut fixture = Fixture::new(Provider::Antigravity);
+        let mut pre = fixture.hook("conv-1", HookEvent::ModelRequested);
+        pre.turn = None;
+        fixture.submit(pre).unwrap();
+        assert_eq!(fixture.current().run.current_open_turn(), Some("local-1"));
+
+        let epoch = Uuid::new_v4();
+        let terminal = fixture.current().run.identity.terminal_id;
+        let location = fixture.current().location;
+        let saved = fixture.agents.retain(terminal, epoch).unwrap();
+
+        fixture.agents = Agents::default();
+        assert!(fixture.agents.recover(terminal, location, saved));
+        assert_eq!(fixture.current().run.collection.value, Collection::Degraded);
+        assert!(fixture.current().run.attention.is_empty());
+        assert_eq!(
+            fixture.current().run.prompt_observation(),
+            Some(PromptObservation::ModelRequested)
+        );
+        assert_eq!(fixture.current().run.current_open_turn(), Some("local-1"));
+
+        // Completing the recovered turn and starting a new one advances to local-2.
+        let mut stop = fixture.hook("conv-1", HookEvent::ResponseObserved);
+        stop.turn = None;
+        fixture.submit(stop).unwrap();
+        assert_eq!(fixture.current().run.collection.value, Collection::Healthy);
+
+        let mut next_pre = fixture.hook("conv-1", HookEvent::ModelRequested);
+        next_pre.turn = None;
+        fixture.submit(next_pre).unwrap();
+        assert_eq!(fixture.current().run.current_open_turn(), Some("local-2"));
+
+        // 2. Fixture provider preserves Activity::Working across retain/recover.
+        let mut working = Fixture::new(Provider::Fixture);
+        working.apply("working-session", HookEvent::Startup);
+        working.apply("working-session", HookEvent::PromptSubmitted);
+        assert_eq!(working.current().run.activity.value, Activity::Working);
+
+        let working_terminal = working.current().run.identity.terminal_id;
+        let working_location = working.current().location;
+        let working_saved = working.agents.retain(working_terminal, epoch).unwrap();
+        working.agents = Agents::default();
+        assert!(
+            working
+                .agents
+                .recover(working_terminal, working_location, working_saved)
+        );
+        assert_eq!(working.current().run.collection.value, Collection::Degraded);
+        assert_eq!(working.current().run.activity.value, Activity::Working);
+    }
 }
