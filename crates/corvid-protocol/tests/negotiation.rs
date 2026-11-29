@@ -455,3 +455,144 @@ fn create_view_agent_provider_round_trips() {
     let decoded = CreateView::decode(view.encode_to_vec().as_slice()).unwrap();
     assert_eq!(decoded, view);
 }
+
+#[test]
+fn handshake_exchanges_client_version_and_min_compatible_client_version() {
+    let request = corvid_protocol::hello_with_version(
+        "hello".into(),
+        Some("controller".into()),
+        vec![],
+        Some("0.10.1".into()),
+    );
+    let (server, reply) = corvid_protocol::accept_hello_with_compatibility(
+        &request,
+        PeerRole::Control,
+        "host",
+        "epoch",
+        &[],
+        &[],
+        Some("0.11.0"),
+        Some("0.10.0"),
+    )
+    .unwrap();
+    let client = check_hello_result(&request, &reply, PeerRole::Control).unwrap();
+
+    assert_eq!(server.client_version.as_deref(), Some("0.10.1"));
+    assert_eq!(
+        server.min_compatible_client_version.as_deref(),
+        Some("0.10.0")
+    );
+    assert_eq!(client.client_version.as_deref(), Some("0.10.1"));
+    assert_eq!(client.daemon_version.as_deref(), Some("0.11.0"));
+    assert_eq!(
+        client.min_compatible_client_version.as_deref(),
+        Some("0.10.0")
+    );
+}
+
+#[test]
+fn daemon_rejects_client_below_min_compatible_version() {
+    let request =
+        corvid_protocol::hello_with_version("hello".into(), None, vec![], Some("0.9.0".into()));
+    let fault = corvid_protocol::accept_hello_with_compatibility(
+        &request,
+        PeerRole::Tui,
+        "host",
+        "epoch",
+        &[],
+        &[],
+        Some("0.11.0"),
+        Some("0.10.0"),
+    )
+    .unwrap_err();
+
+    assert_eq!(fault.code, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE);
+    assert_eq!(fault.daemon_version(), Some("0.11.0"));
+    assert_eq!(fault.min_compatible_client_version(), Some("0.10.0"));
+
+    // Wire round-trip preserves version metadata on RpcError.
+    let wire = fault.clone().into_wire();
+    let decoded = corvid_protocol::ProtocolFault::from_wire(&wire);
+    assert_eq!(decoded, fault);
+}
+
+#[test]
+fn legacy_client_omitting_client_version_respects_cutoff() {
+    let legacy = corvid_protocol::hello_with_version("hello".into(), None, vec![], None);
+
+    let accepted = corvid_protocol::accept_hello_with_compatibility(
+        &legacy,
+        PeerRole::Tui,
+        "host",
+        "epoch",
+        &[],
+        &[],
+        Some("0.10.1"),
+        Some("0.1.4"),
+    );
+    assert!(accepted.is_ok());
+
+    let rejected = corvid_protocol::accept_hello_with_compatibility(
+        &legacy,
+        PeerRole::Tui,
+        "host",
+        "epoch",
+        &[],
+        &[],
+        Some("0.12.0"),
+        Some("0.11.0"),
+    )
+    .unwrap_err();
+    assert_eq!(rejected.code, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE);
+}
+
+#[test]
+fn evaluate_compatibility_covers_all_four_outcomes() {
+    let base_request = hello("hello".into(), None, vec![]);
+    let (mut session, _) =
+        accept_hello(&base_request, PeerRole::Tui, "host", "epoch", &[]).unwrap();
+
+    // 1. Same version or newer daemon -> CompatibleCurrent (no downgrade)
+    session.daemon_version = Some("0.10.1".into());
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.10.1", "0.9.0", &session),
+        corvid_protocol::CompatibilityStatus::CompatibleCurrent
+    );
+    session.daemon_version = Some("0.12.0".into());
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.10.1", "0.9.0", &session),
+        corvid_protocol::CompatibilityStatus::CompatibleCurrent
+    );
+
+    // 2. Older daemon within compatibility range -> CompatibleUpgradeAvailable
+    session.daemon_version = Some("0.9.5".into());
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.10.1", "0.9.0", &session),
+        corvid_protocol::CompatibilityStatus::CompatibleUpgradeAvailable {
+            running_version: "0.9.5".into(),
+            target_version: "0.10.1".into(),
+        }
+    );
+
+    // 3. Daemon below min_compatible_daemon_version -> IncompatibleDaemonTooOld
+    session.daemon_version = Some("0.8.9".into());
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.10.1", "0.9.0", &session),
+        corvid_protocol::CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version: Some("0.8.9".into()),
+            min_compatible_version: "0.9.0".into(),
+        }
+    );
+
+    // 4. Client below daemon's min_compatible_client_version -> IncompatibleClientTooOld
+    session.daemon_version = Some("0.12.0".into());
+    session.min_compatible_client_version = Some("0.11.0".into());
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.10.1", "0.9.0", &session),
+        corvid_protocol::CompatibilityStatus::IncompatibleClientTooOld {
+            client_version: "0.10.1".into(),
+            daemon_version: Some("0.12.0".into()),
+            min_compatible_version: "0.11.0".into(),
+        }
+    );
+}

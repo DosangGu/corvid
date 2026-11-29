@@ -21,6 +21,7 @@ borrowed-io = ["compio"]
 [dependencies]
 corvid-async.workspace = true
 prost.workspace = true
+semver.workspace = true
 smol_str = { workspace = true, optional = true }
 thiserror.workspace = true
 unicode-segmentation = { workspace = true, optional = true }

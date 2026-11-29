@@ -1446,6 +1446,7 @@ dependencies = [
  "prost-types",
  "protox",
  "rustix",
+ "semver",
  "smol_str",
  "tempfile",
  "thiserror 2.0.21",

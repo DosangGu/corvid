@@ -37,6 +37,73 @@ pub fn find(client: &Path, state: &Path, client_version: &str) -> Result<Option<
     }
 }
 
+/// Resolve a bundled or installed managed daemon whose version is at least
+/// `min_compatible_version`, preferring `target_version` and otherwise picking
+/// the highest compatible installed version.
+pub fn find_compatible(
+    client: &Path,
+    state: &Path,
+    min_compatible_version: &str,
+    target_version: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(bundled) = layout::bundled_daemon(client)? {
+        return Ok(Some(bundled));
+    }
+
+    let min_version = version(min_compatible_version)?;
+    let target = crate::target(Product::Tui)?;
+    let exact_dir = install_directory(state, target_version)?;
+    if let Ok(Some(binary)) = open_installed(&exact_dir) {
+        return Ok(Some(binary));
+    }
+
+    let root = state.join("daemon-bin");
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            let _private = StateDirectory::open(&root)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("locating installed Corvid daemons"),
+    }
+
+    let mut best: Option<(semver::Version, PathBuf)> = None;
+    for entry in fs::read_dir(&root).context("reading installed Corvid daemon versions")? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(candidate_version) = version(&name) else {
+            continue;
+        };
+        if candidate_version.cmp_precedence(&min_version).is_lt() {
+            continue;
+        }
+        let candidate_dir = entry.path().join(target);
+        let Ok(Some(binary)) = open_installed(&candidate_dir) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_ver, _)| candidate_version.cmp_precedence(best_ver).is_gt())
+        {
+            best = Some((candidate_version, binary));
+        }
+    }
+
+    Ok(best.map(|(_, path)| path))
+}
+
+fn open_installed(directory: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {
+            let _private = StateDirectory::open(directory)?;
+            installed(directory)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("locating the installed Corvid daemon"),
+    }
+}
+
 /// Install the matching release daemon into a private, versioned directory.
 /// Callers obtain user consent before invoking this function.
 pub fn install(state: &Path, client_version: &str) -> Result<PathBuf> {
@@ -113,5 +180,58 @@ fn installed(directory: &Path) -> Result<Option<PathBuf>> {
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("checking the installed Corvid daemon"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_fake_daemon(state: &Path, ver: &str) -> Result<PathBuf> {
+        let dir = install_directory(state, ver)?;
+        let _private = StateDirectory::create_all(&dir)?;
+        let path = dir.join(EXECUTABLE);
+        fs::write(&path, b"daemon")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn find_compatible_prefers_exact_target_then_highest_compatible_version() -> Result<()> {
+        let temp = tempfile::tempdir_in(std::env::home_dir().context("locating home directory")?)?;
+        let client = temp.path().join("bin").join("corvid");
+        let state = temp.path().join("state");
+        let _private = StateDirectory::create_all(&state.join("daemon-bin"))?;
+
+        // Ignore incompatible old version, non-semver dir, and missing target dir.
+        write_fake_daemon(&state, "0.1.3")?;
+        fs::create_dir_all(state.join("daemon-bin").join("not-a-version"))?;
+        fs::create_dir_all(state.join("daemon-bin").join("0.9.0"))?;
+
+        assert_eq!(find_compatible(&client, &state, "0.1.4", "0.10.1")?, None);
+
+        let v015 = write_fake_daemon(&state, "0.1.5")?;
+        let v090 = write_fake_daemon(&state, "0.9.0")?;
+        assert_eq!(
+            find_compatible(&client, &state, "0.1.4", "0.10.1")?,
+            Some(v090.clone())
+        );
+
+        let exact = write_fake_daemon(&state, "0.10.1")?;
+        assert_eq!(
+            find_compatible(&client, &state, "0.1.4", "0.10.1")?,
+            Some(exact)
+        );
+        // Ensure older version is still picked if exact is absent for a newer target.
+        assert_eq!(
+            find_compatible(&client, &state, "0.1.4", "0.11.0")?,
+            Some(install_directory(&state, "0.10.1")?.join(EXECUTABLE))
+        );
+        assert!(v015.exists());
+        Ok(())
     }
 }
