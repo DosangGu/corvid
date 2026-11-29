@@ -34,12 +34,12 @@ async fn tui_renders_and_routes_input_through_a_scripted_daemon() -> Result<()> 
 }
 
 #[compio::test]
-async fn tui_relays_only_opted_in_clipboard_writes_for_the_active_route() -> Result<()> {
+async fn tui_relays_clipboard_writes_by_default_for_the_active_route() -> Result<()> {
     scripted_attach(true, false).await
 }
 
 #[compio::test]
-async fn tui_relays_user_initiated_command_copy_without_osc52_opt_in() -> Result<()> {
+async fn tui_relays_user_initiated_command_copy_when_osc52_disabled() -> Result<()> {
     scripted_attach(false, true).await
 }
 
@@ -86,11 +86,12 @@ fn spawn_tui(runtime: &Path, views: &Path, allow_clipboard: bool) -> Result<(Chi
         .arg(runtime)
         .arg("attach")
         .env("CORVID_AGENT_MONITOR", "0")
-        .env(
-            "CORVID_ALLOW_CLIPBOARD_WRITE",
-            if allow_clipboard { "1" } else { "0" },
-        )
         .env("CORVID_VIEW_STATE_DIR", views);
+    if allow_clipboard {
+        command.env_remove("CORVID_ALLOW_CLIPBOARD_WRITE");
+    } else {
+        command.env("CORVID_ALLOW_CLIPBOARD_WRITE", "0");
+    }
     // Detach from the test runner's controlling terminal. The child uses the
     // PTY through stdio. Only call async-signal-safe operations after fork.
     unsafe {
@@ -150,7 +151,7 @@ async fn serve(
                 .terminal_capabilities
                 .iter()
                 .any(|cap| cap == CLIPBOARD_WRITE_CAPABILITY),
-        "clipboard capability does not match the user's opt-in"
+        "clipboard capability does not match the clipboard setting"
     );
     let route = RouteToken {
         client_id: Uuid::new_v4().to_string(),

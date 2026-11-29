@@ -578,10 +578,11 @@ Drag across terminal cells and press **Ctrl+Shift+C** to copy the selection.
 The selected cells stay stable while new output arrives. Escape or typing
 returns a live selection to the current screen.
 
-In **Settings → Terminal**, enable **Allow terminal apps to copy to the
-clipboard** to let programs in the focused pane copy text to your desktop via
-OSC 52, including programs running on a Corvid SSH host. This setting is off
-by default. Corvid accepts UTF-8 text writes up to 64 KiB to the system clipboard.
+In **Settings → Terminal**, **Allow terminal apps to copy to the clipboard**
+lets programs in the focused pane copy text to your desktop via OSC 52,
+including programs running on a Corvid SSH host. This setting is enabled by
+default and can be turned off there. Corvid accepts UTF-8 text writes up to
+64 KiB to the system clipboard.
 
 ![Terminal settings with application clipboard writes enabled](../images/desktop-terminal-clipboard.png)
 

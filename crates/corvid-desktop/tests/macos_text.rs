@@ -42,7 +42,7 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
     assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
     assert_eq!(fonts.default_family().as_str(), DEFAULT_FONT);
     assert!(fonts.selected().is_none());
-    assert!(!fonts.allows_clipboard_write());
+    assert!(fonts.allows_clipboard_write());
     let alternate = fonts
         .available()
         .iter()
@@ -50,12 +50,12 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
         .expect("macOS provides additional monospaced fonts")
         .clone();
 
-    fonts.set_clipboard_write(true)?;
+    fonts.set_clipboard_write(false)?;
     fonts.select(Some(alternate.clone()))?;
     let mut restored = TerminalFonts::load(state.path(), text);
     assert_eq!(restored.current(), &alternate);
     assert_eq!(restored.selected(), Some(&alternate));
-    assert!(restored.allows_clipboard_write());
+    assert!(!restored.allows_clipboard_write());
     restored.select(None)?;
     assert_eq!(
         TerminalFonts::load(state.path(), text).current().as_str(),
@@ -69,7 +69,7 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
     let fallback = TerminalFonts::load(state.path(), text);
     assert_eq!(fallback.current().as_str(), DEFAULT_FONT);
     assert!(fallback.selected().is_none());
-    assert!(!fallback.allows_clipboard_write());
+    assert!(fallback.allows_clipboard_write());
     Ok(())
 }
 

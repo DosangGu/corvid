@@ -16,11 +16,24 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Preferences {
     pub(crate) font_family: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_allow_clipboard_write")]
     pub(crate) allow_clipboard_write: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            allow_clipboard_write: default_allow_clipboard_write(),
+        }
+    }
+}
+
+fn default_allow_clipboard_write() -> bool {
+    true
 }
 
 #[derive(Clone, Debug)]

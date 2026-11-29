@@ -132,8 +132,8 @@ mod tests {
         assert!(fonts.select(Some("Unavailable".into())).is_err());
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
 
-        assert!(!store.load()?.allow_clipboard_write);
-        fonts.set_clipboard_write(true)?;
+        assert!(store.load()?.allow_clipboard_write);
+        fonts.set_clipboard_write(false)?;
 
         fonts.select(Some("Other Mono".into()))?;
         assert_eq!(fonts.current().as_str(), "Other Mono");
@@ -143,9 +143,9 @@ mod tests {
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
         let saved = store.load()?;
         assert!(saved.font_family.is_none());
-        assert!(saved.allow_clipboard_write);
-        fonts.set_clipboard_write(false)?;
-        assert!(!store.load()?.allow_clipboard_write);
+        assert!(!saved.allow_clipboard_write);
+        fonts.set_clipboard_write(true)?;
+        assert!(store.load()?.allow_clipboard_write);
         Ok(())
     }
 
@@ -169,16 +169,16 @@ mod tests {
             selected: None,
         };
 
-        process_a.set_clipboard_write(true)?;
-        assert!(process_b.allows_clipboard_write());
+        process_a.set_clipboard_write(false)?;
+        assert!(!process_b.allows_clipboard_write());
 
         process_b.select(Some("Other Mono".into()))?;
         let saved = store.load()?;
         assert_eq!(saved.font_family.as_deref(), Some("Other Mono"));
-        assert!(saved.allow_clipboard_write);
+        assert!(!saved.allow_clipboard_write);
 
-        process_a.set_clipboard_write(false)?;
-        assert!(!process_b.allows_clipboard_write());
+        process_a.set_clipboard_write(true)?;
+        assert!(process_b.allows_clipboard_write());
         Ok(())
     }
 }
