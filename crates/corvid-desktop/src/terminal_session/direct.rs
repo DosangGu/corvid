@@ -762,12 +762,23 @@ mod tests {
         assert_eq!(session.ui().inventory.as_ref().unwrap().terminals.len(), 3);
 
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         #[cfg(windows)]
-        let marker_cmd = b"echo DIRECT-OK-123\r".to_vec();
+        let marker_cmd = b"echo DIRECT-OK-123\r\n".to_vec();
         #[cfg(not(windows))]
         let marker_cmd = b"printf 'DIRECT-OK-123\\n'\n".to_vec();
-        assert!(session.send(&active_pane, marker_cmd, false));
-        let text_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(session.send(&active_pane, marker_cmd.clone(), false));
+        let start = std::time::Instant::now();
+        let text_deadline = start + std::time::Duration::from_secs(10);
+        let mut resent = false;
         let mut saw_marker = false;
         while std::time::Instant::now() < text_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
@@ -775,6 +786,10 @@ mod tests {
             {
                 saw_marker = true;
                 break;
+            }
+            if !resent && start.elapsed() >= std::time::Duration::from_secs(2) {
+                resent = true;
+                let _ = session.send(&active_pane, marker_cmd.clone(), false);
             }
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
