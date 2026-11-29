@@ -41,26 +41,20 @@ def verify_default_and_capture(root, environment, output):
         )
         for _ in range(160):
             if desktop.poll() is not None:
-                raise AssertionError("Desktop exited before the update prompt")
+                raise AssertionError("Desktop exited before connecting to the remote daemon")
             windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
             match = re.search(r'(0x[0-9a-f]+) "Corvid Desktop"', windows)
-            if match and (root / "version-queried").exists():
-                # The prompt is drawn on the next UI frames after the version probe.
+            if match:
+                # Allow the SSH handshake to settle, then verify no unsolicited upgrade ran.
                 time.sleep(2)
+                assert desktop.poll() is None, "Desktop exited unexpectedly after connecting"
+                assert not (root / "upgraded.json").exists(), "Compatible daemon triggered an unsolicited upgrade"
+                assert not (root / "version-queried").exists(), "Compatible daemon triggered an unsolicited version probe"
                 subprocess.run(["xdotool", "windowactivate", "--sync", match[1]], check=True)
                 subprocess.run(["scrot", "--overwrite", "--focused", str(output)], check=True)
-                upgraded = root / "upgraded.json"
-                assert not upgraded.exists(), "The upgrade started before confirmation"
-                subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
-                for _ in range(160):
-                    if upgraded.exists() and (root / "installed-version").read_text() != "0.1.2":
-                        assert json.loads(upgraded.read_text())["verified_payload"]
-                        upgraded.unlink()
-                        return
-                    time.sleep(0.1)
-                raise AssertionError("Enter did not approve the default Upgrade action")
+                return
             time.sleep(0.1)
-        raise AssertionError("Desktop did not check the connected remote version")
+        raise AssertionError("Desktop window did not appear")
     finally:
         stop(desktop)
         stop(manager)

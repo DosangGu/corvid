@@ -52,33 +52,37 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
         }
     };
 
+    let upgrade = |connected_host: RemoteHost, host_id: String, decision| async move {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let prompts = Prompts(sender);
+        let operation = super::upgrade_connected(&connected_host, &host_id, &prompts, |_| {});
+        corvid_async::pin!(operation);
+        let mut messages = Vec::new();
+        loop {
+            corvid_async::select! {
+                result = &mut operation => return (result, messages),
+                Some(prompt) = receiver.recv() => {
+                    messages.push((prompt.action, prompt.message));
+                    let _ = prompt.decision.send(decision);
+                }
+            }
+        }
+    };
+
     std::fs::write(&version, "0.1.2")?;
     let (result, messages) = connect(true, None, false).await;
-    let (_, link) = result?;
+    let (managed_host, link) = result?;
     let host_id = link.session().host_id.clone();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, Some("Upgrade"));
-    assert!(messages[0].1.contains("0.1.2 →"));
-    assert!(messages[0].1.contains("Cancel to keep this version."));
-    assert!(queried.exists());
+    assert!(messages.is_empty());
+    assert!(!queried.exists());
     assert!(!upgraded.exists());
     drop(link);
 
-    // Reconnects and PATH installations must not prompt or inspect the version.
-    for path_installation in [false, true] {
-        if path_installation {
-            std::fs::write(root.join("path-installation"), "")?;
-        }
-        std::fs::remove_file(&queried)?;
-        let (result, messages) = connect(path_installation, Some(host_id.clone()), true).await;
-        result?;
-        assert!(messages.is_empty());
-        assert!(!queried.exists());
-        // Keep reset logic the same for both iterations.
-        std::fs::write(&queried, "")?;
-    }
-    std::fs::remove_file(root.join("path-installation"))?;
-    std::fs::remove_file(&queried)?;
+    // Reconnects and PATH installations must not prompt or inspect the version on connect.
+    let (result, messages) = connect(false, Some(host_id.clone()), true).await;
+    result?;
+    assert!(messages.is_empty());
+    assert!(!queried.exists());
 
     // Verify the saved host before querying or changing an installation.
     let (result, messages) = connect(true, Some(Uuid::new_v4().to_string()), true).await;
@@ -89,35 +93,56 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     assert!(messages.is_empty());
     assert!(!queried.exists());
 
+    // Explicit selective upgrade prompts and respects cancellation.
+    let (result, messages) = upgrade(managed_host.clone(), host_id.clone(), false).await;
+    assert!(result.is_err());
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, Some("Upgrade"));
+    assert!(messages[0].1.contains("0.1.2 →"));
+    assert!(queried.exists());
+    assert!(!upgraded.exists());
+
+    // PATH installations offer manual instructions on explicit upgrade without querying.
+    std::fs::write(root.join("path-installation"), "")?;
+    std::fs::remove_file(&queried)?;
+    let (result, messages) = connect(true, Some(host_id.clone()), true).await;
+    let (path_host, link) = result?;
+    assert!(messages.is_empty());
+    drop(link);
+    let (result, messages) = upgrade(path_host, host_id.clone(), true).await;
+    result?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, None);
+    assert!(!queried.exists());
+    assert!(!upgraded.exists());
+    std::fs::remove_file(root.join("path-installation"))?;
+
     for installed in [env!("CARGO_PKG_VERSION"), "999.0.0"] {
         std::fs::write(&version, installed)?;
-        let (result, messages) = connect(true, Some(host_id.clone()), true).await;
+        let (result, messages) = upgrade(managed_host.clone(), host_id.clone(), true).await;
         result?;
         assert!(messages.is_empty());
         assert!(!upgraded.exists());
     }
 
-    // A failed check or bundle validation reports the problem and keeps the link.
+    // A failed check or bundle validation reports the problem and does not dispatch an upgrade.
     std::fs::write(&version, "invalid")?;
-    let (result, messages) = connect(true, Some(host_id.clone()), false).await;
-    result?;
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, None);
+    let (result, _) = upgrade(managed_host.clone(), host_id.clone(), true).await;
+    assert!(result.is_err());
+    assert!(!upgraded.exists());
+
     std::fs::write(&version, "0.1.2")?;
     let bundle = root.join("bundle-file");
     let bundle = std::path::PathBuf::from(std::fs::read_to_string(bundle)?);
     let original = std::fs::read(&bundle)?;
     std::fs::write(&bundle, "invalid bundle")?;
-    let (result, messages) = connect(true, Some(host_id.clone()), true).await;
-    result?;
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, None);
+    let (result, _) = upgrade(managed_host.clone(), host_id.clone(), true).await;
+    assert!(result.is_err());
     assert!(!upgraded.exists());
     std::fs::write(&bundle, original)?;
 
-    let (result, messages) = connect(true, Some(host_id.clone()), true).await;
-    let (_, link) = result?;
-    assert_eq!(link.session().host_id, host_id);
+    let (result, messages) = upgrade(managed_host, host_id.clone(), true).await;
+    result?;
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, Some("Upgrade"));
     let dispatch: serde_json::Value = serde_json::from_slice(&std::fs::read(upgraded)?)?;
