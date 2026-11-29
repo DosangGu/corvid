@@ -306,6 +306,7 @@ pub struct Ui {
     pub reconnect_target: Option<AttachTarget>,
     pub inventory_offline: bool,
     pub remote_host: Option<String>,
+    pub daemon_upgrade_available: Option<(String, String)>,
 }
 
 impl Ui {
@@ -461,6 +462,7 @@ impl Shared {
                 reconnect_target: None,
                 inventory_offline: false,
                 remote_host: destination.remote().map(|_| destination.label().to_owned()),
+                daemon_upgrade_available: None,
             }),
             pane_screens: Arc::new(HashMap::new()),
             pane_order: VecDeque::new(),
@@ -796,6 +798,7 @@ enum Action {
     OpenAgentDeck(agent_deck::Settings),
     FocusAgent(agent_deck::FocusRequest),
     CommitNavigation,
+    UpgradeDaemon,
 }
 
 struct Requests {
@@ -1302,6 +1305,10 @@ impl Session {
         let _ = self.actions.try_send(Action::CommitNavigation);
     }
 
+    pub fn upgrade_daemon(&self) {
+        let _ = self.actions.try_send(Action::UpgradeDaemon);
+    }
+
     pub fn focus_agent(&self, request: agent_deck::FocusRequest) {
         if let Err(error) = self.actions.try_send(Action::FocusAgent(request))
             && let Action::FocusAgent(request) = error.into_inner()
@@ -1743,12 +1750,24 @@ async fn attach_session(
         .iter()
         .any(|cap| cap == corvid_protocol::RESTORE_AGENTS_CAPABILITY);
     let recovery_supported = AttachRecovery::supported(link.session());
+    let daemon_upgrade_available = match corvid_protocol::evaluate_compatibility(
+        env!("CARGO_PKG_VERSION"),
+        corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION,
+        link.session(),
+    ) {
+        corvid_protocol::CompatibilityStatus::CompatibleUpgradeAvailable {
+            running_version,
+            target_version,
+        } => Some((running_version, target_version)),
+        _ => None,
+    };
     shared.update_ui(move |ui| {
         ui.host_id = displayed_host;
         ui.recovery_supported = recovery_supported;
         ui.epoch = Some(displayed_epoch);
         ui.endpoint = Some(displayed_endpoint);
         ui.restore_supported = restore_supported;
+        ui.daemon_upgrade_available = daemon_upgrade_available;
     });
     let restoring = matches!(target, AttachTarget::Restore(_));
     let offer_recovery =
@@ -2240,6 +2259,56 @@ async fn run(
                 }
             }
             action = actions.recv() => match action {
+                Some(Action::UpgradeDaemon) => {
+                    let upgrade_host = client.link.session().host_id.clone();
+                    let upgrade_epoch = client.link.session().server_epoch.clone();
+                    let progress = |msg: &str| {
+                        let msg = msg.to_owned();
+                        shared.update_ui(move |ui| ui.message = msg);
+                    };
+                    let outcome = match &client.endpoint {
+                        ControlEndpoint::Local(_) => {
+                            local_bootstrap::upgrade_connected(
+                                &upgrade_host,
+                                &upgrade_epoch,
+                                prompts,
+                                progress,
+                            )
+                            .await
+                        }
+                        ControlEndpoint::Ssh(alias) => {
+                            remote_bootstrap::upgrade_connected(
+                                &RemoteHost::Ssh(alias.clone()),
+                                &upgrade_host,
+                                prompts,
+                                progress,
+                            )
+                            .await
+                        }
+                        ControlEndpoint::Wsl(distribution) => {
+                            remote_bootstrap::upgrade_connected(
+                                &RemoteHost::Wsl(distribution.clone()),
+                                &upgrade_host,
+                                prompts,
+                                progress,
+                            )
+                            .await
+                        }
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            return Err(ProtocolFault::new(
+                                "DaemonUnavailable",
+                                "Reconnecting after daemon upgrade…",
+                            )
+                            .into());
+                        }
+                        Err(error) => {
+                            let detail = format!("{error:#}");
+                            shared.update_ui(move |ui| ui.message = detail);
+                        }
+                    }
+                }
                 Some(action) => client.action(action).await?,
                 None => break false,
             },
@@ -2648,6 +2717,7 @@ impl Client<'_> {
                 self.record_navigation = true;
                 self.record_view();
             }
+            Action::UpgradeDaemon => {}
 
             Action::Rename(target) => {
                 self.request(Body::RenameView(target), Operation::Rename)

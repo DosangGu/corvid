@@ -39,24 +39,6 @@ pub enum Operation {
 }
 
 impl Prompts {
-    pub async fn offer_upgrade(&self, host: &str, detail: &str) -> bool {
-        self.ask(
-            "Upgrade Corvid daemon?",
-            format!("Target: {host}\n\n{detail}\n\nCancel to keep this version."),
-            Some("Upgrade"),
-        )
-        .await
-    }
-
-    pub async fn update_unavailable(&self, host: &str, detail: &str) {
-        self.ask(
-            "Corvid update unavailable",
-            format!("Target: {host}\n\n{detail}\n\nContinue with the installed version."),
-            None,
-        )
-        .await;
-    }
-
     pub async fn confirm(&self, operation: Operation, host: &str, detail: &str) -> Result<()> {
         let (title, action) = match operation {
             Operation::Install => ("Install Corvid daemon?", "Install"),
@@ -73,6 +55,15 @@ impl Prompts {
         self.ask(
             "Corvid daemon update required",
             format!("Target: {host}\n\n{detail}"),
+            None,
+        )
+        .await;
+    }
+
+    pub async fn client_upgrade_required(&self, host: &str, detail: &str) {
+        self.ask(
+            "Corvid client update required",
+            format!("Target: {host}\n\n{detail}\n\nThe daemon will not be downgraded."),
             None,
         )
         .await;
@@ -103,8 +94,13 @@ pub fn has_fault(error: &anyhow::Error, code: &str) -> bool {
         .is_some_and(|fault| fault.code == code)
 }
 
+pub fn client_too_old(error: &anyhow::Error) -> bool {
+    has_fault(error, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE)
+}
+
 pub fn needs_upgrade(error: &anyhow::Error) -> bool {
-    has_fault(error, "ProtocolMismatch") || has_fault(error, "UpgradeRequired")
+    !client_too_old(error)
+        && (has_fault(error, "ProtocolMismatch") || has_fault(error, "UpgradeRequired"))
 }
 
 #[cfg(test)]
@@ -133,5 +129,17 @@ mod tests {
             );
             assert_eq!(result.is_ok(), decision == Some(true));
         }
+    }
+
+    #[test]
+    fn classifies_client_too_old_separately_from_daemon_upgrade() {
+        let client_fault: anyhow::Error =
+            ProtocolFault::client_upgrade_required(Some("0.12.0"), "0.11.0").into();
+        assert!(client_too_old(&client_fault));
+        assert!(!needs_upgrade(&client_fault));
+
+        let mismatch: anyhow::Error = ProtocolFault::new("ProtocolMismatch", "old daemon").into();
+        assert!(!client_too_old(&mismatch));
+        assert!(needs_upgrade(&mismatch));
     }
 }
