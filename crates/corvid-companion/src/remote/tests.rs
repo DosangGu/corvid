@@ -1066,3 +1066,265 @@ fn degraded_recovered_runs_project_inferred_badge_while_keeping_degraded_collect
 
     assert_eq!(find(unverified_run).last_badge, AgentBadge::Unknown as i32);
 }
+
+#[cfg(unix)]
+#[compio::test]
+async fn companion_preserves_pin_and_recovers_degraded_badge_across_daemon_epoch_switch()
+-> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use anyhow::Context;
+    use compio::time::{sleep, timeout};
+    use corvid_async::oneshot;
+    use corvid_protocol::unix::{RuntimeDir, SocketRole};
+    use corvid_protocol::wire::envelope::Body as Message;
+    use corvid_protocol::wire::{
+        EditSlotLayout, PinSlot, PresentedSlotToken, SnapshotBegin, SnapshotChunk, SnapshotDelta,
+        SnapshotEnd, WatchReady,
+    };
+    use corvid_protocol::{
+        CompioFrameReader, CompioFrameWriter, FrameRole, accept_hello, snapshot::WATCH_CAPABILITY,
+    };
+
+    use crate::{PresentationClient, run_native};
+
+    let root = tempfile::tempdir_in(std::env::home_dir().unwrap())?;
+    let daemon_dir = root.path().join("daemon");
+    let state = root.path().join("companion");
+    let address = root.path().join("presentation");
+    let host = Uuid::new_v4();
+    let epoch1 = Uuid::new_v4();
+    let epoch2 = Uuid::new_v4();
+    let run1 = Uuid::new_v4();
+    let run2 = Uuid::new_v4();
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let runtime = RuntimeDir::create_all(&daemon_dir)?;
+    let instance = runtime.lock_instance()?;
+    let listener = instance.bind_compio(SocketRole::Control).await?;
+    crate::initialize(
+        &state,
+        host,
+        crate::HostEndpoint::Local {
+            runtime_dir: daemon_dir,
+        },
+        1,
+    )?;
+
+    let (send_switch, switch_epoch) = oneshot::channel::<()>();
+    let (send_delta, delta_ready) = oneshot::channel::<()>();
+    let (done, finish_daemon) = oneshot::channel::<()>();
+
+    let daemon = Box::pin(async move {
+        // Epoch 1
+        let stream1 = loop {
+            if let Some(stream) = listener.accept().await? {
+                break stream;
+            }
+        };
+        {
+            let (read, write) = compio::io::util::Splittable::split(stream1);
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+            let hello = reader.next_envelope().await?.context("hello1")?;
+            let (session, reply) = accept_hello(
+                &hello,
+                corvid_protocol::PeerRole::Control,
+                &host.to_string(),
+                &epoch1.to_string(),
+                &[WATCH_CAPABILITY],
+            )?;
+            writer.envelope(&reply).await?;
+            let request = reader.next_envelope().await?.context("watch1")?;
+            let sub1 = Uuid::new_v4().to_string();
+            let frame1 = |id, seq, body| {
+                let mut f = session.envelope(id, body);
+                f.subscription_id = Some(sub1.clone());
+                f.sequence = Some(seq);
+                f
+            };
+            let mut initial = agent(run1, &location, 1);
+            initial.lifecycle = AgentLifecycle::Live as i32;
+            initial.activity = AgentActivity::Working as i32;
+            initial.summary.as_mut().unwrap().badge = AgentBadge::Working as i32;
+            let entities = [workspace(&location), Body::Agent(Box::new(initial))]
+                .into_iter()
+                .map(|body| SnapshotEntity { body: Some(body) })
+                .collect();
+            for body in [
+                Message::SnapshotBegin(SnapshotBegin {
+                    chunks: 1,
+                    capabilities: session.capabilities.clone(),
+                }),
+                Message::SnapshotChunk(SnapshotChunk {
+                    entities,
+                    ..Default::default()
+                }),
+                Message::SnapshotEnd(SnapshotEnd {}),
+            ] {
+                writer
+                    .envelope(&frame1(request.request_id.clone(), 1, body))
+                    .await?;
+            }
+            writer
+                .envelope(&frame1(None, 1, Message::WatchReady(WatchReady {})))
+                .await?;
+            switch_epoch.await?;
+        }
+
+        // Epoch 2 (simulates upgraded daemon with recovered Degraded run on same pane)
+        let stream2 = loop {
+            if let Some(stream) = listener.accept().await? {
+                break stream;
+            }
+        };
+        let (read, write) = compio::io::util::Splittable::split(stream2);
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+        let hello = reader.next_envelope().await?.context("hello2")?;
+        let (session, reply) = accept_hello(
+            &hello,
+            corvid_protocol::PeerRole::Control,
+            &host.to_string(),
+            &epoch2.to_string(),
+            &[WATCH_CAPABILITY],
+        )?;
+        writer.envelope(&reply).await?;
+        let request = reader.next_envelope().await?.context("watch2")?;
+        let sub2 = Uuid::new_v4().to_string();
+        let frame2 = |id, seq, body| {
+            let mut f = session.envelope(id, body);
+            f.subscription_id = Some(sub2.clone());
+            f.sequence = Some(seq);
+            f
+        };
+        let mut recovered = agent(run2, &location, 1);
+        recovered.lifecycle = AgentLifecycle::Live as i32;
+        recovered.activity = AgentActivity::Working as i32;
+        recovered.prompt_observation = PromptObservation::ModelRequested as i32;
+        {
+            let summary = recovered.summary.as_mut().unwrap();
+            summary.badge = AgentBadge::Unknown as i32;
+            summary.collection = AgentCollection::Degraded as i32;
+            summary.prompt_observation = PromptObservation::ModelRequested as i32;
+        }
+        let entities = [workspace(&location), Body::Agent(Box::new(recovered))]
+            .into_iter()
+            .map(|body| SnapshotEntity { body: Some(body) })
+            .collect();
+        for body in [
+            Message::SnapshotBegin(SnapshotBegin {
+                chunks: 1,
+                capabilities: session.capabilities.clone(),
+            }),
+            Message::SnapshotChunk(SnapshotChunk {
+                entities,
+                ..Default::default()
+            }),
+            Message::SnapshotEnd(SnapshotEnd {}),
+        ] {
+            writer
+                .envelope(&frame2(request.request_id.clone(), 1, body))
+                .await?;
+        }
+        writer
+            .envelope(&frame2(None, 1, Message::WatchReady(WatchReady {})))
+            .await?;
+        delta_ready.await?;
+
+        let mut healthy = agent(run2, &location, 1);
+        healthy.lifecycle = AgentLifecycle::Live as i32;
+        healthy.activity = AgentActivity::AwaitingPrompt as i32;
+        healthy.prompt_observation = PromptObservation::Responded as i32;
+        {
+            let summary = healthy.summary.as_mut().unwrap();
+            summary.badge = AgentBadge::ResponseObserved as i32;
+            summary.collection = AgentCollection::Healthy as i32;
+            summary.prompt_observation = PromptObservation::Responded as i32;
+        }
+        writer
+            .envelope(&frame2(
+                None,
+                2,
+                Message::SnapshotDelta(SnapshotDelta {
+                    upsert: vec![SnapshotEntity {
+                        body: Some(Body::Agent(Box::new(healthy))),
+                    }],
+                    remove: Vec::new(),
+                }),
+            ))
+            .await?;
+        let _ = finish_daemon.await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let consumer = Box::pin(async {
+        let mut client = loop {
+            if let Some(client) = PresentationClient::connect_if_present(&address).await? {
+                break client;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        let epoch1_page = wait_for_runs(&mut client, |page| {
+            page.connection == CompanionConnection::Ready as i32
+                && page.remote_epoch.as_deref() == Some(&epoch1.to_string())
+        })
+        .await?;
+        let slot1 = &epoch1_page.slots[0];
+        let reply = client
+            .request(Message::EditSlotLayout(EditSlotLayout {
+                control_generation: epoch1_page.control_generation.clone(),
+                action: Some(corvid_protocol::wire::edit_slot_layout::Action::Pin(
+                    PinSlot {
+                        slot: Some(PresentedSlotToken {
+                            slot_id: slot1.slot_id,
+                            revision: Some(slot1.revision),
+                            run: slot1.run.as_ref().and_then(|r| r.key.clone()),
+                        }),
+                        pinned: Some(true),
+                    },
+                )),
+            }))
+            .await?;
+        assert!(matches!(reply, Message::SlotLayoutEdited(_)));
+
+        let _ = send_switch.send(());
+        let epoch2_page = wait_for_runs(&mut client, |page| {
+            page.connection == CompanionConnection::Ready as i32
+                && page.remote_epoch.as_deref() == Some(&epoch2.to_string())
+        })
+        .await?;
+        let recovered_slot = &epoch2_page.slots[0];
+        assert!(recovered_slot.pinned);
+        let recovered_run = recovered_slot.run.as_ref().unwrap();
+        assert_eq!(recovered_run.last_badge, AgentBadge::Working as i32);
+        assert_eq!(recovered_run.collection, AgentCollection::Degraded as i32);
+
+        let _ = send_delta.send(());
+        let healthy_page = wait_for_runs(&mut client, |page| {
+            page.connection == CompanionConnection::Ready as i32
+                && page.remote_epoch.as_deref() == Some(&epoch2.to_string())
+                && page.remote_sequence == Some(2)
+        })
+        .await?;
+        let healthy_run = healthy_page.slots[0].run.as_ref().unwrap();
+        assert_eq!(healthy_run.last_badge, AgentBadge::ResponseObserved as i32);
+        assert_eq!(healthy_run.collection, AgentCollection::Healthy as i32);
+
+        let _ = done.send(());
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let companion = Box::pin(run_native(&address, &state, std::future::pending()));
+    timeout(Duration::from_secs(10), async {
+        corvid_async::select! {
+            result = daemon => result,
+            result = consumer => result,
+            result = companion => result,
+        }
+    })
+    .await?
+}

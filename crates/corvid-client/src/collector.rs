@@ -112,6 +112,56 @@ mod tests {
         assert!(result.is_err());
         assert!(request.is_none());
     }
+
+    #[compio::test]
+    async fn submit_hook_retries_transient_collector_socket_outage() {
+        use corvid_protocol::unix::{RuntimeDir, SocketRole};
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_path = temp.path().join("runtime");
+        let directory = RuntimeDir::create_all(&runtime_path).unwrap();
+        let instance = directory.lock_instance().unwrap();
+
+        let server = async {
+            compio::time::sleep(Duration::from_millis(30)).await;
+            let listener = instance.bind_compio(SocketRole::Collector).await.unwrap();
+            let stream = loop {
+                if let Some(stream) = listener.accept().await.unwrap() {
+                    break stream;
+                }
+            };
+            let (read, write) = stream.split();
+            let mut writer = FrameWriter::start(write, FrameRole::Collector)
+                .await
+                .unwrap();
+            let mut reader = FrameReader::start(read, FrameRole::Collector)
+                .await
+                .unwrap();
+            let hello = reader.next_envelope().await.unwrap().unwrap();
+            let (session, reply) =
+                accept_hello(&hello, PeerRole::Collector, HOST, EPOCH, &[CAPABILITY]).unwrap();
+            writer.envelope(&reply).await.unwrap();
+            let request = reader.next_envelope().await.unwrap().unwrap();
+            session.validate_request(&request).unwrap();
+            writer
+                .envelope(
+                    &session.envelope(request.request_id, Body::HookCollected(HookCollected {})),
+                )
+                .await
+                .unwrap();
+        };
+
+        let client = submit_hook(
+            &runtime_path,
+            HOST,
+            EPOCH,
+            CollectHook::default(),
+            std::time::Instant::now() + Duration::from_millis(350),
+        );
+
+        let (result, _) = corvid_async::join!(client, server);
+        result.expect("submit_hook should retry until collector socket is ready");
+    }
 }
 
 fn hook_capabilities(observation: &CollectHook) -> Vec<String> {
