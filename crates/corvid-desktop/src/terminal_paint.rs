@@ -19,6 +19,53 @@ pub const BACKGROUND: u32 = DEFAULT_TERMINAL_BACKGROUND_RGB;
 const FOREGROUND: u32 = DEFAULT_TERMINAL_FOREGROUND_RGB;
 const DIM_FOREGROUND: u32 = 0x8b8b95;
 
+#[derive(Clone, Copy)]
+pub struct PaintColors {
+    pub background: u32,
+    pub foreground: u32,
+    pub dim_foreground: u32,
+    pub palette: [u32; 16],
+}
+
+impl Default for PaintColors {
+    fn default() -> Self {
+        Self {
+            background: BACKGROUND,
+            foreground: FOREGROUND,
+            dim_foreground: DIM_FOREGROUND,
+            palette: DEFAULT_ANSI_PALETTE_16,
+        }
+    }
+}
+
+impl PaintColors {
+    pub fn from_effective(
+        base_bg: u32,
+        base_fg: u32,
+        override_colors: Option<&corvid_protocol::wire::TerminalColors>,
+    ) -> Self {
+        let background = override_colors
+            .and_then(|c| c.background_rgb)
+            .unwrap_or(base_bg);
+        let foreground = override_colors
+            .and_then(|c| c.foreground_rgb)
+            .unwrap_or(base_fg);
+        let mut palette = DEFAULT_ANSI_PALETTE_16;
+        if let Some(override_palette) = override_colors
+            .map(|c| c.ansi_palette.as_slice())
+            .filter(|p| p.len() == 16)
+        {
+            palette.copy_from_slice(override_palette);
+        }
+        Self {
+            background,
+            foreground,
+            dim_foreground: dim_foreground(foreground, background),
+            palette,
+        }
+    }
+}
+
 #[cfg(test)]
 mod performance;
 
@@ -76,10 +123,20 @@ impl Metrics {
     }
 }
 
-#[derive(Default)]
 pub struct Frame {
     spans: Vec<Span>,
     cursor: Option<(u16, u16)>,
+    background: u32,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            cursor: None,
+            background: BACKGROUND,
+        }
+    }
 }
 
 struct Span {
@@ -112,9 +169,9 @@ impl Default for Style {
 }
 
 impl Style {
-    fn from_cell(cell: &Cell) -> Self {
-        let mut fg = color(cell.style.fg, FOREGROUND);
-        let mut bg = color(cell.style.bg, BACKGROUND);
+    fn from_cell(cell: &Cell, colors: PaintColors) -> Self {
+        let mut fg = color(cell.style.fg, colors.foreground, &colors.palette);
+        let mut bg = color(cell.style.bg, colors.background, &colors.palette);
         if cell.style.inverse {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -123,7 +180,7 @@ impl Style {
                 && cell.style.fg == Color::Default
                 && cell.style.bg == Color::Default
             {
-                DIM_FOREGROUND
+                colors.dim_foreground
             } else {
                 dim_foreground(fg, bg)
             };
@@ -150,6 +207,15 @@ impl Frame {
     }
 
     pub fn selected(screen: &Screen, grid: Grid, selection: Option<&Range<(u16, u16)>>) -> Self {
+        Self::with_colors(screen, grid, selection, PaintColors::default())
+    }
+
+    pub fn with_colors(
+        screen: &Screen,
+        grid: Grid,
+        selection: Option<&Range<(u16, u16)>>,
+        colors: PaintColors,
+    ) -> Self {
         let (rows, cols) = screen.size();
         let mut spans: Vec<Span> = Vec::new();
         for row in 0..rows.get().min(grid.rows.get()) {
@@ -160,14 +226,14 @@ impl Frame {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let mut style = Style::from_cell(cell);
+                let mut style = Style::from_cell(cell, colors);
                 if selection.is_some_and(|selection| selection.contains(&(row, col))) {
                     style.bg = 0x2e3642;
                     if style.fg == style.bg {
-                        style.fg = FOREGROUND;
+                        style.fg = colors.foreground;
                     }
                 }
-                if !cell.has_contents() && style.bg == BACKGROUND {
+                if !cell.has_contents() && style.bg == colors.background {
                     continue;
                 }
                 let text = if cell.has_contents() {
@@ -198,7 +264,11 @@ impl Frame {
         let (row, col) = screen.cursor_position();
         let cursor = (selection.is_none() && !screen.hide_cursor() && row < grid.rows.get())
             .then_some((row, col.min(grid.cols.get() - 1)));
-        Self { spans, cursor }
+        Self {
+            spans,
+            cursor,
+            background: colors.background,
+        }
     }
 
     pub fn paint(
@@ -216,7 +286,7 @@ impl Frame {
         window.paint_layer(|window| {
             for span in &self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
-                if span.style.bg != BACKGROUND {
+                if span.style.bg != self.background {
                     window.paint_quad(fill(
                         graphic::snap(cell, window.scale_factor()),
                         rgb(span.style.bg),
@@ -391,12 +461,12 @@ fn text_run(len: usize, style: Style, family: &SharedString) -> TextRun {
     }
 }
 
-fn color(color: Color, default: u32) -> u32 {
+fn color(color: Color, default: u32, palette: &[u32; 16]) -> u32 {
     let rgb = |r: u8, g: u8, b: u8| u32::from_be_bytes([0, r, g, b]);
     match color {
         Color::Default => default,
         Color::Rgb(r, g, b) => rgb(r, g, b),
-        Color::Indexed(index @ 0..=15) => DEFAULT_ANSI_PALETTE_16[usize::from(index)],
+        Color::Indexed(index @ 0..=15) => palette[usize::from(index)],
         Color::Indexed(index @ 16..=231) => {
             let level = [0, 95, 135, 175, 215, 255];
             let index = usize::from(index - 16);

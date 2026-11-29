@@ -18,7 +18,7 @@ use gpui::{
 use crate::appearance::{Appearance, ui_px};
 use crate::shortcuts;
 use crate::terminal_fonts::TerminalFonts;
-use crate::terminal_paint::{self as paint, Frame, Metrics};
+use crate::terminal_paint::{self as paint, Frame, Metrics, PaintColors};
 use crate::terminal_session::{
     Grid, MouseAction, MouseButtonCode, MouseEventReport, Session, WheelTarget,
 };
@@ -1198,22 +1198,40 @@ impl Render for TerminalView {
         {
             self.session.send_pane_click(&self.pane, cell);
         }
+        let palette = cx.global::<Appearance>().palette();
+        let effective_bg = self
+            .session
+            .terminal_colors(&self.pane)
+            .and_then(|colors| colors.background_rgb)
+            .unwrap_or(palette.terminal_bg);
         let view = cx.entity();
         let focus = self.focus.clone();
         let surface = canvas(
             move |bounds, window, cx| {
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 let family = cx.global::<TerminalFonts>().current().clone();
-                let font_size = cx.global::<Appearance>().terminal_size();
+                let appearance = cx.global::<Appearance>();
+                let font_size = appearance.terminal_size();
+                let palette = appearance.palette();
                 let metrics = Metrics::measure(window, &family, font_size);
                 let grid = metrics.grid(bounds);
                 let terminal = view.read(cx);
+                let paint_colors = PaintColors::from_effective(
+                    palette.terminal_bg,
+                    palette.terminal_fg,
+                    terminal.session.terminal_colors(&terminal.pane).as_ref(),
+                );
                 terminal.surface.set(Some((bounds, metrics)));
                 if terminal.history.is_none() {
                     terminal.session.resize(&terminal.pane, grid);
                 }
                 let frame = if let Some((displayed, highlight)) = terminal.display(grid) {
-                    let frame = Frame::selected(&displayed.screen, grid, highlight.as_ref());
+                    let frame = Frame::with_colors(
+                        &displayed.screen,
+                        grid,
+                        highlight.as_ref(),
+                        paint_colors,
+                    );
                     // Hit testing needs the painted screen even when newer output is available.
                     terminal.displayed.replace(Some(displayed));
                     frame
@@ -1285,7 +1303,7 @@ impl Render for TerminalView {
             })
             .flatten();
 
-        terminal_surface()
+        terminal_surface(effective_bg)
             .id("daemon-terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -1402,7 +1420,7 @@ impl Render for TerminalView {
     }
 }
 
-fn terminal_surface() -> Div {
+fn terminal_surface(background: u32) -> Div {
     div()
         .size_full()
         .flex()
@@ -1410,7 +1428,7 @@ fn terminal_surface() -> Div {
         .min_h_0()
         .p(ui_px(10.))
         .overflow_hidden()
-        .bg(rgb(paint::BACKGROUND))
+        .bg(rgb(background))
 }
 
 pub(crate) fn preview(
@@ -1437,7 +1455,7 @@ pub(crate) fn preview(
         },
     )
     .size_full();
-    terminal_surface().child(div().flex_1().min_h_0().child(canvas))
+    terminal_surface(paint::BACKGROUND).child(div().flex_1().min_h_0().child(canvas))
 }
 
 // X11 can retain the platform input handler while closing its window asynchronously.

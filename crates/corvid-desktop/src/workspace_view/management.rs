@@ -166,7 +166,7 @@ impl WorkspaceView {
         ];
         let content = match self.management_page {
             Page::Connections => self.connections_panel(ui.as_ref(), cx),
-            Page::Appearance => appearance_settings(cx),
+            Page::Appearance => self.appearance_settings(cx),
             Page::Terminal => self.terminal_settings(cx),
             Page::Shortcuts => shortcuts(),
             Page::Agents => settings_page("Agents")
@@ -188,6 +188,7 @@ impl WorkspaceView {
             Page::About => settings_page("About & updates")
                 .child(self.update_menu(cx)),
         };
+        let theme = cx.global::<Appearance>().palette();
         div()
             .id("management")
             .font(crate::desktop_font::with_symbols(".SystemUIFont"))
@@ -196,8 +197,8 @@ impl WorkspaceView {
             .capture_key_down(cx.listener(Self::management_key_down))
             .flex()
             .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
             .child(
                 div()
                     .flex()
@@ -206,7 +207,7 @@ impl WorkspaceView {
                     .w(ui_px(164.))
                     .p(ui_px(12.))
                     .gap(ui_px(6.))
-                    .bg(rgb(PANEL))
+                    .bg(rgb(theme.panel))
                     .children(pages.into_iter().map(|(page, label)| {
                         button(label, label, self.management_page == page).on_click(cx.listener(
                             move |view, _, window, cx| {
@@ -321,26 +322,66 @@ impl WorkspaceView {
     }
 }
 
-fn appearance_settings(cx: &mut Context<WorkspaceView>) -> Div {
-    let appearance = cx.global::<Appearance>();
-    let app = appearance.value(Scope::App);
-    let terminal = appearance.value(Scope::Terminal);
-    settings_page("Appearance")
-        .child(size_setting(
-            "App scale",
-            "Scales the workspace, settings, and terminal together.",
-            format!("{app}%"),
-            Scope::App,
-            cx,
-        ))
-        .child(size_setting(
-            "Terminal font size",
-            "Changes the text in all terminal panes. App scale also applies.",
-            format!("{terminal} px"),
-            Scope::Terminal,
-            cx,
-        ))
-        .child(description(TERMINAL_SHORTCUTS))
+impl WorkspaceView {
+    fn appearance_settings(&self, cx: &mut Context<WorkspaceView>) -> Div {
+        let appearance = cx.global::<Appearance>();
+        let app = appearance.value(Scope::App);
+        let terminal = appearance.value(Scope::Terminal);
+        settings_page("Appearance")
+            .child(self.theme_settings(cx))
+            .child(size_setting(
+                "App scale",
+                "Scales the workspace, settings, and terminal together.",
+                format!("{app}%"),
+                Scope::App,
+                cx,
+            ))
+            .child(size_setting(
+                "Terminal font size",
+                "Changes the text in all terminal panes. App scale also applies.",
+                format!("{terminal} px"),
+                Scope::Terminal,
+                cx,
+            ))
+            .child(description(TERMINAL_SHORTCUTS))
+    }
+
+    fn theme_settings(&self, cx: &mut Context<WorkspaceView>) -> Div {
+        let selected = cx.global::<Appearance>().theme();
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_px(6.))
+            .child(div().text_size(ui_px(14.)).child("Color theme"))
+            .child(description(
+                "Applies to the workspace, Agent Deck, and terminal colors.",
+            ))
+            .child(div().flex().flex_wrap().gap(ui_px(6.)).children(
+                appearance::UiTheme::ALL.into_iter().map(|theme| {
+                    button(
+                        format!("ui-theme-{}", theme.label()),
+                        theme.label(),
+                        selected == theme,
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Err(error) = cx.global_mut::<Appearance>().set_theme(theme) {
+                            drop(window.prompt(
+                                PromptLevel::Warning,
+                                "Could not save the color theme",
+                                Some(&format!("{error:#}")),
+                                &["OK"],
+                                cx,
+                            ));
+                            return;
+                        }
+                        if let Some(session) = &view.session {
+                            session.update_terminal_colors(theme.palette().terminal_colors());
+                        }
+                        cx.refresh_windows();
+                    }))
+                }),
+            ))
+    }
 }
 
 fn size_setting(

@@ -46,11 +46,102 @@ pub enum Change {
     Increase,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiTheme {
+    #[default]
+    NeutralObsidian,
+    WarmGraphite,
+    CorvidInk,
+}
+
+impl UiTheme {
+    pub const ALL: [Self; 3] = [Self::NeutralObsidian, Self::WarmGraphite, Self::CorvidInk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeutralObsidian => "Neutral Obsidian",
+            Self::WarmGraphite => "Warm Graphite & Brass",
+            Self::CorvidInk => "Corvid Ink",
+        }
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            Self::NeutralObsidian => ThemePalette {
+                terminal_bg: 0x1c1c20,
+                terminal_fg: 0xd4d4d8,
+                background: 0x141416,
+                panel: 0x18181b,
+                active_surface: 0x252529,
+                border: 0x27272c,
+                active_border: 0x3f3f46,
+                text: 0xededf0,
+                muted: 0x8b8b95,
+                accent: 0x6ca9ec,
+                attention: 0xeb777d,
+            },
+            Self::WarmGraphite => ThemePalette {
+                terminal_bg: 0x141312,
+                terminal_fg: 0xebe7e0,
+                background: 0x171615,
+                panel: 0x1d1b19,
+                active_surface: 0x2a2723,
+                border: 0x2e2b27,
+                active_border: 0x47423b,
+                text: 0xebe7e0,
+                muted: 0x948d83,
+                accent: 0xd99b52,
+                attention: 0xe06c58,
+            },
+            Self::CorvidInk => ThemePalette {
+                terminal_bg: 0x0e1014,
+                terminal_fg: 0xe6eaf0,
+                background: 0x111419,
+                panel: 0x161920,
+                active_surface: 0x212632,
+                border: 0x262c37,
+                active_border: 0x3c4557,
+                text: 0xe6eaf0,
+                muted: 0x8892a2,
+                accent: 0x7aa2d4,
+                attention: 0xe2a856,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub terminal_bg: u32,
+    pub terminal_fg: u32,
+    pub background: u32,
+    pub panel: u32,
+    pub active_surface: u32,
+    pub border: u32,
+    pub active_border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub attention: u32,
+}
+
+impl ThemePalette {
+    pub fn terminal_colors(self) -> corvid_protocol::wire::TerminalColors {
+        corvid_protocol::wire::TerminalColors {
+            foreground_rgb: Some(self.terminal_fg),
+            background_rgb: Some(self.terminal_bg),
+            ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 struct Sizes {
     app_percent: u16,
     terminal_px: u16,
+    theme: UiTheme,
 }
 
 impl Default for Sizes {
@@ -58,6 +149,7 @@ impl Default for Sizes {
         Self {
             app_percent: APP_DEFAULT,
             terminal_px: DEFAULT_FONT_SIZE,
+            theme: UiTheme::default(),
         }
     }
 }
@@ -134,6 +226,24 @@ impl Appearance {
     fn save(&mut self, scope: Scope, value: u16) -> Result<()> {
         let mut sizes = self.sizes;
         *sizes.get_mut(scope) = value;
+        self.write_sizes(sizes)
+    }
+
+    pub fn theme(&self) -> UiTheme {
+        self.sizes.theme
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        self.sizes.theme.palette()
+    }
+
+    pub fn set_theme(&mut self, theme: UiTheme) -> Result<()> {
+        let mut sizes = self.sizes;
+        sizes.theme = theme;
+        self.write_sizes(sizes)
+    }
+
+    fn write_sizes(&mut self, sizes: Sizes) -> Result<()> {
         let directory = Directory::create_all(&self.path)?;
         directory.replace_private_file(FILE, &serde_json::to_vec(&sizes)?)?;
         self.sizes = sizes;
@@ -240,6 +350,27 @@ mod tests {
         reopened.save(Scope::Terminal, default)?;
         assert_eq!(reopened.value(Scope::App), 120);
         assert_eq!(reopened.terminal_size(), px(18.));
+        Ok(())
+    }
+
+    #[test]
+    fn persists_theme_choice_and_defaults_legacy_files_to_neutral_obsidian() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let mut appearance = Appearance::load(state.path());
+        assert_eq!(appearance.theme(), UiTheme::NeutralObsidian);
+
+        appearance.set_theme(UiTheme::WarmGraphite)?;
+        let reopened = Appearance::load(state.path());
+        assert_eq!(reopened.theme(), UiTheme::WarmGraphite);
+        assert_eq!(reopened.palette().terminal_bg, 0x141312);
+
+        std::fs::write(
+            state.path().join("desktop-preferences/appearance.json"),
+            r#"{"app_percent":110,"terminal_px":16}"#,
+        )?;
+        let legacy = Appearance::load(state.path());
+        assert_eq!(legacy.theme(), UiTheme::NeutralObsidian);
+        assert_eq!(legacy.value(Scope::App), 110);
         Ok(())
     }
 }
