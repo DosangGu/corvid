@@ -424,7 +424,12 @@ impl WorkspaceView {
                     .and_then(|known| known.inventory.clone())
             })
             .map_or(0, |inventory| inventory.workspaces.len());
-        let destination = destination.with_daemon_mode(false);
+        let destination = if self.switcher_open && std::env::var_os("CORVID_RUNTIME_DIR").is_none()
+        {
+            destination.with_daemon_mode(false)
+        } else {
+            destination
+        };
         let return_to_picker = std::mem::take(&mut self.switcher_open);
         self.menu_open = false;
         self.naming = None;

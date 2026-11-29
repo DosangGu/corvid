@@ -134,9 +134,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         )),
         None => destination,
     };
-    let destination = if destination.is_none()
-        && (options.daemon || std::env::var_os("CORVID_RUNTIME_DIR").is_some())
-    {
+    let destination = if destination.is_none() && options.daemon {
         Some(terminal_session::Destination::Local)
     } else {
         destination

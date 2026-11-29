@@ -22,6 +22,81 @@ enum PtyEvent {
     Exited(String),
 }
 
+#[derive(Default)]
+enum QueryState {
+    #[default]
+    Ground,
+    Esc,
+    Csi {
+        params: Vec<u8>,
+        invalid: bool,
+    },
+}
+
+#[derive(Default)]
+struct QueryScanner {
+    state: QueryState,
+}
+
+impl QueryScanner {
+    /// Scan raw PTY output across chunk boundaries and return terminal replies
+    /// for DA1, DSR, and CPR queries (required by ConPTY on Windows).
+    fn scan(&mut self, bytes: &[u8], screen: &Screen) -> Vec<u8> {
+        let mut replies = Vec::new();
+        for &byte in bytes {
+            match &mut self.state {
+                QueryState::Ground => {
+                    if byte == 0x1b {
+                        self.state = QueryState::Esc;
+                    }
+                }
+                QueryState::Esc => match byte {
+                    b'[' => {
+                        self.state = QueryState::Csi {
+                            params: Vec::new(),
+                            invalid: false,
+                        };
+                    }
+                    0x1b => {}
+                    _ => self.state = QueryState::Ground,
+                },
+                QueryState::Csi { params, invalid } => match byte {
+                    0x1b => self.state = QueryState::Esc,
+                    0x18 | 0x1a => self.state = QueryState::Ground,
+                    b'0'..=b'9' | b';' => {
+                        if params.len() < 32 {
+                            params.push(byte);
+                        } else {
+                            *invalid = true;
+                        }
+                    }
+                    0x20..=0x2f | b'<'..=b'?' => {
+                        *invalid = true;
+                    }
+                    0x40..=0x7e => {
+                        if !*invalid {
+                            match (byte, params.as_slice()) {
+                                (b'c', b"" | b"0") => replies.extend_from_slice(b"\x1b[?61;4c"),
+                                (b'n', b"5") => replies.extend_from_slice(b"\x1b[0n"),
+                                (b'n', b"6") => {
+                                    let row = screen.cursor.row + 1;
+                                    let col = (screen.cursor.col + 1).min(screen.size().1.get());
+                                    let _ = write!(replies, "\x1b[{row};{col}R");
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.state = QueryState::Ground;
+                    }
+                    0x00..=0x1f => {}
+                    _ => self.state = QueryState::Ground,
+                },
+            }
+        }
+        replies
+    }
+}
+
 struct DirectPane {
     pane_id: String,
     terminal_id: String,
@@ -30,6 +105,7 @@ struct DirectPane {
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
     decoder: Decoder,
+    queries: QueryScanner,
     grid: Grid,
 }
 
@@ -241,10 +317,6 @@ impl DirectWorkspace {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let command = build_command(&self.destination, self.directory.as_deref())?;
-        let child = pair.slave.spawn_command(command)?;
-        drop(pair.slave);
-
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let id = pane_id.to_owned();
@@ -271,6 +343,10 @@ impl DirectWorkspace {
                 }
             })?;
 
+        let command = build_command(&self.destination, self.directory.as_deref())?;
+        let child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+
         let title = match &self.destination {
             Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
             _ => "Shell".into(),
@@ -283,6 +359,7 @@ impl DirectWorkspace {
             writer,
             child,
             decoder: Decoder::new(grid.rows, grid.cols),
+            queries: QueryScanner::default(),
             grid,
         })
     }
@@ -572,6 +649,11 @@ pub(super) async fn run(
                 Some(PtyEvent::Output(pane_id, bytes)) => {
                     if let Some(pane) = workspace.panes.get_mut(&pane_id) {
                         pane.decoder.process(&bytes);
+                        let replies = pane.queries.scan(&bytes, pane.decoder.screen());
+                        if !replies.is_empty() {
+                            let _ = pane.writer.write_all(&replies);
+                            let _ = pane.writer.flush();
+                        }
                         workspace.publish(shared, true);
                     }
                 }
@@ -762,8 +844,23 @@ mod tests {
         assert_eq!(session.ui().inventory.as_ref().unwrap().terminals.len(), 3);
 
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
-        assert!(session.send(&active_pane, b"printf 'DIRECT-OK-123\\n'\n".to_vec(), false));
-        let text_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        #[cfg(windows)]
+        let marker_cmd = b"echo DIRECT-OK-123\r\n".to_vec();
+        #[cfg(not(windows))]
+        let marker_cmd = b"printf 'DIRECT-OK-123\\n'\n".to_vec();
+        assert!(session.send(&active_pane, marker_cmd.clone(), false));
+        let start = std::time::Instant::now();
+        let text_deadline = start + std::time::Duration::from_secs(10);
+        let mut resent = false;
         let mut saw_marker = false;
         while std::time::Instant::now() < text_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
@@ -772,8 +869,34 @@ mod tests {
                 saw_marker = true;
                 break;
             }
+            if !resent && start.elapsed() >= std::time::Duration::from_secs(2) {
+                resent = true;
+                let _ = session.send(&active_pane, marker_cmd.clone(), false);
+            }
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(saw_marker, "expected direct PTY output on screen");
+    }
+
+    #[test]
+    fn query_scanner_replies_to_da1_dsr_and_cpr_across_chunks() {
+        let grid = Grid::new(24, 80);
+        let mut decoder = Decoder::new(grid.rows, grid.cols);
+        let mut scanner = QueryScanner::default();
+
+        assert_eq!(scanner.scan(b"\x1b[c", decoder.screen()), b"\x1b[?61;4c");
+        assert_eq!(scanner.scan(b"\x1b[0c", decoder.screen()), b"\x1b[?61;4c");
+        assert_eq!(scanner.scan(b"\x1b[5n", decoder.screen()), b"\x1b[0n");
+        assert_eq!(scanner.scan(b"\x1b[6n", decoder.screen()), b"\x1b[1;1R");
+
+        decoder.process(b"\x1b[3;5H");
+        assert_eq!(scanner.scan(b"\x1b[", decoder.screen()), b"");
+        assert_eq!(scanner.scan(b"6n", decoder.screen()), b"\x1b[3;5R");
+
+        assert!(
+            scanner
+                .scan(b"\x1b[?6n\x1b[>c", decoder.screen())
+                .is_empty()
+        );
     }
 }

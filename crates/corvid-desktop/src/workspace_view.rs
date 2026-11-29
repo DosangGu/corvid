@@ -341,8 +341,13 @@ impl WorkspaceView {
         if picker {
             view.show_switcher(window, cx);
         } else {
+            let default_destination = if std::env::var_os("CORVID_RUNTIME_DIR").is_some() {
+                Destination::Local
+            } else {
+                Destination::DirectLocal
+            };
             view.switch_to(
-                destination.unwrap_or(Destination::DirectLocal),
+                destination.unwrap_or(default_destination),
                 AttachTarget::Default,
                 window,
                 cx,
