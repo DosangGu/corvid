@@ -775,6 +775,20 @@ message TerminalState {
   ViewSelection location = 2;
   ProgramStatus program_status = 3;
   ReportedDirectory reported_directory = 4;
+  ExecutionContext execution_context = 5;
+}
+
+message ExecutionContextEntry {
+  string id = 1;
+  string kind = 2;
+  optional string user = 3;
+  optional string host = 4;
+  optional string container = 5;
+}
+
+// Application-reported execution context stack for display only (OSC 3008).
+message ExecutionContext {
+  repeated ExecutionContextEntry entries = 1;
 }
 
 // Application-reported working directory for display only (OSC 7 / OSC 9;9 / OSC 633 Cwd).

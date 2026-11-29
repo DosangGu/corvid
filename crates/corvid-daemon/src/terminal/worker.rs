@@ -1495,6 +1495,7 @@ struct Running {
     reported_title: String,
     reported_program_status: Option<corvid_protocol::wire::ProgramStatus>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
+    reported_execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     clipboard_route: Option<InputRoute>,
     exit: Option<ExitStatus>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1562,6 +1563,7 @@ impl Running {
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
+            reported_execution_context: None,
             clipboard_route: None,
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1719,6 +1721,7 @@ impl Running {
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
+            reported_execution_context: None,
             clipboard_route: None,
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1757,6 +1760,13 @@ impl Running {
             let directory = self.reported_directory.clone();
             self.registry
                 .request(move |registry| registry.record_reported_directory(id, directory));
+        }
+        if tick.execution_context != self.reported_execution_context {
+            self.reported_execution_context = tick.execution_context;
+            let id = self.id;
+            let context = self.reported_execution_context.clone();
+            self.registry
+                .request(move |registry| registry.record_execution_context(id, context));
         }
         self.dirty |= tick.output;
         if let Some(status) = tick.exit {
@@ -2612,6 +2622,7 @@ impl Lease {
             !Arc::ptr_eq(&old.layout, &display.layout)
                 || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
                 || !Arc::ptr_eq(&old.reported_directories, &display.reported_directories)
+                || !Arc::ptr_eq(&old.execution_contexts, &display.execution_contexts)
                 || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
         });
         if cache.size != Some(size) && !terminal.session.paste_pending() && self.paste.is_none() {

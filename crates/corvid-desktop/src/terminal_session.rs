@@ -260,6 +260,17 @@ impl Inventory {
             .as_ref()
     }
 
+    pub fn execution_context(
+        &self,
+        selection: &ViewSelection,
+    ) -> Option<&corvid_protocol::wire::ExecutionContext> {
+        self.terminals
+            .iter()
+            .find(|terminal| terminal.location.as_ref() == Some(selection))?
+            .execution_context
+            .as_ref()
+    }
+
     pub fn pending_input_at(&self, selection: &ViewSelection) -> bool {
         self.agents.iter().any(|agent| {
             agent.terminal_available

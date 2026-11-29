@@ -262,17 +262,13 @@ impl Composition {
                     .get(&id)
                     .map_or(fallback.as_str(), String::as_str);
                 let status = pane_status(display, id);
-                let dir = display
-                    .reported_directories
-                    .get(&id)
-                    .map(|dir| {
-                        corvid_protocol::reported_directory::format_reported_directory(
-                            dir,
-                            host_name(),
-                            28,
-                        )
-                    })
-                    .filter(|formatted| !title.contains(formatted.as_str()));
+                let dir = corvid_protocol::execution_context::format_execution_context(
+                    display.execution_contexts.get(&id),
+                    display.reported_directories.get(&id),
+                    host_name(),
+                    28,
+                )
+                .filter(|formatted| !title.contains(formatted.as_str()));
                 let label = match (status, dir) {
                     (Some(status), Some(dir)) => format!("{marker}{status} · {title} · {dir}"),
                     (Some(status), None) => format!("{marker}{status} · {title}"),
@@ -652,6 +648,7 @@ mod tests {
             titles: Default::default(),
             program_statuses: Default::default(),
             reported_directories: Default::default(),
+            execution_contexts: Default::default(),
             pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();

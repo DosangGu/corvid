@@ -4,6 +4,7 @@ pub mod ansi_screen;
 #[cfg(feature = "compio")]
 pub use frame::compio::{CompioFrameReader, CompioFrameWriter};
 
+pub mod execution_context;
 mod frame;
 pub mod history;
 #[cfg(target_os = "macos")]

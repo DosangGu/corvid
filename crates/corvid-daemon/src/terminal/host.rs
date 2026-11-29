@@ -119,6 +119,8 @@ pub(super) struct Response {
     mouse_tracking: i32,
     #[prost(message, repeated, tag = "22")]
     pub(super) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    #[prost(message, optional, tag = "23")]
+    pub(super) execution_context: Option<corvid_protocol::wire::ExecutionContext>,
 }
 
 impl Response {
@@ -687,6 +689,7 @@ impl Host {
                 response.notifications = self.session.screen.take_notifications();
                 response.program_status = self.session.screen.program_status();
                 response.reported_directory = self.session.screen.reported_directory();
+                response.execution_context = self.session.screen.execution_context();
                 response.changed = std::mem::take(&mut self.changed);
                 if let Some(failure) = self.failure.take() {
                     response.failure = match failure.kind {
