@@ -117,6 +117,8 @@ pub(super) struct Response {
     pub(super) reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     #[prost(enumeration = "corvid_protocol::wire::MouseTrackingMode", tag = "21")]
     mouse_tracking: i32,
+    #[prost(message, repeated, tag = "22")]
+    pub(super) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
 }
 
 impl Response {
@@ -682,6 +684,7 @@ impl Host {
                     .screen
                     .configure_clipboard(request.clipboard_enabled, request.clipboard_reset);
                 response.clipboard = self.session.screen.take_clipboard();
+                response.notifications = self.session.screen.take_notifications();
                 response.program_status = self.session.screen.program_status();
                 response.reported_directory = self.session.screen.reported_directory();
                 response.changed = std::mem::take(&mut self.changed);

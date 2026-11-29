@@ -452,6 +452,11 @@ pub(super) struct ClipboardWrite {
     text: String,
 }
 
+pub(super) struct TerminalNotificationEvent {
+    view_epoch: u64,
+    notification: corvid_protocol::wire::TerminalNotification,
+}
+
 struct Shared {
     edits: mpsc::Sender<(StateEdit, blocking::SyncSender<()>)>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
@@ -459,6 +464,7 @@ struct Shared {
     view_changed: watch::Sender<()>,
     preview_tab: watch::Sender<Option<String>>,
     clipboard: watch::Sender<Option<ClipboardWrite>>,
+    notifications: watch::Sender<Option<TerminalNotificationEvent>>,
     ui_changed: watch::Sender<()>,
     ssh_control_reconnect: watch::Sender<()>,
     view_change: Arc<AtomicBool>,
@@ -544,6 +550,7 @@ impl Shared {
             view_changed,
             preview_tab: watch::channel(None).0,
             clipboard: watch::channel(None).0,
+            notifications: watch::channel(None).0,
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
@@ -1092,6 +1099,30 @@ impl Session {
 
     pub(super) fn clipboard_changes(&self) -> watch::Receiver<Option<ClipboardWrite>> {
         self.shared.clipboard.subscribe()
+    }
+
+    pub(super) fn notification_changes(
+        &self,
+    ) -> watch::Receiver<Option<TerminalNotificationEvent>> {
+        self.shared.notifications.subscribe()
+    }
+
+    pub(super) fn take_notification(
+        &self,
+        pane: &str,
+    ) -> Option<corvid_protocol::wire::TerminalNotification> {
+        let snapshot = self.shared.snapshot();
+        if !in_pane(&snapshot.ui, pane) {
+            return None;
+        }
+        let mut notification = None;
+        self.shared.notifications.send_if_modified(|pending| {
+            notification = pending.take();
+            false
+        });
+        let notification = notification?;
+        let snapshot = self.shared.snapshot();
+        (notification.view_epoch == snapshot.view_epoch).then_some(notification.notification)
     }
 
     pub(super) fn take_clipboard(&self, pane: &str) -> Option<String> {
@@ -2578,6 +2609,16 @@ async fn attach(
             .terminal_capabilities
             .push(CLIPBOARD_WRITE_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
@@ -3203,6 +3244,22 @@ impl Client<'_> {
                         view_epoch: snapshot.view_epoch,
                         text: clipboard.text,
                     }));
+                }
+            }
+            Body::TerminalNotification(notification) => {
+                let snapshot = self.shared.snapshot();
+                if notification.route_token.as_ref() == Some(&self.route)
+                    && self.pending.is_none()
+                    && snapshot.ui.can_write()
+                    && !snapshot.ui.changing
+                    && corvid_protocol::valid_terminal_notification(&notification)
+                {
+                    self.shared
+                        .notifications
+                        .send_replace(Some(TerminalNotificationEvent {
+                            view_epoch: snapshot.view_epoch,
+                            notification,
+                        }));
                 }
             }
             Body::ViewRenamed(_) => {

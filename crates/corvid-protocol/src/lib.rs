@@ -93,6 +93,35 @@ pub const WORKSPACE_UI_CAPABILITY: &str = "workspace_ui.v1";
 pub const STATUS_BAR_CAPABILITY: &str = "status_bar.v1";
 pub const ADAPTIVE_VIEWPORT_CAPABILITY: &str = "adaptive_viewport.v1";
 pub const RESPONSE_NOTIFICATION_CAPABILITY: &str = "response_notification.v1";
+pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
+pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
+pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;
+pub const TERMINAL_NOTIFICATION_MAX_BODY_BYTES: usize = 1024;
+
+pub fn valid_terminal_notification(notification: &wire::TerminalNotification) -> bool {
+    let valid_id = notification.id.len() <= TERMINAL_NOTIFICATION_MAX_ID_BYTES
+        && !notification
+            .id
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\0');
+    let valid_title = notification.title.len() <= TERMINAL_NOTIFICATION_MAX_TITLE_BYTES
+        && !notification.title.chars().any(char::is_control);
+    let valid_body = notification.body.len() <= TERMINAL_NOTIFICATION_MAX_BODY_BYTES
+        && !notification
+            .body
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n');
+    if !valid_id || !valid_title || !valid_body {
+        return false;
+    }
+    match wire::TerminalNotificationAction::try_from(notification.action).ok() {
+        Some(wire::TerminalNotificationAction::Show) => {
+            !notification.title.is_empty() || !notification.body.is_empty()
+        }
+        Some(wire::TerminalNotificationAction::Close) => !notification.id.is_empty(),
+        _ => false,
+    }
+}
 pub const DEFAULT_SHELL_CAPABILITY: &str = "default_shell.v1";
 pub const LEGACY_DEFAULT_LAUNCH_CAPABILITY: &str = "default_launch.v1";
 pub const DAEMON_UPGRADE_CAPABILITY: &str = "daemon_upgrade.v1";
@@ -177,5 +206,43 @@ mod tests {
             ..Default::default()
         };
         assert!(!valid_terminal_colors(&bad_palette_len));
+    }
+
+    #[test]
+    fn validates_terminal_notification_fields_and_actions() {
+        let valid_show = wire::TerminalNotification {
+            id: "build-1".into(),
+            title: "Build finished".into(),
+            body: "0 errors\n2 warnings".into(),
+            action: wire::TerminalNotificationAction::Show.into(),
+            ..Default::default()
+        };
+        assert!(valid_terminal_notification(&valid_show));
+
+        let valid_close = wire::TerminalNotification {
+            id: "build-1".into(),
+            action: wire::TerminalNotificationAction::Close.into(),
+            ..Default::default()
+        };
+        assert!(valid_terminal_notification(&valid_close));
+
+        let empty_show = wire::TerminalNotification {
+            action: wire::TerminalNotificationAction::Show.into(),
+            ..Default::default()
+        };
+        assert!(!valid_terminal_notification(&empty_show));
+
+        let empty_close = wire::TerminalNotification {
+            action: wire::TerminalNotificationAction::Close.into(),
+            ..Default::default()
+        };
+        assert!(!valid_terminal_notification(&empty_close));
+
+        let control_title = wire::TerminalNotification {
+            title: "bad\x1b]9;".into(),
+            action: wire::TerminalNotificationAction::Show.into(),
+            ..Default::default()
+        };
+        assert!(!valid_terminal_notification(&control_title));
     }
 }

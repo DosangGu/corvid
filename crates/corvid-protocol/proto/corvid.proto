@@ -115,6 +115,7 @@ message Envelope {
     DirectoryListing directory_listing = 133;
     GracefulDetach graceful_detach = 134;
     SetPreviewTab set_preview_tab = 143;
+    TerminalNotification terminal_notification = 146;
   }
 }
 
@@ -1219,6 +1220,22 @@ message ClipboardWrite {
   RouteToken route_token = 1;
   string text = 2;
   bool user_initiated = 3;
+}
+
+enum TerminalNotificationAction {
+  TERMINAL_NOTIFICATION_ACTION_UNSPECIFIED = 0;
+  TERMINAL_NOTIFICATION_ACTION_SHOW = 1;
+  TERMINAL_NOTIFICATION_ACTION_CLOSE = 2;
+}
+
+// Transient desktop/TTY notification emitted by a terminal application (OSC 9 / 777 / 99).
+message TerminalNotification {
+  RouteToken route_token = 1;
+  string terminal_id = 2;
+  string id = 3;
+  string title = 4;
+  string body = 5;
+  TerminalNotificationAction action = 6;
 }
 
 message InputChunk {

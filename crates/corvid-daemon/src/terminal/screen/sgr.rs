@@ -1,8 +1,10 @@
 use std::fmt::Write as _;
 
 mod clipboard;
+mod notifications;
 mod program_status;
 use clipboard::Clipboard;
+use notifications::{Event as NotificationEvent, Notifications};
 use program_status::{Event, Programs};
 
 #[derive(Default)]
@@ -10,6 +12,7 @@ pub(super) struct Normalizer {
     parser: vte::Parser,
     clipboard: Option<Clipboard>,
     programs: Programs,
+    notifications: Notifications,
 }
 
 impl Normalizer {
@@ -25,6 +28,8 @@ impl Normalizer {
                 clipboard.advance(chunk, std::mem::take(&mut sgr.clipboard_dispatched));
             }
             self.programs.advance(chunk, sgr.program_event.take());
+            self.notifications
+                .advance(chunk, sgr.notification_event.take());
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
@@ -60,6 +65,12 @@ impl Normalizer {
     pub(super) fn take_program_replies(&mut self) -> Vec<u8> {
         self.programs.take_replies()
     }
+
+    pub(super) fn take_notifications(
+        &mut self,
+    ) -> Vec<corvid_protocol::wire::TerminalNotification> {
+        self.notifications.take()
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +79,7 @@ struct Sgr {
     capture_clipboard: bool,
     clipboard_dispatched: bool,
     program_event: Option<Event>,
+    notification_event: Option<NotificationEvent>,
 }
 
 impl vte::Perform for Sgr {
@@ -110,16 +122,27 @@ impl vte::Perform for Sgr {
             [b"133" | b"633", b"A", ..] => Some(Event::Prompt),
             _ => None,
         };
+        self.notification_event = match params {
+            [b"9", rest @ ..] if !matches!(rest.first().copied(), Some(b"4" | b"9")) => {
+                Some(NotificationEvent::Osc)
+            }
+            [b"777", b"notify", ..] | [b"99", ..] => Some(NotificationEvent::Osc),
+            _ => None,
+        };
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         if !ignore && intermediates.is_empty() && byte == b'c' {
             self.program_event = Some(Event::Reset);
+            self.notification_event = Some(NotificationEvent::Reset);
         }
     }
 
     fn terminated(&self) -> bool {
-        self.replacement.is_some() || self.clipboard_dispatched || self.program_event.is_some()
+        self.replacement.is_some()
+            || self.clipboard_dispatched
+            || self.program_event.is_some()
+            || self.notification_event.is_some()
     }
 }
 

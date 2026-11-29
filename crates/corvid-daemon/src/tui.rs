@@ -74,6 +74,7 @@ const CAPABILITIES: &[&str] = &[
     ADAPTIVE_VIEWPORT_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RESPONSE_NOTIFICATION_CAPABILITY,
+    corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
     LEGACY_DEFAULT_LAUNCH_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -643,6 +644,18 @@ impl TuiConnection<'_> {
                 .await?;
             }
             Event::ClipboardWrite { .. } => {}
+            Event::TerminalNotification {
+                route,
+                mut notification,
+            } if route == self.active.route => {
+                notification.route_token = Some(wire_route(route));
+                notification.terminal_id = route.terminal_id.to_string();
+                if corvid_protocol::valid_terminal_notification(&notification) {
+                    self.send(None, Body::TerminalNotification(notification))
+                        .await?;
+                }
+            }
+            Event::TerminalNotification { .. } => {}
             Event::Render(render) if render.route == self.active.route => {
                 self.render(render).await?
             }
@@ -1348,6 +1361,10 @@ async fn attach_target(attach: &Attach) -> Result<AttachTarget, ProtocolFault> {
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == CLIPBOARD_WRITE_CAPABILITY),
+            terminal_notifications: attach
+                .terminal_capabilities
+                .iter()
+                .any(|name| name == corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY),
             command_history: attach
                 .terminal_capabilities
                 .iter()
