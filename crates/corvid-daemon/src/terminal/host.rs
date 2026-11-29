@@ -123,6 +123,12 @@ pub(super) struct Response {
     pub(super) execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     #[prost(message, optional, tag = "24")]
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    #[prost(
+        enumeration = "corvid_protocol::wire::PointerShape",
+        optional,
+        tag = "25"
+    )]
+    pointer_shape: Option<i32>,
 }
 
 impl Response {
@@ -161,6 +167,7 @@ pub(super) struct Client {
     pub(super) rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
     pub(super) rendered_alternate_screen: Option<bool>,
     pub(super) rendered_terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pub(super) rendered_pointer_shape: Option<corvid_protocol::wire::PointerShape>,
 }
 
 #[derive(Clone)]
@@ -325,6 +332,7 @@ impl Client {
             rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode::None,
             rendered_alternate_screen: None,
             rendered_terminal_colors: None,
+            rendered_pointer_shape: None,
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
@@ -404,6 +412,9 @@ impl Client {
         self.rendered_mouse_tracking = response.mouse_tracking();
         self.rendered_alternate_screen = response.alternate_screen;
         self.rendered_terminal_colors = response.terminal_colors;
+        self.rendered_pointer_shape = response
+            .pointer_shape
+            .and_then(|raw| corvid_protocol::wire::PointerShape::try_from(raw).ok());
         Ok(String::from_utf8(response.bytes)?)
     }
 
@@ -753,6 +764,7 @@ impl Host {
                 response.mouse_tracking = self.session.screen.mouse_tracking().into();
                 response.alternate_screen = Some(self.session.screen.alternate_screen());
                 response.terminal_colors = self.session.screen.effective_colors();
+                response.pointer_shape = self.session.screen.pointer_shape().map(Into::into);
                 self.previous = Some(self.session.screen.snapshot()?);
             }
             Operation::Retain => {

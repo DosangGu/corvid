@@ -226,6 +226,7 @@ pub(crate) struct Render {
     pub(crate) mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
     pub(crate) alternate_screen: Option<bool>,
     pub(crate) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pub(crate) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -2614,6 +2615,11 @@ impl Lease {
             },
             terminal_colors: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
                 terminal.session.rendered_terminal_colors()
+            } else {
+                None
+            },
+            pointer_shape: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
+                terminal.session.rendered_pointer_shape()
             } else {
                 None
             },
