@@ -315,10 +315,13 @@ impl Scope {
     }
 }
 
-fn needs_wake(endpoint: &HostEndpoint, connection: i32) -> bool {
+fn needs_wake(_endpoint: &HostEndpoint, connection: i32) -> bool {
     match CompanionConnection::try_from(connection) {
-        Ok(CompanionConnection::Offline | CompanionConnection::Error) => true,
-        Ok(CompanionConnection::Connecting) => matches!(endpoint, HostEndpoint::Ssh { .. }),
+        Ok(
+            CompanionConnection::Offline
+            | CompanionConnection::Error
+            | CompanionConnection::Connecting,
+        ) => true,
         Ok(
             CompanionConnection::Unspecified
             | CompanionConnection::Ready
@@ -518,24 +521,27 @@ mod tests {
     }
 
     #[test]
-    fn wakes_only_offline_error_or_ssh_connecting_monitors() {
+    fn wakes_only_offline_error_or_connecting_monitors() {
         let local = HostEndpoint::Local {
             runtime_dir: PathBuf::from("/tmp/corvid-test"),
+        };
+        let wsl = HostEndpoint::Wsl {
+            distribution: "Ubuntu".into(),
         };
         let ssh = HostEndpoint::Ssh {
             alias: "work-host".into(),
         };
-        assert!(needs_wake(&local, CompanionConnection::Offline as i32));
-        assert!(needs_wake(&local, CompanionConnection::Error as i32));
-        assert!(!needs_wake(&local, CompanionConnection::Connecting as i32));
-        assert!(needs_wake(&ssh, CompanionConnection::Connecting as i32));
-        for state in [
-            CompanionConnection::Ready,
-            CompanionConnection::Syncing,
-            CompanionConnection::Incompatible,
-        ] {
-            assert!(!needs_wake(&local, state as i32));
-            assert!(!needs_wake(&ssh, state as i32));
+        for endpoint in [&local, &wsl, &ssh] {
+            assert!(needs_wake(endpoint, CompanionConnection::Offline as i32));
+            assert!(needs_wake(endpoint, CompanionConnection::Error as i32));
+            assert!(needs_wake(endpoint, CompanionConnection::Connecting as i32));
+            for state in [
+                CompanionConnection::Ready,
+                CompanionConnection::Syncing,
+                CompanionConnection::Incompatible,
+            ] {
+                assert!(!needs_wake(endpoint, state as i32));
+            }
         }
     }
 
