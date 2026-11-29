@@ -54,6 +54,7 @@ const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_TAB_REORDERS: usize = 32;
 type HistoryReply = std::result::Result<TerminalHistory, String>;
 
+mod direct;
 mod inventory_watch;
 
 use inventory_watch::InventoryWatch;
@@ -67,10 +68,14 @@ mod render_test;
 #[cfg(test)]
 mod restore_test;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Local,
+    #[allow(dead_code)]
+    DirectLocal,
     Ssh(SshAlias),
+    #[allow(dead_code)]
+    DirectSsh(SshAlias),
     #[cfg(windows)]
     Wsl(WslDistribution),
 }
@@ -89,6 +94,11 @@ pub enum AttachTarget {
     },
     Default,
     FreshDefault,
+    #[allow(dead_code)]
+    Direct {
+        label: Option<String>,
+        directory: Option<String>,
+    },
     NewWorkspace {
         label: String,
         directory: Option<String>,
@@ -121,6 +131,22 @@ pub enum AttachTarget {
 }
 
 impl Destination {
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::DirectLocal | Self::DirectSsh(_))
+    }
+
+    #[allow(dead_code)]
+    pub fn with_daemon_mode(&self, use_daemon: bool) -> Self {
+        match (self, use_daemon) {
+            (Self::Local | Self::DirectLocal, true) => Self::Local,
+            (Self::Local | Self::DirectLocal, false) => Self::DirectLocal,
+            (Self::Ssh(alias) | Self::DirectSsh(alias), true) => Self::Ssh(alias.clone()),
+            (Self::Ssh(alias) | Self::DirectSsh(alias), false) => Self::DirectSsh(alias.clone()),
+            #[cfg(windows)]
+            (Self::Wsl(distribution), _) => Self::Wsl(distribution.clone()),
+        }
+    }
+
     pub fn from_endpoint(endpoint: &ControlEndpoint) -> Result<Self> {
         Ok(match endpoint {
             ControlEndpoint::Local(_) => Self::Local,
@@ -136,8 +162,8 @@ impl Destination {
 
     pub fn saved_target(&self) -> SavedTarget {
         match self {
-            Self::Local => SavedTarget::Local,
-            Self::Ssh(alias) => SavedTarget::Ssh {
+            Self::Local | Self::DirectLocal => SavedTarget::Local,
+            Self::Ssh(alias) | Self::DirectSsh(alias) => SavedTarget::Ssh {
                 alias: alias.as_str().to_owned(),
             },
             #[cfg(windows)]
@@ -159,8 +185,8 @@ impl Destination {
 
     pub fn label(&self) -> &str {
         match self {
-            Self::Local => "Local",
-            Self::Ssh(alias) => alias.as_str(),
+            Self::Local | Self::DirectLocal => "Local",
+            Self::Ssh(alias) | Self::DirectSsh(alias) => alias.as_str(),
             #[cfg(windows)]
             Self::Wsl(distribution) => distribution.as_str(),
         }
@@ -168,7 +194,7 @@ impl Destination {
 
     pub(crate) fn remote(&self) -> Option<RemoteHost> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::DirectLocal | Self::DirectSsh(_) => None,
             Self::Ssh(alias) => Some(RemoteHost::Ssh(alias.clone())),
             #[cfg(windows)]
             Self::Wsl(distribution) => Some(RemoteHost::Wsl(distribution.clone())),
@@ -307,6 +333,7 @@ pub struct Ui {
     pub inventory_offline: bool,
     pub remote_host: Option<String>,
     pub daemon_upgrade_available: Option<(String, String)>,
+    pub direct_mode: bool,
 }
 
 impl Ui {
@@ -448,7 +475,10 @@ impl Shared {
                 inventory: None,
                 inventory_ready: false,
                 message: match destination {
-                    Destination::Local => "Opening the local terminal…".into(),
+                    Destination::Local | Destination::DirectLocal => {
+                        "Opening the local terminal…".into()
+                    }
+                    Destination::DirectSsh(_) => "Connecting over SSH…".into(),
                     _ => "Connecting to Corvid…".into(),
                 },
                 connected: false,
@@ -463,6 +493,7 @@ impl Shared {
                 inventory_offline: false,
                 remote_host: destination.remote().map(|_| destination.label().to_owned()),
                 daemon_upgrade_available: None,
+                direct_mode: destination.is_direct(),
             }),
             pane_screens: Arc::new(HashMap::new()),
             pane_order: VecDeque::new(),
@@ -874,6 +905,26 @@ impl Session {
         let state = Arc::clone(&shared);
         let ssh = matches!(destination, Destination::Ssh(_));
         let thread = corvid_async::task::worker("corvid-desktop-client", move |runtime| {
+            if destination.is_direct() {
+                let result = runtime.block_on(async {
+                    let client = direct::run(destination, target, incoming, sizes, &state);
+                    corvid_async::pin!(client);
+                    corvid_async::select! {
+                        result = &mut client => result,
+                        _ = &mut stopped => Ok("Closed direct terminal.".into()),
+                    }
+                });
+                state.update_ui(move |ui| {
+                    ui.connected = false;
+                    ui.changing = false;
+                    ui.closed_view = true;
+                    ui.message = match &result {
+                        Ok(message) => message.clone(),
+                        Err(error) => format!("{error:#}"),
+                    };
+                });
+                return;
+            }
             let target = if matches!(target, AttachTarget::Default) {
                 let saved_target = destination.saved_target();
                 store
@@ -1885,6 +1936,7 @@ async fn attach_session(
             unreachable!("pane resolved before attach")
         }
         AttachTarget::ResumeAgents { .. } => unreachable!("agent restore resolved before attach"),
+        AttachTarget::Direct { .. } => unreachable!("direct sessions bypass daemon attach"),
         AttachTarget::NewWorkspace {
             label, directory, ..
         } => {
@@ -2033,7 +2085,9 @@ async fn attach_session(
             && valid_route(&route)
             && route.writer_lease_generation > 0
             && match &target {
-                AttachTarget::Restore(_) | AttachTarget::OpenPane { .. } => false,
+                AttachTarget::Restore(_)
+                | AttachTarget::OpenPane { .. }
+                | AttachTarget::Direct { .. } => false,
                 AttachTarget::ResumeAgents { .. } | AttachTarget::Reconnect { .. } => false,
                 AttachTarget::Default
                 | AttachTarget::FreshDefault
