@@ -66,7 +66,12 @@ impl TerminalScreen {
         &mut self,
         colors: &corvid_protocol::wire::TerminalColors,
     ) -> Result<()> {
+        self.sgr.set_base_colors(colors);
         self.engine.set_colors(colors)
+    }
+
+    pub(super) fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
+        self.sgr.effective_colors()
     }
 
     pub(super) fn take_clipboard(&mut self) -> Option<String> {
@@ -976,5 +981,37 @@ mod tests {
             .process(b"\x1b]3008;start=c1;type=container;container=db\x07\x1bc")
             .unwrap();
         assert_eq!(terminal.execution_context(), None);
+    }
+
+    #[test]
+    fn tracks_dynamic_osc_10_11_4_writes_and_resets() {
+        let mut terminal = terminal(80, 24);
+        assert_eq!(terminal.effective_colors(), None);
+
+        terminal
+            .set_colors(&corvid_protocol::wire::TerminalColors {
+                foreground_rgb: Some(0x102030),
+                background_rgb: Some(0x405060),
+                ansi_palette: vec![0x010203; 16],
+            })
+            .unwrap();
+        assert_eq!(terminal.effective_colors(), None);
+
+        terminal
+            .process(b"\x1b]10;rgb:aa00/bb00/cc00\x07\x1b]11;#112233\x1b\\\x1b]4;1;#ff0000\x07")
+            .unwrap();
+        let effective = terminal.effective_colors().unwrap();
+        assert_eq!(effective.foreground_rgb, Some(0xaabbcc));
+        assert_eq!(effective.background_rgb, Some(0x112233));
+        assert_eq!(effective.ansi_palette[1], 0xff0000);
+        assert_eq!(effective.ansi_palette[0], 0x010203);
+
+        terminal
+            .process(b"\x1b]110\x07\x1b]111\x07\x1b]104;1\x07")
+            .unwrap();
+        assert_eq!(terminal.effective_colors(), None);
+
+        terminal.process(b"\x1b]10;#abcdef\x07\x1bc").unwrap();
+        assert_eq!(terminal.effective_colors(), None);
     }
 }

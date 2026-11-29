@@ -228,6 +228,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn rendered_terminal_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
+        match self {
+            Self::Local(session) => session.screen.effective_colors(),
+            Self::Hosted(client) => client.rendered_terminal_colors.clone(),
+        }
+    }
+
     pub(super) fn set_colors(
         &mut self,
         colors: corvid_protocol::wire::TerminalColors,

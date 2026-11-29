@@ -656,7 +656,8 @@ pub(super) async fn run(
                         | Action::DisconnectOthers(_)
                         | Action::OpenAgentDeck(_)
                         | Action::CommitNavigation
-                        | Action::UpgradeDaemon => {}
+                        | Action::UpgradeDaemon
+                        | Action::UpdateTerminalColors(_) => {}
                     }
                 }
                 None => {
