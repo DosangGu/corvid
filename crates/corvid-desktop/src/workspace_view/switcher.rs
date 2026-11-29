@@ -50,6 +50,7 @@ impl RowKey {
 struct Row {
     key: RowKey,
     title: String,
+    badge: Option<&'static str>,
     status: &'static str,
     expanded: bool,
 }
@@ -169,6 +170,7 @@ impl WorkspaceView {
             rows.push(Row {
                 key: RowKey::Machine(destination.clone()),
                 title: format!("{} {label}", if expanded { "▾" } else { "▸" }),
+                badge: None,
                 status,
                 expanded,
             });
@@ -192,6 +194,11 @@ impl WorkspaceView {
                             workspace_id: workspace.workspace_id.clone(),
                         },
                         title: corvid_core::layout::clean_title(&workspace.label),
+                        badge: Some(if destination.is_direct() {
+                            "Direct"
+                        } else {
+                            "Daemon"
+                        }),
                         expanded: false,
                         status: if selected {
                             "Current"
@@ -200,6 +207,30 @@ impl WorkspaceView {
                         } else {
                             "Cached"
                         },
+                    });
+                }
+            } else if current
+                && let Some(ui) = current_ui.filter(|ui| ui.direct_mode && ui.connected)
+                && let Some(inventory) = ui.inventory.as_ref()
+            {
+                for workspace in &inventory.workspaces {
+                    if !matches_query(&self.switcher.query, &label, Some(&workspace.label)) {
+                        continue;
+                    }
+                    let selected = self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.workspace_id == workspace.workspace_id);
+                    rows.push(Row {
+                        key: RowKey::Workspace {
+                            destination: destination.clone(),
+                            host_id: String::new(),
+                            workspace_id: workspace.workspace_id.clone(),
+                        },
+                        title: corvid_core::layout::clean_title(&workspace.label),
+                        badge: Some("Direct"),
+                        expanded: false,
+                        status: if selected { "Current" } else { "" },
                     });
                 }
             }
@@ -211,6 +242,7 @@ impl WorkspaceView {
                 rows.push(Row {
                     key: RowKey::Connect(destination),
                     title: "Open terminal…".into(),
+                    badge: None,
                     status: "",
                     expanded: false,
                 });
@@ -220,6 +252,9 @@ impl WorkspaceView {
     }
 
     fn load_machine(&mut self, destination: Destination, cx: &mut Context<Self>) {
+        if destination.is_direct() {
+            return;
+        }
         let known = self.known_sessions.get(&destination);
         let busy = self.destination.as_ref() == Some(&destination)
             && self
@@ -504,6 +539,20 @@ impl WorkspaceView {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(ACTIVE_FILL)))
             .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
+            .when_some(row.badge, |item, badge| {
+                item.child(
+                    div()
+                        .flex_none()
+                        .px(ui_px(5.))
+                        .py(ui_px(1.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(ui_px(10.))
+                        .text_color(rgb(MUTED))
+                        .child(badge),
+                )
+            })
             .when(!row.status.is_empty(), |item| {
                 item.child(
                     div()
@@ -690,6 +739,7 @@ mod tests {
                 workspace_id: "same-id".into(),
             },
             title: "Main".into(),
+            badge: Some("Daemon"),
             status: "",
             expanded: false,
         };

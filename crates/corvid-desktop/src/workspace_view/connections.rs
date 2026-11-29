@@ -297,6 +297,29 @@ impl WorkspaceView {
                             })
                         },
                     )
+                    .when_some(
+                        current
+                            .filter(|ui| ui.connected && !ui.changing && !ui.direct_mode)
+                            .and_then(|ui| ui.daemon_upgrade_available.as_ref()),
+                        |row, (running, target)| {
+                            row.child(
+                                button(
+                                    "upgrade-daemon",
+                                    format!("Upgrade v{running} → v{target}"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.dismiss_overlay(window, cx);
+                                        if let Some(session) = &view.session {
+                                            session.upgrade_daemon();
+                                        }
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex_none()

@@ -317,39 +317,6 @@ impl WorkspaceView {
                     ),
                 )
             })
-            .when_some(ui.filter(|ui| ui.connected), |bar, ui| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .px(ui_px(6.))
-                        .py(ui_px(2.))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(ui_px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(if ui.direct_mode { "Direct" } else { "Daemon" }),
-                )
-            })
-            .when_some(
-                ui.filter(|ui| ui.connected && !ui.changing && !ui.direct_mode)
-                    .and_then(|ui| ui.daemon_upgrade_available.as_ref()),
-                |bar, (running, target)| {
-                    bar.child(
-                        button(
-                            "upgrade-daemon",
-                            format!("Upgrade v{running} → v{target}"),
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.dismiss_overlay(window, cx);
-                            if let Some(session) = &view.session {
-                                session.upgrade_daemon();
-                            }
-                        })),
-                    )
-                },
-            )
             .when(
                 ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
                 |bar| {
