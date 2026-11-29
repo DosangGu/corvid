@@ -71,10 +71,8 @@ mod restore_test;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Local,
-    #[allow(dead_code)]
     DirectLocal,
     Ssh(SshAlias),
-    #[allow(dead_code)]
     DirectSsh(SshAlias),
     #[cfg(windows)]
     Wsl(WslDistribution),
@@ -94,7 +92,6 @@ pub enum AttachTarget {
     },
     Default,
     FreshDefault,
-    #[allow(dead_code)]
     Direct {
         label: Option<String>,
         directory: Option<String>,
@@ -135,7 +132,6 @@ impl Destination {
         matches!(self, Self::DirectLocal | Self::DirectSsh(_))
     }
 
-    #[allow(dead_code)]
     pub fn with_daemon_mode(&self, use_daemon: bool) -> Self {
         match (self, use_daemon) {
             (Self::Local | Self::DirectLocal, true) => Self::Local,
