@@ -11,8 +11,8 @@ use corvid_protocol::ansi_screen::{
     Style as FrameStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
-    HistoryCommand, MouseTrackingMode, ReportedDirectory, TerminalColors, TerminalHistory,
-    WheelEncoding,
+    HistoryCommand, HistoryMark, MouseTrackingMode, ReportedDirectory, TerminalColors,
+    TerminalHistory, WheelEncoding,
 };
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
@@ -32,6 +32,8 @@ use super::{DEVICE_ATTRIBUTES, MAX_REPLY_BYTES, is_bidi_control};
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
+const MAX_HISTORY_MARKS: usize = 256;
+const MAX_ANNOTATION_BYTES: usize = 128;
 #[cfg(target_os = "linux")]
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -40,6 +42,7 @@ const COMPRESSION_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) struct Ghostty {
     // TrackedGridRefs hold non-owning pointers to `terminal` and must drop first.
     commands: VecDeque<TrackedCommand>,
+    marks: VecDeque<TrackedMark>,
     terminal: Terminal,
     surface: OnceCell<Screen>,
     projection: RefCell<Option<Projection>>,
@@ -65,13 +68,19 @@ struct TrackedCommand {
     finished: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ShellMarker {
     PromptStart { continuation: bool },
     PromptEnd,
     CommandStart,
     CommandEnd,
+    Mark { label: Option<String> },
     Reset,
+}
+
+struct TrackedMark {
+    grid: TrackedGridRef,
+    label: Option<String>,
 }
 
 impl Ghostty {
@@ -99,6 +108,7 @@ impl Ghostty {
         terminal.resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
         Ok(Self {
             commands: VecDeque::new(),
+            marks: VecDeque::new(),
             terminal,
             surface: OnceCell::new(),
             projection: RefCell::new(None),
@@ -207,9 +217,11 @@ impl Ghostty {
             ShellMarker::CommandEnd | ShellMarker::Reset => {
                 self.prompt.phase = None;
             }
+            ShellMarker::Mark { .. } => {}
         }
         if matches!(marker, ShellMarker::Reset) {
             self.commands.clear();
+            self.marks.clear();
             self.reported_directory = None;
             return;
         }
@@ -271,6 +283,22 @@ impl Ghostty {
                 });
             }
             ShellMarker::PromptEnd | ShellMarker::Reset => {}
+            ShellMarker::Mark { label } => {
+                let Some(grid) = track(&self.terminal) else {
+                    return;
+                };
+                while self
+                    .marks
+                    .front()
+                    .is_some_and(|mark| !mark.grid.has_value())
+                {
+                    self.marks.pop_front();
+                }
+                if self.marks.len() >= MAX_HISTORY_MARKS {
+                    self.marks.pop_front();
+                }
+                self.marks.push_back(TrackedMark { grid, label });
+            }
             ShellMarker::CommandStart => {
                 let Some(grid) = track(&self.terminal) else {
                     return;
@@ -501,6 +529,25 @@ impl Ghostty {
         for cmd in resolved_commands {
             if let Some(exported) = cmd.export(base_y, &needed_rows) {
                 snapshot.commands.push(exported);
+            }
+        }
+        if !alternate_screen {
+            while self
+                .marks
+                .front()
+                .is_some_and(|mark| !mark.grid.has_value())
+            {
+                self.marks.pop_front();
+            }
+            for mark in &self.marks {
+                if let Some(point) = mark.grid.point(PointSpace::Screen).ok().flatten()
+                    && let Some(row) = point.y.checked_sub(base_y)
+                {
+                    snapshot.marks.push(HistoryMark {
+                        row,
+                        label: mark.label.clone(),
+                    });
+                }
             }
         }
         snapshot.alternate_screen = Some(alternate_screen);
@@ -1035,6 +1082,13 @@ impl vte::Perform for Prompt {
             [b"133" | b"633", b"B", ..] => ShellMarker::PromptEnd,
             [b"133" | b"633", b"C", ..] => ShellMarker::CommandStart,
             [b"133" | b"633", b"D", ..] => ShellMarker::CommandEnd,
+            [b"1337", b"SetMark", ..] => ShellMarker::Mark { label: None },
+            [b"1337", param, ..] if param.starts_with(b"AddAnnotation=") => {
+                let raw = param.strip_prefix(b"AddAnnotation=").unwrap_or_default();
+                ShellMarker::Mark {
+                    label: sanitize_annotation(raw),
+                }
+            }
             _ => return,
         };
         self.terminated = Some(marker);
@@ -1059,4 +1113,17 @@ fn is_continuation_prompt(rest: &[&[u8]]) -> bool {
             .split(|&byte| byte == b':')
             .any(|part| matches!(part, b"k=c" | b"k=s"))
     })
+}
+
+fn sanitize_annotation(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut end = text.len().min(MAX_ANNOTATION_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = text[..end].trim();
+    (!clipped.is_empty()).then(|| clipped.to_owned())
 }

@@ -92,6 +92,10 @@ impl TerminalScreen {
         self.sgr.execution_context()
     }
 
+    pub(super) fn user_vars(&self) -> Vec<corvid_protocol::wire::UserVar> {
+        self.sgr.user_vars()
+    }
+
     pub(super) fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
         self.sgr.program_status()
     }
@@ -1043,5 +1047,43 @@ mod tests {
 
         terminal.process(b"\x1b]22;crosshair\x07\x1bc").unwrap();
         assert_eq!(terminal.pointer_shape(), None);
+    }
+
+    #[test]
+    fn tracks_osc_1337_marks_annotations_and_user_vars() {
+        let mut terminal = terminal(40, 6);
+        terminal
+            .process(b"line0\r\n\x1b]1337;SetMark\x07line1\r\n\x1b]1337;AddAnnotation=deploy step\x07line2\r\n")
+            .unwrap();
+        let history = terminal.history().unwrap();
+        assert_eq!(history.marks.len(), 2);
+        assert_eq!(history.marks[0].row, 1);
+        assert_eq!(history.marks[0].label, None);
+        assert_eq!(history.marks[1].row, 2);
+        assert_eq!(history.marks[1].label.as_deref(), Some("deploy step"));
+
+        terminal
+            .process(b"\x1b]1337;SetUserVar=git_branch=bWFpbg==\x07\x1b]1337;SetUserVar=venv=LnZlbnY=\x07")
+            .unwrap();
+        let vars = terminal.user_vars();
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0].key, "git_branch");
+        assert_eq!(vars[0].value, "main");
+        assert_eq!(vars[1].key, "venv");
+        assert_eq!(vars[1].value, ".venv");
+
+        // Invalid base64 or control chars are ignored; empty value deletes key.
+        terminal
+            .process(b"\x1b]1337;SetUserVar=git_branch=YQpi\x07\x1b]1337;SetUserVar=venv=\x07")
+            .unwrap();
+        let vars = terminal.user_vars();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].key, "git_branch");
+        assert_eq!(vars[0].value, "main");
+
+        // ESC c resets marks and user_vars.
+        terminal.process(b"\x1bc").unwrap();
+        assert!(terminal.history().unwrap().marks.is_empty());
+        assert!(terminal.user_vars().is_empty());
     }
 }

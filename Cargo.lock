@@ -1439,6 +1439,7 @@ name = "corvid-protocol"
 version = "0.10.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "compio",
  "corvid-async",
  "nix 0.32.0",
