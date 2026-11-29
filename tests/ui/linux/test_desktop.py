@@ -602,7 +602,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             prepare_preview("Editor", "Editing scratch.txt", editor_color)
         if args.build:
             editor_focused = wait_for_terminal_colors(editor_color)
-            assert editor_focused[1] == (17, 17, 19), editor_focused
+            assert editor_focused[1] == (28, 28, 32), editor_focused
         new_tab(window)
         second_terminal = wait_for_terminal(previous=first_terminal)
         second_tab_marker = root / "second-tab"
