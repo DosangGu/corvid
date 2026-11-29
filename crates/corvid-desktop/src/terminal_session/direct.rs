@@ -762,7 +762,11 @@ mod tests {
         assert_eq!(session.ui().inventory.as_ref().unwrap().terminals.len(), 3);
 
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
-        assert!(session.send(&active_pane, b"printf 'DIRECT-OK-123\\n'\n".to_vec(), false));
+        #[cfg(windows)]
+        let marker_cmd = b"echo DIRECT-OK-123\r".to_vec();
+        #[cfg(not(windows))]
+        let marker_cmd = b"printf 'DIRECT-OK-123\\n'\n".to_vec();
+        assert!(session.send(&active_pane, marker_cmd, false));
         let text_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut saw_marker = false;
         while std::time::Instant::now() < text_deadline {
