@@ -19,6 +19,7 @@ compio = ["dep:compio", "dep:rustix"]
 borrowed-io = ["compio"]
 
 [dependencies]
+base64.workspace = true
 corvid-async.workspace = true
 prost.workspace = true
 semver.workspace = true

@@ -467,6 +467,7 @@ impl DirectWorkspace {
                 program_status: None,
                 reported_directory: None,
                 execution_context: None,
+                user_vars: Vec::new(),
             });
         }
         Arc::new(Inventory {

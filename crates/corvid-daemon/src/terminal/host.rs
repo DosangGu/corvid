@@ -129,6 +129,8 @@ pub(super) struct Response {
         tag = "25"
     )]
     pointer_shape: Option<i32>,
+    #[prost(message, repeated, tag = "26")]
+    pub(super) user_vars: Vec<corvid_protocol::wire::UserVar>,
 }
 
 impl Response {
@@ -706,6 +708,7 @@ impl Host {
                 response.program_status = self.session.screen.program_status();
                 response.reported_directory = self.session.screen.reported_directory();
                 response.execution_context = self.session.screen.execution_context();
+                response.user_vars = self.session.screen.user_vars();
                 response.changed = std::mem::take(&mut self.changed);
                 if let Some(failure) = self.failure.take() {
                     response.failure = match failure.kind {

@@ -19,6 +19,7 @@ pub(super) struct History {
     pub(super) wheel_browse: bool,
     pub(super) search: Option<Search>,
     pub(super) nav: HistoryNavigation,
+    selected_mark: Option<(usize, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ impl History {
                 selected_command: None,
                 notice: None,
             },
+            selected_mark: None,
         }
     }
 
@@ -69,6 +71,7 @@ impl History {
             self.nav.reset_bottom(snapshot, height, self.pending_back);
         } else {
             self.nav = HistoryNavigation::default();
+            self.selected_mark = None;
         }
         self.result = Some(result);
         self.find(true);
@@ -78,7 +81,57 @@ impl History {
         let Some(snapshot) = self.snapshot().cloned() else {
             return false;
         };
-        self.nav.jump_command(&snapshot, previous, height)
+        if snapshot.marks.is_empty() {
+            self.selected_mark = None;
+            return self.nav.jump_command(&snapshot, previous, height);
+        }
+        let targets = jump_targets(&snapshot);
+        if targets.is_empty() {
+            return false;
+        }
+        let current = if let Some(cmd_idx) = self.nav.selected_command {
+            targets
+                .iter()
+                .position(|target| target.command == Some(cmd_idx))
+        } else if let Some((mark_row, _)) = self.selected_mark {
+            targets
+                .iter()
+                .position(|target| target.command.is_none() && target.row == mark_row)
+        } else {
+            None
+        };
+        let next = match (current, previous) {
+            (None, true) => Some(targets.len() - 1),
+            (None, false) => Some(0),
+            (Some(idx), true) => idx.checked_sub(1),
+            (Some(idx), false) => (idx + 1 < targets.len()).then_some(idx + 1),
+        };
+        if let Some(idx) = next {
+            let target = &targets[idx];
+            let max_top = HistoryNavigation::max_top(&snapshot, height);
+            self.nav.top = target.row.min(max_top);
+            self.nav.notice = None;
+            if let Some(cmd_idx) = target.command {
+                self.nav.selected_command = Some(cmd_idx);
+                self.selected_mark = None;
+            } else {
+                self.nav.selected_command = None;
+                self.selected_mark = Some((target.row, target.mark_label.clone()));
+            }
+            true
+        } else {
+            if current.is_some() {
+                self.nav.notice = Some(
+                    if previous {
+                        "At oldest mark"
+                    } else {
+                        "At newest mark"
+                    }
+                    .into(),
+                );
+            }
+            false
+        }
     }
 
     pub(super) fn copy_command_output(&mut self) -> Result<CommandOutput, CommandOutputError> {
@@ -123,16 +176,28 @@ impl History {
                         "Command {pos}/{}{notice}{coverage}    [/] Prev/Next · c Copy · Esc to live",
                         jumpable.len().max(1)
                     )
+                } else if let Some((row, label)) = &self.selected_mark {
+                    let notice = self
+                        .nav
+                        .notice
+                        .as_deref()
+                        .map_or(String::new(), |msg| format!(" · {msg}"));
+                    let mark_name = label
+                        .as_deref()
+                        .map_or_else(|| format!("Mark line {}", row + 1), str::to_owned);
+                    format!("{mark_name}{notice}{coverage}    [/] Prev/Next · Esc to live")
                 } else {
                     let notice = self
                         .nav
                         .notice
                         .as_deref()
                         .map_or(String::new(), |msg| format!(" · {msg}"));
-                    let cmd_hint = if jumpable_commands(snapshot).is_empty() {
-                        ""
-                    } else {
+                    let cmd_hint = if !jumpable_commands(snapshot).is_empty() {
                         " · [ Prev command · c Copy"
+                    } else if !snapshot.marks.is_empty() {
+                        " · [ Prev mark"
+                    } else {
+                        ""
                     };
                     format!(
                         "Terminal history{notice}{coverage}    Ctrl+] ? to find{cmd_hint} · Esc to live"
@@ -331,6 +396,37 @@ fn columns(text: &str) -> u16 {
         .unwrap_or(u16::MAX)
 }
 
+struct JumpTarget {
+    row: usize,
+    command: Option<usize>,
+    mark_label: Option<String>,
+}
+
+fn jump_targets(history: &TerminalHistory) -> Vec<JumpTarget> {
+    let mut targets = Vec::new();
+    for cmd_idx in jumpable_commands(history) {
+        if let Some(row) = history.commands[cmd_idx].prompt_row {
+            targets.push(JumpTarget {
+                row: row as usize,
+                command: Some(cmd_idx),
+                mark_label: None,
+            });
+        }
+    }
+    for mark in &history.marks {
+        let row = mark.row as usize;
+        if row < history.lines.len() && !targets.iter().any(|existing| existing.row == row) {
+            targets.push(JumpTarget {
+                row,
+                command: None,
+                mark_label: mark.label.clone(),
+            });
+        }
+    }
+    targets.sort_by_key(|target| target.row);
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +575,40 @@ mod tests {
 
         assert!(!history.jump_command(true, 2));
         assert_eq!(history.nav.notice.as_deref(), Some("At oldest command"));
+    }
+
+    #[test]
+    fn jumps_across_osc_1337_marks_and_annotations() {
+        let mut history = History::new(false);
+        history.loaded(
+            Ok(TerminalHistory {
+                columns: 40,
+                lines: vec!["row0".into(), "row1".into(), "row2".into(), "row3".into()],
+                marks: vec![
+                    corvid_protocol::wire::HistoryMark {
+                        row: 0,
+                        label: None,
+                    },
+                    corvid_protocol::wire::HistoryMark {
+                        row: 2,
+                        label: Some("deploy".into()),
+                    },
+                ],
+                ..Default::default()
+            }),
+            2,
+        );
+        assert!(history.title("").contains("[ Prev mark"));
+        assert!(history.jump_command(true, 2));
+        assert_eq!(history.nav.top, 2);
+        assert!(history.title("").contains("deploy"));
+
+        assert!(history.jump_command(true, 2));
+        assert_eq!(history.nav.top, 0);
+        assert!(history.title("").contains("Mark line 1"));
+
+        assert!(!history.jump_command(true, 2));
+        assert_eq!(history.nav.notice.as_deref(), Some("At oldest mark"));
     }
 
     #[test]

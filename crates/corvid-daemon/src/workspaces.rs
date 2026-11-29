@@ -961,10 +961,15 @@ impl Workspaces {
                 let status = display.program_statuses.get(&location.pane).cloned();
                 let directory = display.reported_directories.get(&location.pane).cloned();
                 let context = display.execution_contexts.get(&location.pane).cloned();
+                let user_vars = display
+                    .user_vars
+                    .get(&location.pane)
+                    .cloned()
+                    .unwrap_or_default();
                 registry.publish_layout(
                     layout,
                     vec![terminal_projection(
-                        terminal, location, status, directory, context,
+                        terminal, location, status, directory, context, user_vars,
                     )],
                 );
                 Ok(TabMoved {
@@ -1353,7 +1358,14 @@ impl Registry {
 
     pub(crate) fn terminal_started(&mut self, id: Uuid, location: Location) {
         self.terminals.insert(id, location);
-        self.publish(vec![terminal_projection(id, location, None, None, None)]);
+        self.publish(vec![terminal_projection(
+            id,
+            location,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )]);
     }
 
     pub(crate) fn record_title(&mut self, id: Uuid, title: String) {
@@ -1385,10 +1397,15 @@ impl Registry {
         let display = self.metadata.display();
         let directory = display.reported_directories.get(&location.pane).cloned();
         let context = display.execution_contexts.get(&location.pane).cloned();
+        let user_vars = display
+            .user_vars
+            .get(&location.pane)
+            .cloned()
+            .unwrap_or_default();
         self.metadata
             .publish_program_status(location.pane, status.clone());
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context,
+            id, location, status, directory, context, user_vars,
         )]);
         if check_observer {
             self.check_observer(id);
@@ -1406,10 +1423,15 @@ impl Registry {
         let display = self.metadata.display();
         let status = display.program_statuses.get(&location.pane).cloned();
         let context = display.execution_contexts.get(&location.pane).cloned();
+        let user_vars = display
+            .user_vars
+            .get(&location.pane)
+            .cloned()
+            .unwrap_or_default();
         self.metadata
             .publish_reported_directory(location.pane, directory.clone());
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context,
+            id, location, status, directory, context, user_vars,
         )]);
     }
 
@@ -1424,10 +1446,34 @@ impl Registry {
         let display = self.metadata.display();
         let status = display.program_statuses.get(&location.pane).cloned();
         let directory = display.reported_directories.get(&location.pane).cloned();
+        let user_vars = display
+            .user_vars
+            .get(&location.pane)
+            .cloned()
+            .unwrap_or_default();
         self.metadata
             .publish_execution_context(location.pane, context.clone());
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context,
+            id, location, status, directory, context, user_vars,
+        )]);
+    }
+
+    pub(crate) fn record_user_vars(
+        &mut self,
+        id: Uuid,
+        user_vars: Vec<corvid_protocol::wire::UserVar>,
+    ) {
+        let Some(&location) = self.terminals.get(&id) else {
+            return;
+        };
+        let display = self.metadata.display();
+        let status = display.program_statuses.get(&location.pane).cloned();
+        let directory = display.reported_directories.get(&location.pane).cloned();
+        let context = display.execution_contexts.get(&location.pane).cloned();
+        self.metadata
+            .publish_user_vars(location.pane, user_vars.clone());
+        self.publish(vec![terminal_projection(
+            id, location, status, directory, context, user_vars,
         )]);
     }
 
@@ -1508,6 +1554,7 @@ impl Registry {
             self.metadata
                 .publish_reported_directory(location.pane, None);
             self.metadata.publish_execution_context(location.pane, None);
+            self.metadata.publish_user_vars(location.pane, Vec::new());
             if self.titles.contains_key(&location.pane) {
                 Arc::make_mut(&mut self.titles).remove(&location.pane);
                 self.metadata.publish_display(&self.titles);
@@ -1860,6 +1907,7 @@ fn terminal_projection(
     program_status: Option<corvid_protocol::wire::ProgramStatus>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     execution_context: Option<corvid_protocol::wire::ExecutionContext>,
+    user_vars: Vec<corvid_protocol::wire::UserVar>,
 ) -> Projection {
     let state = TerminalState {
         terminal_id: id.to_string(),
@@ -1867,6 +1915,7 @@ fn terminal_projection(
         program_status,
         reported_directory,
         execution_context,
+        user_vars,
     };
     (
         Group::Terminal(id),

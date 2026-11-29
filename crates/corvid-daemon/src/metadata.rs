@@ -136,6 +136,7 @@ pub(crate) struct DisplayLayout {
     pub(crate) program_statuses: Arc<HashMap<Uuid, ProgramStatus>>,
     pub(crate) reported_directories: Arc<HashMap<Uuid, corvid_protocol::wire::ReportedDirectory>>,
     pub(crate) execution_contexts: Arc<HashMap<Uuid, corvid_protocol::wire::ExecutionContext>>,
+    pub(crate) user_vars: Arc<HashMap<Uuid, Vec<corvid_protocol::wire::UserVar>>>,
     pub(crate) pending_input_panes: Arc<BTreeSet<Uuid>>,
 }
 
@@ -188,6 +189,7 @@ impl MetadataUpdates {
             program_statuses: Arc::default(),
             reported_directories: Arc::default(),
             execution_contexts: Arc::default(),
+            user_vars: Arc::default(),
             pending_input_panes: Arc::default(),
         };
         Self(updates, watch::channel(display).0)
@@ -238,6 +240,17 @@ impl MetadataUpdates {
                 contexts.insert(pane, context);
             } else {
                 contexts.remove(&pane);
+            }
+        });
+    }
+
+    pub(crate) fn publish_user_vars(&self, pane: Uuid, vars: Vec<corvid_protocol::wire::UserVar>) {
+        self.1.send_modify(|display| {
+            let all_vars = Arc::make_mut(&mut display.user_vars);
+            if vars.is_empty() {
+                all_vars.remove(&pane);
+            } else {
+                all_vars.insert(pane, vars);
             }
         });
     }
