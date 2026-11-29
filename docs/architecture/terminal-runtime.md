@@ -42,7 +42,10 @@ the history view; TUI copies are bounded by the 64 KiB OSC 52 limit); untrusted
 ignore the additive history fields.
 setting before writing. Events are transient and tied to the view in which the
 daemon read the request. Each PTY keeps at most the latest request between polls.
-Clipboard read and window-control requests remain disabled.
+Clipboard read and window-control requests remain disabled. Clients negotiating
+`terminal_notifications.v1` also receive sanitized, rate-limited transient
+`OSC 9` (excluding `9;4` progress and `9;9` CWD), `OSC 777;notify`, and Kitty
+`OSC 99` notifications for their active writer route.
 
 ### 7.2 Rendering and recovery
 

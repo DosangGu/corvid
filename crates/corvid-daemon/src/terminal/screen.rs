@@ -73,6 +73,12 @@ impl TerminalScreen {
         self.sgr.take_clipboard()
     }
 
+    pub(super) fn take_notifications(
+        &mut self,
+    ) -> Vec<corvid_protocol::wire::TerminalNotification> {
+        self.sgr.take_notifications()
+    }
+
     pub(super) fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
         self.sgr.program_status()
     }
@@ -883,5 +889,60 @@ mod tests {
             .process(b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l")
             .unwrap();
         assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::None);
+    }
+
+    #[test]
+    fn parses_osc9_777_99_notifications_with_rate_limit_and_non_interference() {
+        use corvid_protocol::wire::TerminalNotificationAction;
+
+        let mut terminal = terminal(80, 24);
+        // OSC 9;4 progress and OSC 9;9 CWD must not emit notifications.
+        terminal
+            .process(b"\x1b]9;4;1;45\x07\x1b]9;9;/tmp/work\x1b\\")
+            .unwrap();
+        assert!(terminal.take_notifications().is_empty());
+
+        // OSC 9 notice + OSC 777 notice.
+        terminal
+            .process(b"\x1b]9;Build\x07\x07\x1b]777;notify;Tests;All passed\x1b\\")
+            .unwrap();
+        let notes = terminal.take_notifications();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].title, "Build");
+        assert_eq!(notes[0].action(), TerminalNotificationAction::Show);
+        assert_eq!(notes[1].title, "Tests");
+        assert_eq!(notes[1].body, "All passed");
+
+        // Kitty OSC 99 chunked title + base64 body, then close by id.
+        terminal
+            .process(b"\x1b]99;i=job1:d=0:p=title;Deploy \x1b\\")
+            .unwrap();
+        assert!(terminal.take_notifications().is_empty());
+        terminal
+            .process(b"\x1b]99;i=job1:d=1:p=body:e=1;b2s=\x1b\\")
+            .unwrap();
+        let notes = terminal.take_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "job1");
+        assert_eq!(notes[0].title, "Deploy");
+        assert_eq!(notes[0].body, "ok");
+
+        terminal.process(b"\x1b]99;i=job1:p=close;\x07").unwrap();
+        let notes = terminal.take_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "job1");
+        assert_eq!(notes[0].action(), TerminalNotificationAction::Close);
+
+        // Rate limit caps burst shows at 5 within 10s; ESC c clears pending state.
+        for index in 0..8 {
+            let seq = format!("\x1b]9;msg-{index}\x07");
+            terminal.process(seq.as_bytes()).unwrap();
+        }
+        assert_eq!(terminal.take_notifications().len(), 2);
+        terminal
+            .process(b"\x1b]99;i=x:d=0:p=title;part\x1b\\")
+            .unwrap();
+        terminal.process(b"\x1bc").unwrap();
+        assert!(terminal.take_notifications().is_empty());
     }
 }

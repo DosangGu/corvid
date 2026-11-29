@@ -521,6 +521,14 @@ async fn request_attach(
     }
     if ResponseNotification::negotiate(&connection.session).is_some() {
         terminal_capabilities.push(RESPONSE_NOTIFICATION_CAPABILITY.into());
+        if connection
+            .session
+            .capabilities
+            .iter()
+            .any(|name| name == corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY)
+        {
+            terminal_capabilities.push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
+        }
     }
     if connection
         .session
@@ -762,6 +770,26 @@ impl ResponseNotification {
             (_, AgentProvider::Unspecified) => None,
         }
     }
+}
+
+fn format_tty_notification(notification: &corvid_protocol::wire::TerminalNotification) -> String {
+    let raw = match (
+        notification.title.trim().is_empty(),
+        notification.body.trim().is_empty(),
+    ) {
+        (false, false) => format!(
+            "{} - {}",
+            notification.title.trim(),
+            notification.body.trim().replace('\n', " ")
+        ),
+        (false, true) => notification.title.trim().to_string(),
+        (true, false) => notification.body.trim().replace('\n', " "),
+        (true, true) => String::new(),
+    };
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect()
 }
 
 struct PendingResize {
@@ -1029,6 +1057,28 @@ impl Interactive {
                     .and_then(|notification| notification.signal(response.provider))
                 {
                     timeout(COMMAND_TIMEOUT, tty.write_all(bytes)).await??;
+                }
+            }
+            Some(Body::TerminalNotification(notification)) => {
+                if notification.route_token.as_ref() == Some(&self.route)
+                    && self.pending_resize.is_none()
+                    && corvid_protocol::valid_terminal_notification(&notification)
+                    && notification.action()
+                        == corvid_protocol::wire::TerminalNotificationAction::Show
+                    && let Some(kind) = self.notification
+                {
+                    match kind {
+                        ResponseNotification::Bell => {
+                            timeout(COMMAND_TIMEOUT, tty.write_all(b"\x07")).await??;
+                        }
+                        ResponseNotification::Osc9 => {
+                            let summary = format_tty_notification(&notification);
+                            if !summary.is_empty() {
+                                let osc = format!("\x1b]9;{summary}\x1b\\");
+                                timeout(COMMAND_TIMEOUT, tty.write_all(osc.as_bytes())).await??;
+                            }
+                        }
+                    }
                 }
             }
             Some(Body::Error(error)) if error.code == "InputBusy" => {
