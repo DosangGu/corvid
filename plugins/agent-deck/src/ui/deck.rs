@@ -1398,4 +1398,26 @@ mod tests {
         unverified.unverified_requests = 1;
         assert_eq!(status(&unverified, false).0, "Check terminal");
     }
+
+    #[test]
+    fn deck_status_transitions_cleanly_across_reconnect_degraded_and_healthy_updates() {
+        let mut offline = available(AgentBadge::Working);
+        offline.availability = RunAvailability::Offline as i32;
+        assert_eq!(status(&offline, false).0, "Offline");
+
+        let mut reconnected_degraded_working = available(AgentBadge::Working);
+        reconnected_degraded_working.collection = AgentCollection::Degraded as i32;
+        reconnected_degraded_working.confidence = EvidenceConfidence::Inferred as i32;
+        assert_eq!(status(&reconnected_degraded_working, false).0, "Working");
+
+        let mut reconnected_degraded_ready = available(AgentBadge::Ready);
+        reconnected_degraded_ready.collection = AgentCollection::Degraded as i32;
+        reconnected_degraded_ready.confidence = EvidenceConfidence::Inferred as i32;
+        assert_eq!(status(&reconnected_degraded_ready, false).0, "Ready");
+
+        let mut healthy_response = available(AgentBadge::ResponseObserved);
+        healthy_response.collection = AgentCollection::Healthy as i32;
+        healthy_response.confidence = EvidenceConfidence::Confirmed as i32;
+        assert_eq!(status(&healthy_response, false).0, "New response");
+    }
 }
