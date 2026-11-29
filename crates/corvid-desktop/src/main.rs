@@ -77,6 +77,8 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         #[arg(long)]
         state_dir: Option<PathBuf>,
         #[arg(long)]
+        daemon: bool,
+        #[arg(long)]
         ssh_alias: Option<String>,
         #[cfg(windows)]
         #[arg(long, conflicts_with = "ssh_alias")]
@@ -131,6 +133,13 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             corvid_client::WslDistribution::new(name)?,
         )),
         None => destination,
+    };
+    let destination = if destination.is_none()
+        && (options.daemon || std::env::var_os("CORVID_RUNTIME_DIR").is_some())
+    {
+        Some(terminal_session::Destination::Local)
+    } else {
+        destination
     };
     let state = corvid_protocol::paths::state_directory(
         corvid_protocol::paths::StateRole::Companion,
