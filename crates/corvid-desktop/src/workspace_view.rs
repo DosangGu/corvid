@@ -293,7 +293,9 @@ impl WorkspaceView {
             recent_folders: HashMap::new(),
             lifetime,
             alias: match &destination {
-                Some(Destination::Ssh(alias)) => alias.as_str().to_owned(),
+                Some(Destination::Ssh(alias) | Destination::DirectSsh(alias)) => {
+                    alias.as_str().to_owned()
+                }
                 _ => String::new(),
             },
             setup_focus,
@@ -340,7 +342,7 @@ impl WorkspaceView {
             view.show_switcher(window, cx);
         } else {
             view.switch_to(
-                destination.unwrap_or(Destination::Local),
+                destination.unwrap_or(Destination::DirectLocal),
                 AttachTarget::Default,
                 window,
                 cx,

@@ -57,7 +57,10 @@ impl WorkspaceView {
                     (MenuAction::SplitRight, "Split right", "Ctrl+] → p → r"),
                     (MenuAction::SplitDown, "Split down", "Ctrl+] → p → d"),
                 ];
-                if ui.as_ref().is_some_and(|ui| ui.create_view_agent_supported) {
+                if ui
+                    .as_ref()
+                    .is_some_and(|ui| !ui.direct_mode && ui.create_view_agent_supported)
+                {
                     items.push((MenuAction::LaunchAgent, "Launch agent…", "Ctrl+] → a"));
                 }
                 items
@@ -78,10 +81,9 @@ impl WorkspaceView {
             ),
             (MenuAction::Settings, "Settings…", ""),
         ];
-        if ui
-            .as_ref()
-            .is_some_and(|ui| ui.restore_supported && !ui.changing && ui.selected.is_some())
-        {
+        if ui.as_ref().is_some_and(|ui| {
+            !ui.direct_mode && ui.restore_supported && !ui.changing && ui.selected.is_some()
+        }) {
             items.push((
                 MenuAction::RestoreAgents,
                 "Restore workspace agent sessions",
@@ -92,17 +94,19 @@ impl WorkspaceView {
             if ui.can_write() && ui.naming_supported && ui.inventory_ready {
                 items.push((MenuAction::Rename, "Rename tab…", "Ctrl+] → ."));
             }
-            if ui.daemon_upgrade_available.is_some() {
+            if !ui.direct_mode && ui.daemon_upgrade_available.is_some() {
                 items.push((MenuAction::UpgradeDaemon, "Upgrade Corvid daemon…", ""));
             }
-            if ui.can_write() && ui.session_clients_supported {
+            if !ui.direct_mode && ui.can_write() && ui.session_clients_supported {
                 items.push((
                     MenuAction::DisconnectOthers,
                     "Disconnect other clients…",
                     "",
                 ));
             }
-            items.push((MenuAction::Detach, "Detach · keep terminals running", ""));
+            if !ui.direct_mode {
+                items.push((MenuAction::Detach, "Detach · keep terminals running", ""));
+            }
             if ui.can_close() {
                 items.extend([
                     (MenuAction::ClosePane, "End this terminal…", ""),
@@ -313,8 +317,22 @@ impl WorkspaceView {
                     ),
                 )
             })
+            .when_some(ui.filter(|ui| ui.connected), |bar, ui| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .px(ui_px(6.))
+                        .py(ui_px(2.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(ui_px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(if ui.direct_mode { "Direct" } else { "Daemon" }),
+                )
+            })
             .when_some(
-                ui.filter(|ui| ui.connected && !ui.changing)
+                ui.filter(|ui| ui.connected && !ui.changing && !ui.direct_mode)
                     .and_then(|ui| ui.daemon_upgrade_available.as_ref()),
                 |bar, (running, target)| {
                     bar.child(
@@ -332,28 +350,31 @@ impl WorkspaceView {
                     )
                 },
             )
-            .when(ui.is_some_and(|ui| ui.connected), |bar| {
-                bar.child(
-                    button(
-                        "agents",
-                        if needs_input > 0 {
-                            format!("Agents · {needs_input} need input")
-                        } else {
-                            "Agents".into()
-                        },
-                        needs_input > 0,
+            .when(
+                ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
+                |bar| {
+                    bar.child(
+                        button(
+                            "agents",
+                            if needs_input > 0 {
+                                format!("Agents · {needs_input} need input")
+                            } else {
+                                "Agents".into()
+                            },
+                            needs_input > 0,
+                        )
+                        .when(needs_input > 0, |btn| {
+                            btn.text_color(rgb(NAVIGATION_HIGHLIGHT))
+                        })
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.dismiss_overlay(window, cx);
+                            if let Some(session) = &view.session {
+                                session.open_agent_deck(view.agent_deck.clone());
+                            }
+                        })),
                     )
-                    .when(needs_input > 0, |btn| {
-                        btn.text_color(rgb(NAVIGATION_HIGHLIGHT))
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.dismiss_overlay(window, cx);
-                        if let Some(session) = &view.session {
-                            session.open_agent_deck(view.agent_deck.clone());
-                        }
-                    })),
-                )
-            })
+                },
+            )
             .child(
                 button("commands", "Ctrl+] Commands", self.leader)
                     .on_click(cx.listener(|view, _, window, cx| view.show_commands(window, cx))),

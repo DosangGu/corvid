@@ -4,7 +4,10 @@ use corvid_async::{mpsc, watch};
 use corvid_protocol::wire::{
     BrowseDirectories, DirectoryEntry, DirectoryListing, WorkspaceCreation,
 };
-use gpui::{ElementInputHandler, Keystroke, MouseButton, ScrollHandle, UTF16Selection, canvas};
+use gpui::{
+    Anchor, ElementInputHandler, Keystroke, MouseButton, ScrollHandle, UTF16Selection, anchored,
+    canvas, deferred,
+};
 
 use super::switcher::machine_label;
 use super::*;
@@ -150,6 +153,8 @@ enum FolderQuery {
 
 pub(super) struct Draft {
     destination: Destination,
+    use_daemon: bool,
+    daemon_help_hovered: bool,
     return_to_picker: bool,
     folder: Text,
     name: Text,
@@ -175,12 +180,19 @@ impl Draft {
     fn new(destination: Destination, return_to_picker: bool, default_name: String) -> Self {
         let mut name = Text::default();
         name.set(default_name.clone());
+        let use_daemon = !destination.is_direct();
         Self {
             destination,
+            use_daemon,
+            daemon_help_hovered: false,
             return_to_picker,
             folder: Text::default(),
             name,
-            field: Field::Folders,
+            field: if use_daemon {
+                Field::Folders
+            } else {
+                Field::Name
+            },
             default_name,
             name_edited: false,
             hidden: false,
@@ -285,6 +297,11 @@ impl Draft {
     }
 
     fn can_submit(&self) -> bool {
+        if !self.use_daemon {
+            return self.creating.is_none()
+                && self.folder.marked.is_none()
+                && self.name.marked.is_none();
+        }
         self.prepared.is_some()
             && self.creating.is_none()
             && matches!(self.pending, None | Some(FolderQuery::Complete))
@@ -407,16 +424,48 @@ impl WorkspaceView {
                     .and_then(|known| known.inventory.clone())
             })
             .map_or(0, |inventory| inventory.workspaces.len());
+        let destination = destination.with_daemon_mode(false);
         let return_to_picker = std::mem::take(&mut self.switcher_open);
         self.menu_open = false;
         self.naming = None;
-        self.creation = Some(Draft::new(
+        let draft = Draft::new(
             destination,
             return_to_picker,
             format!("Workspace {}", count + 1),
-        ));
+        );
+        let use_daemon = draft.use_daemon;
+        self.creation = Some(draft);
         window.focus(&self.setup_focus, cx);
-        self.prepare_folder_host(window, cx);
+        if use_daemon {
+            self.prepare_folder_host(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn toggle_creation_daemon_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.creation else {
+            return;
+        };
+        if draft.creating.is_some() {
+            return;
+        }
+        draft.use_daemon = !draft.use_daemon;
+        draft.destination = draft.destination.with_daemon_mode(draft.use_daemon);
+        if draft.use_daemon {
+            draft.field = Field::Folders;
+            self.prepare_folder_host(window, cx);
+        } else {
+            draft.prepared = None;
+            draft.browser = None;
+            draft.queries = None;
+            draft.pending = None;
+            draft.listing = None;
+            draft.connecting = false;
+            draft.status = None;
+            draft.field = Field::Name;
+            cx.notify();
+        }
     }
 
     pub(super) fn cancel_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -565,6 +614,29 @@ impl WorkspaceView {
         }
         let draft = self.creation.as_mut().expect("workspace editor");
         if !draft.can_submit() {
+            return;
+        }
+        if !draft.use_daemon {
+            let label = corvid_core::layout::clean_title(&draft.name.value);
+            let label = if label.is_empty() {
+                draft.default_name.clone()
+            } else {
+                label
+            };
+            let directory = (matches!(draft.destination, Destination::DirectLocal)
+                && !draft.folder.value.is_empty())
+            .then(|| draft.folder.value.clone());
+            let destination = draft.destination.with_daemon_mode(false);
+            self.dismiss_overlay(window, cx);
+            self.switch_to(
+                destination,
+                AttachTarget::Direct {
+                    label: Some(label),
+                    directory,
+                },
+                window,
+                cx,
+            );
             return;
         }
         if !draft.folder.value.is_empty() {
@@ -716,7 +788,123 @@ impl WorkspaceView {
                     .truncate()
                     .child(format!("New workspace on {}", machine_label(&draft.destination))),
             )
-            .when_some(draft.prepared.as_ref(), |panel, prepared| {
+            .when(
+                matches!(
+                    draft.destination,
+                    Destination::Local
+                        | Destination::DirectLocal
+                        | Destination::Ssh(_)
+                        | Destination::DirectSsh(_)
+                ),
+                |panel| {
+                    panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_none()
+                            .p(ui_px(8.))
+                            .rounded_sm()
+                            .bg(rgb(0x18181b))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(ui_px(13.))
+                                            .child("Use Corvid daemon"),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .child(
+                                                div()
+                                                    .id("daemon-mode-help")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(ui_px(16.))
+                                                    .h(ui_px(16.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgb(BORDER))
+                                                    .text_size(ui_px(11.))
+                                                    .text_color(rgb(MUTED))
+                                                    .cursor_default()
+                                                    .on_hover(cx.listener(
+                                                        |view, hovered: &bool, _, cx| {
+                                                            if let Some(draft) =
+                                                                &mut view.creation
+                                                                && draft.daemon_help_hovered
+                                                                    != *hovered
+                                                            {
+                                                                draft.daemon_help_hovered =
+                                                                    *hovered;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child("?"),
+                                            )
+                                            .when(draft.daemon_help_hovered, |help| {
+                                                help.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_full()
+                                                        .left_0()
+                                                        .mt(ui_px(4.))
+                                                        .child(deferred(
+                                                            anchored()
+                                                                .anchor(Anchor::TopLeft)
+                                                                .snap_to_window()
+                                                                .child(
+                                                                    div()
+                                                                        .w(ui_px(320.))
+                                                                        .px(ui_px(8.))
+                                                                        .py(ui_px(6.))
+                                                                        .rounded_sm()
+                                                                        .bg(rgb(PANEL))
+                                                                        .border_1()
+                                                                        .border_color(rgb(BORDER))
+                                                                        .text_size(ui_px(11.))
+                                                                        .text_color(rgb(TEXT))
+                                                                        .child("Keep sessions alive after closing, attach from other clients, and track agents."),
+                                                                ),
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    "toggle-daemon-mode",
+                                    if draft.use_daemon { "ON" } else { "OFF" },
+                                    draft.use_daemon,
+                                )
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.toggle_creation_daemon_mode(window, cx);
+                                })),
+                            ),
+                    )
+                },
+            )
+            .when(!draft.use_daemon, |panel| {
+                panel
+                    .when(matches!(draft.destination, Destination::DirectLocal), |panel| {
+                        panel.child(self.creation_field(
+                            Field::Folder,
+                            "Folder path (optional)",
+                            &draft.folder,
+                            cx,
+                        ))
+                    })
+                    .child(self.creation_field(Field::Name, "Workspace name", &draft.name, cx))
+            })
+            .when_some(draft.prepared.as_ref().filter(|_| draft.use_daemon), |panel, prepared| {
                 if prepared.supports_directory {
                     panel.child(self.creation_folders(draft, prepared, cx))
                 } else {
@@ -751,7 +939,7 @@ impl WorkspaceView {
                         button("create-workspace", "Create", true).on_click(cx.listener(
                             |view, _, window, cx| view.submit_workspace(window, cx),
                         ))
-                    } else if draft.prepared.is_none() && !draft.connecting {
+                    } else if draft.use_daemon && draft.prepared.is_none() && !draft.connecting {
                         button("retry-workspace-host", "Retry", true).on_click(cx.listener(
                             |view, _, window, cx| view.prepare_folder_host(window, cx),
                         ))
@@ -1136,5 +1324,26 @@ mod tests {
         assert_eq!(draft.selected_folder().unwrap().name, "private");
         assert_eq!(draft.status.as_deref(), Some("Access denied"));
         assert!(draft.can_submit());
+    }
+
+    #[test]
+    fn direct_mode_draft_submits_without_daemon_and_toggles_cleanly() {
+        let draft = Draft::new(Destination::DirectLocal, false, "Workspace 1".into());
+        assert!(!draft.use_daemon);
+        assert!(draft.can_submit());
+        assert_eq!(draft.destination.with_daemon_mode(true), Destination::Local);
+
+        let alias = SshAlias::new("work".into()).unwrap();
+        let ssh_direct = Draft::new(
+            Destination::DirectSsh(alias.clone()),
+            false,
+            "Workspace 2".into(),
+        );
+        assert!(!ssh_direct.use_daemon);
+        assert!(ssh_direct.can_submit());
+        assert_eq!(
+            ssh_direct.destination.with_daemon_mode(true),
+            Destination::Ssh(alias)
+        );
     }
 }
