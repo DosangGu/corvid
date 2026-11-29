@@ -19,6 +19,8 @@ use crate::connection::SocketRole;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(20);
 const SUBMIT_TIMEOUT: Duration = Duration::from_millis(50);
+const RETRY_DELAY: Duration = Duration::from_millis(15);
+const MIN_RETRY_MARGIN: Duration = Duration::from_millis(10);
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
@@ -210,21 +212,50 @@ pub async fn submit_hook(
     observation: CollectHook,
     deadline: std::time::Instant,
 ) -> Result<()> {
-    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
-    ensure!(!time_left.is_zero(), "hook deadline elapsed");
     let capabilities = hook_capabilities(&observation);
-    let body = compio::time::timeout(
-        time_left,
-        compio_exchange(
-            runtime,
-            host_id,
-            epoch,
-            capabilities,
-            Body::CollectHook(observation),
-        ),
-    )
-    .await??;
-    check_hook_reply(body)
+    loop {
+        let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!time_left.is_zero(), "hook deadline elapsed");
+        let attempt = compio::time::timeout(
+            time_left,
+            compio_exchange(
+                runtime,
+                host_id,
+                epoch,
+                capabilities.clone(),
+                Body::CollectHook(observation.clone()),
+            ),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(body)) => return check_hook_reply(body),
+            Ok(Err(error))
+                if is_transient_socket_error(&error)
+                    && deadline.saturating_duration_since(std::time::Instant::now())
+                        > MIN_RETRY_MARGIN =>
+            {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                compio::time::sleep(RETRY_DELAY.min(remaining)).await;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(elapsed) => return Err(elapsed.into()),
+        }
+    }
+}
+
+fn is_transient_socket_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
 }
 
 /// Register a shell agent using the current Compio runtime.

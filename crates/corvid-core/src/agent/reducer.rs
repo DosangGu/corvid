@@ -109,6 +109,30 @@ impl AgentRun {
             })
     }
 
+    /// Restore inferred activity and prompt state across a daemon handoff without
+    /// emitting attention records or marking collection healthy.
+    pub fn recover_handoff_state(
+        &mut self,
+        activity: Option<Activity>,
+        prompt_observation: Option<PromptObservation>,
+        response_for_prompt: bool,
+        observed_unix_ms: Option<u64>,
+        evidence: &Evidence,
+    ) {
+        let mut inferred = evidence.clone();
+        inferred.confidence = Confidence::Inferred;
+        if let Some(time) = observed_unix_ms.filter(|time| *time != 0) {
+            inferred.observed_unix_ms = time;
+        }
+        if let Some(activity) = activity.filter(|activity| *activity != Activity::Unknown) {
+            self.activity = Observed::new(activity, &inferred);
+        }
+        if let Some(observation) = prompt_observation {
+            self.prompt_observation = Some(Observed::new(observation, &inferred));
+        }
+        self.correlation.response_for_prompt = response_for_prompt;
+    }
+
     /// Apply a normalized observation to this run. The caller authenticates its owner
     /// and supplies daemon receipt times. The return value signals a visible change.
     pub fn apply(&mut self, observation: Observation, monotonic_ms: u64) -> bool {

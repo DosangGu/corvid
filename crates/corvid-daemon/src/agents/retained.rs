@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use corvid_core::agent::{
-    Collection, Confidence, Lifecycle, ObservationKind, ProcessLiveness, Provider, Source,
+    Activity, Collection, Confidence, Lifecycle, ObservationKind, ProcessLiveness,
+    PromptObservation, Provider, Source,
 };
 use corvid_core::layout::Location;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,16 @@ pub(crate) struct RetainedAgent {
     gap: bool,
     #[serde(default)]
     delivery_gap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_observation: Option<PromptObservation>,
+    #[serde(default)]
+    response_for_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_observed_unix_ms: Option<u64>,
+    #[serde(default)]
+    local_turn_seq: u64,
 }
 
 impl RetainedAgent {
@@ -57,6 +68,11 @@ impl RetainedAgent {
             inputs: Vec::new(),
             gap: false,
             delivery_gap: false,
+            activity: None,
+            prompt_observation: None,
+            response_for_prompt: false,
+            last_observed_unix_ms: None,
+            local_turn_seq: 0,
         })
     }
 
@@ -128,6 +144,12 @@ impl Agents {
                 inputs: RetainedInput::collect(&record.run),
                 gap,
                 delivery_gap,
+                activity: (record.run.activity.value != Activity::Unknown)
+                    .then_some(record.run.activity.value),
+                prompt_observation: record.run.prompt_observation(),
+                response_for_prompt: record.run.response_for_prompt(),
+                last_observed_unix_ms: record.run.last_observed_unix_ms(),
+                local_turn_seq: launch.local_turn_seq,
             })
         })
     }
@@ -170,6 +192,7 @@ impl Agents {
         launch.retained = Some(RetainedCoverage::from_record(saved.gap, saved.delivery_gap));
         launch.sessions = saved.sessions.into_iter().collect();
         launch.gap = saved.gap && !saved.delivery_gap;
+        launch.local_turn_seq = saved.local_turn_seq;
         launch.establish_context(record, Uuid::new_v4(), &saved.session);
         if let Some(turn) = saved.turn {
             record.apply(
@@ -191,6 +214,13 @@ impl Agents {
             Uuid::new_v4(),
             ObservationKind::Collection(Collection::Degraded),
             evidence(Source::Collector, Confidence::Confirmed),
+        );
+        record.run.recover_handoff_state(
+            saved.activity,
+            saved.prompt_observation,
+            saved.response_for_prompt,
+            saved.last_observed_unix_ms,
+            &evidence(Source::Collector, Confidence::Inferred),
         );
         self.dirty.insert(launch.current);
         self.launches.insert(saved.association, launch);

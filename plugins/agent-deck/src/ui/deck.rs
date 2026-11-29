@@ -1374,4 +1374,28 @@ mod tests {
         assert!(marquee_offset(1.0, overflow).abs() < 1e-4);
         assert_eq!(marquee_offset(0.5, 0.0), 0.0);
     }
+
+    #[test]
+    fn degraded_recovered_runs_show_recovered_status_unless_unverified() {
+        let mut ready = available(AgentBadge::Ready);
+        ready.collection = AgentCollection::Degraded as i32;
+        ready.confidence = EvidenceConfidence::Inferred as i32;
+        assert_eq!(status(&ready, false).0, "Ready");
+        assert_eq!(evidence_label(&ready), "Collection degraded");
+
+        let mut working = available(AgentBadge::Working);
+        working.collection = AgentCollection::Degraded as i32;
+        working.prompt_observation = PromptObservation::ModelRequested as i32;
+        assert_eq!(status(&working, false).0, "Working");
+
+        let mut responded = available(AgentBadge::ResponseObserved);
+        responded.collection = AgentCollection::Degraded as i32;
+        responded.prompt_observation = PromptObservation::Responded as i32;
+        assert_eq!(status(&responded, false).0, "New response");
+
+        let mut unverified = available(AgentBadge::Unknown);
+        unverified.collection = AgentCollection::Degraded as i32;
+        unverified.unverified_requests = 1;
+        assert_eq!(status(&unverified, false).0, "Check terminal");
+    }
 }

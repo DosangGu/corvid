@@ -216,23 +216,56 @@ impl ProcessImage {
     }
 
     pub(crate) fn belongs_to(self, root: Incarnation) -> bool {
-        if root.boot_id != self.incarnation.boot_id || boot_id() != Some(root.boot_id) {
+        self.belongs_to_with(&NativeInspector, root, boot_id())
+    }
+
+    fn belongs_to_with(
+        self,
+        inspector: &impl ProcessInspector,
+        root: Incarnation,
+        current_boot_id: Option<Uuid>,
+    ) -> bool {
+        if root.boot_id != self.incarnation.boot_id || current_boot_id != Some(root.boot_id) {
             return false;
         }
-        let Some(owner) = self.current_stat_with(&NativeInspector) else {
+        let Some(owner) = self.current_stat_with(inspector) else {
             return false;
         };
-        let Some(root_stat) = NativeInspector
+        let Some(root_stat) = inspector
             .open(root.pid)
             .ok()
             .and_then(|process| process.stat().ok())
         else {
             return false;
         };
-        !root_stat.exited
-            && root_stat.birth == root.birth
-            && owner.tty == root_stat.tty
-            && (self.incarnation.pid == root.pid || owner.parent_pid == root.pid)
+        if root_stat.exited || root_stat.birth != root.birth || owner.tty != root_stat.tty {
+            return false;
+        }
+        if self.incarnation.pid == root.pid {
+            return true;
+        }
+        let mut cursor = owner.parent_pid;
+        let mut seen = std::collections::BTreeSet::from([self.incarnation.pid]);
+        for _ in 0..16 {
+            if cursor == root.pid {
+                return true;
+            }
+            if cursor <= 1 || !seen.insert(cursor) {
+                return false;
+            }
+            let Some(parent_stat) = inspector
+                .open(cursor)
+                .ok()
+                .and_then(|process| process.stat().ok())
+            else {
+                return false;
+            };
+            if parent_stat.exited || parent_stat.tty != root_stat.tty {
+                return false;
+            }
+            cursor = parent_stat.parent_pid;
+        }
+        false
     }
 
     pub(crate) fn shell_exit(

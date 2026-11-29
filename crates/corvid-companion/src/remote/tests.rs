@@ -976,3 +976,93 @@ fn priority_uses_request_opening_time_and_only_the_latest_unread_result() {
     assert_eq!(display(working).unverified_requests, 1);
     assert_eq!(display(working).new_result_unix_ms, None);
 }
+
+#[test]
+fn degraded_recovered_runs_project_inferred_badge_while_keeping_degraded_collection() {
+    let working_run = Uuid::new_v4();
+    let ready_run = Uuid::new_v4();
+    let responded_run = Uuid::new_v4();
+    let unverified_run = Uuid::new_v4();
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+
+    let make_agent =
+        |run_id: Uuid, activity: AgentActivity, prompt_obs: PromptObservation, unverified: u32| {
+            let mut state = agent(run_id, &location, 1);
+            state.activity = activity as i32;
+            state.prompt_observation = prompt_obs as i32;
+            let summary = state.summary.as_mut().unwrap();
+            summary.badge = AgentBadge::Unknown as i32;
+            summary.collection = AgentCollection::Degraded as i32;
+            summary.unverified_requests = unverified;
+            summary.prompt_observation = prompt_obs as i32;
+            Body::Agent(Box::new(state))
+        };
+
+    let mut bodies = vec![workspace(&location)];
+    bodies.extend([
+        make_agent(
+            working_run,
+            AgentActivity::Working,
+            PromptObservation::ModelRequested,
+            0,
+        ),
+        make_agent(
+            ready_run,
+            AgentActivity::AwaitingPrompt,
+            PromptObservation::Unspecified,
+            0,
+        ),
+        make_agent(
+            responded_run,
+            AgentActivity::AwaitingPrompt,
+            PromptObservation::Responded,
+            0,
+        ),
+        make_agent(
+            unverified_run,
+            AgentActivity::Working,
+            PromptObservation::Submitted,
+            1,
+        ),
+    ]);
+    let cache = snapshot(
+        bodies
+            .into_iter()
+            .map(|body| SnapshotEntity { body: Some(body) })
+            .collect(),
+    );
+    let remote = Remote::read(&cache, &Uuid::new_v4().to_string()).unwrap();
+    let find = |id: Uuid| {
+        &remote
+            .runs
+            .iter()
+            .find(|(key, _)| key.run == id)
+            .unwrap()
+            .1
+            .display
+    };
+
+    assert_eq!(find(working_run).last_badge, AgentBadge::Working as i32);
+    assert_eq!(
+        find(working_run).collection,
+        AgentCollection::Degraded as i32
+    );
+    assert_eq!(
+        find(working_run).confidence,
+        EvidenceConfidence::Inferred as i32
+    );
+
+    assert_eq!(find(ready_run).last_badge, AgentBadge::Ready as i32);
+    assert_eq!(find(ready_run).collection, AgentCollection::Degraded as i32);
+
+    assert_eq!(
+        find(responded_run).last_badge,
+        AgentBadge::ResponseObserved as i32
+    );
+
+    assert_eq!(find(unverified_run).last_badge, AgentBadge::Unknown as i32);
+}

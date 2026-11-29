@@ -148,7 +148,8 @@ pub enum Activity {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptObservation {
     Submitted,
     Responded,
@@ -363,6 +364,25 @@ impl AgentRun {
         self.prompt_observation
             .as_ref()
             .map(|observation| observation.value)
+    }
+
+    pub fn response_for_prompt(&self) -> bool {
+        self.correlation.response_for_prompt
+    }
+
+    pub fn last_observed_unix_ms(&self) -> Option<u64> {
+        [
+            self.activity.evidence.observed_unix_ms,
+            self.prompt_observation
+                .as_ref()
+                .map_or(0, |observation| observation.evidence.observed_unix_ms),
+            self.recent_response
+                .as_ref()
+                .map_or(0, |response| response.evidence.observed_unix_ms),
+        ]
+        .into_iter()
+        .max()
+        .filter(|time| *time != 0)
     }
 
     pub fn badge(&self) -> Badge {

@@ -5,9 +5,9 @@ use corvid_protocol::snapshot::SynchronizedSnapshot;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
 use corvid_protocol::wire::{
-    AgentBadge, AgentLifecycle, AgentProcessState, AgentState, AttentionReason, EvidenceConfidence,
-    InputRequestStatus, PresentedAttention, PresentedRun, PresentedRunKey, PromptObservation,
-    RequestState, RunAvailability,
+    AgentActivity, AgentBadge, AgentCollection, AgentLifecycle, AgentProcessState, AgentState,
+    AttentionReason, EvidenceConfidence, InputRequestStatus, PresentedAttention, PresentedRun,
+    PresentedRunKey, PromptObservation, RequestState, RunAvailability,
 };
 use uuid::Uuid;
 
@@ -278,6 +278,43 @@ impl ObservedRun {
         .filter_map(|item| item.as_ref().map(|evidence| evidence.observed_unix_ms))
         .max()
         .filter(|time| *time != 0);
+        let (last_badge, confidence) = if summary.badge == AgentBadge::Unknown as i32
+            && summary.collection == AgentCollection::Degraded as i32
+            && summary.pending_requests == 0
+            && summary.unverified_requests == 0
+        {
+            match AgentActivity::try_from(agent.activity) {
+                Ok(AgentActivity::Working) => (
+                    AgentBadge::Working as i32,
+                    EvidenceConfidence::Inferred as i32,
+                ),
+                Ok(AgentActivity::AwaitingPrompt) => {
+                    let badge = if agent.prompt_observation == PromptObservation::Responded as i32 {
+                        AgentBadge::ResponseObserved
+                    } else {
+                        AgentBadge::Ready
+                    };
+                    (badge as i32, EvidenceConfidence::Inferred as i32)
+                }
+                Ok(AgentActivity::Interrupted) => (
+                    AgentBadge::Interrupted as i32,
+                    EvidenceConfidence::Inferred as i32,
+                ),
+                Ok(AgentActivity::Error) => (
+                    AgentBadge::Error as i32,
+                    EvidenceConfidence::Inferred as i32,
+                ),
+                _ => (
+                    summary.badge,
+                    evidence.map_or(0, |evidence| evidence.confidence),
+                ),
+            }
+        } else {
+            (
+                summary.badge,
+                evidence.map_or(0, |evidence| evidence.confidence),
+            )
+        };
         Self {
             observation: RunObservation {
                 created_sequence: agent.created_sequence,
@@ -292,11 +329,11 @@ impl ObservedRun {
             display: PresentedRun {
                 key: Some(key.into()),
                 availability: availability as i32,
-                last_badge: summary.badge,
+                last_badge,
                 prompt_observation: agent.prompt_observation,
                 prompt_observed_unix_ms: summary.prompt_observed_unix_ms,
                 provider: summary.provider,
-                confidence: evidence.map_or(0, |evidence| evidence.confidence),
+                confidence,
                 collection: summary.collection,
                 pending_requests: summary.pending_requests,
                 unverified_requests: summary.unverified_requests,
