@@ -361,6 +361,7 @@ struct Snapshot {
     pane_order: VecDeque<String>,
     active_screen_ready: bool,
     wheel_encoding: WheelEncoding,
+    mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
     alternate_screen: Option<bool>,
     view_epoch: u64,
     revision: u64,
@@ -391,6 +392,18 @@ impl Snapshot {
                 None => WheelTarget::LegacyScrollback,
             }
         })
+    }
+
+    fn mouse_tracking_mode(&self, pane: &str) -> Option<corvid_protocol::wire::MouseTrackingMode> {
+        use corvid_protocol::wire::MouseTrackingMode;
+
+        match self.wheel_target(pane)? {
+            WheelTarget::Mouse(_) => match self.mouse_tracking {
+                Some(mode) if mode != MouseTrackingMode::Unspecified => Some(mode),
+                _ => Some(MouseTrackingMode::Button),
+            },
+            _ => Some(MouseTrackingMode::None),
+        }
     }
 }
 
@@ -495,6 +508,7 @@ impl Shared {
             pane_order: VecDeque::new(),
             active_screen_ready: false,
             wheel_encoding: WheelEncoding::Disabled,
+            mouse_tracking: None,
             alternate_screen: None,
             view_epoch: 0,
             revision: 0,
@@ -573,18 +587,26 @@ impl Shared {
         parser: &mut Decoder,
         ansi: &[u8],
         wheel_encoding: WheelEncoding,
+        mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
         alternate_screen: Option<bool>,
     ) {
-        self.apply_frame(pane_id, wheel_encoding, alternate_screen, || {
-            parser.process(ansi);
-            parser.screen().clone()
-        });
+        self.apply_frame(
+            pane_id,
+            wheel_encoding,
+            mouse_tracking,
+            alternate_screen,
+            || {
+                parser.process(ansi);
+                parser.screen().clone()
+            },
+        );
     }
 
     fn apply_frame(
         &self,
         pane_id: String,
         wheel_encoding: WheelEncoding,
+        mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
         alternate_screen: Option<bool>,
         decode: impl FnOnce() -> Screen,
     ) {
@@ -592,6 +614,7 @@ impl Shared {
         let screen = Arc::new(decode());
         self.edit(move |state| {
             state.wheel_encoding = wheel_encoding;
+            state.mouse_tracking = mouse_tracking;
             state.alternate_screen = alternate_screen;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
@@ -866,6 +889,7 @@ impl MouseButtonCode {
 pub enum MouseAction {
     Press,
     Drag,
+    Move,
     Release,
 }
 
@@ -1166,6 +1190,17 @@ impl Session {
             return None;
         }
         Some((snapshot.view_epoch, snapshot.wheel_target(pane)?))
+    }
+
+    pub fn mouse_tracking(
+        &self,
+        pane: &str,
+    ) -> Option<(u64, corvid_protocol::wire::MouseTrackingMode)> {
+        let snapshot = self.shared.snapshot();
+        if self.changing(&snapshot) {
+            return None;
+        }
+        Some((snapshot.view_epoch, snapshot.mouse_tracking_mode(pane)?))
     }
 
     pub fn send_wheel(
@@ -3378,6 +3413,7 @@ impl Client<'_> {
             &mut self.parser,
             &frame.ansi,
             header.wheel_encoding(),
+            header.mouse_tracking.map(|_| header.mouse_tracking()),
             header.alternate_screen,
         );
         self.applied = Some((header.render_generation, header.frame_id));
@@ -3401,6 +3437,7 @@ fn mouse_report(encoding: WheelEncoding, report: MouseEventReport) -> Option<Vec
             let (cb, suffix) = match report.action {
                 MouseAction::Press => (report.button.code() | mods, 'M'),
                 MouseAction::Drag => (report.button.code() | 32 | mods, 'M'),
+                MouseAction::Move => (35 | mods, 'M'),
                 MouseAction::Release => (report.button.code() | mods, 'm'),
             };
             Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
@@ -3412,6 +3449,7 @@ fn mouse_report(encoding: WheelEncoding, report: MouseEventReport) -> Option<Vec
             let cb = match report.action {
                 MouseAction::Press => report.button.code() | mods,
                 MouseAction::Drag => report.button.code() | 32 | mods,
+                MouseAction::Move => 35 | mods,
                 MouseAction::Release => 3 | mods,
             };
             Some(vec![
@@ -3430,6 +3468,7 @@ fn mouse_report(encoding: WheelEncoding, report: MouseEventReport) -> Option<Vec
             let cb = match report.action {
                 MouseAction::Press => report.button.code() | mods,
                 MouseAction::Drag => report.button.code() | 32 | mods,
+                MouseAction::Move => 35 | mods,
                 MouseAction::Release => 3 | mods,
             };
             let cb = char::from(cb + 32);

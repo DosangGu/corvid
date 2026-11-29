@@ -121,6 +121,10 @@ impl TerminalScreen {
         self.engine.wheel_encoding()
     }
 
+    pub(super) fn mouse_tracking(&self) -> corvid_protocol::wire::MouseTrackingMode {
+        self.engine.mouse_tracking()
+    }
+
     pub(super) fn snapshot(&self) -> Result<ScreenSnapshot> {
         self.engine.screen().map(ScreenSnapshot)
     }
@@ -854,5 +858,30 @@ mod tests {
 
         terminal.process(b"\x1bc").unwrap();
         assert_eq!(terminal.reported_directory(), None);
+    }
+
+    #[test]
+    fn distinguishes_mouse_tracking_modes_and_resets_to_none() {
+        use corvid_protocol::wire::MouseTrackingMode;
+
+        let mut terminal = terminal(80, 24);
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::None);
+
+        terminal.process(b"\x1b[?9h").unwrap();
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::X10);
+
+        terminal.process(b"\x1b[?1000h").unwrap();
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::Normal);
+
+        terminal.process(b"\x1b[?1002h").unwrap();
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::Button);
+
+        terminal.process(b"\x1b[?1003h").unwrap();
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::Any);
+
+        terminal
+            .process(b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l")
+            .unwrap();
+        assert_eq!(terminal.mouse_tracking(), MouseTrackingMode::None);
     }
 }

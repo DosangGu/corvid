@@ -1440,6 +1440,8 @@ message RenderHeader {
   WheelEncoding wheel_encoding = 10;
   // Absent on old hosts and on frames without a live terminal.
   optional bool alternate_screen = 11;
+  // Mouse tracking mode requested by the program in this rendered view.
+  optional MouseTrackingMode mouse_tracking = 12;
 }
 
 enum WheelEncoding {
@@ -1447,6 +1449,15 @@ enum WheelEncoding {
   WHEEL_ENCODING_LEGACY = 1;
   WHEEL_ENCODING_UTF8 = 2;
   WHEEL_ENCODING_SGR = 3;
+}
+
+enum MouseTrackingMode {
+  MOUSE_TRACKING_MODE_UNSPECIFIED = 0;
+  MOUSE_TRACKING_MODE_NONE = 1;
+  MOUSE_TRACKING_MODE_X10 = 2;
+  MOUSE_TRACKING_MODE_NORMAL = 3;
+  MOUSE_TRACKING_MODE_BUTTON = 4;
+  MOUSE_TRACKING_MODE_ANY = 5;
 }
 
 message PanePreviewFrame {
