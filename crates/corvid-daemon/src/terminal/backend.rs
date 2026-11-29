@@ -235,6 +235,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn rendered_pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
+        match self {
+            Self::Local(session) => session.screen.pointer_shape(),
+            Self::Hosted(client) => client.rendered_pointer_shape,
+        }
+    }
+
     pub(super) fn set_colors(
         &mut self,
         colors: corvid_protocol::wire::TerminalColors,

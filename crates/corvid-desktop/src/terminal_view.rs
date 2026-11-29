@@ -1277,7 +1277,7 @@ impl Render for TerminalView {
             },
         )
         .size_full();
-        let link_preview = self
+        let hovered_link = self
             .selection
             .as_ref()
             .is_none_or(|selection| !selection.dragging)
@@ -1286,25 +1286,34 @@ impl Render for TerminalView {
                     .borrow()
                     .as_ref()
                     .and_then(|hover| hover.link.as_ref())
-                    .map(|link| {
-                        let action = if link.target.is_remote_file() {
-                            if cfg!(target_os = "macos") {
-                                "Cmd+Click to copy path"
-                            } else {
-                                "Ctrl+Click to copy path"
-                            }
-                        } else if cfg!(target_os = "macos") {
-                            "Cmd+Click"
-                        } else {
-                            "Ctrl+Click"
-                        };
-                        format!("{} · {action}", link.target.preview_label())
-                    })
+                    .cloned()
             })
             .flatten();
+        let link_preview = hovered_link.as_ref().map(|link| {
+            let action = if link.target.is_remote_file() {
+                if cfg!(target_os = "macos") {
+                    "Cmd+Click to copy path"
+                } else {
+                    "Ctrl+Click to copy path"
+                }
+            } else if cfg!(target_os = "macos") {
+                "Cmd+Click"
+            } else {
+                "Ctrl+Click"
+            };
+            format!("{} · {action}", link.target.preview_label())
+        });
+        let cursor_style = if hovered_link.is_some() {
+            Some(gpui::CursorStyle::PointingHand)
+        } else {
+            self.session
+                .pointer_shape(&self.pane)
+                .and_then(pointer_cursor_style)
+        };
 
         terminal_surface(effective_bg)
             .id("daemon-terminal")
+            .when_some(cursor_style, |this, style| this.cursor(style))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
@@ -1429,6 +1438,24 @@ fn terminal_surface(background: u32) -> Div {
         .p(ui_px(10.))
         .overflow_hidden()
         .bg(rgb(background))
+}
+
+fn pointer_cursor_style(shape: corvid_protocol::wire::PointerShape) -> Option<gpui::CursorStyle> {
+    use corvid_protocol::wire::PointerShape;
+    match shape {
+        PointerShape::Unspecified => None,
+        PointerShape::Default => Some(gpui::CursorStyle::Arrow),
+        PointerShape::Text => Some(gpui::CursorStyle::IBeam),
+        PointerShape::Pointer => Some(gpui::CursorStyle::PointingHand),
+        PointerShape::Move | PointerShape::Grabbing => Some(gpui::CursorStyle::ClosedHand),
+        PointerShape::Grab => Some(gpui::CursorStyle::OpenHand),
+        PointerShape::EwResize => Some(gpui::CursorStyle::ResizeLeftRight),
+        PointerShape::NsResize => Some(gpui::CursorStyle::ResizeUpDown),
+        PointerShape::NotAllowed | PointerShape::Wait => {
+            Some(gpui::CursorStyle::OperationNotAllowed)
+        }
+        PointerShape::Crosshair => Some(gpui::CursorStyle::Crosshair),
+    }
 }
 
 pub(crate) fn preview(

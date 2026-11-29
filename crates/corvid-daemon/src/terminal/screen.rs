@@ -74,6 +74,10 @@ impl TerminalScreen {
         self.sgr.effective_colors()
     }
 
+    pub(super) fn pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
+        self.sgr.pointer_shape()
+    }
+
     pub(super) fn take_clipboard(&mut self) -> Option<String> {
         self.sgr.take_clipboard()
     }
@@ -1013,5 +1017,31 @@ mod tests {
 
         terminal.process(b"\x1b]10;#abcdef\x07\x1bc").unwrap();
         assert_eq!(terminal.effective_colors(), None);
+    }
+
+    #[test]
+    fn tracks_osc_22_pointer_shape_stack_and_resets() {
+        use corvid_protocol::wire::PointerShape;
+
+        let mut terminal = terminal(80, 24);
+        assert_eq!(terminal.pointer_shape(), None);
+
+        terminal.process(b"\x1b]22;pointer\x07").unwrap();
+        assert_eq!(terminal.pointer_shape(), Some(PointerShape::Pointer));
+
+        terminal.process(b"\x1b]22;>wait\x07").unwrap();
+        assert_eq!(terminal.pointer_shape(), Some(PointerShape::Wait));
+
+        terminal.process(b"\x1b]22;unknown-shape\x07").unwrap();
+        assert_eq!(terminal.pointer_shape(), Some(PointerShape::Wait));
+
+        terminal.process(b"\x1b]22;<\x07").unwrap();
+        assert_eq!(terminal.pointer_shape(), Some(PointerShape::Pointer));
+
+        terminal.process(b"\x1b]22;\x07").unwrap();
+        assert_eq!(terminal.pointer_shape(), None);
+
+        terminal.process(b"\x1b]22;crosshair\x07\x1bc").unwrap();
+        assert_eq!(terminal.pointer_shape(), None);
     }
 }

@@ -1482,6 +1482,23 @@ message RenderHeader {
   optional MouseTrackingMode mouse_tracking = 12;
   // Effective dynamic OSC 10/11/4 color overrides active on this terminal.
   optional TerminalColors terminal_colors = 13;
+  // Mouse pointer shape requested by OSC 22 in this rendered view.
+  optional PointerShape pointer_shape = 14;
+}
+
+enum PointerShape {
+  POINTER_SHAPE_UNSPECIFIED = 0;
+  POINTER_SHAPE_DEFAULT = 1;
+  POINTER_SHAPE_TEXT = 2;
+  POINTER_SHAPE_POINTER = 3;
+  POINTER_SHAPE_MOVE = 4;
+  POINTER_SHAPE_GRAB = 5;
+  POINTER_SHAPE_GRABBING = 6;
+  POINTER_SHAPE_EW_RESIZE = 7;
+  POINTER_SHAPE_NS_RESIZE = 8;
+  POINTER_SHAPE_NOT_ALLOWED = 9;
+  POINTER_SHAPE_WAIT = 10;
+  POINTER_SHAPE_CROSSHAIR = 11;
 }
 
 enum WheelEncoding {

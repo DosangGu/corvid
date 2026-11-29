@@ -924,6 +924,7 @@ impl TuiConnection<'_> {
             alternate_screen: render.alternate_screen,
             mouse_tracking: Some(render.mouse_tracking.into()),
             terminal_colors: render.terminal_colors,
+            pointer_shape: render.pointer_shape.map(Into::into),
         };
         let frame = RenderFrame {
             header,
@@ -985,6 +986,7 @@ impl TuiConnection<'_> {
             alternate_screen: None,
             mouse_tracking: None,
             terminal_colors: None,
+            pointer_shape: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

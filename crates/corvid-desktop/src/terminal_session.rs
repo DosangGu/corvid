@@ -375,6 +375,7 @@ struct Snapshot {
     mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
     alternate_screen: Option<bool>,
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     view_epoch: u64,
     revision: u64,
 }
@@ -488,6 +489,7 @@ struct FrameModes {
     mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
     alternate_screen: Option<bool>,
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pointer_shape: Option<corvid_protocol::wire::PointerShape>,
 }
 
 impl Shared {
@@ -537,6 +539,7 @@ impl Shared {
             mouse_tracking: None,
             alternate_screen: None,
             terminal_colors: None,
+            pointer_shape: None,
             view_epoch: 0,
             revision: 0,
         };
@@ -624,6 +627,7 @@ impl Shared {
             state.mouse_tracking = modes.mouse_tracking;
             state.alternate_screen = modes.alternate_screen;
             state.terminal_colors = modes.terminal_colors;
+            state.pointer_shape = modes.pointer_shape;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
@@ -1166,6 +1170,13 @@ impl Session {
     pub fn active_screen_ready(&self, pane: &str) -> bool {
         let snapshot = self.shared.snapshot();
         snapshot.active_screen_ready && in_pane(&snapshot.ui, pane)
+    }
+
+    pub fn pointer_shape(&self, pane: &str) -> Option<corvid_protocol::wire::PointerShape> {
+        let snapshot = self.shared.snapshot();
+        in_pane(&snapshot.ui, pane)
+            .then_some(snapshot.pointer_shape)
+            .flatten()
     }
 
     pub fn set_preview_tab(&self, tab: Option<&str>) {
@@ -3511,6 +3522,7 @@ impl Client<'_> {
             }
             _ => bail!("daemon must start with a full render"),
         }
+        let pointer_shape = header.pointer_shape.map(|_| header.pointer_shape());
         self.shared.apply_ansi(
             self.selected.pane_id.clone(),
             &mut self.parser,
@@ -3520,6 +3532,7 @@ impl Client<'_> {
                 mouse_tracking: header.mouse_tracking.map(|_| header.mouse_tracking()),
                 alternate_screen: header.alternate_screen,
                 terminal_colors: header.terminal_colors,
+                pointer_shape,
             },
         );
         self.applied = Some((header.render_generation, header.frame_id));
