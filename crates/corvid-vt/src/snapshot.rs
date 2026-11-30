@@ -12,10 +12,10 @@ const RESET_DRAWING: &str = "\x1b[?6l\x1b[r\x1b[?7h\x1b[0m";
 const MAX_FRAME_BYTES: usize = corvid_protocol::RENDER_LIMIT;
 
 #[derive(Clone)]
-pub(crate) struct ScreenSnapshot(pub(super) Screen);
+pub struct ScreenSnapshot(pub(super) Screen);
 
 impl ScreenSnapshot {
-    pub(crate) fn from_ansi(viewport: Viewport, ansi: &[u8], clip: Option<Viewport>) -> Self {
+    pub fn from_ansi(viewport: Viewport, ansi: &[u8], clip: Option<Viewport>) -> Self {
         let mut decoder = Decoder::new(viewport.rows, viewport.cols);
         decoder.process(ansi);
         let mut screen = decoder.screen().clone();
@@ -25,44 +25,52 @@ impl ScreenSnapshot {
         Self(screen)
     }
 
-    pub(crate) fn clipped(&self, clip: Viewport) -> Self {
+    pub fn screen(&self) -> &Screen {
+        &self.0
+    }
+
+    pub fn into_screen(self) -> Screen {
+        self.0
+    }
+
+    pub fn clipped(&self, clip: Viewport) -> Self {
         let mut screen = self.0.clone();
         screen.clip(clip.rows, clip.cols);
         Self(screen)
     }
 
-    pub(crate) fn matches(&self, previous: &Self) -> bool {
+    pub fn matches(&self, previous: &Self) -> bool {
         self.0.cursor == previous.0.cursor
             && self.size() == previous.size()
             && (0..self.size().0.get()).all(|row| self.0.same_row(&previous.0, row))
     }
 
     #[cfg(all(test, windows))]
-    pub(crate) fn contents(&self) -> String {
+    pub fn contents(&self) -> String {
         self.0.contents()
     }
 
-    pub(crate) fn size(&self) -> (NonZeroU16, NonZeroU16) {
+    pub fn size(&self) -> (NonZeroU16, NonZeroU16) {
         self.0.size()
     }
 
-    pub(crate) fn cursor_position(&self) -> (u16, u16) {
+    pub fn cursor_position(&self) -> (u16, u16) {
         self.0.cursor_position()
     }
 
-    pub(crate) fn application_cursor(&self) -> bool {
+    pub fn application_cursor(&self) -> bool {
         self.0.application_cursor
     }
 
-    pub(crate) fn application_keypad(&self) -> bool {
+    pub fn application_keypad(&self) -> bool {
         self.0.application_keypad
     }
 
-    pub(crate) fn hide_cursor(&self) -> bool {
+    pub fn hide_cursor(&self) -> bool {
         self.0.hide_cursor()
     }
 
-    pub(crate) fn cell(&self, row: u16, column: u16) -> Option<&Cell> {
+    pub fn cell(&self, row: u16, column: u16) -> Option<&Cell> {
         self.0.cell(row, column)
     }
 

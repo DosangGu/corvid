@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use corvid_async::{mpsc, watch};
-use corvid_protocol::ansi_screen::{Decoder, Screen};
+use corvid_core::Viewport;
+use corvid_protocol::ansi_screen::Screen;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::{
     LayoutNodeState, SplitAxis, SplitState, TabState, TerminalHistory, TerminalState,
     ViewSelection, WorkspaceState,
 };
+use corvid_vt::TerminalScreen;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use uuid::Uuid;
 
@@ -22,81 +24,6 @@ enum PtyEvent {
     Exited(String),
 }
 
-#[derive(Default)]
-enum QueryState {
-    #[default]
-    Ground,
-    Esc,
-    Csi {
-        params: Vec<u8>,
-        invalid: bool,
-    },
-}
-
-#[derive(Default)]
-struct QueryScanner {
-    state: QueryState,
-}
-
-impl QueryScanner {
-    /// Scan raw PTY output across chunk boundaries and return terminal replies
-    /// for DA1, DSR, and CPR queries (required by ConPTY on Windows).
-    fn scan(&mut self, bytes: &[u8], screen: &Screen) -> Vec<u8> {
-        let mut replies = Vec::new();
-        for &byte in bytes {
-            match &mut self.state {
-                QueryState::Ground => {
-                    if byte == 0x1b {
-                        self.state = QueryState::Esc;
-                    }
-                }
-                QueryState::Esc => match byte {
-                    b'[' => {
-                        self.state = QueryState::Csi {
-                            params: Vec::new(),
-                            invalid: false,
-                        };
-                    }
-                    0x1b => {}
-                    _ => self.state = QueryState::Ground,
-                },
-                QueryState::Csi { params, invalid } => match byte {
-                    0x1b => self.state = QueryState::Esc,
-                    0x18 | 0x1a => self.state = QueryState::Ground,
-                    b'0'..=b'9' | b';' => {
-                        if params.len() < 32 {
-                            params.push(byte);
-                        } else {
-                            *invalid = true;
-                        }
-                    }
-                    0x20..=0x2f | b'<'..=b'?' => {
-                        *invalid = true;
-                    }
-                    0x40..=0x7e => {
-                        if !*invalid {
-                            match (byte, params.as_slice()) {
-                                (b'c', b"" | b"0") => replies.extend_from_slice(b"\x1b[?61;4c"),
-                                (b'n', b"5") => replies.extend_from_slice(b"\x1b[0n"),
-                                (b'n', b"6") => {
-                                    let row = screen.cursor.row + 1;
-                                    let col = (screen.cursor.col + 1).min(screen.size().1.get());
-                                    let _ = write!(replies, "\x1b[{row};{col}R");
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.state = QueryState::Ground;
-                    }
-                    0x00..=0x1f => {}
-                    _ => self.state = QueryState::Ground,
-                },
-            }
-        }
-        replies
-    }
-}
-
 struct DirectPane {
     pane_id: String,
     terminal_id: String,
@@ -104,8 +31,7 @@ struct DirectPane {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
-    decoder: Decoder,
-    queries: QueryScanner,
+    screen: TerminalScreen,
     grid: Grid,
 }
 
@@ -351,6 +277,7 @@ impl DirectWorkspace {
             Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
             _ => "Shell".into(),
         };
+        let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         Ok(DirectPane {
             pane_id: pane_id.to_owned(),
             terminal_id: Uuid::new_v4().to_string(),
@@ -358,8 +285,7 @@ impl DirectWorkspace {
             master: pair.master,
             writer,
             child,
-            decoder: Decoder::new(grid.rows, grid.cols),
-            queries: QueryScanner::default(),
+            screen: TerminalScreen::new(viewport)?,
             grid,
         })
     }
@@ -386,7 +312,8 @@ impl DirectWorkspace {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        pane.decoder = Decoder::new(grid.rows, grid.cols);
+        let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
+        pane.screen.resize(viewport)?;
         pane.grid = grid;
         Ok(())
     }
@@ -541,10 +468,10 @@ impl DirectWorkspace {
                     tab_id,
                     pane_id: pane.pane_id.clone(),
                 }),
-                program_status: None,
-                reported_directory: None,
-                execution_context: None,
-                user_vars: Vec::new(),
+                program_status: pane.screen.program_status(),
+                reported_directory: pane.screen.reported_directory(),
+                execution_context: pane.screen.execution_context(),
+                user_vars: pane.screen.user_vars(),
             });
         }
         Arc::new(Inventory {
@@ -562,11 +489,25 @@ impl DirectWorkspace {
     fn publish(&self, shared: &Arc<Shared>, active_screen_ready: bool) {
         let inventory = self.inventory();
         let selected = self.selected.clone();
-        let terminal_id = self.active_pane().map(|pane| pane.terminal_id.clone());
+        let active = self.active_pane();
+        let terminal_id = active.map(|pane| pane.terminal_id.clone());
+        let wheel_encoding = active
+            .map_or(corvid_protocol::wire::WheelEncoding::Disabled, |pane| {
+                pane.screen.wheel_encoding()
+            });
+        let mouse_tracking = active.map(|pane| pane.screen.mouse_tracking());
+        let alternate_screen = active.map(|pane| pane.screen.alternate_screen());
+        let terminal_colors = active.and_then(|pane| pane.screen.effective_colors());
+        let pointer_shape = active.and_then(|pane| pane.screen.pointer_shape());
         let pane_screens: HashMap<String, Arc<Screen>> = self
             .panes
             .iter()
-            .map(|(id, pane)| (id.clone(), Arc::new(pane.decoder.screen().clone())))
+            .filter_map(|(id, pane)| {
+                pane.screen
+                    .snapshot()
+                    .ok()
+                    .map(|snap| (id.clone(), Arc::new(snap.into_screen())))
+            })
             .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
         let message = match &self.destination {
@@ -594,6 +535,11 @@ impl DirectWorkspace {
             state.pane_screens = Arc::new(pane_screens);
             state.pane_order = pane_order;
             state.active_screen_ready = active_screen_ready;
+            state.wheel_encoding = wheel_encoding;
+            state.mouse_tracking = mouse_tracking;
+            state.alternate_screen = alternate_screen;
+            state.terminal_colors = terminal_colors;
+            state.pointer_shape = pointer_shape;
             state.view_epoch = state.view_epoch.wrapping_add(1);
             super::Changed::View
         });
@@ -648,11 +594,14 @@ pub(super) async fn run(
             event = events_rx.recv() => match event {
                 Some(PtyEvent::Output(pane_id, bytes)) => {
                     if let Some(pane) = workspace.panes.get_mut(&pane_id) {
-                        pane.decoder.process(&bytes);
-                        let replies = pane.queries.scan(&bytes, pane.decoder.screen());
+                        let replies = pane.screen.process(&bytes)?;
                         if !replies.is_empty() {
                             let _ = pane.writer.write_all(&replies);
                             let _ = pane.writer.flush();
+                        }
+                        let title = pane.screen.title().trim();
+                        if !title.is_empty() {
+                            pane.title = title.to_owned();
                         }
                         workspace.publish(shared, true);
                     }
@@ -727,20 +676,42 @@ pub(super) async fn run(
                             workspace.publish(shared, true);
                         }
                         Action::ReadHistory(read) => {
-                            let _ = read.reply.send(Ok(TerminalHistory::default()));
+                            let pane_id = workspace.selected.pane_id.clone();
+                            let result = workspace.panes.get_mut(&pane_id).map_or_else(
+                                || Ok(TerminalHistory::default()),
+                                |pane| {
+                                    let shell_foreground = pane.screen.allows_shell_history();
+                                    if read.shell_only && !shell_foreground {
+                                        return Ok(TerminalHistory {
+                                            shell_foreground: false,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    let mut history =
+                                        pane.screen.history().map_err(|err| err.to_string())?;
+                                    history.shell_foreground = shell_foreground;
+                                    Ok(history)
+                                },
+                            );
+                            let _ = read.reply.send(result);
                         }
                         Action::FocusAgent(request) => {
                             let _ = request
                                 .result
                                 .send(Err("Agent focus is unavailable in Direct mode.".into()));
                         }
+                        Action::UpdateTerminalColors(colors) => {
+                            for pane in workspace.panes.values_mut() {
+                                let _ = pane.screen.set_colors(&colors);
+                            }
+                            workspace.publish(shared, true);
+                        }
                         Action::Change { .. }
                         | Action::ReorderTab { .. }
                         | Action::DisconnectOthers(_)
                         | Action::OpenAgentDeck(_)
                         | Action::CommitNavigation
-                        | Action::UpgradeDaemon
-                        | Action::UpdateTerminalColors(_) => {}
+                        | Action::UpgradeDaemon => {}
                     }
                 }
                 None => {
@@ -879,24 +850,20 @@ mod tests {
     }
 
     #[test]
-    fn query_scanner_replies_to_da1_dsr_and_cpr_across_chunks() {
-        let grid = Grid::new(24, 80);
-        let mut decoder = Decoder::new(grid.rows, grid.cols);
-        let mut scanner = QueryScanner::default();
+    fn direct_screen_handles_queries_reflow_and_scrollback_history() {
+        let viewport = Viewport::new(10, 3).unwrap();
+        let mut screen = TerminalScreen::new(viewport).unwrap();
 
-        assert_eq!(scanner.scan(b"\x1b[c", decoder.screen()), b"\x1b[?61;4c");
-        assert_eq!(scanner.scan(b"\x1b[0c", decoder.screen()), b"\x1b[?61;4c");
-        assert_eq!(scanner.scan(b"\x1b[5n", decoder.screen()), b"\x1b[0n");
-        assert_eq!(scanner.scan(b"\x1b[6n", decoder.screen()), b"\x1b[1;1R");
+        assert_eq!(screen.process(b"\x1b[c").unwrap(), b"\x1b[?6c");
+        assert_eq!(screen.process(b"\x1b[5n").unwrap(), b"\x1b[0n");
+        screen.process(b"\x1b[3;5H\x1b[").unwrap();
+        assert_eq!(screen.process(b"6n").unwrap(), b"\x1b[3;5R");
 
-        decoder.process(b"\x1b[3;5H");
-        assert_eq!(scanner.scan(b"\x1b[", decoder.screen()), b"");
-        assert_eq!(scanner.scan(b"6n", decoder.screen()), b"\x1b[3;5R");
-
-        assert!(
-            scanner
-                .scan(b"\x1b[?6n\x1b[>c", decoder.screen())
-                .is_empty()
-        );
+        screen
+            .process(b"\x1b[2J\x1b[Habcdefghijkl\r\nsecond")
+            .unwrap();
+        screen.resize(Viewport::new(20, 4).unwrap()).unwrap();
+        let history = screen.history().unwrap();
+        assert!(history.lines.iter().any(|line| line == "abcdefghijkl"));
     }
 }

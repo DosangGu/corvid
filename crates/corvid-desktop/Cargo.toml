@@ -32,6 +32,7 @@ corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
 corvid-tui.workspace = true
 corvid-update.workspace = true
+corvid-vt.workspace = true
 glob.workspace = true
 hex.workspace = true
 icu_properties.workspace = true
