@@ -1117,4 +1117,21 @@ mod tests {
             b"\x1b[?2026;2$y"
         );
     }
+
+    #[test]
+    fn answers_xtgettcap_queries_for_terminfo_name_and_capabilities() {
+        let mut terminal = terminal(40, 10);
+        // Query TN ("544E") -> 787465726D2D323536636F6C6F72 ("xterm-256color")
+        let tn = terminal.process(b"\x1bP+q544E\x1b\\").unwrap();
+        assert_eq!(tn, b"\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\");
+
+        // Query RGB ("524742") -> supported
+        let rgb = terminal.process(b"\x1bP+q524742\x1b\\").unwrap();
+        assert!(rgb.starts_with(b"\x1bP1+r524742"));
+        assert!(rgb.ends_with(b"\x1b\\"));
+
+        // Unknown capability ("7a7a7a") produces no reply (or 0+r).
+        let unknown = terminal.process(b"\x1bP+q7a7a7a\x1b\\").unwrap();
+        assert!(unknown.is_empty() || unknown.starts_with(b"\x1bP0+r"));
+    }
 }

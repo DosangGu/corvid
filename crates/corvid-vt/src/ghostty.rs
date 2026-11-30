@@ -103,6 +103,7 @@ impl Ghostty {
         if cfg!(windows) {
             terminal.set_resize_pull_scrollback(false)?;
         }
+        terminal.set_terminfo_name(Some("xterm-256color"))?;
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
         terminal.set_default_color_palette(Some(default_palette(None)))?;
@@ -897,6 +898,19 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
             return Some(bytes);
         }
         return None;
+    }
+
+    if let Some(dcs) = bytes
+        .strip_prefix(b"\x1bP")
+        .and_then(|rest| rest.strip_suffix(b"\x1b\\"))
+    {
+        let payload = dcs
+            .strip_prefix(b"1+r")
+            .or_else(|| dcs.strip_prefix(b"0+r"))?;
+        return payload
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b'=' | b';'))
+            .then_some(bytes);
     }
 
     let body = bytes.strip_prefix(b"\x1b[")?;
