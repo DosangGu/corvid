@@ -45,7 +45,6 @@ impl ScreenSnapshot {
             && (0..self.size().0.get()).all(|row| self.0.same_row(&previous.0, row))
     }
 
-    #[cfg(all(test, windows))]
     pub fn contents(&self) -> String {
         self.0.contents()
     }
