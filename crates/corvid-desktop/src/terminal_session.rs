@@ -44,6 +44,9 @@ use corvid_protocol::{
 };
 use uuid::Uuid;
 
+mod image_cache;
+use image_cache::TerminalImageCache;
+
 use crate::daemon_prompt::{Prompt, Prompts};
 use crate::{agent_deck, local_bootstrap, remote_bootstrap};
 
@@ -202,13 +205,21 @@ impl Destination {
 pub struct Grid {
     pub rows: NonZeroU16,
     pub cols: NonZeroU16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
 }
 
 impl Grid {
     pub fn new(rows: u16, cols: u16) -> Self {
+        Self::with_cell_size(rows, cols, 0, 0)
+    }
+
+    pub fn with_cell_size(rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) -> Self {
         Self {
             rows: NonZeroU16::new(rows.clamp(2, 100)).unwrap(),
             cols: NonZeroU16::new(cols.clamp(2, 300)).unwrap(),
+            cell_width_px,
+            cell_height_px,
         }
     }
 
@@ -216,13 +227,16 @@ impl Grid {
         Viewport {
             cols: self.cols.get().into(),
             rows: self.rows.get().into(),
+            cell_width_px: (self.cell_width_px > 0).then_some(self.cell_width_px),
+            cell_height_px: (self.cell_height_px > 0).then_some(self.cell_height_px),
         }
     }
 
     fn read(viewport: Viewport) -> Result<Self> {
         let grid = Self::new(viewport.rows.try_into()?, viewport.cols.try_into()?);
         ensure!(
-            viewport == grid.wire(),
+            viewport.cols == u32::from(grid.cols.get())
+                && viewport.rows == u32::from(grid.rows.get()),
             "daemon returned an unsupported viewport"
         );
         Ok(grid)
@@ -378,12 +392,7 @@ struct Snapshot {
     pane_screens: Arc<HashMap<String, Arc<Screen>>>,
     pane_order: VecDeque<String>,
     active_screen_ready: bool,
-    wheel_encoding: WheelEncoding,
-    mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
-    alternate_screen: Option<bool>,
-    terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
-    pointer_shape: Option<corvid_protocol::wire::PointerShape>,
-    kitty_keyboard_flags: u32,
+    meta: corvid_protocol::TerminalFrameMeta,
     view_epoch: u64,
     revision: u64,
 }
@@ -402,10 +411,10 @@ impl Snapshot {
         if !self.ui.can_write() || self.ui.changing || !in_pane(&self.ui, pane) {
             return None;
         }
-        Some(if self.wheel_encoding != WheelEncoding::Disabled {
-            WheelTarget::Mouse(self.wheel_encoding)
+        Some(if self.meta.wheel_encoding != WheelEncoding::Disabled {
+            WheelTarget::Mouse(self.meta.wheel_encoding)
         } else {
-            match self.alternate_screen {
+            match self.meta.alternate_screen {
                 Some(true) => WheelTarget::Cursor {
                     application: screen.application_cursor,
                 },
@@ -419,7 +428,7 @@ impl Snapshot {
         use corvid_protocol::wire::MouseTrackingMode;
 
         match self.wheel_target(pane)? {
-            WheelTarget::Mouse(_) => match self.mouse_tracking {
+            WheelTarget::Mouse(_) => match self.meta.mouse_tracking {
                 Some(mode) if mode != MouseTrackingMode::Unspecified => Some(mode),
                 _ => Some(MouseTrackingMode::Button),
             },
@@ -489,17 +498,11 @@ struct Shared {
     ui_changed: watch::Sender<()>,
     ssh_control_reconnect: watch::Sender<()>,
     view_change: Arc<AtomicBool>,
+    images: Arc<std::sync::Mutex<TerminalImageCache>>,
 }
 
-#[derive(Default)]
-struct FrameModes {
-    wheel_encoding: WheelEncoding,
-    mouse_tracking: Option<corvid_protocol::wire::MouseTrackingMode>,
-    alternate_screen: Option<bool>,
-    terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
-    pointer_shape: Option<corvid_protocol::wire::PointerShape>,
-    kitty_keyboard_flags: u32,
-}
+#[cfg(test)]
+type FrameModes = corvid_protocol::TerminalFrameMeta;
 
 impl Shared {
     fn new(destination: &Destination, runtime: &corvid_async::task::SharedWorker) -> Self {
@@ -544,12 +547,7 @@ impl Shared {
             pane_screens: Arc::new(HashMap::new()),
             pane_order: VecDeque::new(),
             active_screen_ready: false,
-            wheel_encoding: WheelEncoding::Disabled,
-            mouse_tracking: None,
-            alternate_screen: None,
-            terminal_colors: None,
-            pointer_shape: None,
-            kitty_keyboard_flags: 0,
+            meta: corvid_protocol::TerminalFrameMeta::default(),
             view_epoch: 0,
             revision: 0,
         };
@@ -588,6 +586,34 @@ impl Shared {
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
+            images: Arc::new(std::sync::Mutex::new(TerminalImageCache::default())),
+        }
+    }
+
+    pub(super) fn ingest_terminal_image(&self, chunk: corvid_protocol::wire::TerminalImage) {
+        if let Ok(mut cache) = self.images.lock()
+            && cache.ingest_chunk(chunk)
+        {
+            self.screen_changed.send_replace(());
+        }
+    }
+
+    pub(super) fn has_cached_image(&self, pane_id: &str, image_id: u32, generation: u64) -> bool {
+        self.images
+            .lock()
+            .ok()
+            .is_some_and(|cache| cache.has(pane_id, image_id, generation))
+    }
+
+    pub(super) fn cache_png_image(
+        &self,
+        pane_id: &str,
+        image_id: u32,
+        generation: u64,
+        png_bytes: &[u8],
+    ) {
+        if let Ok(mut cache) = self.images.lock() {
+            cache.insert_png(pane_id, image_id, generation, png_bytes);
         }
     }
 
@@ -622,23 +648,29 @@ impl Shared {
         })
     }
 
-    fn apply_ansi(&self, pane_id: String, parser: &mut Decoder, ansi: &[u8], modes: FrameModes) {
-        self.apply_frame(pane_id, modes, || {
+    fn apply_ansi(
+        &self,
+        pane_id: String,
+        parser: &mut Decoder,
+        ansi: &[u8],
+        meta: corvid_protocol::TerminalFrameMeta,
+    ) {
+        self.apply_frame(pane_id, meta, || {
             parser.process(ansi);
             parser.screen().clone()
         });
     }
 
-    fn apply_frame(&self, pane_id: String, modes: FrameModes, decode: impl FnOnce() -> Screen) {
+    fn apply_frame(
+        &self,
+        pane_id: String,
+        meta: corvid_protocol::TerminalFrameMeta,
+        decode: impl FnOnce() -> Screen,
+    ) {
         // Decode on the connection worker before editing the published state.
         let screen = Arc::new(decode());
         self.edit(move |state| {
-            state.wheel_encoding = modes.wheel_encoding;
-            state.mouse_tracking = modes.mouse_tracking;
-            state.alternate_screen = modes.alternate_screen;
-            state.terminal_colors = modes.terminal_colors;
-            state.pointer_shape = modes.pointer_shape;
-            state.kitty_keyboard_flags = modes.kitty_keyboard_flags;
+            state.meta = meta;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
@@ -1165,6 +1197,32 @@ impl Session {
         self.shared.screen_changed.subscribe()
     }
 
+    pub fn resolved_image_placements(
+        &self,
+        pane: &str,
+    ) -> Vec<(
+        corvid_protocol::wire::TerminalImagePlacement,
+        Arc<gpui::RenderImage>,
+    )> {
+        let snapshot = self.shared.snapshot();
+        if !snapshot.active_screen_ready || !in_pane(&snapshot.ui, pane) {
+            return Vec::new();
+        }
+        let Ok(mut cache) = self.shared.images.lock() else {
+            return Vec::new();
+        };
+        snapshot
+            .meta
+            .image_placements
+            .iter()
+            .filter_map(|placement| {
+                cache
+                    .get(pane, placement.image_id, placement.image_generation)
+                    .map(|img| (*placement, img))
+            })
+            .collect()
+    }
+
     pub fn screen<R>(&self, pane: &str, read: impl FnOnce(&Screen) -> R) -> Option<R> {
         let screen = self.screen_snapshot(pane)?;
         Some(read(&screen))
@@ -1186,17 +1244,22 @@ impl Session {
     pub fn pointer_shape(&self, pane: &str) -> Option<corvid_protocol::wire::PointerShape> {
         let snapshot = self.shared.snapshot();
         in_pane(&snapshot.ui, pane)
-            .then_some(snapshot.pointer_shape)
+            .then_some(snapshot.meta.pointer_shape)
             .flatten()
     }
 
     pub fn kitty_keyboard_flags(&self, pane: &str) -> u32 {
         let snapshot = self.shared.snapshot();
         if in_pane(&snapshot.ui, pane) {
-            snapshot.kitty_keyboard_flags
+            snapshot.meta.kitty_keyboard_flags
         } else {
             0
         }
+    }
+
+    pub fn focus_events(&self, pane: &str) -> bool {
+        let snapshot = self.shared.snapshot();
+        in_pane(&snapshot.ui, pane) && snapshot.meta.focus_events
     }
 
     pub fn set_preview_tab(&self, tab: Option<&str>) {
@@ -1272,7 +1335,7 @@ impl Session {
         if !in_pane(&snapshot.ui, pane) {
             return None;
         }
-        snapshot.terminal_colors.clone()
+        snapshot.meta.terminal_colors.clone()
     }
 
     pub fn update_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {
@@ -2675,6 +2738,16 @@ async fn attach(
             .terminal_capabilities
             .push(corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
@@ -3338,6 +3411,9 @@ impl Client<'_> {
                         }));
                 }
             }
+            Body::TerminalImage(image) => {
+                self.shared.ingest_terminal_image(image);
+            }
             Body::ViewRenamed(_) => {
                 let pending = self.pending.take().context("unexpected rename result")?;
                 ensure!(
@@ -3543,17 +3619,20 @@ impl Client<'_> {
         }
         let pointer_shape = header.pointer_shape.map(|_| header.pointer_shape());
         let kitty_keyboard_flags = header.kitty_keyboard_flags.unwrap_or(0);
+        let focus_events = header.focus_events.unwrap_or(false);
         self.shared.apply_ansi(
             self.selected.pane_id.clone(),
             &mut self.parser,
             &frame.ansi,
-            FrameModes {
+            corvid_protocol::TerminalFrameMeta {
                 wheel_encoding: header.wheel_encoding(),
                 mouse_tracking: header.mouse_tracking.map(|_| header.mouse_tracking()),
                 alternate_screen: header.alternate_screen,
                 terminal_colors: header.terminal_colors,
                 pointer_shape,
                 kitty_keyboard_flags,
+                focus_events,
+                image_placements: header.image_placements,
             },
         );
         self.applied = Some((header.render_generation, header.frame_id));

@@ -56,6 +56,7 @@ pub struct TerminalView {
     pending_wheel_back: usize,
     pending_wheel_copy: bool,
     history_epoch: Option<u64>,
+    last_focus_active: Option<bool>,
     gesture: WheelGesture,
     _updates: Task<()>,
     _clipboard: Task<()>,
@@ -375,6 +376,7 @@ impl TerminalView {
             pending_wheel_back: 0,
             pending_wheel_copy: false,
             history_epoch: None,
+            last_focus_active: None,
             gesture: WheelGesture::default(),
             _updates: updates,
             _clipboard: clipboard_task,
@@ -1195,7 +1197,15 @@ impl TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        if self.last_focus_active != Some(focused) {
+            self.last_focus_active = Some(focused);
+            if self.session.focus_events(&self.pane) {
+                let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                self.session.send(&self.pane, seq.to_vec(), false);
+            }
+        }
         if self.pending_pane_click.is_some()
             && self.session.active_screen_ready(&self.pane)
             && let Some(cell) = self.pending_pane_click.take()
@@ -1230,12 +1240,15 @@ impl Render for TerminalView {
                     terminal.session.resize(&terminal.pane, grid);
                 }
                 let frame = if let Some((displayed, highlight)) = terminal.display(grid) {
-                    let frame = Frame::with_colors(
+                    let mut frame = Frame::with_colors(
                         &displayed.screen,
                         grid,
                         highlight.as_ref(),
                         paint_colors,
                     );
+                    if terminal.history.is_none() {
+                        frame.images = terminal.session.resolved_image_placements(&terminal.pane);
+                    }
                     // Hit testing needs the painted screen even when newer output is available.
                     terminal.displayed.replace(Some(displayed));
                     frame

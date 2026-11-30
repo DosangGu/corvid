@@ -82,6 +82,11 @@ impl Normalizer {
         self.programs.take_replies()
     }
 
+    pub(super) fn push_desktop_notification(&mut self, title: String, body: String) {
+        self.notifications
+            .push_desktop_notification(title, body, std::time::Instant::now());
+    }
+
     pub(super) fn take_notifications(
         &mut self,
     ) -> Vec<corvid_protocol::wire::TerminalNotification> {
@@ -162,13 +167,7 @@ impl vte::Perform for Sgr {
             [b"133" | b"633", b"A", ..] => Some(Event::Prompt),
             _ => None,
         };
-        self.notification_event = match params {
-            [b"9", rest @ ..] if !matches!(rest.first().copied(), Some(b"4" | b"9")) => {
-                Some(NotificationEvent::Osc)
-            }
-            [b"777", b"notify", ..] | [b"99", ..] => Some(NotificationEvent::Osc),
-            _ => None,
-        };
+        self.notification_event = matches!(params, [b"99", ..]).then_some(NotificationEvent::Osc);
         self.context_event = matches!(params, [b"3008", ..]).then_some(ContextEvent::Osc);
         self.color_event = matches!(
             params,
