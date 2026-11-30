@@ -137,6 +137,10 @@ pub struct Frame {
     spans: Vec<Span>,
     cursor: Option<PaintCursor>,
     background: u32,
+    pub images: Vec<(
+        corvid_protocol::wire::TerminalImagePlacement,
+        std::sync::Arc<gpui::RenderImage>,
+    )>,
 }
 
 impl Default for Frame {
@@ -145,6 +149,7 @@ impl Default for Frame {
             spans: Vec::new(),
             cursor: None,
             background: BACKGROUND,
+            images: Vec::new(),
         }
     }
 }
@@ -302,6 +307,7 @@ impl Frame {
             spans,
             cursor,
             background: colors.background,
+            images: Vec::new(),
         }
     }
 
@@ -317,6 +323,13 @@ impl Frame {
         // ShapedLine::paint creates a scene layer per span. A terminal can have
         // thousands of one-cell spans; inserting each into GPUI's bounds tree
         // is costly on the UI thread. Batch backgrounds and glyphs in separate layers.
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::BelowBackground,
+            window,
+        );
         window.paint_layer(|window| {
             for span in &self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
@@ -328,6 +341,13 @@ impl Frame {
                 }
             }
         });
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::BelowText,
+            window,
+        );
         window.paint_layer(|window| {
             for span in self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
@@ -429,7 +449,62 @@ impl Frame {
                 }
             }
         }
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::AboveText,
+            window,
+        );
     }
+}
+
+fn paint_image_layer(
+    bounds: Bounds<Pixels>,
+    metrics: Metrics,
+    images: &[(
+        corvid_protocol::wire::TerminalImagePlacement,
+        std::sync::Arc<gpui::RenderImage>,
+    )],
+    layer: corvid_protocol::wire::ImageLayer,
+    window: &mut Window,
+) {
+    let mut layer_items: Vec<_> = images
+        .iter()
+        .filter(|(placement, _)| placement.layer() == layer)
+        .collect();
+    if layer_items.is_empty() {
+        return;
+    }
+    layer_items.sort_by_key(|(placement, _)| placement.z);
+    window.paint_layer(|window| {
+        for (placement, image) in layer_items {
+            let x = bounds.origin.x
+                + metrics.column * (placement.viewport_col as f32)
+                + px(placement.cell_offset_x as f32);
+            let y = bounds.origin.y
+                + metrics.row * (placement.viewport_row as f32)
+                + px(placement.cell_offset_y as f32);
+            let w = if placement.pixel_width > 0 {
+                px(placement.pixel_width as f32)
+            } else {
+                metrics.column * (placement.grid_cols.max(1) as f32)
+            };
+            let h = if placement.pixel_height > 0 {
+                px(placement.pixel_height as f32)
+            } else {
+                metrics.row * (placement.grid_rows.max(1) as f32)
+            };
+            let _ = window.paint_image(
+                bounds,
+                Bounds::new(point(x, y), size(w, h)),
+                gpui::Corners::default(),
+                image.clone(),
+                0,
+                false,
+            );
+        }
+    });
 }
 
 pub fn link_underline(

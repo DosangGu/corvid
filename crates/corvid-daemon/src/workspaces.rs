@@ -1673,6 +1673,8 @@ impl Registry {
         let viewport = |view: &ClientView| WireViewport {
             cols: u32::from(view.viewport.cols.get()),
             rows: u32::from(view.viewport.rows.get()),
+            cell_width_px: None,
+            cell_height_px: None,
         };
         let mode = |view: &ClientView| match view.input_mode {
             InputMode::Passthrough => TuiInputMode::Passthrough as i32,

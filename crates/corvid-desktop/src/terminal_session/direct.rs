@@ -278,6 +278,8 @@ impl DirectWorkspace {
             _ => "Shell".into(),
         };
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
+        let mut screen = TerminalScreen::new(viewport)?;
+        screen.set_kitty_graphics_enabled(true)?;
         Ok(DirectPane {
             pane_id: pane_id.to_owned(),
             terminal_id: Uuid::new_v4().to_string(),
@@ -285,7 +287,7 @@ impl DirectWorkspace {
             master: pair.master,
             writer,
             child,
-            screen: TerminalScreen::new(viewport)?,
+            screen,
             grid,
         })
     }
@@ -505,6 +507,26 @@ impl DirectWorkspace {
         let pointer_shape = active.and_then(|pane| pane.screen.pointer_shape());
         let kitty_keyboard_flags = active.map_or(0, |pane| pane.screen.kitty_keyboard_flags());
         let focus_events = active.is_some_and(|pane| pane.screen.focus_events());
+        let image_placements = active.map_or_else(Vec::new, |pane| {
+            pane.screen.image_placements().unwrap_or_default()
+        });
+        if let Some(pane) = active {
+            for placement in &image_placements {
+                if !shared.has_cached_image(
+                    &selected.pane_id,
+                    placement.image_id,
+                    placement.image_generation,
+                ) && let Ok(Some(encoded)) = pane.screen.encode_image_png(placement.image_id)
+                {
+                    shared.cache_png_image(
+                        &selected.pane_id,
+                        placement.image_id,
+                        encoded.generation,
+                        &encoded.png_bytes,
+                    );
+                }
+            }
+        }
         let pane_screens: HashMap<String, Arc<Screen>> = self
             .panes
             .iter()
@@ -548,6 +570,7 @@ impl DirectWorkspace {
             state.pointer_shape = pointer_shape;
             state.kitty_keyboard_flags = kitty_keyboard_flags;
             state.focus_events = focus_events;
+            state.image_placements = image_placements;
             state.view_epoch = state.view_epoch.wrapping_add(1);
             super::Changed::View
         });
@@ -596,9 +619,34 @@ pub(super) async fn run(
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let mut workspace = DirectWorkspace::new(destination, &target, initial_grid, events_tx)?;
     workspace.publish(shared, true);
+    let anim_epoch = std::time::Instant::now();
 
     loop {
+        let anim_delay = workspace.active_pane_mut().and_then(|pane| {
+            let now_ms = anim_epoch.elapsed().as_millis() as u64;
+            pane.screen
+                .tick_kitty_animations(now_ms)
+                .ok()
+                .flatten()
+                .map(|ms| std::time::Duration::from_millis(ms.clamp(16, 1000)))
+        });
+        let anim_sleep = async {
+            if let Some(delay) = anim_delay {
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         corvid_async::select! {
+            _ = anim_sleep => {
+                if let Some(pane) = workspace.active_pane_mut() {
+                    let now_ms = anim_epoch.elapsed().as_millis() as u64;
+                    let _ = pane.screen.tick_kitty_animations(now_ms);
+                    if !pane.screen.is_render_held(std::time::Instant::now()) {
+                        workspace.publish(shared, true);
+                    }
+                }
+            },
             event = events_rx.recv() => match event {
                 Some(PtyEvent::Output(pane_id, bytes)) => {
                     if let Some(pane) = workspace.panes.get_mut(&pane_id) {

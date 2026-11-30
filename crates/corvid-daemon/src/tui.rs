@@ -76,6 +76,7 @@ const CAPABILITIES: &[&str] = &[
     RESPONSE_NOTIFICATION_CAPABILITY,
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
+    corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
     LEGACY_DEFAULT_LAUNCH_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -661,6 +662,10 @@ impl TuiConnection<'_> {
                 }
             }
             Event::TerminalNotification { .. } => {}
+            Event::TerminalImage { route, image } if route == self.active.route => {
+                self.send(None, Body::TerminalImage(image)).await?;
+            }
+            Event::TerminalImage { .. } => {}
             Event::Render(render) if render.route == self.active.route => {
                 self.render(render).await?
             }
@@ -903,6 +908,8 @@ impl TuiConnection<'_> {
             viewport: Some(WireViewport {
                 cols: viewport.cols.get().into(),
                 rows: viewport.rows.get().into(),
+                cell_width_px: None,
+                cell_height_px: None,
             }),
             paste_discarded,
         };
@@ -927,6 +934,7 @@ impl TuiConnection<'_> {
             pointer_shape: render.pointer_shape.map(Into::into),
             kitty_keyboard_flags: render.kitty_keyboard_flags,
             focus_events: render.focus_events,
+            image_placements: render.image_placements,
         };
         let frame = RenderFrame {
             header,
@@ -991,11 +999,14 @@ impl TuiConnection<'_> {
             pointer_shape: None,
             kitty_keyboard_flags: None,
             focus_events: None,
+            image_placements: Vec::new(),
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {
                     rows: viewport.rows.get().into(),
                     cols: viewport.cols.get().into(),
+                    cell_width_px: None,
+                    cell_height_px: None,
                 }),
             }),
         };
@@ -1408,6 +1419,10 @@ async fn attach_target(attach: &Attach) -> Result<AttachTarget, ProtocolFault> {
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == COMMAND_HISTORY_CAPABILITY),
+            kitty_graphics: attach
+                .terminal_capabilities
+                .iter()
+                .any(|name| name == corvid_protocol::KITTY_GRAPHICS_CAPABILITY),
             workspace_ui: pane_writer
                 && attach
                     .terminal_capabilities

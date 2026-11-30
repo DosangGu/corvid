@@ -19,6 +19,14 @@ pub use snapshot::ScreenSnapshot;
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedTerminalImage {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+}
+
 pub struct TerminalScreen {
     engine: ghostty::Ghostty,
     sgr: sgr::Normalizer,
@@ -118,6 +126,32 @@ impl TerminalScreen {
 
     pub fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
         self.engine.resize(viewport)
+    }
+
+    pub fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<Vec<u8>> {
+        self.engine
+            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+    }
+
+    pub fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.engine.set_kitty_graphics_enabled(enabled)
+    }
+
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        self.engine.tick_kitty_animations(now_ms)
+    }
+
+    pub fn image_placements(&self) -> Result<Vec<corvid_protocol::wire::TerminalImagePlacement>> {
+        self.engine.image_placements()
+    }
+
+    pub fn encode_image_png(&self, image_id: u32) -> Result<Option<EncodedTerminalImage>> {
+        self.engine.encode_image_png(image_id)
     }
 
     pub fn redraw(&self, outer: Viewport) -> Result<String> {
@@ -1361,5 +1395,38 @@ mod tests {
             terminal.process(b"\x1b[>0q").unwrap(),
             expected_xtversion.as_bytes()
         );
+    }
+
+    #[test]
+    fn supports_kitty_graphics_queries_placements_png_encoding_and_cell_size() {
+        let mut terminal = terminal(20, 6);
+        terminal.set_kitty_graphics_enabled(true).unwrap();
+        let replies = terminal
+            .resize_with_cell_size(Viewport::new(20, 6).unwrap(), 8, 16)
+            .unwrap();
+        assert!(replies.is_empty());
+        assert_eq!(terminal.process(b"\x1b[16t").unwrap(), b"\x1b[6;16;8t");
+        assert_eq!(terminal.process(b"\x1b[14t").unwrap(), b"\x1b[4;96;160t");
+
+        // Query a=q with 1x1 RGBA pixel (base64 of [255, 0, 0, 255] = "/wAA/w==").
+        let query_reply = terminal
+            .process(b"\x1b_Gi=1,a=q,f=32,s=1,v=1;/wAA/w==\x1b\\")
+            .unwrap();
+        assert_eq!(query_reply, b"\x1b_Gi=1;OK\x1b\\");
+
+        // Transmit and display 1x1 RGBA image at cursor.
+        terminal
+            .process(b"\x1b_Gi=2,a=T,f=32,s=1,v=1,c=2,r=1;/wAA/w==\x1b\\")
+            .unwrap();
+        let placements = terminal.image_placements().unwrap();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].image_id, 2);
+        assert_eq!(placements[0].grid_cols, 2);
+        assert_eq!(placements[0].grid_rows, 1);
+
+        let image = terminal.encode_image_png(2).unwrap().unwrap();
+        assert!(image.generation > 0);
+        assert_eq!((image.width, image.height), (1, 1));
+        assert!(image.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

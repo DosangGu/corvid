@@ -46,6 +46,8 @@ pub(super) enum Operation {
     History = 11,
     ShellHistory = 12,
     SetColors = 13,
+    SetKittyGraphics = 14,
+    GetImage = 15,
 }
 
 #[derive(Clone, Message, PartialEq)]
@@ -70,6 +72,12 @@ struct Request {
     clipboard_reset: bool,
     #[prost(message, optional, tag = "10")]
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+    #[prost(uint32, tag = "11")]
+    cell_width_px: u32,
+    #[prost(uint32, tag = "12")]
+    cell_height_px: u32,
+    #[prost(uint32, tag = "13")]
+    image_id: u32,
 }
 
 #[derive(Message)]
@@ -135,6 +143,16 @@ pub(super) struct Response {
     kitty_keyboard_flags: Option<u32>,
     #[prost(optional, bool, tag = "28")]
     focus_events: Option<bool>,
+    #[prost(message, repeated, tag = "29")]
+    image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
+    #[prost(uint64, tag = "30")]
+    image_generation: u64,
+    #[prost(uint32, tag = "31")]
+    image_width: u32,
+    #[prost(uint32, tag = "32")]
+    image_height: u32,
+    #[prost(bytes = "vec", tag = "33")]
+    image_png: Vec<u8>,
 }
 
 impl Response {
@@ -176,6 +194,7 @@ pub(super) struct Client {
     pub(super) rendered_pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub(super) rendered_kitty_keyboard_flags: u32,
     pub(super) rendered_focus_events: bool,
+    pub(super) rendered_image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
 }
 
 #[derive(Clone)]
@@ -343,6 +362,7 @@ impl Client {
             rendered_pointer_shape: None,
             rendered_kitty_keyboard_flags: 0,
             rendered_focus_events: false,
+            rendered_image_placements: Vec::new(),
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
@@ -391,15 +411,55 @@ impl Client {
         })
     }
 
-    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         let response = self.call(Request {
             operation: Operation::Resize as i32,
             rows: viewport.rows.get().into(),
             cols: viewport.cols.get().into(),
+            cell_width_px,
+            cell_height_px,
             ..Default::default()
         })?;
         ensure!(!response.rejected, "terminal host could not resize the PTY");
         Ok(())
+    }
+
+    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        let response = self.call(Request {
+            operation: Operation::SetKittyGraphics as i32,
+            incremental: enabled,
+            ..Default::default()
+        })?;
+        ensure!(
+            !response.rejected,
+            "terminal host rejected kitty graphics setting"
+        );
+        Ok(())
+    }
+
+    pub(super) fn encode_image_png(
+        &mut self,
+        image_id: u32,
+    ) -> Result<Option<corvid_vt::EncodedTerminalImage>> {
+        let response = self.call(Request {
+            operation: Operation::GetImage as i32,
+            image_id,
+            ..Default::default()
+        })?;
+        if response.rejected || response.image_png.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(corvid_vt::EncodedTerminalImage {
+            generation: response.image_generation,
+            width: response.image_width,
+            height: response.image_height,
+            png_bytes: response.image_png,
+        }))
     }
 
     pub(super) fn render(
@@ -427,6 +487,7 @@ impl Client {
             .and_then(|raw| corvid_protocol::wire::PointerShape::try_from(raw).ok());
         self.rendered_kitty_keyboard_flags = response.kitty_keyboard_flags.unwrap_or(0);
         self.rendered_focus_events = response.focus_events.unwrap_or(false);
+        self.rendered_image_placements = response.image_placements;
         Ok(String::from_utf8(response.bytes)?)
     }
 
@@ -741,7 +802,11 @@ impl Host {
             Operation::Resize => {
                 ensure!(!self.session.input.paste_pending(), "paste is pending");
                 self.session.complete_input_write()?;
-                self.session.resize(viewport(request.cols, request.rows)?)?;
+                self.session.resize_with_cell_size(
+                    viewport(request.cols, request.rows)?,
+                    request.cell_width_px,
+                    request.cell_height_px,
+                )?;
                 self.session.input.fence();
             }
             Operation::Keys => ensure!(
@@ -788,7 +853,21 @@ impl Host {
                 response.pointer_shape = self.session.screen.pointer_shape().map(Into::into);
                 response.kitty_keyboard_flags = Some(self.session.screen.kitty_keyboard_flags());
                 response.focus_events = Some(self.session.screen.focus_events());
+                response.image_placements = self.session.screen.image_placements()?;
                 self.previous = Some(self.session.screen.snapshot()?);
+            }
+            Operation::SetKittyGraphics => {
+                self.session
+                    .screen
+                    .set_kitty_graphics_enabled(request.incremental)?;
+            }
+            Operation::GetImage => {
+                if let Some(image) = self.session.screen.encode_image_png(request.image_id)? {
+                    response.image_generation = image.generation;
+                    response.image_width = image.width;
+                    response.image_height = image.height;
+                    response.image_png = image.png_bytes;
+                }
             }
             Operation::Retain => {
                 ensure!(!self.session.input.paste_pending(), "paste is pending");

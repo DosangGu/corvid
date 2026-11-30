@@ -193,6 +193,10 @@ pub(crate) enum Event {
         route: InputRoute,
         notification: corvid_protocol::wire::TerminalNotification,
     },
+    TerminalImage {
+        route: InputRoute,
+        image: corvid_protocol::wire::TerminalImage,
+    },
     Render(Render),
     ViewChanged {
         route: InputRoute,
@@ -229,6 +233,7 @@ pub(crate) struct Render {
     pub(crate) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub(crate) kitty_keyboard_flags: Option<u32>,
     pub(crate) focus_events: Option<bool>,
+    pub(crate) image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -2144,6 +2149,8 @@ struct Lease {
     viewport: TuiViewport,
     location: Location,
     status: Option<Status>,
+    kitty_graphics_synced: bool,
+    sent_images: HashMap<(Uuid, u32), u64>,
 }
 
 struct Notice {
@@ -2204,6 +2211,8 @@ impl Lease {
             viewport,
             location,
             status: None,
+            kitty_graphics_synced: false,
+            sent_images: HashMap::new(),
         }
     }
 
@@ -2604,8 +2613,65 @@ impl Lease {
         if !self.armed || self.frozen || self.in_flight.is_some() || now < self.next_frame {
             return Ok(());
         }
+        if self.keymap.kitty_graphics && !self.kitty_graphics_synced {
+            let _ = terminal.session.set_kitty_graphics_enabled(true);
+            self.kitty_graphics_synced = true;
+        }
         let Some((ansi, painted)) = self.paint(terminal, scope, now)? else {
             return Ok(());
+        };
+
+        let image_placements = if self.keymap.kitty_graphics
+            && matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
+        {
+            let placements = terminal.session.rendered_image_placements();
+            let pane_id = self.location.pane.to_string();
+            for placement in &placements {
+                if self.sent_images.get(&(terminal.id, placement.image_id))
+                    == Some(&placement.image_generation)
+                {
+                    continue;
+                }
+                if let Ok(Some(encoded)) = terminal.session.encode_image_png(placement.image_id) {
+                    let total_bytes = encoded.png_bytes.len() as u32;
+                    let mut sent_all = true;
+                    for (idx, chunk) in encoded
+                        .png_bytes
+                        .chunks(corvid_protocol::TERMINAL_IMAGE_CHUNK_BYTES)
+                        .enumerate()
+                    {
+                        let offset = (idx * corvid_protocol::TERMINAL_IMAGE_CHUNK_BYTES) as u32;
+                        let image = corvid_protocol::wire::TerminalImage {
+                            pane_id: pane_id.clone(),
+                            image_id: placement.image_id,
+                            image_generation: encoded.generation,
+                            width: encoded.width,
+                            height: encoded.height,
+                            total_bytes,
+                            offset,
+                            png_chunk: chunk.to_vec(),
+                        };
+                        if self
+                            .events
+                            .try_send(Event::TerminalImage {
+                                route: self.route,
+                                image,
+                            })
+                            .is_err()
+                        {
+                            sent_all = false;
+                            break;
+                        }
+                    }
+                    if sent_all {
+                        self.sent_images
+                            .insert((terminal.id, placement.image_id), encoded.generation);
+                    }
+                }
+            }
+            placements
+        } else {
+            Vec::new()
         };
 
         anyhow::ensure!(ansi.len() <= MAX_ANSI, "render payload exceeds frame limit");
@@ -2654,6 +2720,7 @@ impl Lease {
             } else {
                 None
             },
+            image_placements,
             ansi: ansi.into_bytes(),
         };
         self.events

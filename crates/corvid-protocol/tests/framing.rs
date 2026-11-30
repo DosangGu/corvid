@@ -38,6 +38,7 @@ fn render() -> RenderFrame {
             pointer_shape: None,
             kitty_keyboard_flags: None,
             focus_events: None,
+            image_placements: Vec::new(),
         },
         ansi,
     }

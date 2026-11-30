@@ -145,9 +145,39 @@ impl Backend {
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
+        self.resize_with_cell_size(viewport, 0, 0)
+    }
+
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         match self {
-            Self::Local(session) => session.resize(viewport),
-            Self::Hosted(client) => client.resize(viewport),
+            Self::Local(session) => {
+                session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+            }
+            Self::Hosted(client) => {
+                client.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+            }
+        }
+    }
+
+    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        match self {
+            Self::Local(session) => session.screen.set_kitty_graphics_enabled(enabled),
+            Self::Hosted(client) => client.set_kitty_graphics_enabled(enabled),
+        }
+    }
+
+    pub(super) fn encode_image_png(
+        &mut self,
+        image_id: u32,
+    ) -> Result<Option<corvid_vt::EncodedTerminalImage>> {
+        match self {
+            Self::Local(session) => session.screen.encode_image_png(image_id),
+            Self::Hosted(client) => client.encode_image_png(image_id),
         }
     }
 
@@ -256,6 +286,15 @@ impl Backend {
         match self {
             Self::Local(session) => session.screen.focus_events(),
             Self::Hosted(client) => client.rendered_focus_events,
+        }
+    }
+
+    pub(super) fn rendered_image_placements(
+        &self,
+    ) -> Vec<corvid_protocol::wire::TerminalImagePlacement> {
+        match self {
+            Self::Local(session) => session.screen.image_placements().unwrap_or_default(),
+            Self::Hosted(client) => client.rendered_image_placements.clone(),
         }
     }
 

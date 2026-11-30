@@ -50,8 +50,19 @@ impl TerminalSession {
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
+        self.resize_with_cell_size(viewport, 0, 0)
+    }
+
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         self.pty.resize(viewport)?;
-        let replies = self.screen.resize(viewport)?;
+        let replies = self
+            .screen
+            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
         self.input.reply(replies)?;
         Ok(())
     }

@@ -216,13 +216,16 @@ impl Grid {
         Viewport {
             cols: self.cols.get().into(),
             rows: self.rows.get().into(),
+            cell_width_px: None,
+            cell_height_px: None,
         }
     }
 
     fn read(viewport: Viewport) -> Result<Self> {
         let grid = Self::new(viewport.rows.try_into()?, viewport.cols.try_into()?);
         ensure!(
-            viewport == grid.wire(),
+            viewport.cols == u32::from(grid.cols.get())
+                && viewport.rows == u32::from(grid.rows.get()),
             "daemon returned an unsupported viewport"
         );
         Ok(grid)
@@ -385,6 +388,7 @@ struct Snapshot {
     pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     kitty_keyboard_flags: u32,
     focus_events: bool,
+    image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
     view_epoch: u64,
     revision: u64,
 }
@@ -479,6 +483,116 @@ pub(super) struct TerminalNotificationEvent {
     notification: corvid_protocol::wire::TerminalNotification,
 }
 
+struct PendingImageChunks {
+    total_bytes: usize,
+    received_bytes: usize,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct TerminalImageCache {
+    entries: VecDeque<((String, u32, u64), Arc<gpui::RenderImage>)>,
+    pending: HashMap<(String, u32, u64), PendingImageChunks>,
+}
+
+impl TerminalImageCache {
+    const MAX_IMAGES: usize = 64;
+    const MAX_PENDING: usize = 16;
+
+    fn get(&self, pane_id: &str, image_id: u32, generation: u64) -> Option<Arc<gpui::RenderImage>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|((p, id, img_gen), _)| p == pane_id && *id == image_id && *img_gen == generation)
+            .map(|(_, image)| image.clone())
+    }
+
+    fn insert_png(
+        &mut self,
+        pane_id: &str,
+        image_id: u32,
+        generation: u64,
+        png_bytes: &[u8],
+    ) -> bool {
+        if self.get(pane_id, image_id, generation).is_some() {
+            return false;
+        }
+        let Some(image) = decode_png_to_render_image(png_bytes) else {
+            return false;
+        };
+        let key = (pane_id.to_owned(), image_id, generation);
+        self.entries.retain(|(existing, _)| existing != &key);
+        self.entries.push_back((key, image));
+        while self.entries.len() > Self::MAX_IMAGES {
+            self.entries.pop_front();
+        }
+        true
+    }
+
+    fn ingest_chunk(&mut self, chunk: corvid_protocol::wire::TerminalImage) -> bool {
+        let total = chunk.total_bytes as usize;
+        let offset = chunk.offset as usize;
+        if total == 0
+            || total > corvid_protocol::TERMINAL_IMAGE_MAX_BYTES
+            || offset.saturating_add(chunk.png_chunk.len()) > total
+        {
+            return false;
+        }
+        if offset == 0 && chunk.png_chunk.len() == total {
+            return self.insert_png(
+                &chunk.pane_id,
+                chunk.image_id,
+                chunk.image_generation,
+                &chunk.png_chunk,
+            );
+        }
+        let key = (chunk.pane_id, chunk.image_id, chunk.image_generation);
+        if !self.pending.contains_key(&key)
+            && self.pending.len() >= Self::MAX_PENDING
+            && let Some(oldest) = self.pending.keys().next().cloned()
+        {
+            self.pending.remove(&oldest);
+        }
+        let entry = self
+            .pending
+            .entry(key.clone())
+            .or_insert_with(|| PendingImageChunks {
+                total_bytes: total,
+                received_bytes: 0,
+                data: vec![0; total],
+            });
+        if entry.total_bytes != total {
+            self.pending.remove(&key);
+            return false;
+        }
+        entry.data[offset..offset + chunk.png_chunk.len()].copy_from_slice(&chunk.png_chunk);
+        entry.received_bytes = entry.received_bytes.saturating_add(chunk.png_chunk.len());
+        if entry.received_bytes >= entry.total_bytes {
+            let finished = self.pending.remove(&key).unwrap();
+            return self.insert_png(&key.0, key.1, key.2, &finished.data);
+        }
+        false
+    }
+}
+
+fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+    let mut rgba = img.into_rgba8();
+    if rgba.width() == 0
+        || rgba.height() == 0
+        || rgba.width() > corvid_protocol::TERMINAL_IMAGE_MAX_DIMENSION
+        || rgba.height() > corvid_protocol::TERMINAL_IMAGE_MAX_DIMENSION
+    {
+        return None;
+    }
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        rgba,
+    )])))
+}
+
 struct Shared {
     edits: mpsc::Sender<(StateEdit, blocking::SyncSender<()>)>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
@@ -490,6 +604,7 @@ struct Shared {
     ui_changed: watch::Sender<()>,
     ssh_control_reconnect: watch::Sender<()>,
     view_change: Arc<AtomicBool>,
+    images: Arc<std::sync::Mutex<TerminalImageCache>>,
 }
 
 #[derive(Default)]
@@ -501,6 +616,7 @@ struct FrameModes {
     pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     kitty_keyboard_flags: u32,
     focus_events: bool,
+    image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
 }
 
 impl Shared {
@@ -553,6 +669,7 @@ impl Shared {
             pointer_shape: None,
             kitty_keyboard_flags: 0,
             focus_events: false,
+            image_placements: Vec::new(),
             view_epoch: 0,
             revision: 0,
         };
@@ -591,6 +708,34 @@ impl Shared {
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
+            images: Arc::new(std::sync::Mutex::new(TerminalImageCache::default())),
+        }
+    }
+
+    pub(super) fn ingest_terminal_image(&self, chunk: corvid_protocol::wire::TerminalImage) {
+        if let Ok(mut cache) = self.images.lock()
+            && cache.ingest_chunk(chunk)
+        {
+            self.screen_changed.send_replace(());
+        }
+    }
+
+    pub(super) fn has_cached_image(&self, pane_id: &str, image_id: u32, generation: u64) -> bool {
+        self.images
+            .lock()
+            .ok()
+            .is_some_and(|cache| cache.get(pane_id, image_id, generation).is_some())
+    }
+
+    pub(super) fn cache_png_image(
+        &self,
+        pane_id: &str,
+        image_id: u32,
+        generation: u64,
+        png_bytes: &[u8],
+    ) {
+        if let Ok(mut cache) = self.images.lock() {
+            cache.insert_png(pane_id, image_id, generation, png_bytes);
         }
     }
 
@@ -643,6 +788,7 @@ impl Shared {
             state.pointer_shape = modes.pointer_shape;
             state.kitty_keyboard_flags = modes.kitty_keyboard_flags;
             state.focus_events = modes.focus_events;
+            state.image_placements = modes.image_placements;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
@@ -1167,6 +1313,31 @@ impl Session {
 
     pub fn screen_changes(&self) -> watch::Receiver<()> {
         self.shared.screen_changed.subscribe()
+    }
+
+    pub fn resolved_image_placements(
+        &self,
+        pane: &str,
+    ) -> Vec<(
+        corvid_protocol::wire::TerminalImagePlacement,
+        Arc<gpui::RenderImage>,
+    )> {
+        let snapshot = self.shared.snapshot();
+        if !snapshot.active_screen_ready || !in_pane(&snapshot.ui, pane) {
+            return Vec::new();
+        }
+        let Ok(cache) = self.shared.images.lock() else {
+            return Vec::new();
+        };
+        snapshot
+            .image_placements
+            .iter()
+            .filter_map(|placement| {
+                cache
+                    .get(pane, placement.image_id, placement.image_generation)
+                    .map(|img| (*placement, img))
+            })
+            .collect()
     }
 
     pub fn screen<R>(&self, pane: &str, read: impl FnOnce(&Screen) -> R) -> Option<R> {
@@ -2684,6 +2855,16 @@ async fn attach(
             .terminal_capabilities
             .push(corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
@@ -3347,6 +3528,9 @@ impl Client<'_> {
                         }));
                 }
             }
+            Body::TerminalImage(image) => {
+                self.shared.ingest_terminal_image(image);
+            }
             Body::ViewRenamed(_) => {
                 let pending = self.pending.take().context("unexpected rename result")?;
                 ensure!(
@@ -3565,6 +3749,7 @@ impl Client<'_> {
                 pointer_shape,
                 kitty_keyboard_flags,
                 focus_events,
+                image_placements: header.image_placements,
             },
         );
         self.applied = Some((header.render_generation, header.frame_id));

@@ -10,14 +10,19 @@ use corvid_protocol::ansi_screen::{
     Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
-    HistoryCommand, HistoryMark, MouseTrackingMode, ReportedDirectory, TerminalColors,
-    TerminalHistory, WheelEncoding,
+    HistoryCommand, HistoryMark, ImageLayer as WireImageLayer, MouseTrackingMode,
+    ReportedDirectory, TerminalColors, TerminalHistory, TerminalImagePlacement, WheelEncoding,
 };
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
-    TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS,
+    TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES,
+    TERMINAL_IMAGE_MAX_DIMENSION, TERMINAL_IMAGE_MAX_PLACEMENTS,
 };
-use ghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIterator};
+use ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
+use ghostty_vt::render::{
+    CellIterator, CursorVisualStyle, ImageIterator, ImageLayer, KittyPlacementKind, RenderState,
+    RowIterator,
+};
 use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
 use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
 use ghostty_vt::terminal::{
@@ -56,6 +61,9 @@ pub(super) struct Ghostty {
     render_hold_since: Option<Instant>,
     pending_bell: bool,
     last_bell: Option<Instant>,
+    kitty_graphics_enabled: bool,
+    cell_width_px: u32,
+    cell_height_px: u32,
     pub(super) viewport: Viewport,
     pub(super) title: String,
     pub(super) reported_directory: Option<ReportedDirectory>,
@@ -88,8 +96,13 @@ struct TrackedMark {
     label: Option<String>,
 }
 
+static PNG_DECODER_INIT: std::sync::Once = std::sync::Once::new();
+
 impl Ghostty {
     pub(super) fn new(viewport: Viewport) -> Result<Self> {
+        PNG_DECODER_INIT.call_once(|| {
+            let _ = set_png_decoder(Some(Box::new(RustPngDecoder::new())));
+        });
         let mut terminal = Terminal::new(Options {
             cols: viewport.cols.get(),
             rows: viewport.rows.get(),
@@ -129,6 +142,9 @@ impl Ghostty {
             render_hold_since: None,
             pending_bell: false,
             last_bell: None,
+            kitty_graphics_enabled: false,
+            cell_width_px: 0,
+            cell_height_px: 0,
             viewport,
             title: String::new(),
             reported_directory: None,
@@ -374,6 +390,22 @@ impl Ghostty {
         self.commands.push_back(command);
     }
 
+    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            self.terminal
+                .set_kitty_image_storage_limit(32 * 1024 * 1024)?;
+            self.terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
+            self.terminal.set_kitty_image_from_file_allowed(false)?;
+            self.terminal
+                .set_kitty_image_from_shared_mem_allowed(false)?;
+        } else {
+            self.terminal.set_kitty_image_storage_limit(0)?;
+            self.terminal.set_apc_max_bytes_kitty(Some(4096))?;
+        }
+        self.kitty_graphics_enabled = enabled;
+        Ok(())
+    }
+
     pub(super) fn set_color_scheme(&mut self, dark: bool) {
         self.terminal.set_color_scheme(Some(if dark {
             ColorScheme::Dark
@@ -383,11 +415,26 @@ impl Ghostty {
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
-        self.terminal
-            .resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
+        self.resize_with_cell_size(viewport, self.cell_width_px, self.cell_height_px)
+    }
+
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<Vec<u8>> {
+        self.terminal.resize(
+            viewport.cols.get(),
+            viewport.rows.get(),
+            cell_width_px,
+            cell_height_px,
+        )?;
         let mut replies = Vec::new();
         self.drain_events(&mut replies)?;
         self.viewport = viewport;
+        self.cell_width_px = cell_width_px;
+        self.cell_height_px = cell_height_px;
         self.surface.take();
         self.projection.get_mut().take();
         #[cfg(target_os = "linux")]
@@ -395,6 +442,15 @@ impl Ghostty {
             compression.defer(Instant::now());
         }
         Ok(replies)
+    }
+
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(None);
+        }
+        let next = self.terminal.tick_kitty_animations(now_ms)?;
+        self.surface.take();
+        Ok(next)
     }
 
     #[cfg(target_os = "linux")]
@@ -522,6 +578,69 @@ impl Ghostty {
                 Err(error)
             }
         }
+    }
+
+    pub(super) fn image_placements(&self) -> Result<Vec<TerminalImagePlacement>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(Vec::new());
+        }
+        let mut projection = self.projection.borrow_mut();
+        if projection.is_none() {
+            *projection = Some(Projection::new(self.viewport)?);
+        }
+        projection
+            .as_mut()
+            .unwrap()
+            .image_placements(&self.terminal)
+    }
+
+    pub(super) fn encode_image_png(
+        &self,
+        image_id: u32,
+    ) -> Result<Option<crate::EncodedTerminalImage>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(None);
+        }
+        let graphics = self.terminal.kitty_graphics()?;
+        let Some(img) = graphics.image(image_id) else {
+            return Ok(None);
+        };
+        let width = img.width()?;
+        let height = img.height()?;
+        if width == 0
+            || height == 0
+            || width > TERMINAL_IMAGE_MAX_DIMENSION
+            || height > TERMINAL_IMAGE_MAX_DIMENSION
+        {
+            return Ok(None);
+        }
+        let generation = img.generation()?;
+        let format = img.format()?;
+        let data = img.data()?;
+        let png_bytes = match format {
+            ImageFormat::Png => {
+                if data.len() > TERMINAL_IMAGE_MAX_BYTES {
+                    return Ok(None);
+                }
+                data.to_vec()
+            }
+            ImageFormat::Rgba => encode_png_buffer(width, height, image::ColorType::Rgba8, data)?,
+            ImageFormat::Rgb => encode_png_buffer(width, height, image::ColorType::Rgb8, data)?,
+            ImageFormat::GrayAlpha => {
+                encode_png_buffer(width, height, image::ColorType::La8, data)?
+            }
+            ImageFormat::Gray => encode_png_buffer(width, height, image::ColorType::L8, data)?,
+            _ => return Ok(None),
+        };
+        if png_bytes.len() > TERMINAL_IMAGE_MAX_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(crate::EncodedTerminalImage {
+            generation,
+            width,
+            height,
+            png_bytes,
+        }))
     }
 
     pub(super) fn history(&mut self) -> Result<TerminalHistory> {
@@ -733,6 +852,7 @@ struct Projection {
     render: RenderState,
     rows: RowIterator,
     cells: CellIterator,
+    images: ImageIterator,
     screen: Screen,
 }
 
@@ -742,8 +862,52 @@ impl Projection {
             render: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
+            images: ImageIterator::new()?,
             screen: Screen::new(viewport.rows, viewport.cols),
         })
+    }
+
+    fn image_placements(&mut self, terminal: &Terminal) -> Result<Vec<TerminalImagePlacement>> {
+        let snapshot = self.render.update(terminal)?;
+        let mut iter = self.images.update(&snapshot)?;
+        let mut placements = Vec::new();
+        while let Some(item) = iter.next() {
+            if placements.len() >= TERMINAL_IMAGE_MAX_PLACEMENTS {
+                break;
+            }
+            let p = item?;
+            if !matches!(
+                p.kind,
+                KittyPlacementKind::Fixed | KittyPlacementKind::Virtual
+            ) {
+                continue;
+            }
+            let layer = match p.layer {
+                ImageLayer::BelowBackground => WireImageLayer::BelowBackground,
+                ImageLayer::BelowText => WireImageLayer::BelowText,
+                ImageLayer::AboveText => WireImageLayer::AboveText,
+            };
+            placements.push(TerminalImagePlacement {
+                image_id: p.image_id,
+                image_generation: p.image_generation,
+                layer: layer.into(),
+                z: p.z,
+                viewport_col: p.viewport_col,
+                viewport_row: p.viewport_row,
+                grid_cols: p.grid_cols,
+                grid_rows: p.grid_rows,
+                cell_offset_x: p.cell_offset_x,
+                cell_offset_y: p.cell_offset_y,
+                pixel_width: p.pixel_width,
+                pixel_height: p.pixel_height,
+                source_x: p.source_x,
+                source_y: p.source_y,
+                source_width: p.source_width,
+                source_height: p.source_height,
+                placement_id: p.placement_id,
+            });
+        }
+        Ok(placements)
     }
 
     fn update(&mut self, terminal: &Terminal) -> Result<Screen> {
@@ -1012,6 +1176,14 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
             .then_some(bytes);
     }
 
+    if let Some(apc) = bytes
+        .strip_prefix(b"\x1b_G")
+        .and_then(|rest| rest.strip_suffix(b"\x1b\\"))
+    {
+        return (apc.len() <= 512 && apc.iter().all(|byte| (0x20..=0x7e).contains(byte)))
+            .then_some(bytes);
+    }
+
     let body = bytes.strip_prefix(b"\x1b[")?;
     if body == b"0n" {
         Some(bytes)
@@ -1035,6 +1207,16 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         numeric_fields(attributes, None).then_some(bytes)
     } else if let Some(cursor) = body.strip_suffix(b"R") {
         numeric_fields(cursor, Some(2)).then_some(bytes)
+    } else if let Some(size) = body
+        .strip_prefix(b"4;")
+        .and_then(|rest| rest.strip_suffix(b"t"))
+    {
+        numeric_fields(size, Some(2)).then_some(bytes)
+    } else if let Some(size) = body
+        .strip_prefix(b"6;")
+        .and_then(|rest| rest.strip_suffix(b"t"))
+    {
+        numeric_fields(size, Some(2)).then_some(bytes)
     } else if let Some(size) = body
         .strip_prefix(b"8;")
         .and_then(|rest| rest.strip_suffix(b"t"))
@@ -1284,4 +1466,17 @@ fn sanitize_annotation(raw: &[u8]) -> Option<String> {
     }
     let clipped = text[..end].trim();
     (!clipped.is_empty()).then(|| clipped.to_owned())
+}
+
+fn encode_png_buffer(
+    width: u32,
+    height: u32,
+    color: image::ColorType,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder.write_image(data, width, height, color.into())?;
+    Ok(out)
 }

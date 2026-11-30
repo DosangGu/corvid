@@ -482,7 +482,7 @@ fn adapter_applies_corvid_query_prompt_and_clipboard_policy() {
         .process(b"\x1b[3;4H\x1b[c\x1b[5n\x1b[6n\x1b[18t\x1b[>q\x1b[14t")
         .unwrap();
     let expected = format!(
-        "\x1b[?6c\x1b[0n\x1b[3;4R\x1b[8;6;20t\x1bP>|corvid {}\x1b\\",
+        "\x1b[?6c\x1b[0n\x1b[3;4R\x1b[8;6;20t\x1bP>|corvid {}\x1b\\\x1b[4;0;0t",
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(replies, expected.as_bytes());
