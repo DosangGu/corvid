@@ -184,6 +184,8 @@ fn attach_request(label: Option<String>, directory: Option<String>) -> Attach {
         viewport: Some(Viewport {
             cols: 120,
             rows: 28,
+            cell_width_px: None,
+            cell_height_px: None,
         }),
         requested_role: AttachRole::Writer as i32,
         terminal_capabilities: [

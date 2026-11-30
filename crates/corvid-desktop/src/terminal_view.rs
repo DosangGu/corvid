@@ -1240,12 +1240,15 @@ impl Render for TerminalView {
                     terminal.session.resize(&terminal.pane, grid);
                 }
                 let frame = if let Some((displayed, highlight)) = terminal.display(grid) {
-                    let frame = Frame::with_colors(
+                    let mut frame = Frame::with_colors(
                         &displayed.screen,
                         grid,
                         highlight.as_ref(),
                         paint_colors,
                     );
+                    if terminal.history.is_none() {
+                        frame.images = terminal.session.resolved_image_placements(&terminal.pane);
+                    }
                     // Hit testing needs the painted screen even when newer output is available.
                     terminal.displayed.replace(Some(displayed));
                     frame
