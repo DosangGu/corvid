@@ -64,7 +64,12 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
         let request = session.envelope(
             Some("attach".into()),
             Body::Attach(Attach {
-                viewport: Some(Viewport { rows: 24, cols: 80 }),
+                viewport: Some(Viewport {
+                    rows: 24,
+                    cols: 80,
+                    cell_width_px: None,
+                    cell_height_px: None,
+                }),
                 terminal_capabilities: vec!["legacy_vt.v1".into(), CLIPBOARD_WRITE_CAPABILITY.into()],
                 requested_role: AttachRole::Writer as i32,
                 launch: Some(LaunchCommand {

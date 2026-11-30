@@ -1412,6 +1412,8 @@ fn wire_viewport(viewport: Viewport) -> WireViewport {
     WireViewport {
         cols: viewport.cols.get().into(),
         rows: viewport.rows.get().into(),
+        cell_width_px: None,
+        cell_height_px: None,
     }
 }
 

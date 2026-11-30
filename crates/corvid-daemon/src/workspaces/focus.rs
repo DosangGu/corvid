@@ -436,6 +436,8 @@ mod tests {
             viewport: TuiViewport {
                 outer: Viewport::new(80, 24).unwrap(),
                 status_bar: false,
+                cell_width_px: 0,
+                cell_height_px: 0,
             },
             launch: agent_run.is_none().then(|| Launch {
                 argv: ["/bin/sleep", "30"].map(OsString::from).to_vec(),

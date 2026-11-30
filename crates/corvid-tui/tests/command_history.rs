@@ -71,7 +71,12 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
             .envelope(&session.envelope(
                 Some("attach".into()),
                 Body::Attach(Attach {
-                    viewport: Some(Viewport { rows: 12, cols: 10 }),
+                    viewport: Some(Viewport {
+                        rows: 12,
+                        cols: 10,
+                        cell_width_px: None,
+                        cell_height_px: None,
+                    }),
                     terminal_capabilities: vec![
                         "legacy_vt.v1".into(),
                         COMMAND_HISTORY_CAPABILITY.into(),
@@ -164,7 +169,12 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
                 Body::ResizeViewport(ResizeViewport {
                     client_id: route.client_id.clone(),
                     connection_generation: route.connection_generation,
-                    viewport: Some(Viewport { rows: 12, cols: 40 }),
+                    viewport: Some(Viewport {
+                        rows: 12,
+                        cols: 40,
+                        cell_width_px: None,
+                        cell_height_px: None,
+                    }),
                 }),
             ))
             .await?;

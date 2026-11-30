@@ -1400,6 +1400,8 @@ async fn assert_history_after_detach(runtime: &Path) -> Result<()> {
         viewport: Some(Viewport {
             cols: COLS.into(),
             rows: ROWS.into(),
+            cell_width_px: None,
+            cell_height_px: None,
         }),
         ..Default::default()
     }))
