@@ -181,14 +181,26 @@ impl Backend {
         }
     }
 
-    pub(super) fn resize_active(&mut self, viewport: Viewport) -> Result<()> {
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        match self {
+            Self::Local(session) => session.screen.tick_kitty_animations(now_ms),
+            Self::Hosted(client) => client.tick_kitty_animations(now_ms),
+        }
+    }
+
+    pub(super) fn resize_active_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         if let Self::Local(session) = self {
             session.complete_input_write()?;
-            session.resize(viewport)?;
+            session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
             session.input.fence();
             return Ok(());
         }
-        self.resize(viewport)
+        self.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
     }
 
     pub(super) fn preview(&mut self) -> Result<(Viewport, Vec<u8>)> {
@@ -240,61 +252,17 @@ impl Backend {
         }
     }
 
-    pub(super) fn rendered_alternate_screen(&self) -> Option<bool> {
-        match self {
-            Self::Local(session) => Some(session.screen.alternate_screen()),
-            Self::Hosted(client) => client.rendered_alternate_screen,
-        }
-    }
-
     pub(super) fn rendered_wheel_encoding(&self) -> WheelEncoding {
         match self {
             Self::Local(session) => session.screen.wheel_encoding(),
-            Self::Hosted(client) => client.rendered_wheel_encoding,
+            Self::Hosted(client) => client.rendered_meta.wheel_encoding,
         }
     }
 
-    pub(super) fn rendered_mouse_tracking(&self) -> corvid_protocol::wire::MouseTrackingMode {
+    pub(super) fn rendered_meta(&self) -> corvid_protocol::TerminalFrameMeta {
         match self {
-            Self::Local(session) => session.screen.mouse_tracking(),
-            Self::Hosted(client) => client.rendered_mouse_tracking,
-        }
-    }
-
-    pub(super) fn rendered_terminal_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
-        match self {
-            Self::Local(session) => session.screen.effective_colors(),
-            Self::Hosted(client) => client.rendered_terminal_colors.clone(),
-        }
-    }
-
-    pub(super) fn rendered_pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
-        match self {
-            Self::Local(session) => session.screen.pointer_shape(),
-            Self::Hosted(client) => client.rendered_pointer_shape,
-        }
-    }
-
-    pub(super) fn rendered_kitty_keyboard_flags(&self) -> u32 {
-        match self {
-            Self::Local(session) => session.screen.kitty_keyboard_flags(),
-            Self::Hosted(client) => client.rendered_kitty_keyboard_flags,
-        }
-    }
-
-    pub(super) fn rendered_focus_events(&self) -> bool {
-        match self {
-            Self::Local(session) => session.screen.focus_events(),
-            Self::Hosted(client) => client.rendered_focus_events,
-        }
-    }
-
-    pub(super) fn rendered_image_placements(
-        &self,
-    ) -> Vec<corvid_protocol::wire::TerminalImagePlacement> {
-        match self {
-            Self::Local(session) => session.screen.image_placements().unwrap_or_default(),
-            Self::Hosted(client) => client.rendered_image_placements.clone(),
+            Self::Local(session) => session.screen.frame_meta(),
+            Self::Hosted(client) => client.rendered_meta.clone(),
         }
     }
 
