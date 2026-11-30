@@ -36,6 +36,9 @@ fn render() -> RenderFrame {
             mouse_tracking: None,
             terminal_colors: None,
             pointer_shape: None,
+            kitty_keyboard_flags: None,
+            focus_events: None,
+            image_placements: Vec::new(),
         },
         ansi,
     }
