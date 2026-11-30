@@ -99,6 +99,10 @@ impl TerminalScreen {
         self.sgr.expire_program_status();
     }
 
+    pub fn is_render_held(&mut self, now: std::time::Instant) -> bool {
+        self.engine.is_render_held(now)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn compress_idle(&mut self, now: std::time::Instant) {
         self.engine.compress_idle(now);
@@ -1080,5 +1084,37 @@ mod tests {
         terminal.process(b"\x1bc").unwrap();
         assert!(terminal.history().unwrap().marks.is_empty());
         assert!(terminal.user_vars().is_empty());
+    }
+
+    #[test]
+    fn tracks_synchronized_output_render_hold_with_timeout_and_decrqm_replies() {
+        let mut terminal = terminal(40, 10);
+        let now = std::time::Instant::now();
+        assert!(!terminal.is_render_held(now));
+
+        // DECRQM query for Mode 2026 (initially reset -> status 2).
+        let reply = terminal.process(b"\x1b[?2026$p").unwrap();
+        assert_eq!(reply, b"\x1b[?2026;2$y");
+
+        // Enable Mode 2026 -> render is held, and DECRQM reports set (status 1).
+        terminal.process(b"\x1b[?2026hframe-1").unwrap();
+        assert!(terminal.is_render_held(std::time::Instant::now()));
+        assert_eq!(
+            terminal.process(b"\x1b[?2026$p").unwrap(),
+            b"\x1b[?2026;1$y"
+        );
+
+        // Disable Mode 2026 -> render hold releases.
+        terminal.process(b"\x1b[?2026l").unwrap();
+        assert!(!terminal.is_render_held(std::time::Instant::now()));
+
+        // Safety timeout releases a stalled Mode 2026 hold after 1 second.
+        terminal.process(b"\x1b[?2026h").unwrap();
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(!terminal.is_render_held(future));
+        assert_eq!(
+            terminal.process(b"\x1b[?2026$p").unwrap(),
+            b"\x1b[?2026;2$y"
+        );
     }
 }

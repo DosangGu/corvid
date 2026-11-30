@@ -603,7 +603,9 @@ pub(super) async fn run(
                         if !title.is_empty() {
                             pane.title = title.to_owned();
                         }
-                        workspace.publish(shared, true);
+                        if !pane.screen.is_render_held(std::time::Instant::now()) {
+                            workspace.publish(shared, true);
+                        }
                     }
                 }
                 Some(PtyEvent::Exited(pane_id)) => {

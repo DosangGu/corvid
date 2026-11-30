@@ -709,7 +709,15 @@ impl Host {
                 response.reported_directory = self.session.screen.reported_directory();
                 response.execution_context = self.session.screen.execution_context();
                 response.user_vars = self.session.screen.user_vars();
-                response.changed = std::mem::take(&mut self.changed);
+                if self
+                    .session
+                    .screen
+                    .is_render_held(std::time::Instant::now())
+                {
+                    response.changed = false;
+                } else {
+                    response.changed = std::mem::take(&mut self.changed);
+                }
                 if let Some(failure) = self.failure.take() {
                     response.failure = match failure.kind {
                         Kind::Keys => 1,

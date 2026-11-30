@@ -1,7 +1,6 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -34,6 +33,7 @@ const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
 const MAX_ANNOTATION_BYTES: usize = 128;
+const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -51,6 +51,7 @@ pub(super) struct Ghostty {
     prompt_parser: vte::Parser,
     prompt: Prompt,
     pending_st_marker: Option<ShellMarker>,
+    render_hold_since: Option<Instant>,
     pub(super) viewport: Viewport,
     pub(super) title: String,
     pub(super) reported_directory: Option<ReportedDirectory>,
@@ -117,6 +118,7 @@ impl Ghostty {
             prompt_parser: vte::Parser::new(),
             prompt: Prompt::default(),
             pending_st_marker: None,
+            render_hold_since: None,
             viewport,
             title: String::new(),
             reported_directory: None,
@@ -199,6 +201,9 @@ impl Ghostty {
                         );
                         replies.extend_from_slice(reply);
                     }
+                }
+                Event::RenderHold(held) => {
+                    self.render_hold_since = held.then(Instant::now);
                 }
                 _ => {}
             }
@@ -370,6 +375,18 @@ impl Ghostty {
         {
             self.compression = None;
         }
+    }
+
+    pub(super) fn is_render_held(&mut self, now: Instant) -> bool {
+        let Some(since) = self.render_hold_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) >= RENDER_HOLD_TIMEOUT {
+            let _ = self.terminal.set_mode(Mode::SYNC_OUTPUT, false);
+            self.render_hold_since = None;
+            return false;
+        }
+        true
     }
 
     pub(super) fn alternate_screen(&self) -> bool {
@@ -884,6 +901,14 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
 
     let body = bytes.strip_prefix(b"\x1b[")?;
     if body == b"0n" {
+        Some(bytes)
+    } else if let Some(decrqm) = body
+        .strip_prefix(b"?")
+        .and_then(|rest| rest.strip_suffix(b"$y"))
+        && let Some((mode, status)) = split_once_bytes(decrqm, b";")
+        && numeric_fields(mode, Some(1))
+        && matches!(status, b"0" | b"1" | b"2" | b"3" | b"4")
+    {
         Some(bytes)
     } else if let Some(attributes) = body
         .strip_prefix(b"?")
