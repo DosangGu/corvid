@@ -53,8 +53,8 @@ Update `deploy/release-notes.md` in the version preparation PR to `main` to
 trigger **Checks / Release**. The same workflow also runs on `main` four times
 daily (every 6 hours) and can be dispatched manually to validate packaging or
 runtime changes. Runs on `main` and `v*` tag runs of **Publish Corvid Release**
-record their overall outcome in the **Release check** GitHub Environment after
-their qualification jobs complete. Scheduled runs check outside that environment
+(which reuses **Checks / Release**) record their overall outcome in the
+**Release check** GitHub Environment after their qualification jobs complete. Scheduled runs check outside that environment
 whether `Release check` already
 recorded the same commit or has an active run for it, and skip re-running when
 it matches so the environment status is not overwritten. Pull request runs fail

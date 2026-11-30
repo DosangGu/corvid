@@ -1,6 +1,7 @@
 name: Checks / Release
 
 on:
+  workflow_call:
   pull_request:
     branches: [main]
     paths:
@@ -149,7 +150,10 @@ jobs:
   record-environment:
     name: Release check status
     needs: [check, qualify, source-packages]
-    if: always() && github.ref == 'refs/heads/main' && needs.check.outputs.should_run == 'true'
+    if: >-
+      always() &&
+      (github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) &&
+      needs.check.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
