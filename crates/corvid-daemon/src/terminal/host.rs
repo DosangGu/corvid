@@ -192,14 +192,7 @@ pub(super) struct Client {
     pub(super) process_key: Option<crate::native_process::ProcessKey>,
     pub(super) paste_pending: bool,
     pub(super) retained: bool,
-    pub(super) rendered_wheel_encoding: WheelEncoding,
-    pub(super) rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
-    pub(super) rendered_alternate_screen: Option<bool>,
-    pub(super) rendered_terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
-    pub(super) rendered_pointer_shape: Option<corvid_protocol::wire::PointerShape>,
-    pub(super) rendered_kitty_keyboard_flags: u32,
-    pub(super) rendered_focus_events: bool,
-    pub(super) rendered_image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
+    pub(super) rendered_meta: corvid_protocol::TerminalFrameMeta,
 }
 
 #[derive(Clone)]
@@ -360,14 +353,7 @@ impl Client {
             process_key: None,
             paste_pending: false,
             retained: false,
-            rendered_wheel_encoding: WheelEncoding::Disabled,
-            rendered_mouse_tracking: corvid_protocol::wire::MouseTrackingMode::None,
-            rendered_alternate_screen: None,
-            rendered_terminal_colors: None,
-            rendered_pointer_shape: None,
-            rendered_kitty_keyboard_flags: 0,
-            rendered_focus_events: false,
-            rendered_image_placements: Vec::new(),
+            rendered_meta: corvid_protocol::TerminalFrameMeta::default(),
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
@@ -493,16 +479,21 @@ impl Client {
             ..Default::default()
         })?;
         ensure!(!response.rejected, "terminal host could not render");
-        self.rendered_wheel_encoding = response.wheel_encoding();
-        self.rendered_mouse_tracking = response.mouse_tracking();
-        self.rendered_alternate_screen = response.alternate_screen;
-        self.rendered_terminal_colors = response.terminal_colors;
-        self.rendered_pointer_shape = response
+        let wheel_encoding = response.wheel_encoding();
+        let mouse_tracking = response.mouse_tracking();
+        let pointer_shape = response
             .pointer_shape
             .and_then(|raw| corvid_protocol::wire::PointerShape::try_from(raw).ok());
-        self.rendered_kitty_keyboard_flags = response.kitty_keyboard_flags.unwrap_or(0);
-        self.rendered_focus_events = response.focus_events.unwrap_or(false);
-        self.rendered_image_placements = response.image_placements;
+        self.rendered_meta = corvid_protocol::TerminalFrameMeta {
+            wheel_encoding,
+            mouse_tracking: Some(mouse_tracking),
+            alternate_screen: response.alternate_screen,
+            terminal_colors: response.terminal_colors,
+            pointer_shape,
+            kitty_keyboard_flags: response.kitty_keyboard_flags.unwrap_or(0),
+            focus_events: response.focus_events.unwrap_or(false),
+            image_placements: response.image_placements,
+        };
         Ok(String::from_utf8(response.bytes)?)
     }
 

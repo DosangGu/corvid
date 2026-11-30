@@ -2573,6 +2573,8 @@ mod title_tests {
             viewport: TuiViewport {
                 outer: Viewport::new(80, 24).expect("valid viewport"),
                 status_bar: false,
+                cell_width_px: 0,
+                cell_height_px: 0,
             },
             route: InputRoute {
                 client_id: Uuid::new_v4(),
