@@ -14,7 +14,7 @@ use corvid_core::agent::ProcessLiveness;
 
 pub(crate) enum Closed {
     Unchanged,
-    Switched(Switched),
+    Switched(Box<Switched>),
     Detached,
 }
 
@@ -121,10 +121,10 @@ impl Workspaces {
                     next.as_ref().map(Active::view).as_ref(),
                 );
                 Ok(match next {
-                    Some(active) => Closed::Switched(Switched {
+                    Some(active) => Closed::Switched(Box::new(Switched {
                         active,
                         paste_discarded,
-                    }),
+                    })),
                     None => Closed::Detached,
                 })
             })

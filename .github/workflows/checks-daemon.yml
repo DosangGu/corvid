@@ -17,6 +17,7 @@ on:
       - 'crates/corvid-core/**'
       - 'crates/corvid-protocol/**'
       - 'crates/corvid-daemon/**'
+      - 'crates/corvid-vt/**'
       - 'crates/corvid-update/**'
 
 permissions:
@@ -70,5 +71,5 @@ jobs:
           fi
       - name: Compile the protocol library with only the Compio backend
         run: cargo check --locked -p corvid-protocol --no-default-features --features compio --lib
-      - run: cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-daemon -p corvid-update --all-targets -- -D warnings
-      - run: cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-daemon -p corvid-update
+      - run: cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update --all-targets -- -D warnings
+      - run: cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update

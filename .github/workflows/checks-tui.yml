@@ -71,9 +71,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo tree --locked -p corvid-tui -p corvid-desktop --edges normal,build --prefix none > "$RUNNER_TEMP/corvid-client-graph"
-          if grep -E '^(corvid-daemon|ghostty-vt(-sys)?|vt100) ' "$RUNNER_TEMP/corvid-client-graph"; then
-            echo "A client links the daemon" >&2
+          cargo tree --locked -p corvid-tui --edges normal,build --prefix none > "$RUNNER_TEMP/corvid-tui-graph"
+          if grep -E '^(corvid-daemon|corvid-vt|ghostty-vt(-sys)?|vt100) ' "$RUNNER_TEMP/corvid-tui-graph"; then
+            echo "corvid-tui links the daemon or VT engine" >&2
+            exit 1
+          fi
+          cargo tree --locked -p corvid-desktop --edges normal,build --prefix none > "$RUNNER_TEMP/corvid-desktop-graph"
+          if grep -E '^(corvid-daemon|vt100) ' "$RUNNER_TEMP/corvid-desktop-graph"; then
+            echo "corvid-desktop links the daemon or vt100" >&2
             exit 1
           fi
       - name: Build the standalone daemon, CLI, and terminal spike

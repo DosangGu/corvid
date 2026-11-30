@@ -32,9 +32,11 @@ corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
 corvid-tui.workspace = true
 corvid-update.workspace = true
+corvid-vt.workspace = true
 glob.workspace = true
 hex.workspace = true
 icu_properties.workspace = true
+image = { workspace = true, features = ["png"] }
 jiff.workspace = true
 portable-pty.workspace = true
 qwertty-term-input.workspace = true
@@ -57,7 +59,6 @@ windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_Window
 gpui = { workspace = true }
 gpui_platform = { workspace = true, features = ["x11"] }
 libc.workspace = true
-image = { workspace = true, features = ["png"] }
 x11rb.workspace = true
 
 [build-dependencies]

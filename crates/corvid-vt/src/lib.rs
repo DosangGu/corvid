@@ -1,0 +1,272 @@
+use anyhow::Result;
+use corvid_core::Viewport;
+use corvid_protocol::wire::{TerminalHistory, WheelEncoding};
+#[cfg(test)]
+use corvid_protocol::{TERMINAL_HISTORY_MAX_BYTES, TERMINAL_HISTORY_MAX_ROWS};
+
+#[cfg(test)]
+mod benchmark;
+mod ghostty;
+#[cfg(test)]
+mod ghostty_qualification;
+mod history;
+mod reply_filter;
+mod sgr;
+mod snapshot;
+
+pub use corvid_protocol::ansi_screen::Width as CellWidth;
+pub use snapshot::ScreenSnapshot;
+
+const MAX_REPLY_BYTES: usize = 32 * 1024;
+const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedTerminalImage {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+pub struct TerminalScreen {
+    engine: ghostty::Ghostty,
+    sgr: sgr::Normalizer,
+}
+
+impl TerminalScreen {
+    pub fn new(viewport: Viewport) -> Result<Self> {
+        Ok(Self {
+            engine: ghostty::Ghostty::new(viewport)?,
+            sgr: sgr::Normalizer::default(),
+        })
+    }
+
+    pub fn title(&self) -> &str {
+        &self.engine.title
+    }
+
+    pub fn reported_directory(&self) -> Option<corvid_protocol::wire::ReportedDirectory> {
+        self.engine.reported_directory.clone()
+    }
+
+    pub fn process(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut replies = Vec::new();
+        let mut result = Ok(());
+        self.sgr.process(bytes, |chunk| {
+            if result.is_ok() {
+                result = self.engine.process(chunk, &mut replies);
+            }
+        });
+        result?;
+        for (title, body) in self.engine.take_desktop_notifications() {
+            self.sgr.push_desktop_notification(title, body);
+        }
+        let program_replies = self.sgr.take_program_replies();
+        anyhow::ensure!(
+            replies.len() + program_replies.len() <= MAX_REPLY_BYTES,
+            "terminal query reply limit exceeded"
+        );
+        replies.extend(program_replies);
+        Ok(replies)
+    }
+
+    pub fn configure_clipboard(&mut self, enabled: bool, reset: bool) {
+        self.sgr.configure_clipboard(enabled, reset);
+    }
+
+    pub fn set_colors(&mut self, colors: &corvid_protocol::wire::TerminalColors) -> Result<()> {
+        self.sgr.set_base_colors(colors);
+        self.engine.set_colors(colors)
+    }
+
+    pub fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
+        self.sgr.effective_colors()
+    }
+
+    pub fn pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
+        self.sgr.pointer_shape()
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.sgr.take_clipboard()
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<corvid_protocol::wire::TerminalNotification> {
+        self.sgr.take_notifications()
+    }
+
+    pub fn execution_context(&self) -> Option<corvid_protocol::wire::ExecutionContext> {
+        self.sgr.execution_context()
+    }
+
+    pub fn user_vars(&self) -> Vec<corvid_protocol::wire::UserVar> {
+        self.sgr.user_vars()
+    }
+
+    pub fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
+        self.sgr.program_status()
+    }
+
+    pub fn expire_program_status(&mut self) {
+        self.sgr.expire_program_status();
+    }
+
+    pub fn is_render_held(&mut self, now: std::time::Instant) -> bool {
+        self.engine.is_render_held(now)
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        self.engine.take_bell()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn compress_idle(&mut self, now: std::time::Instant) {
+        self.engine.compress_idle(now);
+    }
+
+    pub fn set_color_scheme(&mut self, dark: bool) {
+        self.engine.set_color_scheme(dark);
+    }
+
+    pub fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
+        self.engine.resize(viewport)
+    }
+
+    pub fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<Vec<u8>> {
+        self.engine
+            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+    }
+
+    pub fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.engine.set_kitty_graphics_enabled(enabled)
+    }
+
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        self.engine.tick_kitty_animations(now_ms)
+    }
+
+    pub fn image_placements(&self) -> Result<Vec<corvid_protocol::wire::TerminalImagePlacement>> {
+        self.engine.image_placements()
+    }
+
+    pub fn frame_meta(&self) -> corvid_protocol::TerminalFrameMeta {
+        corvid_protocol::TerminalFrameMeta {
+            wheel_encoding: self.wheel_encoding(),
+            mouse_tracking: Some(self.mouse_tracking()),
+            alternate_screen: Some(self.alternate_screen()),
+            terminal_colors: self.effective_colors(),
+            pointer_shape: self.pointer_shape(),
+            kitty_keyboard_flags: self.kitty_keyboard_flags(),
+            focus_events: self.focus_events(),
+            image_placements: self.image_placements().unwrap_or_default(),
+        }
+    }
+
+    pub fn encode_image_png(&self, image_id: u32) -> Result<Option<EncodedTerminalImage>> {
+        self.engine.encode_image_png(image_id)
+    }
+
+    pub fn redraw(&self, outer: Viewport) -> Result<String> {
+        self.snapshot()?
+            .encode(None, self.bracketed_paste(), outer, None)
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.engine.viewport
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.engine.bracketed_paste()
+    }
+
+    pub fn kitty_keyboard_flags(&self) -> u32 {
+        self.engine.kitty_keyboard_flags()
+    }
+
+    pub fn backarrow_key_mode(&self) -> bool {
+        self.engine.backarrow_key_mode()
+    }
+
+    pub fn alt_esc_prefix(&self) -> bool {
+        self.engine.alt_esc_prefix()
+    }
+
+    pub fn ignore_keypad_with_numlock(&self) -> bool {
+        self.engine.ignore_keypad_with_numlock()
+    }
+
+    pub fn focus_events(&self) -> bool {
+        self.engine.focus_events()
+    }
+
+    pub fn color_scheme_report(&self) -> bool {
+        self.engine.color_scheme_report()
+    }
+
+    pub fn alt_scroll(&self) -> bool {
+        self.engine.alt_scroll()
+    }
+
+    pub fn urxvt_mouse(&self) -> bool {
+        self.engine.urxvt_mouse()
+    }
+
+    pub fn sgr_pixels_mouse(&self) -> bool {
+        self.engine.sgr_pixels_mouse()
+    }
+
+    pub fn shell_prompt(&self) -> Option<bool> {
+        self.engine.shell_prompt()
+    }
+
+    pub fn allows_shell_history(&self) -> bool {
+        !self.alternate_screen()
+            && self.shell_prompt() != Some(false)
+            && self.wheel_encoding() == WheelEncoding::Disabled
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        self.engine.alternate_screen()
+    }
+
+    pub fn wheel_encoding(&self) -> WheelEncoding {
+        self.engine.wheel_encoding()
+    }
+
+    pub fn mouse_tracking(&self) -> corvid_protocol::wire::MouseTrackingMode {
+        self.engine.mouse_tracking()
+    }
+
+    pub fn snapshot(&self) -> Result<ScreenSnapshot> {
+        self.engine.screen().map(ScreenSnapshot)
+    }
+
+    pub fn history(&mut self) -> Result<TerminalHistory> {
+        self.engine.history()
+    }
+
+    pub fn render(
+        &self,
+        previous: Option<&ScreenSnapshot>,
+        outer: Viewport,
+        footer: Option<(u16, &str)>,
+    ) -> Result<String> {
+        self.snapshot()?.encode(previous, true, outer, footer)
+    }
+}
+
+pub fn is_safe_paste(data: &str) -> bool {
+    ghostty_vt::paste::is_safe(data)
+}
+
+pub fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+#[cfg(test)]
+mod tests;

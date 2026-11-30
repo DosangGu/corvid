@@ -18,6 +18,7 @@ on:
       - 'crates/corvid-core/**'
       - 'crates/corvid-protocol/**'
       - 'crates/corvid-daemon/**'
+      - 'crates/corvid-vt/**'
       - 'crates/corvid-update/**'
       - 'deploy/macos/relaunch.swift'
       - 'deploy/macos_package.py'

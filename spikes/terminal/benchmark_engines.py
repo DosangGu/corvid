@@ -9,12 +9,12 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TEST = "terminal::screen::benchmark::measure_engine"
+TEST = "benchmark::measure_engine"
 
 
 def build():
     command = [
-        "cargo", "test", "--locked", "--release", "--lib", "-p", "corvid-daemon",
+        "cargo", "test", "--locked", "--release", "--lib", "-p", "corvid-vt",
         "--no-run", "--message-format=json",
     ]
     result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)

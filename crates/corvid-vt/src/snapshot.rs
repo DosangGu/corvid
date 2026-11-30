@@ -5,17 +5,17 @@ use std::num::NonZeroU16;
 
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
-use corvid_protocol::ansi_screen::{Cell, Decoder, Hyperlink, Screen};
+use corvid_protocol::ansi_screen::{Cell, CursorShape, Decoder, Hyperlink, Screen};
 use unicode_width::UnicodeWidthStr;
 
 const RESET_DRAWING: &str = "\x1b[?6l\x1b[r\x1b[?7h\x1b[0m";
 const MAX_FRAME_BYTES: usize = corvid_protocol::RENDER_LIMIT;
 
 #[derive(Clone)]
-pub(crate) struct ScreenSnapshot(pub(super) Screen);
+pub struct ScreenSnapshot(pub(super) Screen);
 
 impl ScreenSnapshot {
-    pub(crate) fn from_ansi(viewport: Viewport, ansi: &[u8], clip: Option<Viewport>) -> Self {
+    pub fn from_ansi(viewport: Viewport, ansi: &[u8], clip: Option<Viewport>) -> Self {
         let mut decoder = Decoder::new(viewport.rows, viewport.cols);
         decoder.process(ansi);
         let mut screen = decoder.screen().clone();
@@ -25,44 +25,51 @@ impl ScreenSnapshot {
         Self(screen)
     }
 
-    pub(crate) fn clipped(&self, clip: Viewport) -> Self {
+    pub fn screen(&self) -> &Screen {
+        &self.0
+    }
+
+    pub fn into_screen(self) -> Screen {
+        self.0
+    }
+
+    pub fn clipped(&self, clip: Viewport) -> Self {
         let mut screen = self.0.clone();
         screen.clip(clip.rows, clip.cols);
         Self(screen)
     }
 
-    pub(crate) fn matches(&self, previous: &Self) -> bool {
+    pub fn matches(&self, previous: &Self) -> bool {
         self.0.cursor == previous.0.cursor
             && self.size() == previous.size()
             && (0..self.size().0.get()).all(|row| self.0.same_row(&previous.0, row))
     }
 
-    #[cfg(all(test, windows))]
-    pub(crate) fn contents(&self) -> String {
+    pub fn contents(&self) -> String {
         self.0.contents()
     }
 
-    pub(crate) fn size(&self) -> (NonZeroU16, NonZeroU16) {
+    pub fn size(&self) -> (NonZeroU16, NonZeroU16) {
         self.0.size()
     }
 
-    pub(crate) fn cursor_position(&self) -> (u16, u16) {
+    pub fn cursor_position(&self) -> (u16, u16) {
         self.0.cursor_position()
     }
 
-    pub(crate) fn application_cursor(&self) -> bool {
+    pub fn application_cursor(&self) -> bool {
         self.0.application_cursor
     }
 
-    pub(crate) fn application_keypad(&self) -> bool {
+    pub fn application_keypad(&self) -> bool {
         self.0.application_keypad
     }
 
-    pub(crate) fn hide_cursor(&self) -> bool {
+    pub fn hide_cursor(&self) -> bool {
         self.0.hide_cursor()
     }
 
-    pub(crate) fn cell(&self, row: u16, column: u16) -> Option<&Cell> {
+    pub fn cell(&self, row: u16, column: u16) -> Option<&Cell> {
         self.0.cell(row, column)
     }
 
@@ -107,11 +114,20 @@ impl ScreenSnapshot {
         if let Some((row, ansi)) = footer {
             write!(frame, "\x1b[?7l\x1b[{row};1H{ansi}\x1b[0m\x1b[?7h")?;
         }
-        self.encode_cursor(&mut frame, cols == outer.cols)?;
+        self.encode_cursor(
+            &mut frame,
+            cols == outer.cols,
+            previous.and_then(|prev| prev.0.cursor.color),
+        )?;
         let cursor_keys = if self.application_cursor() { 'h' } else { 'l' };
         let paste = if outer_paste { 'h' } else { 'l' };
         let keypad = if self.application_keypad() { '=' } else { '>' };
         write!(frame, "\x1b[?1{cursor_keys}\x1b[?2004{paste}\x1b{keypad}")?;
+        if self.0.reverse_video {
+            frame.push_str("\x1b[?5h");
+        } else if previous.is_some_and(|prev| prev.0.reverse_video) {
+            frame.push_str("\x1b[?5l");
+        }
         ensure!(
             frame.len() <= MAX_FRAME_BYTES,
             "terminal redraw exceeds frame limit"
@@ -119,7 +135,12 @@ impl ScreenSnapshot {
         Ok(frame)
     }
 
-    fn encode_cursor(&self, frame: &mut String, outer_wrap: bool) -> Result<()> {
+    fn encode_cursor(
+        &self,
+        frame: &mut String,
+        outer_wrap: bool,
+        previous_color: Option<(u8, u8, u8)>,
+    ) -> Result<()> {
         let cursor = self.0.cursor;
         let col = cursor.col.min(self.size().1.get() - 1);
         if cursor.wrap_pending && outer_wrap {
@@ -152,8 +173,21 @@ impl ScreenSnapshot {
             write!(frame, "\x1b[{};{}H", cursor.row + 1, col + 1)?;
         }
         cursor.style.paint(frame);
+        let decscusr = match (cursor.shape, cursor.blinking) {
+            (CursorShape::Block, true) => 1,
+            (CursorShape::Block, false) | (CursorShape::BlockHollow, _) => 2,
+            (CursorShape::Underline, true) => 3,
+            (CursorShape::Underline, false) => 4,
+            (CursorShape::Bar, true) => 5,
+            (CursorShape::Bar, false) => 6,
+        };
         let visibility = if cursor.hidden { 'l' } else { 'h' };
-        write!(frame, "\x1b[?25{visibility}")?;
+        write!(frame, "\x1b[{decscusr} q\x1b[?25{visibility}")?;
+        if let Some((r, g, b)) = cursor.color {
+            write!(frame, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x1b\\")?;
+        } else if previous_color.is_some() {
+            frame.push_str("\x1b]112\x1b\\");
+        }
         Ok(())
     }
 }
@@ -210,8 +244,12 @@ fn encode_row(
             let width = 1 + usize::from(cell.is_wide());
             column += width;
             // Keep ordinary text contiguous and correct known width mismatches.
-            if !text.is_ascii() && text.width() != width && column < end {
-                write!(frame, "\x1b[{};{}H", row + 1, column + 1)?;
+            if !text.is_ascii() && column < end {
+                let chars: Vec<char> = text.chars().collect();
+                let (_, ghostty_width) = ghostty_vt::unicode::grapheme_width(&chars);
+                if text.width() != width || usize::from(ghostty_width) != width {
+                    write!(frame, "\x1b[{};{}H", row + 1, column + 1)?;
+                }
             }
             continue;
         }

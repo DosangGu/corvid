@@ -1,0 +1,31 @@
+[package]
+name = "corvid-vt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Shared libghostty-vt terminal screen adapter for Corvid"
+publish = ["crates-io"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+corvid-core.workspace = true
+corvid-protocol = { workspace = true, features = ["ansi-screen"] }
+ghostty-vt = { workspace = true, features = ["kitty-graphics", "png"] }
+image = { workspace = true, features = ["png"] }
+unicode-width.workspace = true
+vte.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+serde_json.workspace = true
+vt100.workspace = true
+
+[lints]
+workspace = true

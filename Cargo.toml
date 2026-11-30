@@ -12,6 +12,7 @@ members = [
     "crates/corvid-protocol",
     "crates/corvid-tui",
     "crates/corvid-update",
+    "crates/corvid-vt",
     "deploy/cargo-desktop",
     "plugins/agent-deck",
     "spikes/terminal",
@@ -24,6 +25,7 @@ default-members = [
     "crates/corvid-daemon",
     "crates/corvid-presentation",
     "crates/corvid-protocol",
+    "crates/corvid-vt",
     "plugins/agent-deck",
     "spikes/terminal",
 ]
@@ -64,6 +66,7 @@ corvid-presentation = { path = "crates/corvid-presentation", version = "=0.11.2"
 corvid-protocol = { path = "crates/corvid-protocol", version = "=0.11.2", default-features = false }
 corvid-tui = { path = "crates/corvid-tui", version = "=0.11.2" }
 corvid-update = { path = "crates/corvid-update", version = "=0.11.2" }
+corvid-vt = { path = "crates/corvid-vt", version = "=0.11.2" }
 crossterm = { version = "=0.29.0", default-features = false }
 dunce = "=1.0.5"
 event-listener = "=5.4.2"

@@ -25,121 +25,124 @@ const WAIT: Duration = Duration::from_secs(18);
 #[compio::test]
 async fn folder_picker_and_fresh_terminals_use_the_execution_hosts_workspace_directory()
 -> Result<()> {
-    #[cfg(windows)]
-    let fixture = tempfile::tempdir()?;
-    #[cfg(unix)]
-    let fixture = tempfile::tempdir_in(std::env::home_dir().context("no home folder")?)?;
-    let runtime = fixture.path().join("run");
-    let state = fixture.path().join("state");
-    let workspace = fixture.path().join("project 한글");
-    std::fs::create_dir(&workspace)?;
-    let other = workspace.join("other");
-    std::fs::create_dir(&other)?;
-    std::fs::write(fixture.path().join("project file"), "")?;
+    Box::pin(async {
+        #[cfg(windows)]
+        let fixture = tempfile::tempdir()?;
+        #[cfg(unix)]
+        let fixture = tempfile::tempdir_in(std::env::home_dir().context("no home folder")?)?;
+        let runtime = fixture.path().join("run");
+        let state = fixture.path().join("state");
+        let workspace = fixture.path().join("project 한글");
+        std::fs::create_dir(&workspace)?;
+        let other = workspace.join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::write(fixture.path().join("project file"), "")?;
 
-    let endpoint = ControlEndpoint::Local(runtime.clone());
-    let mut daemon = start(&runtime, &state, &endpoint)
-        .await
-        .context("starting the first daemon")?;
-    let mut link = open(&endpoint).await?;
-    let prefix = fixture.path().join("project");
-    let matches = link
-        .browse_directories(BrowseDirectories {
-            path: prefix.to_string_lossy().into_owned(),
-            complete: true,
-            ..Default::default()
-        })
-        .await?;
-    ensure!(matches.entries.len() == 1 && matches.entries[0].name == "project 한글");
-    let selected_path = matches.entries[0].path.clone();
+        let endpoint = ControlEndpoint::Local(runtime.clone());
+        let mut daemon = start(&runtime, &state, &endpoint)
+            .await
+            .context("starting the first daemon")?;
+        let mut link = open(&endpoint).await?;
+        let prefix = fixture.path().join("project");
+        let matches = link
+            .browse_directories(BrowseDirectories {
+                path: prefix.to_string_lossy().into_owned(),
+                complete: true,
+                ..Default::default()
+            })
+            .await?;
+        ensure!(matches.entries.len() == 1 && matches.entries[0].name == "project 한글");
+        let selected_path = matches.entries[0].path.clone();
 
-    let invalid = attach_request(
-        Some("Invalid".into()),
-        Some(format!("{selected_path}-gone")),
-    );
-    let id = link.send(Body::Attach(invalid)).await?;
-    let Body::Error(error) = reply(&mut link, &id).await? else {
-        bail!("missing folder error")
-    };
-    ensure!(error.code == "DirectoryNotFound");
-    drop(link);
-    let mut link = open(&endpoint).await?;
-    let initial = attach_request(Some("Project".into()), Some(selected_path));
-    let (_, mut route) = attach(&mut link, initial).await?;
-    #[cfg(unix)]
-    {
-        let mut sequence = 1;
-        assert_directory(&mut link, &route, &mut sequence, &workspace).await?;
-        send_line(&mut link, &route, &mut sequence, b"cd other").await?;
-        assert_directory(&mut link, &route, &mut sequence, &other).await?;
-    }
-    #[cfg(windows)]
-    assert_fresh_directory(&mut link, &route, &workspace).await?;
-
-    for target in [
-        Target::SplitAxis(SplitAxis::Horizontal as i32),
-        Target::SplitAxis(SplitAxis::Vertical as i32),
-        Target::TabLabel("Fresh tab".into()),
-    ] {
-        (_, route) = create(&mut link, &route, target).await?;
-        assert_fresh_directory(&mut link, &route, &workspace).await?;
-    }
-    let (second, route) = create(
-        &mut link,
-        &route,
-        Target::Workspace(WorkspaceCreation {
-            label: "Other".into(),
-            directory: other.to_string_lossy().into_owned(),
-        }),
-    )
-    .await?;
-    assert_fresh_directory(&mut link, &route, &other).await?;
-    drop(link);
-
-    // Wait for the daemon to publish the selection without opening state.json
-    // while Windows is replacing it. Reopening the exact workspace below verifies it.
-    timeout(WAIT, async {
-        loop {
-            match endpoint.status().await?.persistence() {
-                PersistenceState::Saved => return Ok(()),
-                PersistenceState::Pending => sleep(Duration::from_millis(25)).await,
-                state => bail!("workspace metadata persistence is {state:?}"),
-            }
+        let invalid = attach_request(
+            Some("Invalid".into()),
+            Some(format!("{selected_path}-gone")),
+        );
+        let id = link.send(Body::Attach(invalid)).await?;
+        let Body::Error(error) = reply(&mut link, &id).await? else {
+            bail!("missing folder error")
+        };
+        ensure!(error.code == "DirectoryNotFound");
+        drop(link);
+        let mut link = open(&endpoint).await?;
+        let initial = attach_request(Some("Project".into()), Some(selected_path));
+        let (_, mut route) = attach(&mut link, initial).await?;
+        #[cfg(unix)]
+        {
+            let mut sequence = 1;
+            assert_directory(&mut link, &route, &mut sequence, &workspace).await?;
+            send_line(&mut link, &route, &mut sequence, b"cd other").await?;
+            assert_directory(&mut link, &route, &mut sequence, &other).await?;
         }
+        #[cfg(windows)]
+        assert_fresh_directory(&mut link, &route, &workspace).await?;
+
+        for target in [
+            Target::SplitAxis(SplitAxis::Horizontal as i32),
+            Target::SplitAxis(SplitAxis::Vertical as i32),
+            Target::TabLabel("Fresh tab".into()),
+        ] {
+            (_, route) = create(&mut link, &route, target).await?;
+            assert_fresh_directory(&mut link, &route, &workspace).await?;
+        }
+        let (second, route) = create(
+            &mut link,
+            &route,
+            Target::Workspace(WorkspaceCreation {
+                label: "Other".into(),
+                directory: other.to_string_lossy().into_owned(),
+            }),
+        )
+        .await?;
+        assert_fresh_directory(&mut link, &route, &other).await?;
+        drop(link);
+
+        // Wait for the daemon to publish the selection without opening state.json
+        // while Windows is replacing it. Reopening the exact workspace below verifies it.
+        timeout(WAIT, async {
+            loop {
+                match endpoint.status().await?.persistence() {
+                    PersistenceState::Saved => return Ok(()),
+                    PersistenceState::Pending => sleep(Duration::from_millis(25)).await,
+                    state => bail!("workspace metadata persistence is {state:?}"),
+                }
+            }
+        })
+        .await
+        .context("waiting for the workspace metadata to be saved")??;
+        daemon.kill()?;
+        daemon.status().await?;
+        let _daemon = start(&runtime, &state, &endpoint)
+            .await
+            .context("restarting the daemon")?;
+        let mut link = open(&endpoint).await?;
+        let (view, route) = attach(
+            &mut link,
+            Attach {
+                workspace_id: Some(second.workspace_id.clone()),
+                create_tab: Some("After restart".into()),
+                ..attach_request(None, None)
+            },
+        )
+        .await?;
+        ensure!(view.workspace_id == second.workspace_id);
+        assert_fresh_directory(&mut link, &route, &other).await?;
+        drop(link);
+
+        let mut link = open(&endpoint).await?;
+        let ask = Attach {
+            workspace_id: Some(second.workspace_id),
+            create_tab: Some("Override".into()),
+            launch: Some(LaunchCommand {
+                cwd: Some(workspace.as_os_str().as_encoded_bytes().to_vec()),
+                ..Default::default()
+            }),
+            ..attach_request(None, None)
+        };
+        let (_, route) = attach(&mut link, ask).await?;
+        assert_fresh_directory(&mut link, &route, &workspace).await
     })
     .await
-    .context("waiting for the workspace metadata to be saved")??;
-    daemon.kill()?;
-    daemon.status().await?;
-    let _daemon = start(&runtime, &state, &endpoint)
-        .await
-        .context("restarting the daemon")?;
-    let mut link = open(&endpoint).await?;
-    let (view, route) = attach(
-        &mut link,
-        Attach {
-            workspace_id: Some(second.workspace_id.clone()),
-            create_tab: Some("After restart".into()),
-            ..attach_request(None, None)
-        },
-    )
-    .await?;
-    ensure!(view.workspace_id == second.workspace_id);
-    assert_fresh_directory(&mut link, &route, &other).await?;
-    drop(link);
-
-    let mut link = open(&endpoint).await?;
-    let ask = Attach {
-        workspace_id: Some(second.workspace_id),
-        create_tab: Some("Override".into()),
-        launch: Some(LaunchCommand {
-            cwd: Some(workspace.as_os_str().as_encoded_bytes().to_vec()),
-            ..Default::default()
-        }),
-        ..attach_request(None, None)
-    };
-    let (_, route) = attach(&mut link, ask).await?;
-    assert_fresh_directory(&mut link, &route, &workspace).await
 }
 
 async fn start(runtime: &Path, state: &Path, endpoint: &ControlEndpoint) -> Result<Child> {
@@ -184,6 +187,8 @@ fn attach_request(label: Option<String>, directory: Option<String>) -> Attach {
         viewport: Some(Viewport {
             cols: 120,
             rows: 28,
+            cell_width_px: None,
+            cell_height_px: None,
         }),
         requested_role: AttachRole::Writer as i32,
         terminal_capabilities: [
