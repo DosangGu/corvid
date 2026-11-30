@@ -315,7 +315,9 @@ impl DirectWorkspace {
             pixel_height: 0,
         })?;
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
-        let replies = pane.screen.resize(viewport)?;
+        let replies =
+            pane.screen
+                .resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
         if !replies.is_empty() {
             let _ = pane.writer.write_all(&replies);
             let _ = pane.writer.flush();
@@ -497,21 +499,11 @@ impl DirectWorkspace {
         let selected = self.selected.clone();
         let active = self.active_pane();
         let terminal_id = active.map(|pane| pane.terminal_id.clone());
-        let wheel_encoding = active
-            .map_or(corvid_protocol::wire::WheelEncoding::Disabled, |pane| {
-                pane.screen.wheel_encoding()
-            });
-        let mouse_tracking = active.map(|pane| pane.screen.mouse_tracking());
-        let alternate_screen = active.map(|pane| pane.screen.alternate_screen());
-        let terminal_colors = active.and_then(|pane| pane.screen.effective_colors());
-        let pointer_shape = active.and_then(|pane| pane.screen.pointer_shape());
-        let kitty_keyboard_flags = active.map_or(0, |pane| pane.screen.kitty_keyboard_flags());
-        let focus_events = active.is_some_and(|pane| pane.screen.focus_events());
-        let image_placements = active.map_or_else(Vec::new, |pane| {
-            pane.screen.image_placements().unwrap_or_default()
+        let meta = active.map_or_else(corvid_protocol::TerminalFrameMeta::default, |pane| {
+            pane.screen.frame_meta()
         });
         if let Some(pane) = active {
-            for placement in &image_placements {
+            for placement in &meta.image_placements {
                 if !shared.has_cached_image(
                     &selected.pane_id,
                     placement.image_id,
@@ -563,14 +555,7 @@ impl DirectWorkspace {
             state.pane_screens = Arc::new(pane_screens);
             state.pane_order = pane_order;
             state.active_screen_ready = active_screen_ready;
-            state.wheel_encoding = wheel_encoding;
-            state.mouse_tracking = mouse_tracking;
-            state.alternate_screen = alternate_screen;
-            state.terminal_colors = terminal_colors;
-            state.pointer_shape = pointer_shape;
-            state.kitty_keyboard_flags = kitty_keyboard_flags;
-            state.focus_events = focus_events;
-            state.image_placements = image_placements;
+            state.meta = meta;
             state.view_epoch = state.view_epoch.wrapping_add(1);
             super::Changed::View
         });
@@ -620,16 +605,25 @@ pub(super) async fn run(
     let mut workspace = DirectWorkspace::new(destination, &target, initial_grid, events_tx)?;
     workspace.publish(shared, true);
     let anim_epoch = std::time::Instant::now();
+    let mut animations_active = false;
 
     loop {
-        let anim_delay = workspace.active_pane_mut().and_then(|pane| {
-            let now_ms = anim_epoch.elapsed().as_millis() as u64;
-            pane.screen
-                .tick_kitty_animations(now_ms)
-                .ok()
-                .flatten()
-                .map(|ms| std::time::Duration::from_millis(ms.clamp(16, 1000)))
-        });
+        let anim_delay = if animations_active {
+            let delay = workspace.active_pane_mut().and_then(|pane| {
+                let now_ms = anim_epoch.elapsed().as_millis() as u64;
+                pane.screen
+                    .tick_kitty_animations(now_ms)
+                    .ok()
+                    .flatten()
+                    .map(|ms| std::time::Duration::from_millis(ms.clamp(16, 1000)))
+            });
+            if delay.is_none() {
+                animations_active = false;
+            }
+            delay
+        } else {
+            None
+        };
         let anim_sleep = async {
             if let Some(delay) = anim_delay {
                 corvid_async::time::sleep(delay).await;
@@ -658,6 +652,13 @@ pub(super) async fn run(
                         let title = pane.screen.title().trim();
                         if !title.is_empty() {
                             pane.title = title.to_owned();
+                        }
+                        if pane
+                            .screen
+                            .image_placements()
+                            .is_ok_and(|placements| !placements.is_empty())
+                        {
+                            animations_active = true;
                         }
                         if !pane.screen.is_render_held(std::time::Instant::now()) {
                             workspace.publish(shared, true);

@@ -103,9 +103,11 @@ impl Metrics {
     }
 
     pub fn grid(self, bounds: Bounds<Pixels>) -> Grid {
-        Grid::new(
+        Grid::with_cell_size(
             (f32::from(bounds.size.height) / f32::from(self.row)) as u16,
             (f32::from(bounds.size.width) / f32::from(self.column)) as u16,
+            f32::from(self.column).round().max(1.0) as u32,
+            f32::from(self.row).round().max(1.0) as u32,
         )
     }
 
