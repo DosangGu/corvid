@@ -123,7 +123,12 @@ fn client() -> SnapshotEntity {
             terminal_id: Some("terminal".into()),
             selection: Some(location()),
             view_revision: Some(1),
-            viewport: Some(Viewport { cols: 80, rows: 24 }),
+            viewport: Some(Viewport {
+                cols: 80,
+                rows: 24,
+                cell_width_px: None,
+                cell_height_px: None,
+            }),
             writer_leases: vec![WriterLeaseState {
                 workspace_id: "workspace".into(),
                 generation: 2,
