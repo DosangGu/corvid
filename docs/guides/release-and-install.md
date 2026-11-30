@@ -260,7 +260,7 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 | PR to `main` updates `deploy/release-notes.md` | **Checks / Release** fails fast if the `main` base commit already failed in **Release check**; otherwise it builds the five release targets and runs live runtime and installer tests. |
 | Manual **Run workflow** on **Checks / Release** | The same release qualification runs for the selected ref (and updates the **Release check** environment when run on `main`). |
 | Scheduled `main` check (4x daily) | **Checks / Release** runs if `main` has a new commit since the last **Release check** deployment and updates the **Release check** environment. |
-| Push of a `v*` tag | **Publish Corvid Release** publishes the GitHub release and then the Cargo source packages to crates.io. |
+| Push of a `v*` tag | **Publish Corvid Release** runs **Package Corvid**, updates the **Release check** environment with the qualification outcome, and publishes the GitHub release and Cargo source packages to crates.io. |
 
 Release qualification and publication share **Package Corvid**, which calls
 the native build workflow. Desktop packages bundle all five standalone daemon targets for SSH and WSL.

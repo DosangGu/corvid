@@ -15,6 +15,26 @@ jobs:
   package:
     uses: ./.github/workflows/package.yml
 
+  record-environment:
+    name: Release check status
+    needs: package
+    if: always() && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: Release check
+      url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Record release check outcome
+        env:
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        shell: bash
+        run: |
+          echo "package=$PACKAGE_RESULT"
+          if [[ "$PACKAGE_RESULT" != "success" ]]; then
+            exit 1
+          fi
+
   publish:
     needs: package
     runs-on: ubuntu-latest
