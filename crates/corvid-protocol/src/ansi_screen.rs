@@ -182,6 +182,7 @@ pub struct Screen {
     pub cursor: Cursor,
     pub application_cursor: bool,
     pub application_keypad: bool,
+    pub reverse_video: bool,
 }
 
 impl Screen {
@@ -196,6 +197,7 @@ impl Screen {
             cursor: Cursor::default(),
             application_cursor: false,
             application_keypad: false,
+            reverse_video: false,
         }
     }
 

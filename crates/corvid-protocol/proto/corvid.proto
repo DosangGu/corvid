@@ -117,6 +117,7 @@ message Envelope {
     SetPreviewTab set_preview_tab = 143;
     TerminalNotification terminal_notification = 146;
     UpdateTerminalColors update_terminal_colors = 147;
+    TerminalImage terminal_image = 148;
   }
 }
 
@@ -1150,6 +1151,8 @@ enum AttachRole {
 message Viewport {
   uint32 cols = 1;
   uint32 rows = 2;
+  optional uint32 cell_width_px = 3;
+  optional uint32 cell_height_px = 4;
 }
 
 message Attach {
@@ -1497,6 +1500,50 @@ message RenderHeader {
   optional TerminalColors terminal_colors = 13;
   // Mouse pointer shape requested by OSC 22 in this rendered view.
   optional PointerShape pointer_shape = 14;
+  // Kitty keyboard protocol flags active in this rendered view.
+  optional uint32 kitty_keyboard_flags = 15;
+  // Whether DEC Mode 1004 focus reporting is active in this rendered view.
+  optional bool focus_events = 16;
+  // Visible Kitty graphics placements in this rendered view.
+  repeated TerminalImagePlacement image_placements = 17;
+}
+
+enum ImageLayer {
+  IMAGE_LAYER_UNSPECIFIED = 0;
+  IMAGE_LAYER_BELOW_BACKGROUND = 1;
+  IMAGE_LAYER_BELOW_TEXT = 2;
+  IMAGE_LAYER_ABOVE_TEXT = 3;
+}
+
+message TerminalImagePlacement {
+  uint32 image_id = 1;
+  uint64 image_generation = 2;
+  ImageLayer layer = 3;
+  int32 z = 4;
+  int32 viewport_col = 5;
+  int32 viewport_row = 6;
+  uint32 grid_cols = 7;
+  uint32 grid_rows = 8;
+  uint32 cell_offset_x = 9;
+  uint32 cell_offset_y = 10;
+  uint32 pixel_width = 11;
+  uint32 pixel_height = 12;
+  uint32 source_x = 13;
+  uint32 source_y = 14;
+  uint32 source_width = 15;
+  uint32 source_height = 16;
+  uint32 placement_id = 17;
+}
+
+message TerminalImage {
+  string pane_id = 1;
+  uint32 image_id = 2;
+  uint64 image_generation = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 total_bytes = 6;
+  uint32 offset = 7;
+  bytes png_chunk = 8;
 }
 
 enum PointerShape {

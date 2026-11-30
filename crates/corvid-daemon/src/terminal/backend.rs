@@ -145,20 +145,62 @@ impl Backend {
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
+        self.resize_with_cell_size(viewport, 0, 0)
+    }
+
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         match self {
-            Self::Local(session) => session.resize(viewport),
-            Self::Hosted(client) => client.resize(viewport),
+            Self::Local(session) => {
+                session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+            }
+            Self::Hosted(client) => {
+                client.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+            }
         }
     }
 
-    pub(super) fn resize_active(&mut self, viewport: Viewport) -> Result<()> {
+    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        match self {
+            Self::Local(session) => session.screen.set_kitty_graphics_enabled(enabled),
+            Self::Hosted(client) => client.set_kitty_graphics_enabled(enabled),
+        }
+    }
+
+    pub(super) fn encode_image_png(
+        &mut self,
+        image_id: u32,
+    ) -> Result<Option<corvid_vt::EncodedTerminalImage>> {
+        match self {
+            Self::Local(session) => session.screen.encode_image_png(image_id),
+            Self::Hosted(client) => client.encode_image_png(image_id),
+        }
+    }
+
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        match self {
+            Self::Local(session) => session.screen.tick_kitty_animations(now_ms),
+            Self::Hosted(client) => client.tick_kitty_animations(now_ms),
+        }
+    }
+
+    pub(super) fn resize_active_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         if let Self::Local(session) = self {
             session.complete_input_write()?;
-            session.resize(viewport)?;
+            session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
             session.input.fence();
             return Ok(());
         }
-        self.resize(viewport)
+        self.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
     }
 
     pub(super) fn preview(&mut self) -> Result<(Viewport, Vec<u8>)> {
@@ -210,38 +252,17 @@ impl Backend {
         }
     }
 
-    pub(super) fn rendered_alternate_screen(&self) -> Option<bool> {
-        match self {
-            Self::Local(session) => Some(session.screen.alternate_screen()),
-            Self::Hosted(client) => client.rendered_alternate_screen,
-        }
-    }
-
     pub(super) fn rendered_wheel_encoding(&self) -> WheelEncoding {
         match self {
             Self::Local(session) => session.screen.wheel_encoding(),
-            Self::Hosted(client) => client.rendered_wheel_encoding,
+            Self::Hosted(client) => client.rendered_meta.wheel_encoding,
         }
     }
 
-    pub(super) fn rendered_mouse_tracking(&self) -> corvid_protocol::wire::MouseTrackingMode {
+    pub(super) fn rendered_meta(&self) -> corvid_protocol::TerminalFrameMeta {
         match self {
-            Self::Local(session) => session.screen.mouse_tracking(),
-            Self::Hosted(client) => client.rendered_mouse_tracking,
-        }
-    }
-
-    pub(super) fn rendered_terminal_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
-        match self {
-            Self::Local(session) => session.screen.effective_colors(),
-            Self::Hosted(client) => client.rendered_terminal_colors.clone(),
-        }
-    }
-
-    pub(super) fn rendered_pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
-        match self {
-            Self::Local(session) => session.screen.pointer_shape(),
-            Self::Hosted(client) => client.rendered_pointer_shape,
+            Self::Local(session) => session.screen.frame_meta(),
+            Self::Hosted(client) => client.rendered_meta.clone(),
         }
     }
 

@@ -227,6 +227,7 @@ impl DecodeState {
     fn set_private_mode(&mut self, mode: u16, set: bool) {
         match mode {
             1 => self.screen.application_cursor = set,
+            5 => self.screen.reverse_video = set,
             6 => {
                 self.origin = set;
                 self.position(0, 0);
