@@ -481,7 +481,11 @@ fn adapter_applies_corvid_query_prompt_and_clipboard_policy() {
     let replies = terminal
         .process(b"\x1b[3;4H\x1b[c\x1b[5n\x1b[6n\x1b[18t\x1b[>q\x1b[14t")
         .unwrap();
-    assert_eq!(replies, b"\x1b[?6c\x1b[0n\x1b[3;4R\x1b[8;6;20t");
+    let expected = format!(
+        "\x1b[?6c\x1b[0n\x1b[3;4R\x1b[8;6;20t\x1bP>|corvid {}\x1b\\",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(replies, expected.as_bytes());
     for chunk in b"\x1b]52;c;aGVsbG8=\x07\x1b]633;A\x07\x1b]2;shell\x07".chunks(3) {
         assert!(terminal.process(chunk).unwrap().is_empty());
     }

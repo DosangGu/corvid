@@ -21,8 +21,8 @@ use ghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIterat
 use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
 use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
 use ghostty_vt::terminal::{
-    ClipboardWritePolicy, ColorScheme, Event, Mode, Options, Point, PointCoordinate, PointSpace,
-    Terminal,
+    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
+    PointCoordinate, PointSpace, Terminal,
 };
 #[cfg(target_os = "linux")]
 use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
@@ -34,6 +34,7 @@ const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
 const MAX_ANNOTATION_BYTES: usize = 128;
+const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
@@ -53,6 +54,8 @@ pub(super) struct Ghostty {
     prompt: Prompt,
     pending_st_marker: Option<ShellMarker>,
     render_hold_since: Option<Instant>,
+    pending_bell: bool,
+    last_bell: Option<Instant>,
     pub(super) viewport: Viewport,
     pub(super) title: String,
     pub(super) reported_directory: Option<ReportedDirectory>,
@@ -105,6 +108,8 @@ impl Ghostty {
             terminal.set_resize_pull_scrollback(false)?;
         }
         terminal.set_terminfo_name(Some("xterm-256color"))?;
+        terminal.set_device_attributes(Some(DeviceAttributes::default()));
+        terminal.set_xtversion(Some(format!("corvid {}", env!("CARGO_PKG_VERSION"))));
         terminal.set_color_scheme(Some(ColorScheme::Dark));
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
@@ -122,6 +127,8 @@ impl Ghostty {
             prompt: Prompt::default(),
             pending_st_marker: None,
             render_hold_since: None,
+            pending_bell: false,
+            last_bell: None,
             viewport,
             title: String::new(),
             reported_directory: None,
@@ -207,6 +214,16 @@ impl Ghostty {
                 }
                 Event::RenderHold(held) => {
                     self.render_hold_since = held.then(Instant::now);
+                }
+                Event::Bell => {
+                    let now = Instant::now();
+                    if self
+                        .last_bell
+                        .is_none_or(|last| now.saturating_duration_since(last) >= BELL_COOLDOWN)
+                    {
+                        self.pending_bell = true;
+                        self.last_bell = Some(now);
+                    }
                 }
                 _ => {}
             }
@@ -387,6 +404,10 @@ impl Ghostty {
         {
             self.compression = None;
         }
+    }
+
+    pub(super) fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.pending_bell)
     }
 
     pub(super) fn is_render_held(&mut self, now: Instant) -> bool {
@@ -977,6 +998,11 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         .strip_prefix(b"\x1bP")
         .and_then(|rest| rest.strip_suffix(b"\x1b\\"))
     {
+        if let Some(version) = dcs.strip_prefix(b">|") {
+            return (version.len() <= 128
+                && version.iter().all(|byte| (0x20..=0x7e).contains(byte)))
+            .then_some(bytes);
+        }
         let payload = dcs
             .strip_prefix(b"1+r")
             .or_else(|| dcs.strip_prefix(b"0+r"))?;
@@ -1002,6 +1028,11 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         .and_then(|rest| rest.strip_suffix(b"c"))
     {
         numeric_fields(attributes, None).then_some(DEVICE_ATTRIBUTES.as_bytes())
+    } else if let Some(attributes) = body
+        .strip_prefix(b">")
+        .and_then(|rest| rest.strip_suffix(b"c"))
+    {
+        numeric_fields(attributes, None).then_some(bytes)
     } else if let Some(cursor) = body.strip_suffix(b"R") {
         numeric_fields(cursor, Some(2)).then_some(bytes)
     } else if let Some(size) = body

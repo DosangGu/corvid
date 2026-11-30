@@ -103,6 +103,10 @@ impl TerminalScreen {
         self.engine.is_render_held(now)
     }
 
+    pub fn take_bell(&mut self) -> bool {
+        self.engine.take_bell()
+    }
+
     #[cfg(target_os = "linux")]
     pub fn compress_idle(&mut self, now: std::time::Instant) {
         self.engine.compress_idle(now);
@@ -1335,5 +1339,27 @@ mod tests {
         assert!(terminal.alt_scroll());
         assert!(!terminal.urxvt_mouse());
         assert!(!terminal.sgr_pixels_mouse());
+    }
+
+    #[test]
+    fn handles_rate_limited_bell_da2_and_xtversion_queries() {
+        let mut terminal = terminal(20, 4);
+        assert!(!terminal.take_bell());
+
+        terminal.process(b"\x07").unwrap();
+        assert!(terminal.take_bell());
+        assert!(!terminal.take_bell());
+
+        // Rapid consecutive BEL within cooldown is rate-limited.
+        terminal.process(b"\x07").unwrap();
+        assert!(!terminal.take_bell());
+
+        assert_eq!(terminal.process(b"\x1b[c").unwrap(), b"\x1b[?6c");
+        assert_eq!(terminal.process(b"\x1b[>c").unwrap(), b"\x1b[>1;10;0c");
+        let expected_xtversion = format!("\x1bP>|corvid {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            terminal.process(b"\x1b[>0q").unwrap(),
+            expected_xtversion.as_bytes()
+        );
     }
 }
