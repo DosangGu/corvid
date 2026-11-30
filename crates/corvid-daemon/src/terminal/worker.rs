@@ -2033,6 +2033,12 @@ impl Launch {
             .or_else(|| argv.next());
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
+            if self.provider.is_some() {
+                for (key, value) in provider::agent_environment() {
+                    command.env(key, value);
+                }
+                super::locale::configure_shell(&mut command);
+            }
             if let Some((provider, version)) = qualified_provider {
                 command.args(provider::observer_arguments(
                     provider,
