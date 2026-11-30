@@ -51,7 +51,9 @@ impl TerminalSession {
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
         self.pty.resize(viewport)?;
-        self.screen.resize(viewport)
+        let replies = self.screen.resize(viewport)?;
+        self.input.reply(replies)?;
+        Ok(())
     }
 
     pub(super) fn read_output(&mut self) -> Result<(ReadState, bool)> {

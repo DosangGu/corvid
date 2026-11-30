@@ -313,7 +313,11 @@ impl DirectWorkspace {
             pixel_height: 0,
         })?;
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
-        pane.screen.resize(viewport)?;
+        let replies = pane.screen.resize(viewport)?;
+        if !replies.is_empty() {
+            let _ = pane.writer.write_all(&replies);
+            let _ = pane.writer.flush();
+        }
         pane.grid = grid;
         Ok(())
     }

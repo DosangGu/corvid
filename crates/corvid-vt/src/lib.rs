@@ -108,7 +108,11 @@ impl TerminalScreen {
         self.engine.compress_idle(now);
     }
 
-    pub fn resize(&mut self, viewport: Viewport) -> Result<()> {
+    pub fn set_color_scheme(&mut self, dark: bool) {
+        self.engine.set_color_scheme(dark);
+    }
+
+    pub fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
         self.engine.resize(viewport)
     }
 
@@ -143,6 +147,22 @@ impl TerminalScreen {
 
     pub fn focus_events(&self) -> bool {
         self.engine.focus_events()
+    }
+
+    pub fn color_scheme_report(&self) -> bool {
+        self.engine.color_scheme_report()
+    }
+
+    pub fn alt_scroll(&self) -> bool {
+        self.engine.alt_scroll()
+    }
+
+    pub fn urxvt_mouse(&self) -> bool {
+        self.engine.urxvt_mouse()
+    }
+
+    pub fn sgr_pixels_mouse(&self) -> bool {
+        self.engine.sgr_pixels_mouse()
     }
 
     pub fn shell_prompt(&self) -> Option<bool> {
@@ -1284,5 +1304,36 @@ mod tests {
         );
         terminal.process(b"\x1b[?1004l").unwrap();
         assert!(!terminal.focus_events());
+    }
+
+    #[test]
+    fn tracks_color_scheme_2031_in_band_resize_2048_and_mouse_modes() {
+        let mut terminal = terminal(20, 4);
+        assert!(!terminal.color_scheme_report());
+        terminal.process(b"\x1b[?2031h").unwrap();
+        assert!(terminal.color_scheme_report());
+        assert_eq!(terminal.process(b"\x1b[?996n").unwrap(), b"\x1b[?997;1n");
+        terminal.set_color_scheme(false);
+        assert_eq!(terminal.process(b"\x1b[?996n").unwrap(), b"\x1b[?997;2n");
+
+        terminal.process(b"\x1b[?2048h").unwrap();
+        let resize_reply = terminal.resize(Viewport::new(40, 12).unwrap()).unwrap();
+        assert_eq!(resize_reply, b"\x1b[48;12;40;0;0t");
+
+        assert!(terminal.alt_scroll());
+        assert!(!terminal.urxvt_mouse());
+        assert!(!terminal.sgr_pixels_mouse());
+        terminal
+            .process(b"\x1b[?1007l\x1b[?1015h\x1b[?1016h")
+            .unwrap();
+        assert!(!terminal.alt_scroll());
+        assert!(terminal.urxvt_mouse());
+        assert!(terminal.sgr_pixels_mouse());
+        terminal
+            .process(b"\x1b[?1007h\x1b[?1015l\x1b[?1016l")
+            .unwrap();
+        assert!(terminal.alt_scroll());
+        assert!(!terminal.urxvt_mouse());
+        assert!(!terminal.sgr_pixels_mouse());
     }
 }

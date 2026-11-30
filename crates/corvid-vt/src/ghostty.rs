@@ -21,7 +21,8 @@ use ghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIterat
 use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
 use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
 use ghostty_vt::terminal::{
-    ClipboardWritePolicy, Event, Mode, Options, Point, PointCoordinate, PointSpace, Terminal,
+    ClipboardWritePolicy, ColorScheme, Event, Mode, Options, Point, PointCoordinate, PointSpace,
+    Terminal,
 };
 #[cfg(target_os = "linux")]
 use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
@@ -104,6 +105,7 @@ impl Ghostty {
             terminal.set_resize_pull_scrollback(false)?;
         }
         terminal.set_terminfo_name(Some("xterm-256color"))?;
+        terminal.set_color_scheme(Some(ColorScheme::Dark));
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
         terminal.set_default_color_palette(Some(default_palette(None)))?;
@@ -355,10 +357,19 @@ impl Ghostty {
         self.commands.push_back(command);
     }
 
-    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
+    pub(super) fn set_color_scheme(&mut self, dark: bool) {
+        self.terminal.set_color_scheme(Some(if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }));
+    }
+
+    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
         self.terminal
             .resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
-        self.terminal.events().for_each(drop);
+        let mut replies = Vec::new();
+        self.drain_events(&mut replies)?;
         self.viewport = viewport;
         self.surface.take();
         self.projection.get_mut().take();
@@ -366,7 +377,7 @@ impl Ghostty {
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
-        Ok(())
+        Ok(replies)
     }
 
     #[cfg(target_os = "linux")]
@@ -418,6 +429,22 @@ impl Ghostty {
 
     pub(super) fn focus_events(&self) -> bool {
         self.mode(Mode::FOCUS_EVENT)
+    }
+
+    pub(super) fn color_scheme_report(&self) -> bool {
+        self.mode(Mode::COLOR_SCHEME_REPORT)
+    }
+
+    pub(super) fn alt_scroll(&self) -> bool {
+        self.mode(Mode::ALT_SCROLL)
+    }
+
+    pub(super) fn urxvt_mouse(&self) -> bool {
+        self.mode(Mode::URXVT_MOUSE)
+    }
+
+    pub(super) fn sgr_pixels_mouse(&self) -> bool {
+        self.mode(Mode::SGR_PIXELS_MOUSE)
     }
 
     pub(super) fn shell_prompt(&self) -> Option<bool> {
@@ -982,6 +1009,16 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         .and_then(|rest| rest.strip_suffix(b"t"))
     {
         numeric_fields(size, Some(2)).then_some(bytes)
+    } else if let Some(size) = body
+        .strip_prefix(b"48;")
+        .and_then(|rest| rest.strip_suffix(b"t"))
+    {
+        numeric_fields(size, Some(4)).then_some(bytes)
+    } else if let Some(scheme) = body
+        .strip_prefix(b"?997;")
+        .and_then(|rest| rest.strip_suffix(b"n"))
+    {
+        matches!(scheme, b"1" | b"2").then_some(bytes)
     } else if let Some(kitty) = body
         .strip_prefix(b"?")
         .and_then(|rest| rest.strip_suffix(b"u"))
