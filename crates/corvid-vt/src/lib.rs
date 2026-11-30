@@ -1428,5 +1428,18 @@ mod tests {
         assert!(image.generation > 0);
         assert_eq!((image.width, image.height), (1, 1));
         assert!(image.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Relative placement anchored to parent placement p=1 on image 2.
+        terminal
+            .process(b"\x1b_Ga=p,i=2,p=1,c=1,r=1\x1b\\")
+            .unwrap();
+        terminal
+            .process(b"\x1b_Ga=p,i=2,p=2,P=2,Q=1,H=1,V=1,c=1,r=1\x1b\\")
+            .unwrap();
+        let relative_placements = terminal.image_placements().unwrap();
+        assert!(relative_placements.iter().any(|p| p.placement_id == 2));
+
+        // Calling tick_kitty_animations on non-animated image returns None cleanly.
+        assert_eq!(terminal.tick_kitty_animations(0).unwrap(), None);
     }
 }

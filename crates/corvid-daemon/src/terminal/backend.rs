@@ -181,6 +181,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        match self {
+            Self::Local(session) => session.screen.tick_kitty_animations(now_ms),
+            Self::Hosted(client) => client.tick_kitty_animations(now_ms),
+        }
+    }
+
     pub(super) fn resize_active(&mut self, viewport: Viewport) -> Result<()> {
         if let Self::Local(session) = self {
             session.complete_input_write()?;

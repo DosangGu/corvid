@@ -48,6 +48,7 @@ pub(super) enum Operation {
     SetColors = 13,
     SetKittyGraphics = 14,
     GetImage = 15,
+    TickAnimations = 16,
 }
 
 #[derive(Clone, Message, PartialEq)]
@@ -78,6 +79,8 @@ struct Request {
     cell_height_px: u32,
     #[prost(uint32, tag = "13")]
     image_id: u32,
+    #[prost(uint64, tag = "14")]
+    now_ms: u64,
 }
 
 #[derive(Message)]
@@ -153,6 +156,8 @@ pub(super) struct Response {
     image_height: u32,
     #[prost(bytes = "vec", tag = "33")]
     image_png: Vec<u8>,
+    #[prost(uint64, optional, tag = "34")]
+    next_animation_ms: Option<u64>,
 }
 
 impl Response {
@@ -460,6 +465,16 @@ impl Client {
             height: response.image_height,
             png_bytes: response.image_png,
         }))
+    }
+
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        let response = self.call(Request {
+            operation: Operation::TickAnimations as i32,
+            now_ms,
+            ..Default::default()
+        })?;
+        ensure!(!response.rejected, "terminal host rejected animation tick");
+        Ok(response.next_animation_ms)
     }
 
     pub(super) fn render(
@@ -868,6 +883,10 @@ impl Host {
                     response.image_height = image.height;
                     response.image_png = image.png_bytes;
                 }
+            }
+            Operation::TickAnimations => {
+                response.next_animation_ms =
+                    self.session.screen.tick_kitty_animations(request.now_ms)?;
             }
             Operation::Retain => {
                 ensure!(!self.session.input.paste_pending(), "paste is pending");

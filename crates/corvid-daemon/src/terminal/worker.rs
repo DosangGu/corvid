@@ -2151,6 +2151,8 @@ struct Lease {
     status: Option<Status>,
     kitty_graphics_synced: bool,
     sent_images: HashMap<(Uuid, u32), u64>,
+    anim_epoch: Instant,
+    next_animation_due: Option<Instant>,
 }
 
 struct Notice {
@@ -2213,6 +2215,8 @@ impl Lease {
             status: None,
             kitty_graphics_synced: false,
             sent_images: HashMap::new(),
+            anim_epoch: Instant::now(),
+            next_animation_due: None,
         }
     }
 
@@ -2613,9 +2617,23 @@ impl Lease {
         if !self.armed || self.frozen || self.in_flight.is_some() || now < self.next_frame {
             return Ok(());
         }
-        if self.keymap.kitty_graphics && !self.kitty_graphics_synced {
-            let _ = terminal.session.set_kitty_graphics_enabled(true);
-            self.kitty_graphics_synced = true;
+        if self.keymap.kitty_graphics {
+            if !self.kitty_graphics_synced {
+                let _ = terminal.session.set_kitty_graphics_enabled(true);
+                self.kitty_graphics_synced = true;
+            }
+            if self.next_animation_due.is_some_and(|due| now >= due) {
+                let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
+                if terminal
+                    .session
+                    .tick_kitty_animations(now_ms)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    terminal.dirty = true;
+                }
+            }
         }
         let Some((ansi, painted)) = self.paint(terminal, scope, now)? else {
             return Ok(());
@@ -2624,6 +2642,13 @@ impl Lease {
         let image_placements = if self.keymap.kitty_graphics
             && matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
         {
+            let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
+            self.next_animation_due = terminal
+                .session
+                .tick_kitty_animations(now_ms)
+                .ok()
+                .flatten()
+                .map(|delay_ms| now + Duration::from_millis(delay_ms.max(33)));
             let placements = terminal.session.rendered_image_placements();
             let pane_id = self.location.pane.to_string();
             for placement in &placements {

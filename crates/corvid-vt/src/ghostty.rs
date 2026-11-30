@@ -878,7 +878,9 @@ impl Projection {
             let p = item?;
             if !matches!(
                 p.kind,
-                KittyPlacementKind::Fixed | KittyPlacementKind::Virtual
+                KittyPlacementKind::Fixed
+                    | KittyPlacementKind::Virtual
+                    | KittyPlacementKind::Relative
             ) {
                 continue;
             }
