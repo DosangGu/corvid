@@ -92,6 +92,35 @@ impl Notifications {
         }
     }
 
+    pub(super) fn push_desktop_notification(&mut self, title: String, body: String, now: Instant) {
+        let mut bounded_title = String::new();
+        append_bounded(
+            &mut bounded_title,
+            &sanitize_single_line(&title),
+            TERMINAL_NOTIFICATION_MAX_TITLE_BYTES,
+        );
+        let mut bounded_body = String::new();
+        append_bounded(
+            &mut bounded_body,
+            &sanitize_multiline(&body),
+            TERMINAL_NOTIFICATION_MAX_BODY_BYTES,
+        );
+        if bounded_title.is_empty() && bounded_body.is_empty() {
+            return;
+        }
+        if bounded_title.is_empty() {
+            let mut promoted = String::new();
+            append_bounded(
+                &mut promoted,
+                &sanitize_single_line(&body),
+                TERMINAL_NOTIFICATION_MAX_TITLE_BYTES,
+            );
+            self.push_show(String::new(), promoted, String::new(), now);
+        } else {
+            self.push_show(String::new(), bounded_title, bounded_body, now);
+        }
+    }
+
     pub(super) fn take(&mut self) -> Vec<TerminalNotification> {
         std::mem::take(&mut self.pending)
     }

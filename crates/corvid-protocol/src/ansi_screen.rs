@@ -149,12 +149,24 @@ impl Cell {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+    BlockHollow,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub row: u16,
     pub col: u16,
     pub wrap_pending: bool,
     pub hidden: bool,
     pub style: Style,
+    pub shape: CursorShape,
+    pub blinking: bool,
+    pub color: Option<(u8, u8, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +182,7 @@ pub struct Screen {
     pub cursor: Cursor,
     pub application_cursor: bool,
     pub application_keypad: bool,
+    pub reverse_video: bool,
 }
 
 impl Screen {
@@ -184,6 +197,7 @@ impl Screen {
             cursor: Cursor::default(),
             application_cursor: false,
             application_keypad: false,
+            reverse_video: false,
         }
     }
 

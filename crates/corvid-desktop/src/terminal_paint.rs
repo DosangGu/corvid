@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use corvid_protocol::ansi_screen::{Cell, Color, Screen, UnderlineStyle as CellUnderlineStyle};
+use corvid_protocol::ansi_screen::{
+    Cell, Color, CursorShape, Screen, UnderlineStyle as CellUnderlineStyle,
+};
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
 };
@@ -101,9 +103,11 @@ impl Metrics {
     }
 
     pub fn grid(self, bounds: Bounds<Pixels>) -> Grid {
-        Grid::new(
+        Grid::with_cell_size(
             (f32::from(bounds.size.height) / f32::from(self.row)) as u16,
             (f32::from(bounds.size.width) / f32::from(self.column)) as u16,
+            f32::from(self.column).round().max(1.0) as u32,
+            f32::from(self.row).round().max(1.0) as u32,
         )
     }
 
@@ -123,10 +127,22 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PaintCursor {
+    row: u16,
+    col: u16,
+    shape: CursorShape,
+    color: u32,
+}
+
 pub struct Frame {
     spans: Vec<Span>,
-    cursor: Option<(u16, u16)>,
+    cursor: Option<PaintCursor>,
     background: u32,
+    pub images: Vec<(
+        corvid_protocol::wire::TerminalImagePlacement,
+        std::sync::Arc<gpui::RenderImage>,
+    )>,
 }
 
 impl Default for Frame {
@@ -135,6 +151,7 @@ impl Default for Frame {
             spans: Vec::new(),
             cursor: None,
             background: BACKGROUND,
+            images: Vec::new(),
         }
     }
 }
@@ -227,8 +244,11 @@ impl Frame {
         screen: &Screen,
         grid: Grid,
         selection: Option<&Range<(u16, u16)>>,
-        colors: PaintColors,
+        mut colors: PaintColors,
     ) -> Self {
+        if screen.reverse_video {
+            std::mem::swap(&mut colors.foreground, &mut colors.background);
+        }
         let (rows, cols) = screen.size();
         let mut spans: Vec<Span> = Vec::new();
         for row in 0..rows.get().min(grid.rows.get()) {
@@ -275,12 +295,21 @@ impl Frame {
             }
         }
         let (row, col) = screen.cursor_position();
+        let cursor_color = screen.cursor.color.map_or(colors.foreground, |(r, g, b)| {
+            u32::from_be_bytes([0, r, g, b])
+        });
         let cursor = (selection.is_none() && !screen.hide_cursor() && row < grid.rows.get())
-            .then_some((row, col.min(grid.cols.get() - 1)));
+            .then_some(PaintCursor {
+                row,
+                col: col.min(grid.cols.get() - 1),
+                shape: screen.cursor.shape,
+                color: cursor_color,
+            });
         Self {
             spans,
             cursor,
             background: colors.background,
+            images: Vec::new(),
         }
     }
 
@@ -296,6 +325,13 @@ impl Frame {
         // ShapedLine::paint creates a scene layer per span. A terminal can have
         // thousands of one-cell spans; inserting each into GPUI's bounds tree
         // is costly on the UI thread. Batch backgrounds and glyphs in separate layers.
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::BelowBackground,
+            window,
+        );
         window.paint_layer(|window| {
             for span in &self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
@@ -307,6 +343,13 @@ impl Frame {
                 }
             }
         });
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::BelowText,
+            window,
+        );
         window.paint_layer(|window| {
             for span in self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
@@ -342,16 +385,16 @@ impl Frame {
             }
         });
         if let Some(marked) = marked
-            && let Some((row, col)) = self.cursor
+            && let Some(cursor) = self.cursor
         {
-            let cell = metrics.cell(bounds.origin, row, col, 1);
+            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
             if marked.is_empty() {
                 window.paint_quad(fill(
                     Bounds {
                         origin: cell.origin,
                         size: size(px(2.), metrics.row),
                     },
-                    rgb(0xe4e4e7),
+                    rgb(cursor.color),
                 ));
             } else {
                 let style = Style {
@@ -377,8 +420,93 @@ impl Frame {
                 let origin = cell.origin + point(px(0.), metrics.baseline - marked_baseline);
                 let _ = marked.paint(origin, metrics.row, gpui::TextAlign::Left, None, window, cx);
             }
+        } else if let Some(cursor) = self.cursor {
+            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
+            let snapped = graphic::snap(cell, window.scale_factor());
+            match cursor.shape {
+                CursorShape::Bar => {
+                    window.paint_quad(fill(
+                        Bounds::new(snapped.origin, size(px(2.), snapped.size.height)),
+                        rgb(cursor.color),
+                    ));
+                }
+                CursorShape::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            snapped.origin + point(px(0.), snapped.size.height - px(2.)),
+                            size(snapped.size.width, px(2.)),
+                        ),
+                        rgb(cursor.color),
+                    ));
+                }
+                CursorShape::BlockHollow => {
+                    window.paint_quad(gpui::outline(
+                        snapped,
+                        rgb(cursor.color),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+                CursorShape::Block => {
+                    window.paint_quad(fill(snapped, gpui::rgba((cursor.color << 8) | 0x55)));
+                }
+            }
         }
+        paint_image_layer(
+            bounds,
+            metrics,
+            &self.images,
+            corvid_protocol::wire::ImageLayer::AboveText,
+            window,
+        );
     }
+}
+
+fn paint_image_layer(
+    bounds: Bounds<Pixels>,
+    metrics: Metrics,
+    images: &[(
+        corvid_protocol::wire::TerminalImagePlacement,
+        std::sync::Arc<gpui::RenderImage>,
+    )],
+    layer: corvid_protocol::wire::ImageLayer,
+    window: &mut Window,
+) {
+    let mut layer_items: Vec<_> = images
+        .iter()
+        .filter(|(placement, _)| placement.layer() == layer)
+        .collect();
+    if layer_items.is_empty() {
+        return;
+    }
+    layer_items.sort_by_key(|(placement, _)| placement.z);
+    window.paint_layer(|window| {
+        for (placement, image) in layer_items {
+            let x = bounds.origin.x
+                + metrics.column * (placement.viewport_col as f32)
+                + px(placement.cell_offset_x as f32);
+            let y = bounds.origin.y
+                + metrics.row * (placement.viewport_row as f32)
+                + px(placement.cell_offset_y as f32);
+            let w = if placement.pixel_width > 0 {
+                px(placement.pixel_width as f32)
+            } else {
+                metrics.column * (placement.grid_cols.max(1) as f32)
+            };
+            let h = if placement.pixel_height > 0 {
+                px(placement.pixel_height as f32)
+            } else {
+                metrics.row * (placement.grid_rows.max(1) as f32)
+            };
+            let _ = window.paint_image(
+                bounds,
+                Bounds::new(point(x, y), size(w, h)),
+                gpui::Corners::default(),
+                image.clone(),
+                0,
+                false,
+            );
+        }
+    });
 }
 
 pub fn link_underline(
