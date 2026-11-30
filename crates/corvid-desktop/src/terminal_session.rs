@@ -384,6 +384,7 @@ struct Snapshot {
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     kitty_keyboard_flags: u32,
+    focus_events: bool,
     view_epoch: u64,
     revision: u64,
 }
@@ -499,6 +500,7 @@ struct FrameModes {
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     kitty_keyboard_flags: u32,
+    focus_events: bool,
 }
 
 impl Shared {
@@ -550,6 +552,7 @@ impl Shared {
             terminal_colors: None,
             pointer_shape: None,
             kitty_keyboard_flags: 0,
+            focus_events: false,
             view_epoch: 0,
             revision: 0,
         };
@@ -639,6 +642,7 @@ impl Shared {
             state.terminal_colors = modes.terminal_colors;
             state.pointer_shape = modes.pointer_shape;
             state.kitty_keyboard_flags = modes.kitty_keyboard_flags;
+            state.focus_events = modes.focus_events;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
@@ -1197,6 +1201,11 @@ impl Session {
         } else {
             0
         }
+    }
+
+    pub fn focus_events(&self, pane: &str) -> bool {
+        let snapshot = self.shared.snapshot();
+        in_pane(&snapshot.ui, pane) && snapshot.focus_events
     }
 
     pub fn set_preview_tab(&self, tab: Option<&str>) {
@@ -3543,6 +3552,7 @@ impl Client<'_> {
         }
         let pointer_shape = header.pointer_shape.map(|_| header.pointer_shape());
         let kitty_keyboard_flags = header.kitty_keyboard_flags.unwrap_or(0);
+        let focus_events = header.focus_events.unwrap_or(false);
         self.shared.apply_ansi(
             self.selected.pane_id.clone(),
             &mut self.parser,
@@ -3554,6 +3564,7 @@ impl Client<'_> {
                 terminal_colors: header.terminal_colors,
                 pointer_shape,
                 kitty_keyboard_flags,
+                focus_events,
             },
         );
         self.applied = Some((header.render_generation, header.frame_id));

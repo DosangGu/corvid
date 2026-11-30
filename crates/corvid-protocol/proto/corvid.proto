@@ -1499,6 +1499,8 @@ message RenderHeader {
   optional PointerShape pointer_shape = 14;
   // Kitty keyboard protocol flags active in this rendered view.
   optional uint32 kitty_keyboard_flags = 15;
+  // Whether DEC Mode 1004 focus reporting is active in this rendered view.
+  optional bool focus_events = 16;
 }
 
 enum PointerShape {

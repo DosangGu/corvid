@@ -228,6 +228,7 @@ pub(crate) struct Render {
     pub(crate) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pub(crate) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub(crate) kitty_keyboard_flags: Option<u32>,
+    pub(crate) focus_events: Option<bool>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -2645,6 +2646,11 @@ impl Lease {
                 LastFrame::Terminal(_) | LastFrame::Composition
             ) {
                 Some(terminal.session.rendered_kitty_keyboard_flags())
+            } else {
+                None
+            },
+            focus_events: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
+                Some(terminal.session.rendered_focus_events())
             } else {
                 None
             },

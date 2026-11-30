@@ -252,6 +252,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn rendered_focus_events(&self) -> bool {
+        match self {
+            Self::Local(session) => session.screen.focus_events(),
+            Self::Hosted(client) => client.rendered_focus_events,
+        }
+    }
+
     pub(super) fn set_colors(
         &mut self,
         colors: corvid_protocol::wire::TerminalColors,

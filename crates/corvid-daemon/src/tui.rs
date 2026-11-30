@@ -926,6 +926,7 @@ impl TuiConnection<'_> {
             terminal_colors: render.terminal_colors,
             pointer_shape: render.pointer_shape.map(Into::into),
             kitty_keyboard_flags: render.kitty_keyboard_flags,
+            focus_events: render.focus_events,
         };
         let frame = RenderFrame {
             header,
@@ -989,6 +990,7 @@ impl TuiConnection<'_> {
             terminal_colors: None,
             pointer_shape: None,
             kitty_keyboard_flags: None,
+            focus_events: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

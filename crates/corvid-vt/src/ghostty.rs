@@ -416,6 +416,10 @@ impl Ghostty {
         self.mode(Mode::NUMLOCK_KEYPAD)
     }
 
+    pub(super) fn focus_events(&self) -> bool {
+        self.mode(Mode::FOCUS_EVENT)
+    }
+
     pub(super) fn shell_prompt(&self) -> Option<bool> {
         self.prompt.phase
     }

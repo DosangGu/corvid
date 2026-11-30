@@ -141,6 +141,10 @@ impl TerminalScreen {
         self.engine.ignore_keypad_with_numlock()
     }
 
+    pub fn focus_events(&self) -> bool {
+        self.engine.focus_events()
+    }
+
     pub fn shell_prompt(&self) -> Option<bool> {
         self.engine.shell_prompt()
     }
@@ -1266,5 +1270,19 @@ mod tests {
         assert!(is_safe_paste("hello world"));
         assert!(!is_safe_paste("rm -rf /\n"));
         assert!(!is_safe_paste("abc\x1b[201~def"));
+    }
+
+    #[test]
+    fn tracks_focus_event_mode_1004() {
+        let mut terminal = terminal(20, 4);
+        assert!(!terminal.focus_events());
+        terminal.process(b"\x1b[?1004h").unwrap();
+        assert!(terminal.focus_events());
+        assert_eq!(
+            terminal.process(b"\x1b[?1004$p").unwrap(),
+            b"\x1b[?1004;1$y"
+        );
+        terminal.process(b"\x1b[?1004l").unwrap();
+        assert!(!terminal.focus_events());
     }
 }
