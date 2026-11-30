@@ -36,6 +36,7 @@ fn render() -> RenderFrame {
             mouse_tracking: None,
             terminal_colors: None,
             pointer_shape: None,
+            kitty_keyboard_flags: None,
         },
         ansi,
     }

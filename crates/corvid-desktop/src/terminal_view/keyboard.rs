@@ -5,7 +5,12 @@ use qwertty_term_input::key_mods::{Mods, OptionAsAlt};
 
 /// Translate a GPUI key press to PTY input. Returning None leaves delivery to
 /// the platform text input handler, including dead keys and IME composition.
-pub(super) fn encode(stroke: &Keystroke, cursor: bool, keypad: bool) -> Option<Vec<u8>> {
+pub(super) fn encode(
+    stroke: &Keystroke,
+    cursor: bool,
+    keypad: bool,
+    kitty_flags: u32,
+) -> Option<Vec<u8>> {
     let modifiers = stroke.modifiers;
     let name = stroke.key.as_str();
     let character = match name {
@@ -37,13 +42,18 @@ pub(super) fn encode(stroke: &Keystroke, cursor: bool, keypad: bool) -> Option<V
         ..KeyEvent::default()
     };
 
-    // Keep the conventional encodings used by shells for text shortcuts,
-    // backtab, and unmodified keys (including application cursor/keypad mode).
-    // Encode other chords with their modifier bits so apps can bind them.
-    let legacy = !modifiers.modified()
-        || (key == Key::Tab && modifiers == Modifiers::shift())
+    let active_kitty = KittyFlags {
+        disambiguate: kitty_flags & 1 != 0,
+        report_events: kitty_flags & 2 != 0,
+        report_alternates: kitty_flags & 4 != 0,
+        report_all: kitty_flags & 8 != 0,
+        report_associated: kitty_flags & 16 != 0,
+    };
+    let legacy = (!modifiers.modified() && !active_kitty.report_all)
+        || (key == Key::Tab && modifiers == Modifiers::shift() && !active_kitty.disambiguate)
         || (character.is_some_and(|ch| ch.is_ascii())
-            && (modifiers == Modifiers::control() || modifiers == Modifiers::alt()));
+            && (modifiers == Modifiers::control() || modifiers == Modifiers::alt())
+            && !active_kitty.disambiguate);
     let mut options = Options {
         cursor_key_application: cursor,
         keypad_key_application: keypad,
@@ -58,9 +68,13 @@ pub(super) fn encode(stroke: &Keystroke, cursor: bool, keypad: bool) -> Option<V
             return Some(bytes);
         }
     }
-    options.kitty_flags = KittyFlags {
-        disambiguate: true,
-        ..KittyFlags::default()
+    options.kitty_flags = if kitty_flags != 0 {
+        active_kitty
+    } else {
+        KittyFlags {
+            disambiguate: true,
+            ..KittyFlags::default()
+        }
     };
     let bytes = key_encode::encode(&event, &options);
     (!bytes.is_empty()).then_some(bytes)
@@ -132,14 +146,20 @@ mod tests {
         ] {
             let key = Keystroke::parse(stroke).unwrap();
             assert_eq!(
-                encode(&key, false, false).as_deref(),
+                encode(&key, false, false, 0).as_deref(),
                 Some(expected),
                 "{stroke}"
             );
         }
         let up = Keystroke::parse("up").unwrap();
-        assert_eq!(encode(&up, false, false).unwrap(), b"\x1b[A");
-        assert_eq!(encode(&up, true, false).unwrap(), b"\x1bOA");
+        assert_eq!(encode(&up, false, false, 0).unwrap(), b"\x1b[A");
+        assert_eq!(encode(&up, true, false, 0).unwrap(), b"\x1bOA");
+
+        let shift_enter = Keystroke::parse("shift-enter").unwrap();
+        assert_eq!(
+            encode(&shift_enter, false, false, 1).unwrap(),
+            b"\x1b[13;2u"
+        );
     }
 
     #[test]
@@ -156,7 +176,7 @@ mod tests {
             "alt-s->ß",
         ] {
             assert!(
-                encode(&Keystroke::parse(stroke).unwrap(), false, false).is_none(),
+                encode(&Keystroke::parse(stroke).unwrap(), false, false, 0).is_none(),
                 "{stroke}"
             );
         }

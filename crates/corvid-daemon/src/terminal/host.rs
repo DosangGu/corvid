@@ -131,6 +131,8 @@ pub(super) struct Response {
     pointer_shape: Option<i32>,
     #[prost(message, repeated, tag = "26")]
     pub(super) user_vars: Vec<corvid_protocol::wire::UserVar>,
+    #[prost(optional, uint32, tag = "27")]
+    kitty_keyboard_flags: Option<u32>,
 }
 
 impl Response {
@@ -170,6 +172,7 @@ pub(super) struct Client {
     pub(super) rendered_alternate_screen: Option<bool>,
     pub(super) rendered_terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pub(super) rendered_pointer_shape: Option<corvid_protocol::wire::PointerShape>,
+    pub(super) rendered_kitty_keyboard_flags: u32,
 }
 
 #[derive(Clone)]
@@ -335,6 +338,7 @@ impl Client {
             rendered_alternate_screen: None,
             rendered_terminal_colors: None,
             rendered_pointer_shape: None,
+            rendered_kitty_keyboard_flags: 0,
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
@@ -417,6 +421,7 @@ impl Client {
         self.rendered_pointer_shape = response
             .pointer_shape
             .and_then(|raw| corvid_protocol::wire::PointerShape::try_from(raw).ok());
+        self.rendered_kitty_keyboard_flags = response.kitty_keyboard_flags.unwrap_or(0);
         Ok(String::from_utf8(response.bytes)?)
     }
 
@@ -776,6 +781,7 @@ impl Host {
                 response.alternate_screen = Some(self.session.screen.alternate_screen());
                 response.terminal_colors = self.session.screen.effective_colors();
                 response.pointer_shape = self.session.screen.pointer_shape().map(Into::into);
+                response.kitty_keyboard_flags = Some(self.session.screen.kitty_keyboard_flags());
                 self.previous = Some(self.session.screen.snapshot()?);
             }
             Operation::Retain => {

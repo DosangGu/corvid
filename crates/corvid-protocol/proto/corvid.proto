@@ -1497,6 +1497,8 @@ message RenderHeader {
   optional TerminalColors terminal_colors = 13;
   // Mouse pointer shape requested by OSC 22 in this rendered view.
   optional PointerShape pointer_shape = 14;
+  // Kitty keyboard protocol flags active in this rendered view.
+  optional uint32 kitty_keyboard_flags = 15;
 }
 
 enum PointerShape {

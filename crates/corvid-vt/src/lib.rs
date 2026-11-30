@@ -125,6 +125,22 @@ impl TerminalScreen {
         self.engine.bracketed_paste()
     }
 
+    pub fn kitty_keyboard_flags(&self) -> u32 {
+        self.engine.kitty_keyboard_flags()
+    }
+
+    pub fn backarrow_key_mode(&self) -> bool {
+        self.engine.backarrow_key_mode()
+    }
+
+    pub fn alt_esc_prefix(&self) -> bool {
+        self.engine.alt_esc_prefix()
+    }
+
+    pub fn ignore_keypad_with_numlock(&self) -> bool {
+        self.engine.ignore_keypad_with_numlock()
+    }
+
     pub fn shell_prompt(&self) -> Option<bool> {
         self.engine.shell_prompt()
     }
@@ -163,6 +179,10 @@ impl TerminalScreen {
     ) -> Result<String> {
         self.snapshot()?.encode(previous, true, outer, footer)
     }
+}
+
+pub fn is_safe_paste(data: &str) -> bool {
+    ghostty_vt::paste::is_safe(data)
 }
 
 pub fn is_bidi_control(ch: char) -> bool {
@@ -1228,5 +1248,23 @@ mod tests {
         outer.process(frame.as_bytes());
         outer.process(diff.as_bytes());
         assert!(!outer.screen().reverse_video);
+    }
+
+    #[test]
+    fn tracks_kitty_keyboard_flags_queries_and_paste_safety() {
+        let mut terminal = terminal(20, 4);
+        assert_eq!(terminal.kitty_keyboard_flags(), 0);
+        assert_eq!(terminal.process(b"\x1b[?u").unwrap(), b"\x1b[?0u");
+
+        terminal.process(b"\x1b[>5u").unwrap();
+        assert_eq!(terminal.kitty_keyboard_flags(), 5);
+        assert_eq!(terminal.process(b"\x1b[?u").unwrap(), b"\x1b[?5u");
+
+        terminal.process(b"\x1b[<u").unwrap();
+        assert_eq!(terminal.kitty_keyboard_flags(), 0);
+
+        assert!(is_safe_paste("hello world"));
+        assert!(!is_safe_paste("rm -rf /\n"));
+        assert!(!is_safe_paste("abc\x1b[201~def"));
     }
 }

@@ -716,6 +716,9 @@ impl TerminalView {
             self.set_notice(corvid_core::PASTE_LIMIT_NOTICE, cx);
             return;
         }
+        if !corvid_vt::is_safe_paste(&text) {
+            self.set_notice("Pasted multi-line text", cx);
+        }
         self.session.send(&self.pane, text.into_bytes(), true);
     }
 
@@ -1160,7 +1163,8 @@ impl TerminalView {
                 .session
                 .screen(&self.pane, |s| (s.application_cursor, s.application_keypad))
                 .unwrap_or_default();
-            let Some(bytes) = keyboard::encode(key, cursor, keypad) else {
+            let kitty_flags = self.session.kitty_keyboard_flags(&self.pane);
+            let Some(bytes) = keyboard::encode(key, cursor, keypad, kitty_flags) else {
                 return;
             };
             self.selection = None;

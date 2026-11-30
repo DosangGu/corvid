@@ -245,6 +245,13 @@ impl Backend {
         }
     }
 
+    pub(super) fn rendered_kitty_keyboard_flags(&self) -> u32 {
+        match self {
+            Self::Local(session) => session.screen.kitty_keyboard_flags(),
+            Self::Hosted(client) => client.rendered_kitty_keyboard_flags,
+        }
+    }
+
     pub(super) fn set_colors(
         &mut self,
         colors: corvid_protocol::wire::TerminalColors,

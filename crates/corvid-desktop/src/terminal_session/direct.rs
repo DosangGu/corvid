@@ -499,6 +499,7 @@ impl DirectWorkspace {
         let alternate_screen = active.map(|pane| pane.screen.alternate_screen());
         let terminal_colors = active.and_then(|pane| pane.screen.effective_colors());
         let pointer_shape = active.and_then(|pane| pane.screen.pointer_shape());
+        let kitty_keyboard_flags = active.map_or(0, |pane| pane.screen.kitty_keyboard_flags());
         let pane_screens: HashMap<String, Arc<Screen>> = self
             .panes
             .iter()
@@ -540,6 +541,7 @@ impl DirectWorkspace {
             state.alternate_screen = alternate_screen;
             state.terminal_colors = terminal_colors;
             state.pointer_shape = pointer_shape;
+            state.kitty_keyboard_flags = kitty_keyboard_flags;
             state.view_epoch = state.view_epoch.wrapping_add(1);
             super::Changed::View
         });

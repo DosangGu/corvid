@@ -227,6 +227,7 @@ pub(crate) struct Render {
     pub(crate) alternate_screen: Option<bool>,
     pub(crate) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
     pub(crate) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
+    pub(crate) kitty_keyboard_flags: Option<u32>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -2636,6 +2637,14 @@ impl Lease {
             },
             pointer_shape: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
                 terminal.session.rendered_pointer_shape()
+            } else {
+                None
+            },
+            kitty_keyboard_flags: if matches!(
+                painted,
+                LastFrame::Terminal(_) | LastFrame::Composition
+            ) {
+                Some(terminal.session.rendered_kitty_keyboard_flags())
             } else {
                 None
             },

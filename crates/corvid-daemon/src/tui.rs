@@ -925,6 +925,7 @@ impl TuiConnection<'_> {
             mouse_tracking: Some(render.mouse_tracking.into()),
             terminal_colors: render.terminal_colors,
             pointer_shape: render.pointer_shape.map(Into::into),
+            kitty_keyboard_flags: render.kitty_keyboard_flags,
         };
         let frame = RenderFrame {
             header,
@@ -987,6 +988,7 @@ impl TuiConnection<'_> {
             mouse_tracking: None,
             terminal_colors: None,
             pointer_shape: None,
+            kitty_keyboard_flags: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

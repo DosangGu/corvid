@@ -398,6 +398,24 @@ impl Ghostty {
         self.mode(Mode::BRACKETED_PASTE)
     }
 
+    pub(super) fn kitty_keyboard_flags(&self) -> u32 {
+        self.terminal
+            .kitty_keyboard_flags()
+            .map_or(0, |flags| u32::from(flags.bits()))
+    }
+
+    pub(super) fn backarrow_key_mode(&self) -> bool {
+        self.mode(Mode::BACKARROW_KEY_MODE)
+    }
+
+    pub(super) fn alt_esc_prefix(&self) -> bool {
+        self.mode(Mode::ALT_ESC_PREFIX)
+    }
+
+    pub(super) fn ignore_keypad_with_numlock(&self) -> bool {
+        self.mode(Mode::NUMLOCK_KEYPAD)
+    }
+
     pub(super) fn shell_prompt(&self) -> Option<bool> {
         self.prompt.phase
     }
@@ -960,6 +978,11 @@ fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         .and_then(|rest| rest.strip_suffix(b"t"))
     {
         numeric_fields(size, Some(2)).then_some(bytes)
+    } else if let Some(kitty) = body
+        .strip_prefix(b"?")
+        .and_then(|rest| rest.strip_suffix(b"u"))
+    {
+        numeric_fields(kitty, Some(1)).then_some(bytes)
     } else {
         None
     }
