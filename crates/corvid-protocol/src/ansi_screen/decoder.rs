@@ -7,7 +7,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vte::{Params, Parser, Perform};
 
 use super::{
-    Cell, Color, Cursor, Hyperlink, Row, Screen, Style, UnderlineStyle, Width, sanitize_hyperlink,
+    Cell, Color, Cursor, CursorShape, Hyperlink, Row, Screen, Style, UnderlineStyle, Width,
+    sanitize_hyperlink,
 };
 
 const MAX_GRAPHEME_BYTES: usize = 96;
@@ -236,6 +237,7 @@ impl DecodeState {
                     self.screen.cursor.wrap_pending = false;
                 }
             }
+            12 => self.screen.cursor.blinking = set,
             25 => self.screen.cursor.hidden = !set,
             _ => {}
         }
@@ -335,6 +337,19 @@ impl Perform for DecodeState {
                     self.set_private_mode(mode, command == 'h');
                 }
             }
+            (b" ", 'q') => {
+                let (shape, blinking) = match first {
+                    0 | 1 => (CursorShape::Block, true),
+                    2 => (CursorShape::Block, false),
+                    3 => (CursorShape::Underline, true),
+                    4 => (CursorShape::Underline, false),
+                    5 => (CursorShape::Bar, true),
+                    6 => (CursorShape::Bar, false),
+                    _ => return,
+                };
+                self.screen.cursor.shape = shape;
+                self.screen.cursor.blinking = blinking;
+            }
             _ => {}
         }
     }
@@ -359,6 +374,18 @@ impl Perform for DecodeState {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if params.first() == Some(&b"112".as_slice()) {
+            self.screen.cursor.color = None;
+            return;
+        }
+        if params.first() == Some(&b"12".as_slice()) {
+            if let Some(raw) = params.get(1).copied()
+                && let Some(rgb) = parse_osc_color(raw)
+            {
+                self.screen.cursor.color = Some(rgb);
+            }
+            return;
+        }
         if params.first() != Some(&b"8".as_slice()) {
             return;
         }
@@ -452,6 +479,42 @@ fn read_color(kind: u16, mut values: impl Iterator<Item = u16>) -> Option<Color>
         2 => Some(Color::Rgb(channel()?, channel()?, channel()?)),
         _ => None,
     }
+}
+
+fn parse_osc_color(raw: &[u8]) -> Option<(u8, u8, u8)> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if let Some(hex) = s.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    if let Some(rgb) = s.strip_prefix("rgb:") {
+        let mut parts = rgb.split('/');
+        let r = parse_osc_component(parts.next()?)?;
+        let g = parse_osc_component(parts.next()?)?;
+        let b = parse_osc_component(parts.next()?)?;
+        if parts.next().is_none() {
+            return Some((r, g, b));
+        }
+    }
+    None
+}
+
+fn parse_osc_component(part: &str) -> Option<u8> {
+    if !(1..=4).contains(&part.len()) {
+        return None;
+    }
+    let val = u16::from_str_radix(part, 16).ok()?;
+    Some(match part.len() {
+        1 => (val as u8) * 17,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

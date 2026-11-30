@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use corvid_protocol::ansi_screen::{Cell, Color, Screen, UnderlineStyle as CellUnderlineStyle};
+use corvid_protocol::ansi_screen::{
+    Cell, Color, CursorShape, Screen, UnderlineStyle as CellUnderlineStyle,
+};
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
 };
@@ -123,9 +125,17 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PaintCursor {
+    row: u16,
+    col: u16,
+    shape: CursorShape,
+    color: u32,
+}
+
 pub struct Frame {
     spans: Vec<Span>,
-    cursor: Option<(u16, u16)>,
+    cursor: Option<PaintCursor>,
     background: u32,
 }
 
@@ -275,8 +285,16 @@ impl Frame {
             }
         }
         let (row, col) = screen.cursor_position();
+        let cursor_color = screen.cursor.color.map_or(colors.foreground, |(r, g, b)| {
+            u32::from_be_bytes([0, r, g, b])
+        });
         let cursor = (selection.is_none() && !screen.hide_cursor() && row < grid.rows.get())
-            .then_some((row, col.min(grid.cols.get() - 1)));
+            .then_some(PaintCursor {
+                row,
+                col: col.min(grid.cols.get() - 1),
+                shape: screen.cursor.shape,
+                color: cursor_color,
+            });
         Self {
             spans,
             cursor,
@@ -342,16 +360,16 @@ impl Frame {
             }
         });
         if let Some(marked) = marked
-            && let Some((row, col)) = self.cursor
+            && let Some(cursor) = self.cursor
         {
-            let cell = metrics.cell(bounds.origin, row, col, 1);
+            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
             if marked.is_empty() {
                 window.paint_quad(fill(
                     Bounds {
                         origin: cell.origin,
                         size: size(px(2.), metrics.row),
                     },
-                    rgb(0xe4e4e7),
+                    rgb(cursor.color),
                 ));
             } else {
                 let style = Style {
@@ -376,6 +394,36 @@ impl Frame {
                 let marked_baseline = centered_baseline(metrics.row, marked.ascent, marked.descent);
                 let origin = cell.origin + point(px(0.), metrics.baseline - marked_baseline);
                 let _ = marked.paint(origin, metrics.row, gpui::TextAlign::Left, None, window, cx);
+            }
+        } else if let Some(cursor) = self.cursor {
+            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
+            let snapped = graphic::snap(cell, window.scale_factor());
+            match cursor.shape {
+                CursorShape::Bar => {
+                    window.paint_quad(fill(
+                        Bounds::new(snapped.origin, size(px(2.), snapped.size.height)),
+                        rgb(cursor.color),
+                    ));
+                }
+                CursorShape::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            snapped.origin + point(px(0.), snapped.size.height - px(2.)),
+                            size(snapped.size.width, px(2.)),
+                        ),
+                        rgb(cursor.color),
+                    ));
+                }
+                CursorShape::BlockHollow => {
+                    window.paint_quad(gpui::outline(
+                        snapped,
+                        rgb(cursor.color),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+                CursorShape::Block => {
+                    window.paint_quad(fill(snapped, gpui::rgba((cursor.color << 8) | 0x55)));
+                }
             }
         }
     }

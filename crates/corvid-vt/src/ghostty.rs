@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
 use corvid_protocol::ansi_screen::{
-    Cell as FrameCell, Color, Cursor, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
+    Cell as FrameCell, Color, Cursor, CursorShape, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
     Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
@@ -17,7 +17,7 @@ use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
     TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS,
 };
-use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIterator};
 use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
 use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
 use ghostty_vt::terminal::{
@@ -758,6 +758,8 @@ impl Projection {
             }
             self.screen.replace_row(index, line, wrapped);
         }
+        let render_cursor = snapshot.cursor()?;
+        let cursor_color = snapshot.cursor_color()?;
         snapshot.clean()?;
         let attributes = terminal.cursor_style()?;
         self.screen.cursor = Cursor {
@@ -766,6 +768,14 @@ impl Projection {
             wrap_pending: terminal.is_cursor_pending_wrap()?,
             hidden: !terminal.is_cursor_visible()?,
             style: convert_style(attributes, attributes.bg_color),
+            shape: match render_cursor.visual_style {
+                CursorVisualStyle::Bar => CursorShape::Bar,
+                CursorVisualStyle::Underline => CursorShape::Underline,
+                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
+                _ => CursorShape::Block,
+            },
+            blinking: render_cursor.blinking,
+            color: cursor_color.map(|c| (c.r, c.g, c.b)),
         };
         self.screen.application_cursor = terminal.mode(Mode::DECCKM)?;
         self.screen.application_keypad = terminal.mode(Mode::KEYPAD_KEYS)?;

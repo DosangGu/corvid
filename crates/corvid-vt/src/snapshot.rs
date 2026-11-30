@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
-use corvid_protocol::ansi_screen::{Cell, Decoder, Hyperlink, Screen};
+use corvid_protocol::ansi_screen::{Cell, CursorShape, Decoder, Hyperlink, Screen};
 use unicode_width::UnicodeWidthStr;
 
 const RESET_DRAWING: &str = "\x1b[?6l\x1b[r\x1b[?7h\x1b[0m";
@@ -114,7 +114,11 @@ impl ScreenSnapshot {
         if let Some((row, ansi)) = footer {
             write!(frame, "\x1b[?7l\x1b[{row};1H{ansi}\x1b[0m\x1b[?7h")?;
         }
-        self.encode_cursor(&mut frame, cols == outer.cols)?;
+        self.encode_cursor(
+            &mut frame,
+            cols == outer.cols,
+            previous.and_then(|prev| prev.0.cursor.color),
+        )?;
         let cursor_keys = if self.application_cursor() { 'h' } else { 'l' };
         let paste = if outer_paste { 'h' } else { 'l' };
         let keypad = if self.application_keypad() { '=' } else { '>' };
@@ -126,7 +130,12 @@ impl ScreenSnapshot {
         Ok(frame)
     }
 
-    fn encode_cursor(&self, frame: &mut String, outer_wrap: bool) -> Result<()> {
+    fn encode_cursor(
+        &self,
+        frame: &mut String,
+        outer_wrap: bool,
+        previous_color: Option<(u8, u8, u8)>,
+    ) -> Result<()> {
         let cursor = self.0.cursor;
         let col = cursor.col.min(self.size().1.get() - 1);
         if cursor.wrap_pending && outer_wrap {
@@ -159,8 +168,21 @@ impl ScreenSnapshot {
             write!(frame, "\x1b[{};{}H", cursor.row + 1, col + 1)?;
         }
         cursor.style.paint(frame);
+        let decscusr = match (cursor.shape, cursor.blinking) {
+            (CursorShape::Block, true) => 1,
+            (CursorShape::Block, false) | (CursorShape::BlockHollow, _) => 2,
+            (CursorShape::Underline, true) => 3,
+            (CursorShape::Underline, false) => 4,
+            (CursorShape::Bar, true) => 5,
+            (CursorShape::Bar, false) => 6,
+        };
         let visibility = if cursor.hidden { 'l' } else { 'h' };
-        write!(frame, "\x1b[?25{visibility}")?;
+        write!(frame, "\x1b[{decscusr} q\x1b[?25{visibility}")?;
+        if let Some((r, g, b)) = cursor.color {
+            write!(frame, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x1b\\")?;
+        } else if previous_color.is_some() {
+            frame.push_str("\x1b]112\x1b\\");
+        }
         Ok(())
     }
 }

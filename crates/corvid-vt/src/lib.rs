@@ -1166,4 +1166,32 @@ mod tests {
         assert_eq!(decoded.cell(0, 1).unwrap().style, b.style);
         assert_eq!(decoded.cell(0, 2).unwrap().style, c.style);
     }
+
+    #[test]
+    fn preserves_cursor_visual_style_blink_and_osc12_color() {
+        use corvid_protocol::ansi_screen::CursorShape;
+
+        let viewport = Viewport::new(20, 5).unwrap();
+        let mut terminal = TerminalScreen::new(viewport).unwrap();
+        terminal
+            .process(b"\x1b[5 q\x1b]12;#112233\x07hello")
+            .unwrap();
+
+        let snap = terminal.snapshot().unwrap();
+        assert_eq!(snap.screen().cursor.shape, CursorShape::Bar);
+        assert!(snap.screen().cursor.blinking);
+        assert_eq!(snap.screen().cursor.color, Some((0x11, 0x22, 0x33)));
+
+        let frame = terminal.redraw(viewport).unwrap();
+        let decoded = ScreenSnapshot::from_ansi(viewport, frame.as_bytes(), None);
+        assert_eq!(decoded.screen().cursor.shape, CursorShape::Bar);
+        assert!(decoded.screen().cursor.blinking);
+        assert_eq!(decoded.screen().cursor.color, Some((0x11, 0x22, 0x33)));
+
+        terminal.process(b"\x1b[4 q\x1b]112\x07").unwrap();
+        let snap2 = terminal.snapshot().unwrap();
+        assert_eq!(snap2.screen().cursor.shape, CursorShape::Underline);
+        assert!(!snap2.screen().cursor.blinking);
+        assert_eq!(snap2.screen().cursor.color, None);
+    }
 }
