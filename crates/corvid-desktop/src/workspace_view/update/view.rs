@@ -269,7 +269,7 @@ fn wrap_detail(detail: &str) -> String {
 
 fn format_local_time(time: std::time::SystemTime) -> Option<String> {
     jiff::Timestamp::try_from(time).ok().map(|timestamp| {
-        let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+        let local = timestamp.to_zoned_datetime(jiff::tz::TimeZone::system());
         format!("{:02}:{:02}", local.hour(), local.minute())
     })
 }
