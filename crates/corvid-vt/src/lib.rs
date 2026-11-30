@@ -1194,4 +1194,39 @@ mod tests {
         assert!(!snap2.screen().cursor.blinking);
         assert_eq!(snap2.screen().cursor.color, None);
     }
+
+    #[test]
+    fn supports_grapheme_cluster_mode_2027_and_reverse_video_mode_5() {
+        let viewport = Viewport::new(20, 4).unwrap();
+        let mut terminal = TerminalScreen::new(viewport).unwrap();
+
+        // Mode 2027 (grapheme cluster) DECRQM query & toggle.
+        terminal.process(b"\x1b[?2027h").unwrap();
+        assert_eq!(
+            terminal.process(b"\x1b[?2027$p").unwrap(),
+            b"\x1b[?2027;1$y"
+        );
+        terminal.process("👩\u{200d}💻X".as_bytes()).unwrap();
+        let snap = terminal.snapshot().unwrap();
+        assert_eq!(snap.cell(0, 0).unwrap().contents(), "👩\u{200d}💻");
+        assert!(snap.cell(0, 1).unwrap().is_wide_continuation());
+        assert_eq!(snap.cell(0, 2).unwrap().contents(), "X");
+
+        // Mode 5 (reverse video) propagates across snapshots and ANSI redraws.
+        terminal.process(b"\x1b[?5h").unwrap();
+        let rev_snap = terminal.snapshot().unwrap();
+        assert!(rev_snap.screen().reverse_video);
+        let frame = terminal.redraw(viewport).unwrap();
+        let decoded = ScreenSnapshot::from_ansi(viewport, frame.as_bytes(), None);
+        assert!(decoded.screen().reverse_video);
+
+        terminal.process(b"\x1b[?5l").unwrap();
+        let normal_snap = terminal.snapshot().unwrap();
+        assert!(!normal_snap.screen().reverse_video);
+        let diff = terminal.render(Some(&rev_snap), viewport, None).unwrap();
+        let mut outer = corvid_protocol::ansi_screen::Decoder::new(viewport.rows, viewport.cols);
+        outer.process(frame.as_bytes());
+        outer.process(diff.as_bytes());
+        assert!(!outer.screen().reverse_video);
+    }
 }

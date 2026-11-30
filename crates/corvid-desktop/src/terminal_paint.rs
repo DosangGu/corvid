@@ -237,8 +237,11 @@ impl Frame {
         screen: &Screen,
         grid: Grid,
         selection: Option<&Range<(u16, u16)>>,
-        colors: PaintColors,
+        mut colors: PaintColors,
     ) -> Self {
+        if screen.reverse_video {
+            std::mem::swap(&mut colors.foreground, &mut colors.background);
+        }
         let (rows, cols) = screen.size();
         let mut spans: Vec<Span> = Vec::new();
         for row in 0..rows.get().min(grid.rows.get()) {

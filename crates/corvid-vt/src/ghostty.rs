@@ -779,6 +779,7 @@ impl Projection {
         };
         self.screen.application_cursor = terminal.mode(Mode::DECCKM)?;
         self.screen.application_keypad = terminal.mode(Mode::KEYPAD_KEYS)?;
+        self.screen.reverse_video = terminal.mode(Mode::REVERSE_COLORS)?;
         Ok(self.screen.clone())
     }
 }

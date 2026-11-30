@@ -123,6 +123,11 @@ impl ScreenSnapshot {
         let paste = if outer_paste { 'h' } else { 'l' };
         let keypad = if self.application_keypad() { '=' } else { '>' };
         write!(frame, "\x1b[?1{cursor_keys}\x1b[?2004{paste}\x1b{keypad}")?;
+        if self.0.reverse_video {
+            frame.push_str("\x1b[?5h");
+        } else if previous.is_some_and(|prev| prev.0.reverse_video) {
+            frame.push_str("\x1b[?5l");
+        }
         ensure!(
             frame.len() <= MAX_FRAME_BYTES,
             "terminal redraw exceeds frame limit"
@@ -239,8 +244,12 @@ fn encode_row(
             let width = 1 + usize::from(cell.is_wide());
             column += width;
             // Keep ordinary text contiguous and correct known width mismatches.
-            if !text.is_ascii() && text.width() != width && column < end {
-                write!(frame, "\x1b[{};{}H", row + 1, column + 1)?;
+            if !text.is_ascii() && column < end {
+                let chars: Vec<char> = text.chars().collect();
+                let (_, ghostty_width) = ghostty_vt::unicode::grapheme_width(&chars);
+                if text.width() != width || usize::from(ghostty_width) != width {
+                    write!(frame, "\x1b[{};{}H", row + 1, column + 1)?;
+                }
             }
             continue;
         }
