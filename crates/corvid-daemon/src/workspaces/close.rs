@@ -12,10 +12,9 @@ use crate::publication::Group;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_core::agent::ProcessLiveness;
 
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Closed {
     Unchanged,
-    Switched(Switched),
+    Switched(Box<Switched>),
     Detached,
 }
 
@@ -122,10 +121,10 @@ impl Workspaces {
                     next.as_ref().map(Active::view).as_ref(),
                 );
                 Ok(match next {
-                    Some(active) => Closed::Switched(Switched {
+                    Some(active) => Closed::Switched(Box::new(Switched {
                         active,
                         paste_discarded,
-                    }),
+                    })),
                     None => Closed::Detached,
                 })
             })

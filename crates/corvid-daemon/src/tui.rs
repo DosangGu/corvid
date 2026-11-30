@@ -667,7 +667,7 @@ impl TuiConnection<'_> {
             }
             Event::TerminalImage { .. } => {}
             Event::Render(render) if render.route == self.active.route => {
-                self.render(render).await?
+                self.render(*render).await?
             }
             Event::Render(_) => {}
             Event::ViewChanged { route, viewport } => {
@@ -908,8 +908,10 @@ impl TuiConnection<'_> {
             viewport: Some(WireViewport {
                 cols: viewport.cols.get().into(),
                 rows: viewport.rows.get().into(),
-                cell_width_px: None,
-                cell_height_px: None,
+                cell_width_px: (self.active.viewport.cell_width_px > 0)
+                    .then_some(self.active.viewport.cell_width_px),
+                cell_height_px: (self.active.viewport.cell_height_px > 0)
+                    .then_some(self.active.viewport.cell_height_px),
             }),
             paste_discarded,
         };

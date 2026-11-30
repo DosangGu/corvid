@@ -198,7 +198,7 @@ pub(crate) enum Event {
         route: InputRoute,
         image: corvid_protocol::wire::TerminalImage,
     },
-    Render(Render),
+    Render(Box<Render>),
     ViewChanged {
         route: InputRoute,
         viewport: Viewport,
@@ -2739,7 +2739,7 @@ impl Lease {
             ansi: ansi.into_bytes(),
         };
         self.events
-            .try_send(Event::Render(render))
+            .try_send(Event::Render(Box::new(render)))
             .map_err(|_| overloaded())?;
         if matches!(
             painted,

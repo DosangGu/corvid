@@ -233,13 +233,27 @@ impl Grid {
     }
 
     fn read(viewport: Viewport) -> Result<Self> {
-        let grid = Self::new(viewport.rows.try_into()?, viewport.cols.try_into()?);
+        let grid = Self::with_cell_size(
+            viewport.rows.try_into()?,
+            viewport.cols.try_into()?,
+            viewport.cell_width_px.unwrap_or(0),
+            viewport.cell_height_px.unwrap_or(0),
+        );
         ensure!(
             viewport.cols == u32::from(grid.cols.get())
                 && viewport.rows == u32::from(grid.rows.get()),
             "daemon returned an unsupported viewport"
         );
         Ok(grid)
+    }
+
+    fn matches_viewport(self, other: Self) -> bool {
+        self.rows == other.rows
+            && self.cols == other.cols
+            && (self.cell_width_px == 0
+                || other.cell_width_px == 0
+                || (self.cell_width_px == other.cell_width_px
+                    && self.cell_height_px == other.cell_height_px))
     }
 }
 
@@ -2940,7 +2954,7 @@ impl Client<'_> {
         }
         if let Some(pending) = &self.pending {
             ensure!(now < pending.deadline, "daemon view change timed out");
-        } else if self.matches_view(view_epoch, revision) && self.grid != grid {
+        } else if self.matches_view(view_epoch, revision) && !self.grid.matches_viewport(grid) {
             self.resize(grid).await?;
         }
         Ok(())
