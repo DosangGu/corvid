@@ -165,6 +165,8 @@ impl Fixture {
                 viewport: Some(Viewport {
                     cols: 100,
                     rows: 30,
+                    cell_width_px: None,
+                    cell_height_px: None,
                 }),
                 launch,
                 ..Default::default()

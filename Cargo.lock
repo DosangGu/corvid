@@ -1530,6 +1530,7 @@ dependencies = [
  "corvid-core",
  "corvid-protocol",
  "ghostty-vt",
+ "image",
  "prost",
  "serde_json",
  "unicode-width 0.2.3",
@@ -2439,6 +2440,7 @@ dependencies = [
  "dirs",
  "ghostty-vt-sys",
  "int-enum",
+ "png 0.18.1",
 ]
 
 [[package]]
