@@ -6,7 +6,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vte::{Params, Parser, Perform};
 
-use super::{Cell, Color, Cursor, Hyperlink, Row, Screen, Style, Width, sanitize_hyperlink};
+use super::{
+    Cell, Color, Cursor, CursorShape, Hyperlink, Row, Screen, Style, UnderlineStyle, Width,
+    sanitize_hyperlink,
+};
 
 const MAX_GRAPHEME_BYTES: usize = 96;
 
@@ -224,6 +227,7 @@ impl DecodeState {
     fn set_private_mode(&mut self, mode: u16, set: bool) {
         match mode {
             1 => self.screen.application_cursor = set,
+            5 => self.screen.reverse_video = set,
             6 => {
                 self.origin = set;
                 self.position(0, 0);
@@ -234,6 +238,7 @@ impl DecodeState {
                     self.screen.cursor.wrap_pending = false;
                 }
             }
+            12 => self.screen.cursor.blinking = set,
             25 => self.screen.cursor.hidden = !set,
             _ => {}
         }
@@ -333,6 +338,19 @@ impl Perform for DecodeState {
                     self.set_private_mode(mode, command == 'h');
                 }
             }
+            (b" ", 'q') => {
+                let (shape, blinking) = match first {
+                    0 | 1 => (CursorShape::Block, true),
+                    2 => (CursorShape::Block, false),
+                    3 => (CursorShape::Underline, true),
+                    4 => (CursorShape::Underline, false),
+                    5 => (CursorShape::Bar, true),
+                    6 => (CursorShape::Bar, false),
+                    _ => return,
+                };
+                self.screen.cursor.shape = shape;
+                self.screen.cursor.blinking = blinking;
+            }
             _ => {}
         }
     }
@@ -357,6 +375,18 @@ impl Perform for DecodeState {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if params.first() == Some(&b"112".as_slice()) {
+            self.screen.cursor.color = None;
+            return;
+        }
+        if params.first() == Some(&b"12".as_slice()) {
+            if let Some(raw) = params.get(1).copied()
+                && let Some(rgb) = parse_osc_color(raw)
+            {
+                self.screen.cursor.color = Some(rgb);
+            }
+            return;
+        }
         if params.first() != Some(&b"8".as_slice()) {
             return;
         }
@@ -387,20 +417,35 @@ fn apply_sgr(style: &mut Style, params: &Params) {
             1 => style.bold = true,
             2 => style.dim = true,
             3 => style.italic = true,
-            4 => style.underline = group.get(1) != Some(&0),
+            4 => {
+                style.underline = match group.get(1).copied() {
+                    Some(0) => UnderlineStyle::None,
+                    Some(2) => UnderlineStyle::Double,
+                    Some(3) => UnderlineStyle::Curly,
+                    Some(4) => UnderlineStyle::Dotted,
+                    Some(5) => UnderlineStyle::Dashed,
+                    _ => UnderlineStyle::Single,
+                };
+            }
+            5 => style.blink = true,
             7 => style.inverse = true,
+            9 => style.strikethrough = true,
             22 => {
                 style.bold = false;
                 style.dim = false;
             }
             23 => style.italic = false,
-            24 => style.underline = false,
+            24 => style.underline = UnderlineStyle::None,
+            25 => style.blink = false,
             27 => style.inverse = false,
+            29 => style.strikethrough = false,
             n @ 30..=37 => style.fg = Color::Indexed((n - 30) as u8),
             n @ 40..=47 => style.bg = Color::Indexed((n - 40) as u8),
+            53 => style.overline = true,
+            55 => style.overline = false,
             n @ 90..=97 => style.fg = Color::Indexed((n - 82) as u8),
             n @ 100..=107 => style.bg = Color::Indexed((n - 92) as u8),
-            n @ (38 | 48) => {
+            n @ (38 | 48 | 58) => {
                 let color = if group.len() == 1 {
                     let mut values = groups.by_ref().map(|part| part[0]);
                     values.next().and_then(|kind| read_color(kind, values))
@@ -413,15 +458,16 @@ fn apply_sgr(style: &mut Style, params: &Params) {
                     read_color(group[1], group[start..].iter().copied())
                 };
                 if let Some(color) = color {
-                    if n == 38 {
-                        style.fg = color;
-                    } else {
-                        style.bg = color;
+                    match n {
+                        38 => style.fg = color,
+                        48 => style.bg = color,
+                        _ => style.underline_color = color,
                     }
                 }
             }
             39 => style.fg = Color::Default,
             49 => style.bg = Color::Default,
+            59 => style.underline_color = Color::Default,
             _ => {}
         }
     }
@@ -434,6 +480,42 @@ fn read_color(kind: u16, mut values: impl Iterator<Item = u16>) -> Option<Color>
         2 => Some(Color::Rgb(channel()?, channel()?, channel()?)),
         _ => None,
     }
+}
+
+fn parse_osc_color(raw: &[u8]) -> Option<(u8, u8, u8)> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if let Some(hex) = s.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    if let Some(rgb) = s.strip_prefix("rgb:") {
+        let mut parts = rgb.split('/');
+        let r = parse_osc_component(parts.next()?)?;
+        let g = parse_osc_component(parts.next()?)?;
+        let b = parse_osc_component(parts.next()?)?;
+        if parts.next().is_none() {
+            return Some((r, g, b));
+        }
+    }
+    None
+}
+
+fn parse_osc_component(part: &str) -> Option<u8> {
+    if !(1..=4).contains(&part.len()) {
+        return None;
+    }
+    let val = u16::from_str_radix(part, 16).ok()?;
+    Some(match part.len() {
+        1 => (val as u8) * 17,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

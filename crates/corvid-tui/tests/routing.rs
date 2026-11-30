@@ -764,9 +764,12 @@ impl Tui {
         let reply = reader.next_envelope().await.unwrap().unwrap();
         let session = check_hello_result(&greeting, &reply, PeerRole::Tui).unwrap();
         attach.terminal_capabilities.push("legacy_vt.v1".into());
-        attach
-            .viewport
-            .get_or_insert(Viewport { cols: 80, rows: 24 });
+        attach.viewport.get_or_insert(Viewport {
+            cols: 80,
+            rows: 24,
+            cell_width_px: None,
+            cell_height_px: None,
+        });
         if attach.requested_role == AttachRole::Unspecified as i32 {
             attach.requested_role = AttachRole::Writer as i32;
         }
@@ -3180,6 +3183,8 @@ async fn resize(tui: &mut Tui) {
         viewport: Some(Viewport {
             cols: 100,
             rows: 30,
+            cell_width_px: None,
+            cell_height_px: None,
         }),
     }))
     .await;
@@ -3326,7 +3331,12 @@ async fn resize_fences_previous_route_before_any_pty_write() {
         tui.send(Body::ResizeViewport(ResizeViewport {
             client_id: old.client_id.clone(),
             connection_generation: old.connection_generation,
-            viewport: Some(Viewport { cols: 100, rows: 30 }),
+            viewport: Some(Viewport {
+                cols: 100,
+                rows: 30,
+                cell_width_px: None,
+                cell_height_px: None,
+            }),
         })).await;
         let new = loop {
             if let Some(Body::ViewChanged(view)) = tui.event(&mut output).await {

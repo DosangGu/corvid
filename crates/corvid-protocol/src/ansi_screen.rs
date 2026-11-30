@@ -19,14 +19,35 @@ pub enum Color {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl UnderlineStyle {
+    pub fn is_none(self) -> bool {
+        self == Self::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
+    pub underline_color: Color,
     pub bold: bool,
     pub dim: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub blink: bool,
+    pub underline: UnderlineStyle,
     pub inverse: bool,
+    pub strikethrough: bool,
+    pub overline: bool,
 }
 
 impl Style {
@@ -42,14 +63,24 @@ impl Style {
             (self.bold, 1),
             (self.dim, 2),
             (self.italic, 3),
-            (self.underline, 4),
+            (self.blink, 5),
             (self.inverse, 7),
+            (self.strikethrough, 9),
+            (self.overline, 53),
         ] {
             if enabled {
                 write!(sgr, ";{parameter}").unwrap();
             }
         }
-        for (prefix, color) in [(38, self.fg), (48, self.bg)] {
+        match self.underline {
+            UnderlineStyle::None => {}
+            UnderlineStyle::Single => sgr.push_str(";4"),
+            UnderlineStyle::Double => sgr.push_str(";4:2"),
+            UnderlineStyle::Curly => sgr.push_str(";4:3"),
+            UnderlineStyle::Dotted => sgr.push_str(";4:4"),
+            UnderlineStyle::Dashed => sgr.push_str(";4:5"),
+        }
+        for (prefix, color) in [(38, self.fg), (48, self.bg), (58, self.underline_color)] {
             match color {
                 Color::Default => {}
                 Color::Indexed(index) => write!(sgr, ";{prefix};5;{index}").unwrap(),
@@ -118,12 +149,24 @@ impl Cell {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+    BlockHollow,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub row: u16,
     pub col: u16,
     pub wrap_pending: bool,
     pub hidden: bool,
     pub style: Style,
+    pub shape: CursorShape,
+    pub blinking: bool,
+    pub color: Option<(u8, u8, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +182,7 @@ pub struct Screen {
     pub cursor: Cursor,
     pub application_cursor: bool,
     pub application_keypad: bool,
+    pub reverse_video: bool,
 }
 
 impl Screen {
@@ -153,6 +197,7 @@ impl Screen {
             cursor: Cursor::default(),
             application_cursor: false,
             application_keypad: false,
+            reverse_video: false,
         }
     }
 

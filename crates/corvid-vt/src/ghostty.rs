@@ -1,39 +1,47 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
 use corvid_protocol::ansi_screen::{
-    Cell as FrameCell, Color, Cursor, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
-    Style as FrameStyle, Width, sanitize_hyperlink,
+    Cell as FrameCell, Color, Cursor, CursorShape, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
+    Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
-    HistoryCommand, HistoryMark, MouseTrackingMode, ReportedDirectory, TerminalColors,
-    TerminalHistory, WheelEncoding,
+    HistoryCommand, HistoryMark, ImageLayer as WireImageLayer, MouseTrackingMode,
+    ReportedDirectory, TerminalColors, TerminalHistory, TerminalImagePlacement, WheelEncoding,
 };
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
-    TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS,
+    TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES,
+    TERMINAL_IMAGE_MAX_DIMENSION, TERMINAL_IMAGE_MAX_PLACEMENTS,
 };
-use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
+use ghostty_vt::render::{
+    CellIterator, CursorVisualStyle, ImageIterator, ImageLayer, KittyPlacementKind, RenderState,
+    RowIterator,
+};
 use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
 use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
 use ghostty_vt::terminal::{
-    ClipboardWritePolicy, Event, Mode, Options, Point, PointCoordinate, PointSpace, Terminal,
+    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
+    PointCoordinate, PointSpace, Terminal,
 };
 #[cfg(target_os = "linux")]
 use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 
 use super::history::{ColumnOffsets, HistoryBuilder, HistoryLine};
-use super::{DEVICE_ATTRIBUTES, MAX_REPLY_BYTES, is_bidi_control};
+use super::reply_filter::profile_reply;
+use super::{MAX_REPLY_BYTES, is_bidi_control};
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
 const MAX_ANNOTATION_BYTES: usize = 128;
+const BELL_COOLDOWN: Duration = Duration::from_millis(100);
+const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -51,6 +59,13 @@ pub(super) struct Ghostty {
     prompt_parser: vte::Parser,
     prompt: Prompt,
     pending_st_marker: Option<ShellMarker>,
+    render_hold_since: Option<Instant>,
+    pending_bell: bool,
+    last_bell: Option<Instant>,
+    pending_notifications: Vec<(String, String)>,
+    kitty_graphics_enabled: bool,
+    cell_width_px: u32,
+    cell_height_px: u32,
     pub(super) viewport: Viewport,
     pub(super) title: String,
     pub(super) reported_directory: Option<ReportedDirectory>,
@@ -83,8 +98,13 @@ struct TrackedMark {
     label: Option<String>,
 }
 
+static PNG_DECODER_INIT: std::sync::Once = std::sync::Once::new();
+
 impl Ghostty {
     pub(super) fn new(viewport: Viewport) -> Result<Self> {
+        PNG_DECODER_INIT.call_once(|| {
+            let _ = set_png_decoder(Some(Box::new(RustPngDecoder::new())));
+        });
         let mut terminal = Terminal::new(Options {
             cols: viewport.cols.get(),
             rows: viewport.rows.get(),
@@ -102,6 +122,10 @@ impl Ghostty {
         if cfg!(windows) {
             terminal.set_resize_pull_scrollback(false)?;
         }
+        terminal.set_terminfo_name(Some("xterm-256color"))?;
+        terminal.set_device_attributes(Some(DeviceAttributes::default()));
+        terminal.set_xtversion(Some(format!("corvid {}", env!("CARGO_PKG_VERSION"))));
+        terminal.set_color_scheme(Some(ColorScheme::Dark));
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
         terminal.set_default_color_palette(Some(default_palette(None)))?;
@@ -117,6 +141,13 @@ impl Ghostty {
             prompt_parser: vte::Parser::new(),
             prompt: Prompt::default(),
             pending_st_marker: None,
+            render_hold_since: None,
+            pending_bell: false,
+            last_bell: None,
+            pending_notifications: Vec::new(),
+            kitty_graphics_enabled: false,
+            cell_width_px: 0,
+            cell_height_px: 0,
             viewport,
             title: String::new(),
             reported_directory: None,
@@ -198,6 +229,22 @@ impl Ghostty {
                             "terminal query reply limit exceeded"
                         );
                         replies.extend_from_slice(reply);
+                    }
+                }
+                Event::DesktopNotification { title, body } => {
+                    self.pending_notifications.push((title, body));
+                }
+                Event::RenderHold(held) => {
+                    self.render_hold_since = held.then(Instant::now);
+                }
+                Event::Bell => {
+                    let now = Instant::now();
+                    if self
+                        .last_bell
+                        .is_none_or(|last| now.saturating_duration_since(last) >= BELL_COOLDOWN)
+                    {
+                        self.pending_bell = true;
+                        self.last_bell = Some(now);
                     }
                 }
                 _ => {}
@@ -349,18 +396,67 @@ impl Ghostty {
         self.commands.push_back(command);
     }
 
-    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
-        self.terminal
-            .resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
-        self.terminal.events().for_each(drop);
+    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            self.terminal
+                .set_kitty_image_storage_limit(32 * 1024 * 1024)?;
+            self.terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
+            self.terminal.set_kitty_image_from_file_allowed(false)?;
+            self.terminal
+                .set_kitty_image_from_shared_mem_allowed(false)?;
+        } else {
+            self.terminal.set_kitty_image_storage_limit(0)?;
+            self.terminal.set_apc_max_bytes_kitty(Some(4096))?;
+        }
+        self.kitty_graphics_enabled = enabled;
+        Ok(())
+    }
+
+    pub(super) fn set_color_scheme(&mut self, dark: bool) {
+        self.terminal.set_color_scheme(Some(if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }));
+    }
+
+    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {
+        self.resize_with_cell_size(viewport, self.cell_width_px, self.cell_height_px)
+    }
+
+    pub(super) fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<Vec<u8>> {
+        self.terminal.resize(
+            viewport.cols.get(),
+            viewport.rows.get(),
+            cell_width_px,
+            cell_height_px,
+        )?;
+        let mut replies = Vec::new();
+        self.drain_events(&mut replies)?;
         self.viewport = viewport;
+        self.cell_width_px = cell_width_px;
+        self.cell_height_px = cell_height_px;
         self.surface.take();
         self.projection.get_mut().take();
         #[cfg(target_os = "linux")]
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
-        Ok(())
+        Ok(replies)
+    }
+
+    pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(None);
+        }
+        let next = self.terminal.tick_kitty_animations(now_ms)?;
+        self.surface.take();
+        Ok(next)
     }
 
     #[cfg(target_os = "linux")]
@@ -372,12 +468,70 @@ impl Ghostty {
         }
     }
 
+    pub(super) fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.pending_bell)
+    }
+
+    pub(super) fn take_desktop_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    pub(super) fn is_render_held(&mut self, now: Instant) -> bool {
+        let Some(since) = self.render_hold_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) >= RENDER_HOLD_TIMEOUT {
+            let _ = self.terminal.set_mode(Mode::SYNC_OUTPUT, false);
+            self.render_hold_since = None;
+            return false;
+        }
+        true
+    }
+
     pub(super) fn alternate_screen(&self) -> bool {
         matches!(self.terminal.active_screen(), Ok(ActiveScreen::Alternate))
     }
 
     pub(super) fn bracketed_paste(&self) -> bool {
         self.mode(Mode::BRACKETED_PASTE)
+    }
+
+    pub(super) fn kitty_keyboard_flags(&self) -> u32 {
+        self.terminal
+            .kitty_keyboard_flags()
+            .map_or(0, |flags| u32::from(flags.bits()))
+    }
+
+    pub(super) fn backarrow_key_mode(&self) -> bool {
+        self.mode(Mode::BACKARROW_KEY_MODE)
+    }
+
+    pub(super) fn alt_esc_prefix(&self) -> bool {
+        self.mode(Mode::ALT_ESC_PREFIX)
+    }
+
+    pub(super) fn ignore_keypad_with_numlock(&self) -> bool {
+        self.mode(Mode::NUMLOCK_KEYPAD)
+    }
+
+    pub(super) fn focus_events(&self) -> bool {
+        self.mode(Mode::FOCUS_EVENT)
+    }
+
+    pub(super) fn color_scheme_report(&self) -> bool {
+        self.mode(Mode::COLOR_SCHEME_REPORT)
+    }
+
+    pub(super) fn alt_scroll(&self) -> bool {
+        self.mode(Mode::ALT_SCROLL)
+    }
+
+    pub(super) fn urxvt_mouse(&self) -> bool {
+        self.mode(Mode::URXVT_MOUSE)
+    }
+
+    pub(super) fn sgr_pixels_mouse(&self) -> bool {
+        self.mode(Mode::SGR_PIXELS_MOUSE)
     }
 
     pub(super) fn shell_prompt(&self) -> Option<bool> {
@@ -434,6 +588,69 @@ impl Ghostty {
                 Err(error)
             }
         }
+    }
+
+    pub(super) fn image_placements(&self) -> Result<Vec<TerminalImagePlacement>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(Vec::new());
+        }
+        let mut projection = self.projection.borrow_mut();
+        if projection.is_none() {
+            *projection = Some(Projection::new(self.viewport)?);
+        }
+        projection
+            .as_mut()
+            .unwrap()
+            .image_placements(&self.terminal)
+    }
+
+    pub(super) fn encode_image_png(
+        &self,
+        image_id: u32,
+    ) -> Result<Option<crate::EncodedTerminalImage>> {
+        if !self.kitty_graphics_enabled {
+            return Ok(None);
+        }
+        let graphics = self.terminal.kitty_graphics()?;
+        let Some(img) = graphics.image(image_id) else {
+            return Ok(None);
+        };
+        let width = img.width()?;
+        let height = img.height()?;
+        if width == 0
+            || height == 0
+            || width > TERMINAL_IMAGE_MAX_DIMENSION
+            || height > TERMINAL_IMAGE_MAX_DIMENSION
+        {
+            return Ok(None);
+        }
+        let generation = img.generation()?;
+        let format = img.format()?;
+        let data = img.data()?;
+        let png_bytes = match format {
+            ImageFormat::Png => {
+                if data.len() > TERMINAL_IMAGE_MAX_BYTES {
+                    return Ok(None);
+                }
+                data.to_vec()
+            }
+            ImageFormat::Rgba => encode_png_buffer(width, height, image::ColorType::Rgba8, data)?,
+            ImageFormat::Rgb => encode_png_buffer(width, height, image::ColorType::Rgb8, data)?,
+            ImageFormat::GrayAlpha => {
+                encode_png_buffer(width, height, image::ColorType::La8, data)?
+            }
+            ImageFormat::Gray => encode_png_buffer(width, height, image::ColorType::L8, data)?,
+            _ => return Ok(None),
+        };
+        if png_bytes.len() > TERMINAL_IMAGE_MAX_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(crate::EncodedTerminalImage {
+            generation,
+            width,
+            height,
+            png_bytes,
+        }))
     }
 
     pub(super) fn history(&mut self) -> Result<TerminalHistory> {
@@ -645,6 +862,9 @@ struct Projection {
     render: RenderState,
     rows: RowIterator,
     cells: CellIterator,
+    images: ImageIterator,
+    cached_image_generation: Option<u64>,
+    cached_image_placements: Vec<TerminalImagePlacement>,
     screen: Screen,
 }
 
@@ -654,8 +874,62 @@ impl Projection {
             render: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
+            images: ImageIterator::new()?,
+            cached_image_generation: None,
+            cached_image_placements: Vec::new(),
             screen: Screen::new(viewport.rows, viewport.cols),
         })
+    }
+
+    fn image_placements(&mut self, terminal: &Terminal) -> Result<Vec<TerminalImagePlacement>> {
+        let snapshot = self.render.update(terminal)?;
+        let generation = snapshot.image_placements_generation()?;
+        if self.cached_image_generation == Some(generation) {
+            return Ok(self.cached_image_placements.clone());
+        }
+        let mut iter = self.images.update(&snapshot)?;
+        let mut placements = Vec::new();
+        while let Some(item) = iter.next() {
+            if placements.len() >= TERMINAL_IMAGE_MAX_PLACEMENTS {
+                break;
+            }
+            let p = item?;
+            if !matches!(
+                p.kind,
+                KittyPlacementKind::Fixed
+                    | KittyPlacementKind::Virtual
+                    | KittyPlacementKind::Relative
+            ) {
+                continue;
+            }
+            let layer = match p.layer {
+                ImageLayer::BelowBackground => WireImageLayer::BelowBackground,
+                ImageLayer::BelowText => WireImageLayer::BelowText,
+                ImageLayer::AboveText => WireImageLayer::AboveText,
+            };
+            placements.push(TerminalImagePlacement {
+                image_id: p.image_id,
+                image_generation: p.image_generation,
+                layer: layer.into(),
+                z: p.z,
+                viewport_col: p.viewport_col,
+                viewport_row: p.viewport_row,
+                grid_cols: p.grid_cols,
+                grid_rows: p.grid_rows,
+                cell_offset_x: p.cell_offset_x,
+                cell_offset_y: p.cell_offset_y,
+                pixel_width: p.pixel_width,
+                pixel_height: p.pixel_height,
+                source_x: p.source_x,
+                source_y: p.source_y,
+                source_width: p.source_width,
+                source_height: p.source_height,
+                placement_id: p.placement_id,
+            });
+        }
+        self.cached_image_generation = Some(generation);
+        self.cached_image_placements = placements.clone();
+        Ok(placements)
     }
 
     fn update(&mut self, terminal: &Terminal) -> Result<Screen> {
@@ -740,6 +1014,8 @@ impl Projection {
             }
             self.screen.replace_row(index, line, wrapped);
         }
+        let render_cursor = snapshot.cursor()?;
+        let cursor_color = snapshot.cursor_color()?;
         snapshot.clean()?;
         let attributes = terminal.cursor_style()?;
         self.screen.cursor = Cursor {
@@ -748,9 +1024,18 @@ impl Projection {
             wrap_pending: terminal.is_cursor_pending_wrap()?,
             hidden: !terminal.is_cursor_visible()?,
             style: convert_style(attributes, attributes.bg_color),
+            shape: match render_cursor.visual_style {
+                CursorVisualStyle::Bar => CursorShape::Bar,
+                CursorVisualStyle::Underline => CursorShape::Underline,
+                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
+                _ => CursorShape::Block,
+            },
+            blinking: render_cursor.blinking,
+            color: cursor_color.map(|c| (c.r, c.g, c.b)),
         };
         self.screen.application_cursor = terminal.mode(Mode::DECCKM)?;
         self.screen.application_keypad = terminal.mode(Mode::KEYPAD_KEYS)?;
+        self.screen.reverse_video = terminal.mode(Mode::REVERSE_COLORS)?;
         Ok(self.screen.clone())
     }
 }
@@ -801,14 +1086,27 @@ fn cell_style(cell: Cell, tag: CellContentTag, style: Style) -> Result<FrameStyl
 }
 
 fn convert_style(style: Style, bg: StyleColor) -> FrameStyle {
+    let underline = match style.underline {
+        Underline::None => UnderlineStyle::None,
+        Underline::Single => UnderlineStyle::Single,
+        Underline::Double => UnderlineStyle::Double,
+        Underline::Curly => UnderlineStyle::Curly,
+        Underline::Dotted => UnderlineStyle::Dotted,
+        Underline::Dashed => UnderlineStyle::Dashed,
+        _ => UnderlineStyle::Single,
+    };
     FrameStyle {
         fg: color(style.fg_color),
         bg: color(bg),
+        underline_color: color(style.underline_color),
         bold: style.bold,
         dim: style.faint,
         italic: style.italic,
-        underline: style.underline != Underline::None,
+        blink: style.blink,
+        underline,
         inverse: style.inverse,
+        strikethrough: style.strikethrough,
+        overline: style.overline,
     }
 }
 
@@ -859,83 +1157,6 @@ fn default_palette(ansi_16: Option<&[u32]>) -> Palette {
         };
     }
     Palette(colors)
-}
-
-fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
-    if let Some(osc) = bytes.strip_prefix(b"\x1b]") {
-        let body = osc
-            .strip_suffix(b"\x07")
-            .or_else(|| osc.strip_suffix(b"\x1b\\"))?;
-        if let Some(rgb) = body
-            .strip_prefix(b"10;rgb:")
-            .or_else(|| body.strip_prefix(b"11;rgb:"))
-        {
-            return osc_rgb_triplet(rgb).then_some(bytes);
-        }
-        if let Some(rest) = body.strip_prefix(b"4;")
-            && let Some((index, rgb)) = split_once_bytes(rest, b";rgb:")
-            && valid_palette_index(index)
-            && osc_rgb_triplet(rgb)
-        {
-            return Some(bytes);
-        }
-        return None;
-    }
-
-    let body = bytes.strip_prefix(b"\x1b[")?;
-    if body == b"0n" {
-        Some(bytes)
-    } else if let Some(attributes) = body
-        .strip_prefix(b"?")
-        .and_then(|rest| rest.strip_suffix(b"c"))
-    {
-        numeric_fields(attributes, None).then_some(DEVICE_ATTRIBUTES.as_bytes())
-    } else if let Some(cursor) = body.strip_suffix(b"R") {
-        numeric_fields(cursor, Some(2)).then_some(bytes)
-    } else if let Some(size) = body
-        .strip_prefix(b"8;")
-        .and_then(|rest| rest.strip_suffix(b"t"))
-    {
-        numeric_fields(size, Some(2)).then_some(bytes)
-    } else {
-        None
-    }
-}
-
-fn split_once_bytes<'a>(bytes: &'a [u8], needle: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-    let pos = bytes
-        .windows(needle.len())
-        .position(|window| window == needle)?;
-    Some((&bytes[..pos], &bytes[pos + needle.len()..]))
-}
-
-fn valid_palette_index(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= 3
-        && bytes.iter().all(u8::is_ascii_digit)
-        && std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .is_some()
-}
-
-fn osc_rgb_triplet(bytes: &[u8]) -> bool {
-    let mut parts = bytes.split(|&byte| byte == b'/');
-    let Some(r) = parts.next() else { return false };
-    let Some(g) = parts.next() else { return false };
-    let Some(b) = parts.next() else { return false };
-    parts.next().is_none()
-        && [r, g, b]
-            .into_iter()
-            .all(|part| (1..=4).contains(&part.len()) && part.iter().all(u8::is_ascii_hexdigit))
-}
-
-fn numeric_fields(bytes: &[u8], count: Option<usize>) -> bool {
-    let fields = bytes.split(|&byte| byte == b';');
-    count.is_none_or(|count| fields.clone().count() == count)
-        && fields
-            .into_iter()
-            .all(|field| !field.is_empty() && field.iter().all(u8::is_ascii_digit))
 }
 
 impl TrackedAnchor {
@@ -1126,4 +1347,17 @@ fn sanitize_annotation(raw: &[u8]) -> Option<String> {
     }
     let clipped = text[..end].trim();
     (!clipped.is_empty()).then(|| clipped.to_owned())
+}
+
+fn encode_png_buffer(
+    width: u32,
+    height: u32,
+    color: image::ColorType,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder.write_image(data, width, height, color.into())?;
+    Ok(out)
 }
