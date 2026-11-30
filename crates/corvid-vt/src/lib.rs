@@ -1134,4 +1134,36 @@ mod tests {
         let unknown = terminal.process(b"\x1bP+q7a7a7a\x1b\\").unwrap();
         assert!(unknown.is_empty() || unknown.starts_with(b"\x1bP0+r"));
     }
+
+    #[test]
+    fn preserves_extended_sgr_styles_in_snapshots_and_redraws() {
+        use corvid_protocol::ansi_screen::{Color as ScreenColor, UnderlineStyle};
+
+        let viewport = Viewport::new(40, 5).unwrap();
+        let mut terminal = TerminalScreen::new(viewport).unwrap();
+        terminal
+            .process(b"\x1b[4:3;58:2::255:100:50;9;53;5mA\x1b[0m\x1b[4:2mB\x1b[24;29;55;25mC")
+            .unwrap();
+
+        let snap = terminal.snapshot().unwrap();
+        let a = snap.cell(0, 0).unwrap();
+        assert_eq!(a.style.underline, UnderlineStyle::Curly);
+        assert_eq!(a.style.underline_color, ScreenColor::Rgb(255, 100, 50));
+        assert!(a.style.strikethrough);
+        assert!(a.style.overline);
+        assert!(a.style.blink);
+
+        let b = snap.cell(0, 1).unwrap();
+        assert_eq!(b.style.underline, UnderlineStyle::Double);
+        assert!(!b.style.strikethrough);
+
+        let c = snap.cell(0, 2).unwrap();
+        assert_eq!(c.style.underline, UnderlineStyle::None);
+
+        let frame = terminal.redraw(viewport).unwrap();
+        let decoded = ScreenSnapshot::from_ansi(viewport, frame.as_bytes(), None);
+        assert_eq!(decoded.cell(0, 0).unwrap().style, a.style);
+        assert_eq!(decoded.cell(0, 1).unwrap().style, b.style);
+        assert_eq!(decoded.cell(0, 2).unwrap().style, c.style);
+    }
 }

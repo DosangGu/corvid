@@ -474,7 +474,7 @@ mod tests {
             screen.cell(0, 5).unwrap().style.fg,
             corvid_protocol::ansi_screen::Color::Indexed(1)
         );
-        assert!(screen.cell(0, 5).unwrap().style.underline);
+        assert!(!screen.cell(0, 5).unwrap().style.underline.is_none());
         assert_eq!(
             screen.cell(1, 0).unwrap().style.fg,
             corvid_protocol::ansi_screen::Color::Default

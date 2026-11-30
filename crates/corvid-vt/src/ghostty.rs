@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use corvid_core::Viewport;
 use corvid_protocol::ansi_screen::{
     Cell as FrameCell, Color, Cursor, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
-    Style as FrameStyle, Width, sanitize_hyperlink,
+    Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{
     HistoryCommand, HistoryMark, MouseTrackingMode, ReportedDirectory, TerminalColors,
@@ -819,14 +819,27 @@ fn cell_style(cell: Cell, tag: CellContentTag, style: Style) -> Result<FrameStyl
 }
 
 fn convert_style(style: Style, bg: StyleColor) -> FrameStyle {
+    let underline = match style.underline {
+        Underline::None => UnderlineStyle::None,
+        Underline::Single => UnderlineStyle::Single,
+        Underline::Double => UnderlineStyle::Double,
+        Underline::Curly => UnderlineStyle::Curly,
+        Underline::Dotted => UnderlineStyle::Dotted,
+        Underline::Dashed => UnderlineStyle::Dashed,
+        _ => UnderlineStyle::Single,
+    };
     FrameStyle {
         fg: color(style.fg_color),
         bg: color(bg),
+        underline_color: color(style.underline_color),
         bold: style.bold,
         dim: style.faint,
         italic: style.italic,
-        underline: style.underline != Underline::None,
+        blink: style.blink,
+        underline,
         inverse: style.inverse,
+        strikethrough: style.strikethrough,
+        overline: style.overline,
     }
 }
 

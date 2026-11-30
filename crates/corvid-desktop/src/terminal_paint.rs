@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use corvid_protocol::ansi_screen::{Cell, Color, Screen};
+use corvid_protocol::ansi_screen::{Cell, Color, Screen, UnderlineStyle as CellUnderlineStyle};
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
 };
@@ -151,9 +151,12 @@ struct Span {
 struct Style {
     fg: u32,
     bg: u32,
+    underline_color: Option<u32>,
     bold: bool,
     italic: bool,
-    underline: bool,
+    underline: CellUnderlineStyle,
+    strikethrough: bool,
+    overline: bool,
 }
 
 impl Default for Style {
@@ -161,9 +164,12 @@ impl Default for Style {
         Self {
             fg: FOREGROUND,
             bg: BACKGROUND,
+            underline_color: None,
             bold: false,
             italic: false,
-            underline: false,
+            underline: CellUnderlineStyle::None,
+            strikethrough: false,
+            overline: false,
         }
     }
 }
@@ -185,12 +191,19 @@ impl Style {
                 dim_foreground(fg, bg)
             };
         }
+        let underline_color = match cell.style.underline_color {
+            Color::Default => None,
+            other => Some(color(other, fg, &colors.palette)),
+        };
         Self {
             fg,
             bg,
+            underline_color,
             bold: cell.style.bold,
             italic: cell.style.italic,
             underline: cell.style.underline,
+            strikethrough: cell.style.strikethrough,
+            overline: cell.style.overline,
         }
     }
 }
@@ -298,12 +311,28 @@ impl Frame {
             for span in self.spans {
                 let cell = metrics.cell(bounds.origin, span.row, span.col, span.width);
                 if graphic::paint(&span.text, cell, rgb(span.style.fg), window) {
-                    if span.style.underline {
+                    if !span.style.underline.is_none() {
+                        let ul_color = span.style.underline_color.unwrap_or(span.style.fg);
                         window.paint_quad(fill(
                             Bounds::new(
                                 cell.origin + point(px(0.), metrics.row - px(2.)),
                                 size(cell.size.width, px(1.)),
                             ),
+                            rgb(ul_color),
+                        ));
+                    }
+                    if span.style.strikethrough {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                cell.origin + point(px(0.), metrics.row * 0.5),
+                                size(cell.size.width, px(1.)),
+                            ),
+                            rgb(span.style.fg),
+                        ));
+                    }
+                    if span.style.overline {
+                        window.paint_quad(fill(
+                            Bounds::new(cell.origin, size(cell.size.width, px(1.))),
                             rgb(span.style.fg),
                         ));
                     }
@@ -328,7 +357,7 @@ impl Frame {
                 let style = Style {
                     fg: 0xededf0,
                     bg: 0x252529,
-                    underline: true,
+                    underline: CellUnderlineStyle::Single,
                     ..Style::default()
                 };
                 let marked = window.text_system().shape_line(
@@ -420,7 +449,8 @@ fn paint_text(
             }
         }
     }
-    if style.underline {
+    let ul_color = style.underline_color.unwrap_or(style.fg);
+    if !style.underline.is_none() {
         let first_x = line
             .runs
             .iter()
@@ -432,10 +462,36 @@ fn paint_text(
             line.width,
             &UnderlineStyle {
                 thickness: px(1.),
-                color: Some(rgb(style.fg).into()),
-                wavy: false,
+                color: Some(rgb(ul_color).into()),
+                wavy: style.underline == CellUnderlineStyle::Curly,
             },
         );
+        if style.underline == CellUnderlineStyle::Double {
+            window.paint_underline(
+                baseline + point(first_x, metrics.underline_offset - px(2.)),
+                line.width,
+                &UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(ul_color).into()),
+                    wavy: false,
+                },
+            );
+        }
+    }
+    if style.strikethrough {
+        window.paint_quad(fill(
+            Bounds::new(
+                cell.origin + point(px(0.), metrics.row * 0.5),
+                size(line.width, px(1.)),
+            ),
+            rgb(style.fg),
+        ));
+    }
+    if style.overline {
+        window.paint_quad(fill(
+            Bounds::new(cell.origin, size(line.width, px(1.))),
+            rgb(style.fg),
+        ));
     }
 }
 
@@ -452,10 +508,10 @@ fn text_run(len: usize, style: Style, family: &SharedString) -> TextRun {
         font,
         color: rgb(style.fg).into(),
         background_color: None,
-        underline: style.underline.then_some(UnderlineStyle {
+        underline: (!style.underline.is_none()).then_some(UnderlineStyle {
             thickness: px(1.),
-            color: None,
-            wavy: false,
+            color: style.underline_color.map(|c| rgb(c).into()),
+            wavy: style.underline == CellUnderlineStyle::Curly,
         }),
         strikethrough: None,
     }

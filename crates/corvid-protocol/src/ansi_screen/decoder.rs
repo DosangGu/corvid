@@ -6,7 +6,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vte::{Params, Parser, Perform};
 
-use super::{Cell, Color, Cursor, Hyperlink, Row, Screen, Style, Width, sanitize_hyperlink};
+use super::{
+    Cell, Color, Cursor, Hyperlink, Row, Screen, Style, UnderlineStyle, Width, sanitize_hyperlink,
+};
 
 const MAX_GRAPHEME_BYTES: usize = 96;
 
@@ -387,20 +389,35 @@ fn apply_sgr(style: &mut Style, params: &Params) {
             1 => style.bold = true,
             2 => style.dim = true,
             3 => style.italic = true,
-            4 => style.underline = group.get(1) != Some(&0),
+            4 => {
+                style.underline = match group.get(1).copied() {
+                    Some(0) => UnderlineStyle::None,
+                    Some(2) => UnderlineStyle::Double,
+                    Some(3) => UnderlineStyle::Curly,
+                    Some(4) => UnderlineStyle::Dotted,
+                    Some(5) => UnderlineStyle::Dashed,
+                    _ => UnderlineStyle::Single,
+                };
+            }
+            5 => style.blink = true,
             7 => style.inverse = true,
+            9 => style.strikethrough = true,
             22 => {
                 style.bold = false;
                 style.dim = false;
             }
             23 => style.italic = false,
-            24 => style.underline = false,
+            24 => style.underline = UnderlineStyle::None,
+            25 => style.blink = false,
             27 => style.inverse = false,
+            29 => style.strikethrough = false,
             n @ 30..=37 => style.fg = Color::Indexed((n - 30) as u8),
             n @ 40..=47 => style.bg = Color::Indexed((n - 40) as u8),
+            53 => style.overline = true,
+            55 => style.overline = false,
             n @ 90..=97 => style.fg = Color::Indexed((n - 82) as u8),
             n @ 100..=107 => style.bg = Color::Indexed((n - 92) as u8),
-            n @ (38 | 48) => {
+            n @ (38 | 48 | 58) => {
                 let color = if group.len() == 1 {
                     let mut values = groups.by_ref().map(|part| part[0]);
                     values.next().and_then(|kind| read_color(kind, values))
@@ -413,15 +430,16 @@ fn apply_sgr(style: &mut Style, params: &Params) {
                     read_color(group[1], group[start..].iter().copied())
                 };
                 if let Some(color) = color {
-                    if n == 38 {
-                        style.fg = color;
-                    } else {
-                        style.bg = color;
+                    match n {
+                        38 => style.fg = color,
+                        48 => style.bg = color,
+                        _ => style.underline_color = color,
                     }
                 }
             }
             39 => style.fg = Color::Default,
             49 => style.bg = Color::Default,
+            59 => style.underline_color = Color::Default,
             _ => {}
         }
     }
