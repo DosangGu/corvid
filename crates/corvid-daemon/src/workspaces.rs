@@ -2064,7 +2064,15 @@ fn resolve_switch(
                 Some(axis) => Destination::Split(axis, Some(provider)),
                 None => Destination::CreateTab(provider.label().to_owned(), Some(provider)),
             };
-            resolve_switch(registry, layout, old, destination, checked)
+            let result = resolve_switch(registry, layout, old, destination, checked)?;
+            if axis.is_none()
+                && let Some((location, _)) = &result
+            {
+                Arc::make_mut(layout)
+                    .rename_tab(*location, None)
+                    .map_err(|_| target_gone())?;
+            }
+            Ok(result)
         }
         Destination::Tab(TabCommand::Split(axis)) => resolve_switch(
             registry,
@@ -2510,5 +2518,93 @@ mod directory_tests {
             fallback: Some(CwdFallback::Inherited(workspace.path().join("missing"))),
         };
         assert_eq!(paths.check().unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use corvid_core::agent::Provider;
+    use corvid_core::layout::Layout;
+    use corvid_core::{InputRoute, Viewport};
+    use uuid::Uuid;
+
+    use super::{Destination, Registry, View, projection, resolve_switch};
+    use crate::agents::Agents;
+    use crate::collector::CollectorDiagnostics;
+    use crate::metadata::MetadataUpdates;
+    use crate::publication::Publication;
+    use crate::terminal::{TabCommand, TuiViewport};
+    use crate::workspaces::controllers::Controllers;
+
+    #[test]
+    fn launched_agent_tab_follows_automatic_terminal_title() {
+        let mut layout = Arc::new(Layout::empty_terminal());
+        let initial = layout.primary().expect("initial pane");
+        let metadata = MetadataUpdates::in_memory((*layout).clone());
+        let registry = Registry {
+            agents: Agents::default(),
+            collector: Arc::new(CollectorDiagnostics::default()),
+            observer_checks: HashMap::new(),
+            metadata,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            epoch: Uuid::new_v4(),
+            publication: Publication::seed(projection::layout(&layout)),
+            titles: Arc::default(),
+            terminals: HashMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shells: super::Shells::default(),
+            clients: HashMap::new(),
+            controllers: Controllers::default(),
+            generation: 0,
+            claims: HashMap::new(),
+            pane_claims: HashMap::new(),
+            closing: Vec::new(),
+            slots: HashMap::new(),
+            retired: Vec::new(),
+            restores: HashMap::new(),
+        };
+        let old = View {
+            location: initial,
+            viewport: TuiViewport {
+                outer: Viewport::new(80, 24).expect("valid viewport"),
+                status_bar: false,
+            },
+            route: InputRoute {
+                client_id: Uuid::new_v4(),
+                connection_generation: 1,
+                view_revision: 1,
+                terminal_id: Uuid::new_v4(),
+                writer_lease_generation: 1,
+            },
+        };
+
+        let Ok(Some((location, launch))) = resolve_switch(
+            &registry,
+            &mut layout,
+            &old,
+            Destination::Tab(TabCommand::LaunchAgent(Provider::Claude, None)),
+            None,
+        ) else {
+            panic!("expected resolved launch for new agent tab");
+        };
+
+        assert_eq!(
+            launch.and_then(|item| item.provider),
+            Some(Provider::Claude)
+        );
+        let tab = layout.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == location.tab)
+            .expect("created agent tab");
+        assert_eq!(tab.manual_name, None);
+
+        let mut titles = HashMap::new();
+        titles.insert(location.pane, "✳ Working on task".to_owned());
+        let displayed = layout.display(&titles);
+        assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Working on task");
     }
 }
