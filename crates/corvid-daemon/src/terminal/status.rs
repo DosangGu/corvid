@@ -8,6 +8,8 @@ use super::keys::InputMode;
 pub(crate) struct TuiViewport {
     pub(crate) outer: Viewport,
     pub(crate) status_bar: bool,
+    pub(crate) cell_width_px: u32,
+    pub(crate) cell_height_px: u32,
 }
 
 impl TuiViewport {

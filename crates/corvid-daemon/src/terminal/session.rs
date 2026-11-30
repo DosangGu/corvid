@@ -49,10 +49,6 @@ impl TerminalSession {
         Ok(history)
     }
 
-    pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
-        self.resize_with_cell_size(viewport, 0, 0)
-    }
-
     pub(super) fn resize_with_cell_size(
         &mut self,
         viewport: Viewport,

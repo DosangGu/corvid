@@ -16,7 +16,6 @@ use corvid_core::agent::Source;
 use corvid_core::agent::{ProcessLiveness, Provider};
 use corvid_core::layout::{CwdSource, Layout, Location};
 use corvid_core::{InputRoute, KEY_LEADER, Viewport};
-use corvid_protocol::wire::WheelEncoding;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault, RENDER_LIMIT};
 use portable_pty::{CommandBuilder, ExitStatus};
 use serde::{Deserialize, Serialize};
@@ -170,6 +169,8 @@ pub(crate) enum Action {
     Resize {
         connection_generation: u64,
         viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
     },
     FrameApplied {
         generation: u64,
@@ -226,14 +227,7 @@ pub(crate) struct Render {
     pub(crate) generation: u64,
     pub(crate) frame_id: u64,
     pub(crate) base_frame_id: Option<u64>,
-    pub(crate) wheel_encoding: WheelEncoding,
-    pub(crate) mouse_tracking: corvid_protocol::wire::MouseTrackingMode,
-    pub(crate) alternate_screen: Option<bool>,
-    pub(crate) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
-    pub(crate) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
-    pub(crate) kitty_keyboard_flags: Option<u32>,
-    pub(crate) focus_events: Option<bool>,
-    pub(crate) image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
+    pub(crate) meta: corvid_protocol::TerminalFrameMeta,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -874,7 +868,13 @@ impl Worker {
             (Some(terminal), None) if terminal.exit.is_some() => return Err(terminal_fault()),
             (Some(_), None) if spec.dormant => {}
             (Some(terminal), None) => {
-                terminal.resize(content).map_err(|_| terminal_fault())?;
+                terminal
+                    .resize_with_cell_size(
+                        content,
+                        spec.viewport.cell_width_px,
+                        spec.viewport.cell_height_px,
+                    )
+                    .map_err(|_| terminal_fault())?;
                 self.bump_screen_version();
             }
             (Some(_), Some(_)) => {
@@ -966,9 +966,11 @@ impl Worker {
         }
         terminal
             .session
-            .resize_active(
+            .resize_active_with_cell_size(
                 self.scope
                     .content(spec.viewport, spec.location, spec.keymap),
+                spec.viewport.cell_width_px,
+                spec.viewport.cell_height_px,
             )
             .map_err(|_| input_busy())?;
         // Keep the retired connection's event stream alive through the registry commit.
@@ -1053,7 +1055,11 @@ impl Worker {
             .filter(|terminal| terminal.exit.is_none())
             .ok_or_else(terminal_fault)?;
         terminal
-            .resize(self.scope.content(viewport, lease.location, lease.keymap))
+            .resize_with_cell_size(
+                self.scope.content(viewport, lease.location, lease.keymap),
+                viewport.cell_width_px,
+                viewport.cell_height_px,
+            )
             .map_err(|_| terminal_fault())?;
         lease.viewport = viewport;
         terminal.dirty = true;
@@ -1281,6 +1287,8 @@ impl Worker {
             Action::Resize {
                 connection_generation,
                 viewport,
+                cell_width_px,
+                cell_height_px,
             } => {
                 if connection_generation != lease.route.connection_generation {
                     return Err(stale_route());
@@ -1299,13 +1307,17 @@ impl Worker {
                     .ok_or_else(overloaded)?;
                 let next_viewport = TuiViewport {
                     outer: viewport,
+                    cell_width_px,
+                    cell_height_px,
                     ..lease.viewport
                 };
                 terminal
                     .session
-                    .resize_active(
+                    .resize_active_with_cell_size(
                         self.scope
                             .content(next_viewport, lease.location, lease.keymap),
+                        cell_width_px,
+                        cell_height_px,
                     )
                     .map_err(|_| terminal_fault())?;
                 lease.viewport = next_viewport;
@@ -1677,6 +1689,16 @@ impl Running {
 
     fn resize(&mut self, viewport: Viewport) -> Result<()> {
         self.session.resize(viewport)
+    }
+
+    fn resize_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
+        self.session
+            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)
     }
 
     fn recover(saved: RetainedTerminal, scope: &LaunchScope) -> Result<Self> {
@@ -2639,7 +2661,16 @@ impl Lease {
             return Ok(());
         };
 
-        let image_placements = if self.keymap.kitty_graphics
+        let mut meta = if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
+            terminal.session.rendered_meta()
+        } else {
+            corvid_protocol::TerminalFrameMeta {
+                mouse_tracking: Some(corvid_protocol::wire::MouseTrackingMode::None),
+                ..Default::default()
+            }
+        };
+
+        if self.keymap.kitty_graphics
             && matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
         {
             let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
@@ -2649,9 +2680,8 @@ impl Lease {
                 .ok()
                 .flatten()
                 .map(|delay_ms| now + Duration::from_millis(delay_ms.max(33)));
-            let placements = terminal.session.rendered_image_placements();
             let pane_id = self.location.pane.to_string();
-            for placement in &placements {
+            for placement in &meta.image_placements {
                 if self.sent_images.get(&(terminal.id, placement.image_id))
                     == Some(&placement.image_generation)
                 {
@@ -2694,10 +2724,9 @@ impl Lease {
                     }
                 }
             }
-            placements
         } else {
-            Vec::new()
-        };
+            meta.image_placements.clear();
+        }
 
         anyhow::ensure!(ansi.len() <= MAX_ANSI, "render payload exceeds frame limit");
         let frame_id = self.frame_id.checked_add(1).ok_or_else(overloaded)?;
@@ -2706,46 +2735,7 @@ impl Lease {
             generation: self.render_generation,
             frame_id,
             base_frame_id: self.previous.as_ref().map(|_| self.frame_id),
-            alternate_screen: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
-            {
-                terminal.session.rendered_alternate_screen()
-            } else {
-                None
-            },
-            wheel_encoding: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
-                terminal.session.rendered_wheel_encoding()
-            } else {
-                WheelEncoding::Disabled
-            },
-            mouse_tracking: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
-                terminal.session.rendered_mouse_tracking()
-            } else {
-                corvid_protocol::wire::MouseTrackingMode::None
-            },
-            terminal_colors: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
-                terminal.session.rendered_terminal_colors()
-            } else {
-                None
-            },
-            pointer_shape: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
-                terminal.session.rendered_pointer_shape()
-            } else {
-                None
-            },
-            kitty_keyboard_flags: if matches!(
-                painted,
-                LastFrame::Terminal(_) | LastFrame::Composition
-            ) {
-                Some(terminal.session.rendered_kitty_keyboard_flags())
-            } else {
-                None
-            },
-            focus_events: if matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition) {
-                Some(terminal.session.rendered_focus_events())
-            } else {
-                None
-            },
-            image_placements,
+            meta,
             ansi: ansi.into_bytes(),
         };
         self.events
