@@ -97,6 +97,23 @@ pub const ADAPTIVE_VIEWPORT_CAPABILITY: &str = "adaptive_viewport.v1";
 pub const RESPONSE_NOTIFICATION_CAPABILITY: &str = "response_notification.v1";
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
+pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
+pub const TERMINAL_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
+pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
+pub const TERMINAL_IMAGE_MAX_PLACEMENTS: usize = 128;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TerminalFrameMeta {
+    pub wheel_encoding: wire::WheelEncoding,
+    pub mouse_tracking: Option<wire::MouseTrackingMode>,
+    pub alternate_screen: Option<bool>,
+    pub terminal_colors: Option<wire::TerminalColors>,
+    pub pointer_shape: Option<wire::PointerShape>,
+    pub kitty_keyboard_flags: u32,
+    pub focus_events: bool,
+    pub image_placements: Vec<wire::TerminalImagePlacement>,
+}
 pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
 pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;
 pub const TERMINAL_NOTIFICATION_MAX_BODY_BYTES: usize = 1024;

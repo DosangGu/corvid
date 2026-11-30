@@ -12,6 +12,7 @@ use crate::publication::Group;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_core::agent::ProcessLiveness;
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Closed {
     Unchanged,
     Switched(Switched),
