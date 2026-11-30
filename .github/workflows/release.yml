@@ -12,11 +12,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
-    uses: ./.github/workflows/package.yml
+  qualify:
+    name: Release checks
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      pull-requests: read
+    uses: ./.github/workflows/checks-release.yml
 
   publish:
-    needs: package
+    needs: qualify
     runs-on: ubuntu-latest
     permissions:
       contents: write
