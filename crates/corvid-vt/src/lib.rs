@@ -57,6 +57,9 @@ impl TerminalScreen {
             }
         });
         result?;
+        for (title, body) in self.engine.take_desktop_notifications() {
+            self.sgr.push_desktop_notification(title, body);
+        }
         let program_replies = self.sgr.take_program_replies();
         anyhow::ensure!(
             replies.len() + program_replies.len() <= MAX_REPLY_BYTES,

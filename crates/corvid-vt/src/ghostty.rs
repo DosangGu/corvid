@@ -61,6 +61,7 @@ pub(super) struct Ghostty {
     render_hold_since: Option<Instant>,
     pending_bell: bool,
     last_bell: Option<Instant>,
+    pending_notifications: Vec<(String, String)>,
     kitty_graphics_enabled: bool,
     cell_width_px: u32,
     cell_height_px: u32,
@@ -142,6 +143,7 @@ impl Ghostty {
             render_hold_since: None,
             pending_bell: false,
             last_bell: None,
+            pending_notifications: Vec::new(),
             kitty_graphics_enabled: false,
             cell_width_px: 0,
             cell_height_px: 0,
@@ -227,6 +229,9 @@ impl Ghostty {
                         );
                         replies.extend_from_slice(reply);
                     }
+                }
+                Event::DesktopNotification { title, body } => {
+                    self.pending_notifications.push((title, body));
                 }
                 Event::RenderHold(held) => {
                     self.render_hold_since = held.then(Instant::now);
@@ -464,6 +469,10 @@ impl Ghostty {
 
     pub(super) fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.pending_bell)
+    }
+
+    pub(super) fn take_desktop_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_notifications)
     }
 
     pub(super) fn is_render_held(&mut self, now: Instant) -> bool {
