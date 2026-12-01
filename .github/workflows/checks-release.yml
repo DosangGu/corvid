@@ -117,7 +117,7 @@ jobs:
           echo "should_run=true" >> "$GITHUB_OUTPUT"
 
   qualify:
-    needs: check
+    needs: [check, source-packages]
     if: needs.check.outputs.should_run == 'true'
     name: Release package and UI qualification
     uses: ./.github/workflows/package.yml
