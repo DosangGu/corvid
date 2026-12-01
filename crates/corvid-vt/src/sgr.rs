@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 mod clipboard;
 mod colors;
 mod context;
+mod dnd;
 mod notifications;
 mod pointer;
 mod program_status;
@@ -10,6 +11,7 @@ mod user_vars;
 use clipboard::Clipboard;
 use colors::{DynamicColors, Event as ColorEvent};
 use context::{ContextStack, Event as ContextEvent};
+use dnd::{DndState, Event as DndEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use pointer::{Event as PointerEvent, PointerStack};
 use program_status::{Event, Programs};
@@ -25,6 +27,7 @@ pub(super) struct Normalizer {
     colors: DynamicColors,
     pointer: PointerStack,
     user_vars: UserVars,
+    dnd: DndState,
 }
 
 impl Normalizer {
@@ -46,6 +49,7 @@ impl Normalizer {
             self.colors.advance(chunk, sgr.color_event.take());
             self.pointer.advance(chunk, sgr.pointer_event.take());
             self.user_vars.advance(chunk, sgr.user_var_event.take());
+            self.dnd.advance(chunk, sgr.dnd_event.take());
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
@@ -112,6 +116,14 @@ impl Normalizer {
     pub(super) fn user_vars(&self) -> Vec<corvid_protocol::wire::UserVar> {
         self.user_vars.snapshot()
     }
+
+    pub(super) fn dnd_accept_mimes(&self) -> Vec<String> {
+        self.dnd.accept_mimes()
+    }
+
+    pub(super) fn take_dnd_requests(&mut self) -> Vec<corvid_protocol::wire::TerminalDndRequest> {
+        self.dnd.take_requests()
+    }
 }
 
 #[derive(Default)]
@@ -125,6 +137,7 @@ struct Sgr {
     color_event: Option<ColorEvent>,
     pointer_event: Option<PointerEvent>,
     user_var_event: Option<UserVarEvent>,
+    dnd_event: Option<DndEvent>,
 }
 
 impl vte::Perform for Sgr {
@@ -178,6 +191,7 @@ impl vte::Perform for Sgr {
         self.user_var_event =
             matches!(params, [b"1337", rest, ..] if rest.starts_with(b"SetUserVar="))
                 .then_some(UserVarEvent::Osc);
+        self.dnd_event = matches!(params, [b"72", ..]).then_some(DndEvent::Osc);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
@@ -188,6 +202,7 @@ impl vte::Perform for Sgr {
             self.color_event = Some(ColorEvent::Reset);
             self.pointer_event = Some(PointerEvent::Reset);
             self.user_var_event = Some(UserVarEvent::Reset);
+            self.dnd_event = Some(DndEvent::Reset);
         }
     }
 
@@ -200,6 +215,7 @@ impl vte::Perform for Sgr {
             || self.color_event.is_some()
             || self.pointer_event.is_some()
             || self.user_var_event.is_some()
+            || self.dnd_event.is_some()
     }
 }
 

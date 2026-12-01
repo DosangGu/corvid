@@ -1190,3 +1190,35 @@ fn supports_kitty_graphics_queries_placements_png_encoding_and_cell_size() {
     // Calling tick_kitty_animations on non-animated image returns None cleanly.
     assert_eq!(terminal.tick_kitty_animations(0).unwrap(), None);
 }
+
+#[test]
+fn tracks_osc72_dnd_registration_requests_and_resets() {
+    let mut terminal = terminal(20, 4);
+    assert!(terminal.dnd_accept_mimes().is_empty());
+
+    terminal
+        .process(b"\x1b]72;t=a;text/uri-list image/png\x1b\\")
+        .unwrap();
+    assert_eq!(
+        terminal.dnd_accept_mimes(),
+        vec!["text/uri-list".to_owned(), "image/png".to_owned()]
+    );
+
+    terminal.process(b"\x1b]72;t=r:x=2:y=1;\x07").unwrap();
+    terminal.process(b"\x1b]72;t=r:o=1;\x1b\\").unwrap();
+    let reqs = terminal.take_dnd_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].mime_index, 2);
+    assert_eq!(reqs[0].uri_index, 1);
+    assert_eq!(reqs[0].finish_op, None);
+    assert_eq!(reqs[1].finish_op, Some(1));
+    assert!(terminal.take_dnd_requests().is_empty());
+
+    terminal.process(b"\x1b]72;t=a:o=0;\x1b\\").unwrap();
+    assert!(terminal.dnd_accept_mimes().is_empty());
+
+    terminal
+        .process(b"\x1b]72;t=a;text/plain\x07\x1bc")
+        .unwrap();
+    assert!(terminal.dnd_accept_mimes().is_empty());
+}

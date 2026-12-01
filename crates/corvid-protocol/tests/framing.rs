@@ -39,6 +39,7 @@ fn render() -> RenderFrame {
             kitty_keyboard_flags: None,
             focus_events: None,
             image_placements: Vec::new(),
+            dnd_accept_mimes: Vec::new(),
         },
         ansi,
     }

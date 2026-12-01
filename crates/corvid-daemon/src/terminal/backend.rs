@@ -28,6 +28,7 @@ pub(super) struct Tick {
     pub(super) failure: Option<WriteFailure>,
     pub(super) clipboard: Option<String>,
     pub(super) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    pub(super) dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
 }
 
 impl Backend {
@@ -83,6 +84,7 @@ impl Backend {
                     failure,
                     clipboard: session.screen.take_clipboard(),
                     notifications: session.screen.take_notifications(),
+                    dnd_requests: session.screen.take_dnd_requests(),
                 })
             }
             Self::Hosted(client) => {
@@ -101,6 +103,7 @@ impl Backend {
                     failure,
                     clipboard: response.clipboard,
                     notifications: response.notifications,
+                    dnd_requests: response.dnd_requests,
                 })
             }
         }

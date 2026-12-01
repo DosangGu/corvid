@@ -662,6 +662,10 @@ impl TuiConnection<'_> {
                 }
             }
             Event::TerminalNotification { .. } => {}
+            Event::TerminalDndRequest { route, request } if route == self.active.route => {
+                self.send(None, Body::TerminalDndRequest(request)).await?;
+            }
+            Event::TerminalDndRequest { .. } => {}
             Event::TerminalImage { route, image } if route == self.active.route => {
                 self.send(None, Body::TerminalImage(image)).await?;
             }
@@ -937,6 +941,7 @@ impl TuiConnection<'_> {
             kitty_keyboard_flags: Some(render.meta.kitty_keyboard_flags),
             focus_events: Some(render.meta.focus_events),
             image_placements: render.meta.image_placements,
+            dnd_accept_mimes: render.meta.dnd_accept_mimes,
         };
         let frame = RenderFrame {
             header,
@@ -1002,6 +1007,7 @@ impl TuiConnection<'_> {
             kitty_keyboard_flags: None,
             focus_events: None,
             image_placements: Vec::new(),
+            dnd_accept_mimes: Vec::new(),
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

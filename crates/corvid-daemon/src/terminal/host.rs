@@ -158,6 +158,10 @@ pub(super) struct Response {
     image_png: Vec<u8>,
     #[prost(uint64, optional, tag = "34")]
     next_animation_ms: Option<u64>,
+    #[prost(string, repeated, tag = "35")]
+    dnd_accept_mimes: Vec<String>,
+    #[prost(message, repeated, tag = "36")]
+    pub(super) dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
 }
 
 impl Response {
@@ -493,6 +497,7 @@ impl Client {
             kitty_keyboard_flags: response.kitty_keyboard_flags.unwrap_or(0),
             focus_events: response.focus_events.unwrap_or(false),
             image_placements: response.image_placements,
+            dnd_accept_mimes: response.dnd_accept_mimes,
         };
         Ok(String::from_utf8(response.bytes)?)
     }
@@ -782,6 +787,7 @@ impl Host {
                     .configure_clipboard(request.clipboard_enabled, request.clipboard_reset);
                 response.clipboard = self.session.screen.take_clipboard();
                 response.notifications = self.session.screen.take_notifications();
+                response.dnd_requests = self.session.screen.take_dnd_requests();
                 response.program_status = self.session.screen.program_status();
                 response.reported_directory = self.session.screen.reported_directory();
                 response.execution_context = self.session.screen.execution_context();
@@ -860,6 +866,7 @@ impl Host {
                 response.kitty_keyboard_flags = Some(self.session.screen.kitty_keyboard_flags());
                 response.focus_events = Some(self.session.screen.focus_events());
                 response.image_placements = self.session.screen.image_placements()?;
+                response.dnd_accept_mimes = self.session.screen.dnd_accept_mimes();
                 self.previous = Some(self.session.screen.snapshot()?);
             }
             Operation::SetKittyGraphics => {

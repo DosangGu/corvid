@@ -58,9 +58,16 @@ pub struct TerminalView {
     history_epoch: Option<u64>,
     last_focus_active: Option<bool>,
     gesture: WheelGesture,
+    active_drop: Option<ActiveDrop>,
     _updates: Task<()>,
     _clipboard: Task<()>,
     _notifications: Task<()>,
+    _dnd: Task<()>,
+}
+
+struct ActiveDrop {
+    paths: Vec<std::path::PathBuf>,
+    offered_mimes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,6 +319,20 @@ impl TerminalView {
                 });
             }
         });
+        let mut dnd_requests = session.dnd_request_changes();
+        let dnd_task = cx.spawn_in(window, async move |view, cx| {
+            while dnd_requests.changed().await.is_ok() {
+                let _ = cx.update(|_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, _| {
+                            while let Some(request) = view.session.take_dnd_request(&view.pane) {
+                                view.handle_dnd_request(request);
+                            }
+                        });
+                    }
+                });
+            }
+        });
         let mut changes = session.screen_changes();
         let updates = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -378,9 +399,11 @@ impl TerminalView {
             history_epoch: None,
             last_focus_active: None,
             gesture: WheelGesture::default(),
+            active_drop: None,
             _updates: updates,
             _clipboard: clipboard_task,
             _notifications: notifications_task,
+            _dnd: dnd_task,
         }
     }
 
@@ -1194,6 +1217,125 @@ impl TerminalView {
         };
         Some((displayed, None))
     }
+
+    fn handle_external_drop(
+        &mut self,
+        external: &gpui::ExternalPaths,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let paths = external.paths();
+        if paths.is_empty() {
+            return;
+        }
+        let accept_mimes = self.session.dnd_accept_mimes(&self.pane);
+        let mut offered_mimes = Vec::new();
+        if !accept_mimes.is_empty() {
+            if mime_accepted(&accept_mimes, "text/uri-list") {
+                offered_mimes.push("text/uri-list".to_owned());
+            }
+            for path in paths {
+                let mime = corvid_protocol::dnd::infer_mime_type(path);
+                if mime_accepted(&accept_mimes, mime) && !offered_mimes.iter().any(|m| m == mime) {
+                    offered_mimes.push(mime.to_owned());
+                }
+            }
+        }
+        if offered_mimes.is_empty() {
+            let escaped = corvid_protocol::dnd::shell_escape_paths(paths);
+            if !escaped.is_empty() {
+                self.session.send(&self.pane, escaped.into_bytes(), true);
+            }
+            return;
+        }
+        let pos = window.mouse_position();
+        let (col, row, x_px, y_px) = if let Some((bounds, metrics)) = self.surface.get() {
+            let (r, c) = metrics.position(bounds, pos);
+            let rel_x = (pos.x - bounds.origin.x).as_f32().max(0.0) as u32;
+            let rel_y = (pos.y - bounds.origin.y).as_f32().max(0.0) as u32;
+            (c, r, rel_x, rel_y)
+        } else {
+            (1, 1, 0, 0)
+        };
+        self.active_drop = Some(ActiveDrop {
+            paths: paths.to_vec(),
+            offered_mimes: offered_mimes.clone(),
+        });
+        let bytes = corvid_protocol::dnd::encode_dnd_drop(col, row, x_px, y_px, &offered_mimes);
+        self.session.send(&self.pane, bytes, false);
+    }
+
+    fn handle_dnd_request(&mut self, request: corvid_protocol::wire::TerminalDndRequest) {
+        if request.finish_op.is_some() {
+            self.active_drop = None;
+            return;
+        }
+        let Some(drop) = &self.active_drop else {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
+            self.session.send(&self.pane, err, false);
+            return;
+        };
+        let Some(mime) = request
+            .mime_index
+            .checked_sub(1)
+            .and_then(|idx| drop.offered_mimes.get(idx as usize))
+        else {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
+            self.session.send(&self.pane, err, false);
+            return;
+        };
+        if mime == "text/uri-list" {
+            let payload = corvid_protocol::dnd::encode_uri_list(&drop.paths).into_bytes();
+            let chunks = corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &payload);
+            self.session.send(&self.pane, chunks, false);
+            return;
+        }
+        let path = if request.uri_index > 0 {
+            drop.paths.get((request.uri_index - 1) as usize)
+        } else {
+            drop.paths
+                .iter()
+                .find(|p| corvid_protocol::dnd::infer_mime_type(p) == mime)
+                .or_else(|| drop.paths.first())
+        };
+        let Some(path) = path else {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
+            self.session.send(&self.pane, err, false);
+            return;
+        };
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES as u64
+        {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "EFBIG");
+            self.session.send(&self.pane, err, false);
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
+            self.session.send(&self.pane, err, false);
+            return;
+        };
+        if bytes.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES {
+            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "EFBIG");
+            self.session.send(&self.pane, err, false);
+            return;
+        }
+        let chunks = corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &bytes);
+        self.session.send(&self.pane, chunks, false);
+    }
+}
+
+fn mime_accepted(accept: &[String], mime: &str) -> bool {
+    let mime_prefix = mime.split_once('/').map(|(prefix, _)| prefix);
+    accept.iter().any(|pattern| {
+        if pattern == mime || pattern == "*/*" {
+            return true;
+        }
+        if let (Some(pat_prefix), Some(target_prefix)) = (pattern.strip_suffix("/*"), mime_prefix) {
+            return pat_prefix == target_prefix;
+        }
+        false
+    })
 }
 
 impl Render for TerminalView {
@@ -1332,6 +1474,9 @@ impl Render for TerminalView {
             .id("daemon-terminal")
             .when_some(cursor_style, |this, style| this.cursor(style))
             .track_focus(&self.focus)
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|view, paths, window, cx| {
+                view.handle_external_drop(paths, window, cx);
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,

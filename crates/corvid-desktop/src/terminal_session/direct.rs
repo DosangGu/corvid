@@ -649,6 +649,14 @@ pub(super) async fn run(
                             let _ = pane.writer.write_all(&replies);
                             let _ = pane.writer.flush();
                         }
+                        let dnd_requests = pane.screen.take_dnd_requests();
+                        if !dnd_requests.is_empty() {
+                            let view_epoch = shared.snapshot().view_epoch;
+                            for mut req in dnd_requests {
+                                req.pane_id = pane_id.clone();
+                                shared.dnd_requests.send_replace(Some((view_epoch, req)));
+                            }
+                        }
                         let title = pane.screen.title().trim();
                         if !title.is_empty() {
                             pane.title = title.to_owned();

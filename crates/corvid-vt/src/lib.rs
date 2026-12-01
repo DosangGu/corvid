@@ -154,6 +154,14 @@ impl TerminalScreen {
         self.engine.image_placements()
     }
 
+    pub fn dnd_accept_mimes(&self) -> Vec<String> {
+        self.sgr.dnd_accept_mimes()
+    }
+
+    pub fn take_dnd_requests(&mut self) -> Vec<corvid_protocol::wire::TerminalDndRequest> {
+        self.sgr.take_dnd_requests()
+    }
+
     pub fn frame_meta(&self) -> corvid_protocol::TerminalFrameMeta {
         corvid_protocol::TerminalFrameMeta {
             wheel_encoding: self.wheel_encoding(),
@@ -164,6 +172,7 @@ impl TerminalScreen {
             kitty_keyboard_flags: self.kitty_keyboard_flags(),
             focus_events: self.focus_events(),
             image_placements: self.image_placements().unwrap_or_default(),
+            dnd_accept_mimes: self.dnd_accept_mimes(),
         }
     }
 
