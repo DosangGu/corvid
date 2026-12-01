@@ -4,6 +4,7 @@ pub mod ansi_screen;
 #[cfg(feature = "compio")]
 pub use frame::compio::{CompioFrameReader, CompioFrameWriter};
 
+pub mod dnd;
 pub mod execution_context;
 mod frame;
 pub mod history;
@@ -113,6 +114,7 @@ pub struct TerminalFrameMeta {
     pub kitty_keyboard_flags: u32,
     pub focus_events: bool,
     pub image_placements: Vec<wire::TerminalImagePlacement>,
+    pub dnd_accept_mimes: Vec<String>,
 }
 pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
 pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;

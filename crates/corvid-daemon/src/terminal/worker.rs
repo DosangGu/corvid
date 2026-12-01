@@ -194,6 +194,10 @@ pub(crate) enum Event {
         route: InputRoute,
         notification: corvid_protocol::wire::TerminalNotification,
     },
+    TerminalDndRequest {
+        route: InputRoute,
+        request: corvid_protocol::wire::TerminalDndRequest,
+    },
     TerminalImage {
         route: InputRoute,
         image: corvid_protocol::wire::TerminalImage,
@@ -1403,6 +1407,7 @@ impl Worker {
             failure,
             clipboard,
             notifications,
+            dnd_requests,
             output,
         } = match terminal.advance(clipboard_route) {
             Ok(result) => result,
@@ -1463,6 +1468,25 @@ impl Worker {
                     .try_send(Event::TerminalNotification {
                         route,
                         notification,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        if let Some(lease) = &self.lease
+            && lease.armed
+            && !lease.frozen
+            && !lease.switch_pending
+        {
+            for mut request in dnd_requests {
+                request.pane_id = lease.location.pane.to_string();
+                if lease
+                    .events
+                    .try_send(Event::TerminalDndRequest {
+                        route: lease.route,
+                        request,
                     })
                     .is_err()
                 {
@@ -1582,6 +1606,7 @@ struct AdvanceResult {
     failure: Option<WriteFailure>,
     clipboard: Option<String>,
     notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
     output: bool,
 }
 
@@ -1879,6 +1904,7 @@ impl Running {
             failure: tick.failure,
             clipboard: tick.clipboard,
             notifications: tick.notifications,
+            dnd_requests: tick.dnd_requests,
             output: tick.output,
         })
     }

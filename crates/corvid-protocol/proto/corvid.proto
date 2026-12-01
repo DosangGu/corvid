@@ -118,6 +118,7 @@ message Envelope {
     TerminalNotification terminal_notification = 146;
     UpdateTerminalColors update_terminal_colors = 147;
     TerminalImage terminal_image = 148;
+    TerminalDndRequest terminal_dnd_request = 149;
   }
 }
 
@@ -1506,6 +1507,15 @@ message RenderHeader {
   optional bool focus_events = 16;
   // Visible Kitty graphics placements in this rendered view.
   repeated TerminalImagePlacement image_placements = 17;
+  // Accepted DnD MIME types registered by OSC 72 (t=a).
+  repeated string dnd_accept_mimes = 18;
+}
+
+message TerminalDndRequest {
+  string pane_id = 1;
+  uint32 mime_index = 2;
+  uint32 uri_index = 3;
+  optional uint32 finish_op = 4;
 }
 
 enum ImageLayer {

@@ -1,0 +1,165 @@
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+pub const MAX_DND_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DND_CHUNK_BYTES: usize = 4096;
+pub const MAX_DND_MIMES: usize = 32;
+pub const MAX_DND_MIME_BYTES: usize = 128;
+
+pub fn infer_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("txt" | "md" | "rs" | "py" | "js" | "ts" | "toml" | "yaml" | "yml") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn encode_uri_list(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str("file://");
+        let raw = path.to_string_lossy();
+        for &byte in raw.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(byte as char);
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+pub fn shell_escape_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| shell_escape_one(&path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_escape_one(raw: &str) -> String {
+    if cfg!(windows) {
+        let escaped = raw.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else if raw.is_empty() {
+        "''".to_owned()
+    } else if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@'))
+    {
+        raw.to_owned()
+    } else {
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('\'');
+        for ch in raw.chars() {
+            if ch == '\'' {
+                out.push_str("'\"'\"'");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+}
+
+pub fn encode_dnd_drop(col: u16, row: u16, x_px: u32, y_px: u32, mimes: &[String]) -> Vec<u8> {
+    let payload = mimes.join(" ");
+    format!("\x1b]72;t=M:x={col}:y={row}:X={x_px}:Y={y_px}:o=1;{payload}\x1b\\").into_bytes()
+}
+
+pub fn encode_dnd_data_chunks(mime_index: u32, data: &[u8]) -> Vec<u8> {
+    let encoded = STANDARD.encode(data);
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() {
+        return format!("\x1b]72;t=r:x={mime_index}:m=0;\x1b\\").into_bytes();
+    }
+    let chunks: Vec<&[u8]> = bytes.chunks(MAX_DND_CHUNK_BYTES).collect();
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(bytes.len() + chunks.len() * 24);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let more = u8::from(idx < last_idx);
+        let _ = write!(out, "\x1b]72;t=r:x={mime_index}:m={more};");
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
+}
+
+pub fn encode_dnd_error(mime_index: u32, error_code: &str) -> Vec<u8> {
+    format!("\x1b]72;t=R:x={mime_index};{error_code}\x1b\\").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_mime_types_and_formats_uri_list_and_shell_paths() {
+        assert_eq!(infer_mime_type(Path::new("/tmp/a.PNG")), "image/png");
+        assert_eq!(infer_mime_type(Path::new("/tmp/b.jpeg")), "image/jpeg");
+        assert_eq!(
+            infer_mime_type(Path::new("/tmp/c.unknown")),
+            "application/octet-stream"
+        );
+
+        let paths = vec![
+            PathBuf::from("/tmp/plain.png"),
+            PathBuf::from("/tmp/my file's.txt"),
+        ];
+        assert_eq!(
+            encode_uri_list(&paths),
+            "file:///tmp/plain.png\r\nfile:///tmp/my%20file%27s.txt"
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                shell_escape_paths(&paths),
+                "/tmp/plain.png '/tmp/my file'\"'\"'s.txt'"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_drop_chunked_data_and_errors() {
+        let drop_seq =
+            encode_dnd_drop(4, 7, 32, 112, &["text/uri-list".into(), "image/png".into()]);
+        assert_eq!(
+            drop_seq,
+            b"\x1b]72;t=M:x=4:y=7:X=32:Y=112:o=1;text/uri-list image/png\x1b\\"
+        );
+
+        let big = vec![b'A'; 4000];
+        let encoded = encode_dnd_data_chunks(2, &big);
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(text.starts_with("\x1b]72;t=r:x=2:m=1;"));
+        assert!(text.contains("\x1b\\\x1b]72;t=r:x=2:m=0;"));
+        assert!(text.ends_with("\x1b\\"));
+
+        assert_eq!(
+            encode_dnd_data_chunks(1, &[]),
+            b"\x1b]72;t=r:x=1:m=0;\x1b\\"
+        );
+        assert_eq!(
+            encode_dnd_error(3, "ENOENT"),
+            b"\x1b]72;t=R:x=3;ENOENT\x1b\\"
+        );
+    }
+}

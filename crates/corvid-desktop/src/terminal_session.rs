@@ -509,6 +509,7 @@ struct Shared {
     preview_tab: watch::Sender<Option<String>>,
     clipboard: watch::Sender<Option<ClipboardWrite>>,
     notifications: watch::Sender<Option<TerminalNotificationEvent>>,
+    dnd_requests: watch::Sender<Option<(u64, corvid_protocol::wire::TerminalDndRequest)>>,
     ui_changed: watch::Sender<()>,
     ssh_control_reconnect: watch::Sender<()>,
     view_change: Arc<AtomicBool>,
@@ -597,6 +598,7 @@ impl Shared {
             preview_tab: watch::channel(None).0,
             clipboard: watch::channel(None).0,
             notifications: watch::channel(None).0,
+            dnd_requests: watch::channel(None).0,
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
@@ -1274,6 +1276,41 @@ impl Session {
     pub fn focus_events(&self, pane: &str) -> bool {
         let snapshot = self.shared.snapshot();
         in_pane(&snapshot.ui, pane) && snapshot.meta.focus_events
+    }
+
+    pub fn dnd_accept_mimes(&self, pane: &str) -> Vec<String> {
+        let snapshot = self.shared.snapshot();
+        if in_pane(&snapshot.ui, pane) {
+            snapshot.meta.dnd_accept_mimes.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn dnd_request_changes(
+        &self,
+    ) -> watch::Receiver<Option<(u64, corvid_protocol::wire::TerminalDndRequest)>> {
+        self.shared.dnd_requests.subscribe()
+    }
+
+    pub(super) fn take_dnd_request(
+        &self,
+        pane: &str,
+    ) -> Option<corvid_protocol::wire::TerminalDndRequest> {
+        let snapshot = self.shared.snapshot();
+        if !in_pane(&snapshot.ui, pane) {
+            return None;
+        }
+        let mut req = None;
+        self.shared.dnd_requests.send_if_modified(|pending| {
+            req = pending.take();
+            false
+        });
+        let (view_epoch, request) = req?;
+        let snapshot = self.shared.snapshot();
+        (view_epoch == snapshot.view_epoch
+            && (request.pane_id.is_empty() || request.pane_id == pane))
+            .then_some(request)
     }
 
     pub fn set_preview_tab(&self, tab: Option<&str>) {
@@ -3428,6 +3465,14 @@ impl Client<'_> {
             Body::TerminalImage(image) => {
                 self.shared.ingest_terminal_image(image);
             }
+            Body::TerminalDndRequest(request) => {
+                let snapshot = self.shared.snapshot();
+                if self.pending.is_none() && snapshot.ui.can_write() && !snapshot.ui.changing {
+                    self.shared
+                        .dnd_requests
+                        .send_replace(Some((snapshot.view_epoch, request)));
+                }
+            }
             Body::ViewRenamed(_) => {
                 let pending = self.pending.take().context("unexpected rename result")?;
                 ensure!(
@@ -3647,6 +3692,7 @@ impl Client<'_> {
                 kitty_keyboard_flags,
                 focus_events,
                 image_placements: header.image_placements,
+                dnd_accept_mimes: header.dnd_accept_mimes,
             },
         );
         self.applied = Some((header.render_generation, header.frame_id));
