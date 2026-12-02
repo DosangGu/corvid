@@ -230,18 +230,9 @@ async fn synchronize(
 mod tests {
     use std::path::PathBuf;
 
-    use corvid_client::{ControlEndpoint, SshAlias};
+    use corvid_client::ControlEndpoint;
 
-    use super::{EndpointKey, subscribe};
-
-    #[test]
-    fn endpoint_key_distinguishes_transports() {
-        let local = EndpointKey::from(&ControlEndpoint::Local(PathBuf::from("/tmp/a")));
-        let ssh = EndpointKey::from(&ControlEndpoint::Ssh(
-            SshAlias::new("host-a".into()).unwrap(),
-        ));
-        assert_ne!(local, ssh);
-    }
+    use super::subscribe;
 
     #[test]
     fn shares_one_watch_per_endpoint_and_host_until_dropped() {

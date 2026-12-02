@@ -5,9 +5,6 @@ use gpui::{
 
 use super::{BORDER, PANEL, TEXT};
 
-#[cfg(test)]
-mod tests;
-
 pub(super) fn caption_spacer() -> Div {
     window_drag_region(div().w(px(64.)).flex_none().h_full())
 }

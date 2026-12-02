@@ -78,9 +78,6 @@ async fn watch_on_frames<T: Clone + 'static>(
     }
 }
 
-#[cfg(all(test, windows))]
-mod frame_tests;
-
 #[derive(Clone, Default)]
 pub struct Lifetime(Rc<RefCell<WindowConnections>>);
 

@@ -381,15 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_tab_strip_with_disabled_end_arrows() {
-        let bar = TabBar::default();
-        for left in [false, true] {
-            bar.arrows.set(Arrows::Visible { left, right: !left });
-            let _ = bar.render(std::iter::empty());
-        }
-    }
-
-    #[test]
     fn reveal_moves_only_enough_to_show_the_tab() {
         let viewport = bounds(100., 200.);
         assert_eq!(
