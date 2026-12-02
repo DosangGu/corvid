@@ -22,7 +22,6 @@ on:
       - 'crates/corvid-companion/**'
       - 'crates/corvid-agent-deck/**'
       - 'crates/corvid-tui/**'
-      - 'spikes/terminal/**'
 
 permissions:
   contents: read
@@ -81,8 +80,8 @@ jobs:
             echo "corvid-desktop links the daemon or vt100" >&2
             exit 1
           fi
-      - name: Build the standalone daemon, CLI, and terminal spike
-        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid -p corvid-terminal-spike --bin corvid-terminal-spike
+      - name: Build the standalone daemon and CLI
+        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid
       - name: TUI integration tests for IPC, PTY routing, and reconnect
         env:
           CORVID_TEST_ROUTING_DIAGNOSTICS: '1'
@@ -95,6 +94,4 @@ jobs:
           --test workspace_directory -- --test-threads=4
       - name: Unix PTY qualification
         timeout-minutes: 10
-        run: |
-          python3 spikes/terminal/tests/interactive.py target/debug/corvid-terminal-spike
-          python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
+        run: python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid

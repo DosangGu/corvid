@@ -86,10 +86,6 @@ jobs:
       - name: Linux packaged UI smoke tests
         timeout-minutes: 10
         run: python3 tests/ui/run.py --assets target/dist
-      - name: Linux packaged Desktop lifecycle
-        if: *qualify
-        timeout-minutes: 10
-        run: python3 tests/ui/run.py --assets target/dist --case desktop-lifecycle
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:

@@ -7,12 +7,7 @@ terminal behavior across their process boundary.
 
 ## Reproduce
 
-```sh
-cargo build --locked
-cargo test --locked
-python3 spikes/terminal/tests/interactive.py target/debug/corvid-terminal-spike
-cargo run --locked -p corvid-terminal-spike -- /bin/sh -i
-```
+Historical Phase 0 spike checks have been superseded by `crates/corvid-tui/tests/interactive.py --tty-only` and `crates/corvid-vt` tests.
 
 The integration driver needs Linux PTYs and Python with curses.
 The spike takes the child program and its arguments as separate CLI arguments.
