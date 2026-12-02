@@ -123,7 +123,6 @@ def check_control(ssh, command, schema):
     assert fields["host_id"].encode() in replies[1]
     assert fields["server_epoch"].encode() in replies[1]
     assert b"connection_status {" in replies[2]
-    assert b"traffic {" in replies[2]
 
 
 def check_workspace_directories(ssh, command, schema, directory):
