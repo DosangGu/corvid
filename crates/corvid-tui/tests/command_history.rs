@@ -221,8 +221,8 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
         pty.write_all(b"\x1b")?;
         wait_for(
             &mut pty,
-            b"\x1b[?25h",
-            "waiting for live cursor restore after closing history",
+            b"READY",
+            "waiting for live terminal restore after closing history",
         )
         .await?;
         drain_pty(&mut pty).await?;
