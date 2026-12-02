@@ -275,6 +275,8 @@ impl DirectWorkspace {
 
         let title = match &self.destination {
             Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
+            #[cfg(windows)]
+            Destination::DirectWsl(distribution) => format!("wsl {}", distribution.as_str()),
             _ => "Shell".into(),
         };
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
@@ -532,6 +534,10 @@ impl DirectWorkspace {
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
         let message = match &self.destination {
             Destination::DirectSsh(alias) => format!("Direct SSH · {}", alias.as_str()),
+            #[cfg(windows)]
+            Destination::DirectWsl(distribution) => {
+                format!("Direct WSL · {}", distribution.as_str())
+            }
             _ => "Direct local terminal".to_owned(),
         };
 
@@ -584,6 +590,23 @@ fn build_command(destination: &Destination, directory: Option<&str>) -> Result<C
             );
             let mut cmd = CommandBuilder::new("ssh");
             cmd.arg(alias.as_str());
+            cmd
+        }
+        #[cfg(windows)]
+        Destination::DirectWsl(distribution) => {
+            ensure!(
+                !distribution.as_str().starts_with('-'),
+                "WSL distribution name cannot begin with '-'"
+            );
+            let mut cmd = CommandBuilder::new("wsl.exe");
+            cmd.arg("--distribution");
+            cmd.arg(distribution.as_str());
+            let target_dir = directory
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or("~");
+            cmd.arg("--cd");
+            cmd.arg(target_dir);
             cmd
         }
         _ => bail!("direct backend requires a direct destination"),
@@ -821,6 +844,47 @@ mod tests {
         assert!(direct_ssh.remote().is_none());
         assert_eq!(ssh.with_daemon_mode(false), direct_ssh);
         assert_eq!(direct_ssh.with_daemon_mode(true), ssh);
+
+        #[cfg(windows)]
+        {
+            let distro = corvid_client::WslDistribution::new("Ubuntu".into()).unwrap();
+            let wsl = Destination::Wsl(distro.clone());
+            let direct_wsl = Destination::DirectWsl(distro);
+            assert!(!wsl.is_direct());
+            assert!(direct_wsl.is_direct());
+            assert!(direct_wsl.remote().is_none());
+            assert_eq!(wsl.with_daemon_mode(false), direct_wsl);
+            assert_eq!(direct_wsl.with_daemon_mode(true), wsl);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_wsl_build_command_sets_distribution_and_cd() {
+        let distro = corvid_client::WslDistribution::new("Ubuntu".into()).unwrap();
+        let dest = Destination::DirectWsl(distro);
+
+        let default_cmd = build_command(&dest, None).unwrap();
+        let default_argv: Vec<String> = default_cmd
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            default_argv,
+            vec!["wsl.exe", "--distribution", "Ubuntu", "--cd", "~"]
+        );
+
+        let dir_cmd = build_command(&dest, Some("/tmp")).unwrap();
+        let dir_argv: Vec<String> = dir_cmd
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            dir_argv,
+            vec!["wsl.exe", "--distribution", "Ubuntu", "--cd", "/tmp"]
+        );
     }
 
     #[compio::test]

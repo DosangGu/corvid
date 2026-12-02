@@ -79,6 +79,8 @@ pub enum Destination {
     DirectSsh(SshAlias),
     #[cfg(windows)]
     Wsl(WslDistribution),
+    #[cfg(windows)]
+    DirectWsl(WslDistribution),
 }
 
 #[derive(Clone)]
@@ -132,7 +134,12 @@ pub enum AttachTarget {
 
 impl Destination {
     pub fn is_direct(&self) -> bool {
-        matches!(self, Self::DirectLocal | Self::DirectSsh(_))
+        match self {
+            Self::DirectLocal | Self::DirectSsh(_) => true,
+            #[cfg(windows)]
+            Self::DirectWsl(_) => true,
+            _ => false,
+        }
     }
 
     pub fn with_daemon_mode(&self, use_daemon: bool) -> Self {
@@ -142,7 +149,13 @@ impl Destination {
             (Self::Ssh(alias) | Self::DirectSsh(alias), true) => Self::Ssh(alias.clone()),
             (Self::Ssh(alias) | Self::DirectSsh(alias), false) => Self::DirectSsh(alias.clone()),
             #[cfg(windows)]
-            (Self::Wsl(distribution), _) => Self::Wsl(distribution.clone()),
+            (Self::Wsl(distribution) | Self::DirectWsl(distribution), true) => {
+                Self::Wsl(distribution.clone())
+            }
+            #[cfg(windows)]
+            (Self::Wsl(distribution) | Self::DirectWsl(distribution), false) => {
+                Self::DirectWsl(distribution.clone())
+            }
         }
     }
 
@@ -166,7 +179,7 @@ impl Destination {
                 alias: alias.as_str().to_owned(),
             },
             #[cfg(windows)]
-            Self::Wsl(distribution) => SavedTarget::Wsl {
+            Self::Wsl(distribution) | Self::DirectWsl(distribution) => SavedTarget::Wsl {
                 distribution: distribution.as_str().to_owned(),
             },
         }
@@ -187,13 +200,15 @@ impl Destination {
             Self::Local | Self::DirectLocal => "Local",
             Self::Ssh(alias) | Self::DirectSsh(alias) => alias.as_str(),
             #[cfg(windows)]
-            Self::Wsl(distribution) => distribution.as_str(),
+            Self::Wsl(distribution) | Self::DirectWsl(distribution) => distribution.as_str(),
         }
     }
 
     pub(crate) fn remote(&self) -> Option<RemoteHost> {
         match self {
             Self::Local | Self::DirectLocal | Self::DirectSsh(_) => None,
+            #[cfg(windows)]
+            Self::DirectWsl(_) => None,
             Self::Ssh(alias) => Some(RemoteHost::Ssh(alias.clone())),
             #[cfg(windows)]
             Self::Wsl(distribution) => Some(RemoteHost::Wsl(distribution.clone())),
@@ -543,6 +558,8 @@ impl Shared {
                         "Opening the local terminal…".into()
                     }
                     Destination::DirectSsh(_) => "Connecting over SSH…".into(),
+                    #[cfg(windows)]
+                    Destination::DirectWsl(_) => "Opening WSL terminal…".into(),
                     _ => "Connecting to Corvid…".into(),
                 },
                 connected: false,

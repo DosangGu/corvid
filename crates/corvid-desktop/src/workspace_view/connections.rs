@@ -241,6 +241,11 @@ impl WorkspaceView {
                 format!("wsl-{}", distribution.as_str()),
                 distribution.as_str().to_owned(),
             ),
+            #[cfg(windows)]
+            Destination::DirectWsl(distribution) => (
+                format!("direct-wsl-{}", distribution.as_str()),
+                format!("{} (Direct)", distribution.as_str()),
+            ),
         };
         let current = ui.filter(|_| self.destination.as_ref() == Some(destination));
         let connected = current.is_some_and(|ui| ui.connected);
