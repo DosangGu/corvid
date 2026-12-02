@@ -1,7 +1,8 @@
 use std::num::NonZeroU16;
 use std::ops::Range;
+use std::sync::Arc;
 
-use corvid_protocol::ansi_screen::{Decoder, Screen};
+use corvid_protocol::ansi_screen::{Cell as ScreenCell, Decoder, Screen};
 use corvid_protocol::history::{
     CommandOutput, CommandOutputError, HistoryNavigation, ScrollOutcome, jumpable_commands,
 };
@@ -12,9 +13,10 @@ use crate::terminal_session::Grid;
 
 const QUERY_LIMIT: usize = 256;
 type CellRange = Range<(u16, u16)>;
+pub(super) type HistoryPosition = (usize, u16);
 
 pub(super) struct History {
-    result: Option<Result<TerminalHistory, String>>,
+    result: Option<Result<Arc<TerminalHistory>, String>>,
     pending_back: usize,
     pub(super) wheel_browse: bool,
     pub(super) search: Option<Search>,
@@ -67,6 +69,7 @@ impl History {
     }
 
     pub(super) fn loaded(&mut self, result: Result<TerminalHistory, String>, height: usize) {
+        let result = result.map(Arc::new);
         if let Ok(snapshot) = &result {
             self.nav.reset_bottom(snapshot, height, self.pending_back);
         } else {
@@ -230,7 +233,15 @@ impl History {
     }
 
     fn snapshot(&self) -> Option<&TerminalHistory> {
-        self.result.as_ref()?.as_ref().ok()
+        self.result.as_ref()?.as_ref().ok().map(Arc::as_ref)
+    }
+
+    pub(super) fn snapshot_arc(&self) -> Option<Arc<TerminalHistory>> {
+        self.result.as_ref()?.as_ref().ok().cloned()
+    }
+
+    pub(super) fn top(&self, height: usize) -> usize {
+        self.nav.top.min(self.last_top(height))
     }
 
     fn last_top(&self, height: usize) -> usize {
@@ -386,6 +397,92 @@ impl History {
             self.nav.top = row.saturating_sub(2);
         }
     }
+}
+
+fn decode_history_row(line: &str, cols: NonZeroU16) -> Screen {
+    let mut parser = Decoder::new(NonZeroU16::new(1).unwrap(), cols);
+    parser.process(line.as_bytes());
+    parser.screen().clone()
+}
+
+pub(super) fn snap_cell(
+    snapshot: &TerminalHistory,
+    pos: HistoryPosition,
+) -> Option<HistoryPosition> {
+    if snapshot.lines.is_empty() {
+        return None;
+    }
+    let cols = NonZeroU16::new(snapshot.columns.clamp(1, u32::from(u16::MAX)) as u16)?;
+    let row = pos.0.min(snapshot.lines.len() - 1);
+    let mut col = pos.1.min(cols.get() - 1);
+    let screen = decode_history_row(&snapshot.lines[row], cols);
+    if screen
+        .cell(0, col)
+        .is_some_and(ScreenCell::is_wide_continuation)
+    {
+        col = col.saturating_sub(1);
+    }
+    Some((row, col))
+}
+
+pub(super) fn selection_bounds(
+    snapshot: &TerminalHistory,
+    anchor: HistoryPosition,
+    head: HistoryPosition,
+) -> Option<(HistoryPosition, HistoryPosition)> {
+    let cols = NonZeroU16::new(snapshot.columns.clamp(1, u32::from(u16::MAX)) as u16)?;
+    let a = snap_cell(snapshot, anchor)?;
+    let b = snap_cell(snapshot, head)?;
+    let start = a.min(b);
+    let end_inclusive = a.max(b);
+    let end_screen = decode_history_row(&snapshot.lines[end_inclusive.0], cols);
+    let wide = end_screen
+        .cell(0, end_inclusive.1)
+        .is_some_and(ScreenCell::is_wide);
+    let end_exclusive = (end_inclusive.0, end_inclusive.1 + 1 + u16::from(wide));
+    Some((start, end_exclusive))
+}
+
+pub(super) fn contents_between(
+    snapshot: &TerminalHistory,
+    start: HistoryPosition,
+    end: HistoryPosition,
+) -> String {
+    let Some(cols) = NonZeroU16::new(snapshot.columns.clamp(1, u32::from(u16::MAX)) as u16) else {
+        return String::new();
+    };
+    if snapshot.lines.is_empty() || start >= end {
+        return String::new();
+    }
+    let first_row = start.0.min(snapshot.lines.len() - 1);
+    let last_row = end.0.min(snapshot.lines.len() - 1);
+    if first_row == last_row {
+        let screen = decode_history_row(&snapshot.lines[first_row], cols);
+        return screen.contents_between(0, start.1, 0, end.1);
+    }
+    let mut text = decode_history_row(&snapshot.lines[first_row], cols).contents_between(
+        0,
+        start.1,
+        0,
+        cols.get(),
+    );
+    if snapshot
+        .wrapped_rows
+        .binary_search(&(first_row as u32))
+        .is_err()
+    {
+        text.push('\n');
+    }
+    for row in (first_row + 1)..last_row {
+        text.push_str(&snapshot.lines[row]);
+        if snapshot.wrapped_rows.binary_search(&(row as u32)).is_err() {
+            text.push('\n');
+        }
+    }
+    text.push_str(
+        &decode_history_row(&snapshot.lines[last_row], cols).contents_between(0, 0, 0, end.1),
+    );
+    text
 }
 
 fn columns(text: &str) -> u16 {
@@ -656,6 +753,33 @@ mod tests {
                 .hyperlink()
                 .map(|l| l.uri.as_str()),
             Some("https://example.test/path")
+        );
+    }
+
+    #[test]
+    fn extracts_history_selection_with_wide_cells_and_wrapped_rows() {
+        let snapshot = TerminalHistory {
+            columns: 8,
+            lines: vec![
+                "first".into(),
+                "한글wrap".into(),
+                "next".into(),
+                "last!".into(),
+            ],
+            wrapped_rows: vec![1],
+            ..Default::default()
+        };
+        // Forward selection across wide char continuation and soft-wrapped row
+        let (start, end) = selection_bounds(&snapshot, (1, 1), (2, 2)).unwrap();
+        assert_eq!(start, (1, 0));
+        assert_eq!(end, (2, 3));
+        assert_eq!(contents_between(&snapshot, start, end), "한글wrapnex");
+
+        // Reverse selection across all rows
+        let (start, end) = selection_bounds(&snapshot, (3, 3), (0, 1)).unwrap();
+        assert_eq!(
+            contents_between(&snapshot, start, end),
+            "irst\n한글wrapnext\nlast"
         );
     }
 }

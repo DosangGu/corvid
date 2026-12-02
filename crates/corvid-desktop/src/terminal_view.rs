@@ -3,11 +3,13 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::{Arc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use corvid_async::oneshot;
 use corvid_protocol::ansi_screen::{Cell as ScreenCell, Screen};
+use corvid_protocol::history::HistoryNavigation;
+use corvid_protocol::wire::TerminalHistory;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, FocusHandle, HitboxBehavior, InputHandler,
     IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -27,7 +29,7 @@ mod history;
 mod keyboard;
 mod links;
 mod wheel;
-use history::History;
+use history::{History, HistoryPosition};
 use wheel::WheelGesture;
 
 type CellPosition = (u16, u16);
@@ -47,6 +49,8 @@ pub struct TerminalView {
     displayed: RefCell<Option<DisplayedScreen>>,
     link_hover: RefCell<Option<LinkHover>>,
     selection: Option<Selection>,
+    drag_pointer: Option<Point<Pixels>>,
+    autoscroll_task: Option<Task<()>>,
     mouse_capture: Option<MouseCapture>,
     last_hover_cell: Option<CellPosition>,
     history: Option<History>,
@@ -133,22 +137,70 @@ impl LinkHover {
     }
 }
 
+enum SelectionBackend {
+    Live {
+        displayed: DisplayedScreen,
+        anchor: CellPosition,
+        head: CellPosition,
+    },
+    History {
+        snapshot: Arc<TerminalHistory>,
+        anchor: HistoryPosition,
+        head: HistoryPosition,
+    },
+}
+
 struct Selection {
-    displayed: DisplayedScreen,
-    anchor: CellPosition,
-    head: CellPosition,
+    backend: SelectionBackend,
     dragging: bool,
     link: Option<links::LinkTarget>,
 }
 
 impl Selection {
-    fn cell(&self, position: CellPosition) -> CellPosition {
-        let (rows, cols) = self.displayed.screen.size();
+    fn live(
+        displayed: DisplayedScreen,
+        anchor: CellPosition,
+        link: Option<links::LinkTarget>,
+    ) -> Self {
+        Self {
+            backend: SelectionBackend::Live {
+                displayed,
+                anchor,
+                head: anchor,
+            },
+            dragging: true,
+            link,
+        }
+    }
+
+    fn history(
+        snapshot: Arc<TerminalHistory>,
+        anchor: HistoryPosition,
+        link: Option<links::LinkTarget>,
+    ) -> Self {
+        Self {
+            backend: SelectionBackend::History {
+                snapshot,
+                anchor,
+                head: anchor,
+            },
+            dragging: true,
+            link,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match &self.backend {
+            SelectionBackend::Live { anchor, head, .. } => anchor == head,
+            SelectionBackend::History { anchor, head, .. } => anchor == head,
+        }
+    }
+
+    fn live_cell(screen: &Screen, position: CellPosition) -> CellPosition {
+        let (rows, cols) = screen.size();
         let row = position.0.min(rows.get() - 1);
         let mut col = position.1.min(cols.get() - 1);
-        if self
-            .displayed
-            .screen
+        if screen
             .cell(row, col)
             .is_some_and(ScreenCell::is_wide_continuation)
         {
@@ -157,40 +209,168 @@ impl Selection {
         (row, col)
     }
 
-    fn range(&self) -> CellRange {
-        let anchor = self.cell(self.anchor);
-        let head = self.cell(self.head);
+    fn live_range(screen: &Screen, anchor: CellPosition, head: CellPosition) -> CellRange {
+        let anchor = Self::live_cell(screen, anchor);
+        let head = Self::live_cell(screen, head);
         let (row, col) = anchor.max(head);
-        let wide = self
-            .displayed
-            .screen
-            .cell(row, col)
-            .is_some_and(ScreenCell::is_wide);
+        let wide = screen.cell(row, col).is_some_and(ScreenCell::is_wide);
         anchor.min(head)..(row, col + 1 + u16::from(wide))
     }
 
-    fn text(&self) -> String {
-        let range = self.range();
-        self.displayed.screen.contents_between(
-            range.start.0,
-            range.start.1,
-            range.end.0,
-            range.end.1,
-        )
+    fn live_displayed(&self) -> Option<(&DisplayedScreen, CellRange)> {
+        let SelectionBackend::Live {
+            displayed,
+            anchor,
+            head,
+        } = &self.backend
+        else {
+            return None;
+        };
+        Some((
+            displayed,
+            Self::live_range(&displayed.screen, *anchor, *head),
+        ))
     }
 
-    fn drag_to(&mut self, head: CellPosition, inside: bool) {
-        if head != self.anchor || !inside {
-            self.link = None;
+    fn visible_range(&self, top: usize, visible_rows: u16) -> Option<CellRange> {
+        match &self.backend {
+            SelectionBackend::Live {
+                displayed,
+                anchor,
+                head,
+            } => Some(Self::live_range(&displayed.screen, *anchor, *head)),
+            SelectionBackend::History {
+                snapshot,
+                anchor,
+                head,
+            } => {
+                let (start, end) = history::selection_bounds(snapshot, *anchor, *head)?;
+                let bottom = top.saturating_add(usize::from(visible_rows));
+                if end <= (top, 0) || start >= (bottom, 0) {
+                    return None;
+                }
+                let vis_start = if start.0 < top {
+                    (0, 0)
+                } else {
+                    ((start.0 - top) as u16, start.1)
+                };
+                let vis_end = if end.0 >= bottom {
+                    (visible_rows, 0)
+                } else {
+                    ((end.0 - top) as u16, end.1)
+                };
+                (vis_start < vis_end).then_some(vis_start..vis_end)
+            }
         }
-        self.head = head;
     }
 
-    fn finish(&mut self, release: Option<CellPosition>) -> Option<links::LinkTarget> {
+    fn text(&self) -> String {
+        match &self.backend {
+            SelectionBackend::Live {
+                displayed,
+                anchor,
+                head,
+            } => {
+                let range = Self::live_range(&displayed.screen, *anchor, *head);
+                displayed.screen.contents_between(
+                    range.start.0,
+                    range.start.1,
+                    range.end.0,
+                    range.end.1,
+                )
+            }
+            SelectionBackend::History {
+                snapshot,
+                anchor,
+                head,
+            } => {
+                let Some((start, end)) = history::selection_bounds(snapshot, *anchor, *head) else {
+                    return String::new();
+                };
+                history::contents_between(snapshot, start, end)
+            }
+        }
+    }
+
+    fn drag_to_live(&mut self, new_head: CellPosition, inside: bool) {
+        if let SelectionBackend::Live { anchor, head, .. } = &mut self.backend {
+            if new_head != *anchor || !inside {
+                self.link = None;
+            }
+            *head = new_head;
+        }
+    }
+
+    fn drag_to_history(&mut self, new_head: HistoryPosition, inside: bool) {
+        if let SelectionBackend::History {
+            snapshot,
+            anchor,
+            head,
+        } = &mut self.backend
+        {
+            let max_row = snapshot.lines.len().saturating_sub(1);
+            let clamped = (new_head.0.min(max_row), new_head.1);
+            if clamped != *anchor || !inside {
+                self.link = None;
+            }
+            *head = clamped;
+        }
+    }
+
+    fn promote_to_history(
+        &mut self,
+        snapshot: Arc<TerminalHistory>,
+        base_top: usize,
+        head: HistoryPosition,
+    ) {
+        let SelectionBackend::Live { anchor, .. } = &self.backend else {
+            return;
+        };
+        let max_row = snapshot.lines.len().saturating_sub(1);
+        let anchored = (
+            base_top.saturating_add(usize::from(anchor.0)).min(max_row),
+            anchor.1,
+        );
+        let head = (head.0.min(max_row), head.1);
+        self.link = None;
+        self.backend = SelectionBackend::History {
+            snapshot,
+            anchor: anchored,
+            head,
+        };
+    }
+
+    fn finish(
+        &mut self,
+        release: Option<CellPosition>,
+        history_top: Option<usize>,
+    ) -> Option<links::LinkTarget> {
         self.dragging = false;
-        self.link
-            .take()
-            .filter(|_| release == Some(self.anchor) && self.head == self.anchor)
+        let unchanged = match &self.backend {
+            SelectionBackend::Live { anchor, head, .. } => {
+                head == anchor && release == Some(*anchor)
+            }
+            SelectionBackend::History { anchor, head, .. } => {
+                head == anchor
+                    && history_top.zip(release).is_some_and(|(top, cell)| {
+                        (top.saturating_add(usize::from(cell.0)), cell.1) == *anchor
+                    })
+            }
+        };
+        self.link.take().filter(|_| unchanged)
+    }
+}
+
+fn autoscroll_delta(bounds: Bounds<Pixels>, row_height: Pixels, position: Point<Pixels>) -> isize {
+    let row_px = f32::from(row_height).max(1.0);
+    if position.y < bounds.top() {
+        let overshoot = f32::from(bounds.top() - position.y);
+        -((1 + (overshoot / (row_px * 2.0)) as isize).min(8))
+    } else if position.y >= bounds.bottom() {
+        let overshoot = f32::from(position.y - bounds.bottom());
+        (1 + (overshoot / (row_px * 2.0)) as isize).min(8)
+    } else {
+        0
     }
 }
 
@@ -360,7 +540,7 @@ impl TerminalView {
                                     .is_none_or(|route| route.0 != epoch)
                             {
                                 view.clear_history();
-                                view.selection = None;
+                                view.clear_selection();
                             }
                             if view.history.is_none() && view.selection.is_none() {
                                 cx.notify();
@@ -389,6 +569,8 @@ impl TerminalView {
             displayed: RefCell::new(None),
             link_hover: RefCell::new(None),
             selection: None,
+            drag_pointer: None,
+            autoscroll_task: None,
             mouse_capture: None,
             last_hover_cell: None,
             history: None,
@@ -439,6 +621,116 @@ impl TerminalView {
         &self.focus
     }
 
+    fn is_dragging_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+    }
+
+    fn stop_autoscroll(&mut self) {
+        self.autoscroll_task = None;
+        self.drag_pointer = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.stop_autoscroll();
+    }
+
+    fn update_drag_autoscroll(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_pointer = Some(position);
+        let Some((bounds, metrics)) = self.surface.get() else {
+            self.autoscroll_task = None;
+            return;
+        };
+        if autoscroll_delta(bounds, metrics.row, position) == 0 {
+            self.autoscroll_task = None;
+            return;
+        }
+        if self.autoscroll_task.is_some() {
+            return;
+        }
+        self.autoscroll_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let keep_going = view
+                    .update(cx, |view, cx| view.autoscroll_tick(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_dragging_selection() {
+            self.stop_autoscroll();
+            return false;
+        }
+        let Some(pointer) = self.drag_pointer else {
+            self.autoscroll_task = None;
+            return false;
+        };
+        let Some((bounds, metrics)) = self.surface.get() else {
+            self.autoscroll_task = None;
+            return false;
+        };
+        let delta = autoscroll_delta(bounds, metrics.row, pointer);
+        if delta == 0 {
+            self.autoscroll_task = None;
+            return false;
+        }
+        self.scroll_during_drag(delta, pointer, bounds, metrics, cx);
+        cx.notify();
+        true
+    }
+
+    fn scroll_during_drag(
+        &mut self,
+        rows: isize,
+        pointer: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) {
+        let height = self.visible_rows();
+        let (ptr_row, ptr_col) = metrics.position(bounds, pointer);
+        let inside = bounds.contains(&pointer);
+        if let Some(history) = &mut self.history {
+            // Keep history open and clamped at max_top while dragging so the
+            // scrollback anchor is preserved even if the user drags back down.
+            let _ = history.scroll(rows, height);
+            let top = history.top(height);
+            if let Some(selection) = &mut self.selection {
+                selection
+                    .drag_to_history((top.saturating_add(usize::from(ptr_row)), ptr_col), inside);
+            }
+            return;
+        }
+        let Some((_, live)) = self.session.wheel_target(&self.pane) else {
+            return;
+        };
+        if matches!(live, WheelTarget::Mouse(_) | WheelTarget::Cursor { .. }) {
+            return;
+        }
+        if self.pending_wheel_back > 0 {
+            let back = self
+                .pending_wheel_back
+                .saturating_add_signed(-rows)
+                .min(isize::MAX as usize);
+            if back == 0 {
+                self.cancel_pending_wheel();
+            } else {
+                self.pending_wheel_back = back;
+            }
+        } else if rows < 0 {
+            self.open_history(HistoryOpen::Wheel, -rows, cx);
+        }
+    }
+
     fn mouse_down(
         &mut self,
         button: MouseButton,
@@ -448,6 +740,7 @@ impl TerminalView {
     ) {
         self.cancel_link();
         self.cancel_pending_wheel();
+        self.stop_autoscroll();
         window.focus(&self.focus, cx);
         let Some((bounds, metrics)) = self.surface.get() else {
             return;
@@ -474,7 +767,7 @@ impl TerminalView {
                     modifiers: mouse_modifiers(event.modifiers),
                 },
             );
-            self.selection = None;
+            self.clear_selection();
             let tracking = self
                 .session
                 .mouse_tracking(&self.pane)
@@ -501,6 +794,11 @@ impl TerminalView {
         }
         let displayed = self.displayed.borrow().clone();
         let remote_host = self.session.remote_host_label();
+        let history_snapshot = self.history.as_ref().and_then(|history| {
+            history
+                .snapshot_arc()
+                .map(|snap| (snap, history.top(self.visible_rows())))
+        });
         self.selection = displayed.map(|displayed| {
             let link = if link_modifier(event.modifiers) {
                 hit_cell(bounds, metrics, event.position).and_then(|cell| {
@@ -516,14 +814,17 @@ impl TerminalView {
             } else {
                 None
             };
-            Selection {
-                displayed,
-                anchor,
-                head: anchor,
-                dragging: true,
-                link,
+            if let Some((snapshot, top)) = history_snapshot {
+                Selection::history(
+                    snapshot,
+                    (top.saturating_add(usize::from(anchor.0)), anchor.1),
+                    link,
+                )
+            } else {
+                Selection::live(displayed, anchor, link)
             }
         });
+        self.drag_pointer = self.selection.as_ref().map(|_| event.position);
         cx.notify();
     }
 
@@ -566,16 +867,19 @@ impl TerminalView {
             }
             self.mouse_capture = None;
         }
-        if let Some(selection) = self
-            .selection
-            .as_mut()
-            .filter(|selection| selection.dragging)
-        {
+        if self.is_dragging_selection() {
             self.last_hover_cell = None;
-            selection.drag_to(
-                metrics.position(bounds, event.position),
-                bounds.contains(&event.position),
-            );
+            let (row, col) = metrics.position(bounds, event.position);
+            let inside = bounds.contains(&event.position);
+            let history_top = self.history.as_ref().map(|h| h.top(self.visible_rows()));
+            if let Some(selection) = self.selection.as_mut() {
+                if let Some(top) = history_top {
+                    selection.drag_to_history((top.saturating_add(usize::from(row)), col), inside);
+                } else {
+                    selection.drag_to_live((row, col), inside);
+                }
+            }
+            self.update_drag_autoscroll(event.position, cx);
             cx.notify();
         } else if event.pressed_button.is_none()
             && let Some(cell) = hit_cell(bounds, metrics, event.position)
@@ -705,6 +1009,8 @@ impl TerminalView {
     }
 
     fn end_selection(&mut self, release: Option<CellPosition>, cx: &mut Context<Self>) {
+        self.stop_autoscroll();
+        let history_top = self.history.as_ref().map(|h| h.top(self.visible_rows()));
         let Some(selection) = self
             .selection
             .as_mut()
@@ -712,8 +1018,8 @@ impl TerminalView {
         else {
             return;
         };
-        let link = selection.finish(release);
-        if selection.anchor == selection.head {
+        let link = selection.finish(release, history_top);
+        if selection.is_empty() {
             self.selection = None;
         }
         cx.notify();
@@ -922,7 +1228,24 @@ impl TerminalView {
                     if route == current
                         && let Some(history) = History::from_wheel(result, back, height, shell_only)
                     {
-                        view.selection = None;
+                        if view.is_dragging_selection() {
+                            if let Some(snapshot) = history.snapshot_arc() {
+                                let base_top = HistoryNavigation::max_top(&snapshot, height);
+                                let new_top = history.top(height);
+                                let (ptr_row, ptr_col) = view
+                                    .drag_pointer
+                                    .zip(view.surface.get())
+                                    .map_or((0, 0), |(ptr, (bounds, metrics))| {
+                                        metrics.position(bounds, ptr)
+                                    });
+                                let head = (new_top.saturating_add(usize::from(ptr_row)), ptr_col);
+                                if let Some(selection) = view.selection.as_mut() {
+                                    selection.promote_to_history(snapshot, base_top, head);
+                                }
+                            }
+                        } else {
+                            view.clear_selection();
+                        }
                         view.mouse_capture = None;
                         view.marked.clear();
                         view.history = Some(history);
@@ -994,8 +1317,16 @@ impl TerminalView {
                 || (!history.is_loaded() && rows > 0 && history.at_bottom(height)))
         {
             self.clear_history();
+            self.clear_selection();
+            return;
         }
-        self.selection = None;
+        if !self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| matches!(selection.backend, SelectionBackend::History { .. }))
+        {
+            self.clear_selection();
+        }
     }
 
     fn visible_rows(&self) -> usize {
@@ -1028,6 +1359,13 @@ impl TerminalView {
             return;
         };
         self.cancel_link();
+        if self.is_dragging_selection() {
+            self.drag_pointer = Some(event.position);
+            self.scroll_during_drag(rows, event.position, bounds, metrics, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.history.is_some() {
             self.move_in_history(rows, self.visible_rows());
             if self.history.is_none() {
@@ -1043,7 +1381,7 @@ impl TerminalView {
                 rows,
                 modifiers,
             );
-            self.selection = None;
+            self.clear_selection();
         } else if self.pending_wheel_back > 0 {
             let back = self
                 .pending_wheel_back
@@ -1099,7 +1437,7 @@ impl TerminalView {
             }
             "q" => {
                 self.clear_history();
-                self.selection = None;
+                self.clear_selection();
                 cx.notify();
                 return true;
             }
@@ -1109,7 +1447,7 @@ impl TerminalView {
             "j" => self.move_in_history(1, height),
             _ => return false,
         }
-        self.selection = None;
+        self.clear_selection();
         cx.notify();
         true
     }
@@ -1117,6 +1455,7 @@ impl TerminalView {
     fn history_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         let height = self.visible_rows();
         if key.key == "escape" {
+            self.stop_autoscroll();
             if self.selection.take().is_none() {
                 self.clear_history();
             }
@@ -1168,7 +1507,7 @@ impl TerminalView {
             ("end", _, _) => self.move_in_history(isize::MAX, height),
             _ => return false,
         }
-        self.selection = None;
+        self.clear_selection();
         cx.notify();
         true
     }
@@ -1210,16 +1549,17 @@ impl TerminalView {
                 return;
             }
             self.clear_history();
-            self.selection = None;
+            self.clear_selection();
             cx.notify();
         }
         if edit_shortcut && name == "v" {
-            self.selection = None;
+            self.clear_selection();
             self.paste(cx);
             cx.notify();
         } else if edit_shortcut && name == "c" {
             self.copy_visible(cx);
         } else if key.key == "escape" && !modifiers.modified() && self.selection.take().is_some() {
+            self.stop_autoscroll();
             cx.notify();
         } else {
             let (cursor, keypad) = self
@@ -1230,7 +1570,7 @@ impl TerminalView {
             let Some(bytes) = keyboard::encode(key, cursor, keypad, kitty_flags) else {
                 return;
             };
-            self.selection = None;
+            self.clear_selection();
             cx.notify();
             self.session.send(&self.pane, bytes, false);
         }
@@ -1238,16 +1578,24 @@ impl TerminalView {
     }
 
     fn display(&self, grid: Grid) -> Option<(DisplayedScreen, Option<CellRange>)> {
-        if let Some(selection) = &self.selection {
-            return Some((selection.displayed.clone(), Some(selection.range())));
+        if let Some(selection) = &self.selection
+            && let Some((displayed, range)) = selection.live_displayed()
+        {
+            return Some((displayed.clone(), Some(range)));
         }
         if let Some(history) = &self.history {
             let (screen, hit) = history.screen(grid)?;
+            let height = usize::from(grid.rows.get());
+            let highlight = self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.visible_range(history.top(height), grid.rows.get()))
+                .or(hit);
             let displayed = DisplayedScreen {
                 screen: Arc::new(screen),
                 history: true,
             };
-            return Some((displayed, hit));
+            return Some((displayed, highlight));
         }
         let displayed = DisplayedScreen {
             screen: self.session.screen_snapshot(&self.pane)?,
@@ -1762,7 +2110,7 @@ impl InputHandler for TerminalInput {
                     view.clear_history();
                 }
                 view.marked.clear();
-                view.selection = None;
+                view.clear_selection();
                 if let Some(history) = &mut view.history {
                     history.edit_query(Some(text));
                 } else if !text.is_empty() {
@@ -1878,16 +2226,16 @@ mod tests {
         let grid = Grid::new(3, 5);
         let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
         parser.process("A한BCde\r\nend".as_bytes());
-        let selection = Selection {
-            displayed: DisplayedScreen {
+        let mut selection = Selection::live(
+            DisplayedScreen {
                 screen: Arc::new(parser.screen().clone()),
                 history: false,
             },
-            anchor: (2, 0),
-            head: (0, 2),
-            dragging: false,
-            link: None,
-        };
+            (2, 0),
+            None,
+        );
+        selection.dragging = false;
+        selection.drag_to_live((0, 2), true);
         assert_eq!(selection.text(), "한BCde\ne");
     }
 
@@ -1896,31 +2244,31 @@ mod tests {
         let grid = Grid::new(2, 32);
         let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
         parser.process(b"https://example.test/");
-        let make_selection = || Selection {
-            displayed: DisplayedScreen {
-                screen: Arc::new(parser.screen().clone()),
-                history: false,
-            },
-            anchor: (0, 0),
-            head: (0, 0),
-            dragging: true,
-            link: Some(links::LinkTarget::External("https://example.test/".into())),
+        let make_selection = || {
+            Selection::live(
+                DisplayedScreen {
+                    screen: Arc::new(parser.screen().clone()),
+                    history: false,
+                },
+                (0, 0),
+                Some(links::LinkTarget::External("https://example.test/".into())),
+            )
         };
 
         let mut click = make_selection();
         assert_eq!(
-            click.finish(Some((0, 0))),
+            click.finish(Some((0, 0)), None),
             Some(links::LinkTarget::External("https://example.test/".into()))
         );
-        assert_eq!(click.finish(Some((0, 0))), None);
-        assert_eq!(make_selection().finish(None), None);
-        assert_eq!(make_selection().finish(Some((0, 1))), None);
+        assert_eq!(click.finish(Some((0, 0)), None), None);
+        assert_eq!(make_selection().finish(None, None), None);
+        assert_eq!(make_selection().finish(Some((0, 1)), None), None);
 
         let mut drag = make_selection();
-        drag.drag_to((0, 5), true);
+        drag.drag_to_live((0, 5), true);
         assert_eq!(drag.text(), "https:");
-        drag.drag_to((0, 0), true);
-        assert_eq!(drag.finish(Some((0, 0))), None);
+        drag.drag_to_live((0, 0), true);
+        assert_eq!(drag.finish(Some((0, 0)), None), None);
     }
 
     #[test]
@@ -2066,5 +2414,97 @@ mod tests {
         assert_eq!(shortcuts::ime_key("ㅊ"), "c");
         assert_eq!(shortcuts::ime_key("ㅂ"), "q");
         assert_eq!(shortcuts::ime_key("한글"), "한글");
+    }
+
+    #[test]
+    fn history_selection_clips_to_viewport_and_promotes_from_live() {
+        let snapshot = Arc::new(TerminalHistory {
+            columns: 12,
+            lines: (0..15).map(|i| format!("line {i:02}")).collect(),
+            ..Default::default()
+        });
+        let grid = Grid::new(3, 12);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process(b"line 12\r\nline 13\r\nline 14");
+
+        let mut selection = Selection::live(
+            DisplayedScreen {
+                screen: Arc::new(parser.screen().clone()),
+                history: false,
+            },
+            (1, 2),
+            Some(links::LinkTarget::External("https://example.test/".into())),
+        );
+        selection.promote_to_history(Arc::clone(&snapshot), 12, (5, 0));
+        assert!(selection.link.is_none());
+        assert_eq!(
+            selection.text(),
+            "line 05\nline 06\nline 07\nline 08\nline 09\nline 10\nline 11\nline 12\nlin"
+        );
+
+        // Above viewport
+        assert_eq!(selection.visible_range(0, 4), None);
+        // Starts above, ends inside
+        assert_eq!(selection.visible_range(10, 5), Some((0, 0)..(3, 3)));
+        // Spans entire viewport
+        assert_eq!(selection.visible_range(7, 3), Some((0, 0)..(3, 0)));
+        // Starts inside, ends below
+        assert_eq!(selection.visible_range(3, 5), Some((2, 0)..(5, 0)));
+        // Below viewport
+        assert_eq!(selection.visible_range(14, 3), None);
+    }
+
+    #[test]
+    fn autoscroll_delta_scales_with_vertical_overshoot() {
+        let bounds = Bounds {
+            origin: gpui::point(gpui::px(10.0), gpui::px(100.0)),
+            size: gpui::size(gpui::px(200.0), gpui::px(80.0)),
+        };
+        let row_height = gpui::px(16.0);
+        // Inside bounds
+        assert_eq!(
+            autoscroll_delta(
+                bounds,
+                row_height,
+                gpui::point(gpui::px(50.0), gpui::px(120.0))
+            ),
+            0
+        );
+        // Just above top edge -> -1
+        assert_eq!(
+            autoscroll_delta(
+                bounds,
+                row_height,
+                gpui::point(gpui::px(50.0), gpui::px(95.0))
+            ),
+            -1
+        );
+        // Far above top edge -> clamped at -8
+        assert_eq!(
+            autoscroll_delta(
+                bounds,
+                row_height,
+                gpui::point(gpui::px(50.0), gpui::px(-300.0))
+            ),
+            -8
+        );
+        // Just below bottom edge -> 1
+        assert_eq!(
+            autoscroll_delta(
+                bounds,
+                row_height,
+                gpui::point(gpui::px(50.0), gpui::px(180.0))
+            ),
+            1
+        );
+        // Far below bottom edge -> clamped at 8
+        assert_eq!(
+            autoscroll_delta(
+                bounds,
+                row_height,
+                gpui::point(gpui::px(50.0), gpui::px(600.0))
+            ),
+            8
+        );
     }
 }
