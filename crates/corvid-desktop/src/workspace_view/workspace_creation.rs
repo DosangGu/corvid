@@ -415,15 +415,17 @@ impl WorkspaceView {
         if self.connecting(ui.as_ref()) {
             return;
         }
-        let count = ui
-            .filter(|_| self.destination.as_ref() == Some(&destination))
+        let daemon_destination = destination.with_daemon_mode(true);
+        let daemon_count = ui
+            .filter(|_| self.destination.as_ref() == Some(&daemon_destination))
             .and_then(|ui| ui.inventory)
             .or_else(|| {
                 self.known_sessions
-                    .get(&destination)
+                    .get(&daemon_destination)
                     .and_then(|known| known.inventory.clone())
             })
             .map_or(0, |inventory| inventory.workspaces.len());
+        let count = daemon_count + self.live_direct_count(&destination.with_daemon_mode(false));
         let destination = if self.switcher_open && std::env::var_os("CORVID_RUNTIME_DIR").is_none()
         {
             destination.with_daemon_mode(false)
@@ -636,6 +638,7 @@ impl WorkspaceView {
             self.switch_to(
                 destination,
                 AttachTarget::Direct {
+                    workspace_id: None,
                     label: Some(label),
                     directory,
                 },
