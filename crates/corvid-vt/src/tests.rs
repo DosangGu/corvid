@@ -1003,6 +1003,10 @@ fn preserves_cursor_visual_style_blink_and_osc12_color() {
 
     let viewport = Viewport::new(20, 5).unwrap();
     let mut terminal = TerminalScreen::new(viewport).unwrap();
+    assert_eq!(
+        terminal.snapshot().unwrap().screen().cursor.shape,
+        CursorShape::Bar
+    );
     terminal
         .process(b"\x1b[5 q\x1b]12;#112233\x07hello")
         .unwrap();
@@ -1023,6 +1027,18 @@ fn preserves_cursor_visual_style_blink_and_osc12_color() {
     assert_eq!(snap2.screen().cursor.shape, CursorShape::Underline);
     assert!(!snap2.screen().cursor.blinking);
     assert_eq!(snap2.screen().cursor.color, None);
+
+    terminal.process(b"\x1b[2 q").unwrap();
+    assert_eq!(
+        terminal.snapshot().unwrap().screen().cursor.shape,
+        CursorShape::Block
+    );
+
+    terminal.process(b"\x1b[0 q").unwrap();
+    assert_eq!(
+        terminal.snapshot().unwrap().screen().cursor.shape,
+        CursorShape::Bar
+    );
 }
 
 #[test]

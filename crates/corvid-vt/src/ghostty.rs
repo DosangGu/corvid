@@ -113,6 +113,7 @@ impl Ghostty {
         // Ghostty prunes whole pages. Keep enough rows to report when the
         // smaller exported history limit truncates a snapshot.
         terminal.set_scrollback_max_lines(Some(TERMINAL_HISTORY_MAX_ROWS * 2))?;
+        terminal.set_default_cursor_style(Some(ghostty_vt::terminal::CursorStyle::Bar))?;
         // The text-only render protocol cannot present or acknowledge images.
         terminal.set_kitty_image_storage_limit(0)?;
         terminal.set_glyph_protocol_enabled(false)?;

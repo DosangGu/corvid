@@ -340,7 +340,8 @@ impl Perform for DecodeState {
             }
             (b" ", 'q') => {
                 let (shape, blinking) = match first {
-                    0 | 1 => (CursorShape::Block, true),
+                    0 => (CursorShape::Bar, false),
+                    1 => (CursorShape::Block, true),
                     2 => (CursorShape::Block, false),
                     3 => (CursorShape::Underline, true),
                     4 => (CursorShape::Underline, false),

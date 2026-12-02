@@ -611,6 +611,23 @@ impl TerminalView {
         !self.marked.is_empty()
     }
 
+    fn commit_marked(&mut self) {
+        if self.marked.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.marked);
+        if self.leader_active || self.explicit_history_browse() {
+            return;
+        }
+        self.selection = None;
+        if let Some(history) = &mut self.history {
+            history.edit_query(Some(&text));
+        } else {
+            self.session
+                .send(&self.pane, text.as_bytes().to_vec(), text.len() > 8192);
+        }
+    }
+
     fn explicit_history_browse(&self) -> bool {
         self.history
             .as_ref()
@@ -748,7 +765,7 @@ impl TerminalView {
         if !bounds.contains(&event.position) {
             return;
         }
-        self.marked.clear();
+        self.commit_marked();
         let anchor = metrics.position(bounds, event.position);
         if let Some((route, code)) = mouse_forward_target(
             self.history.is_some(),
@@ -2042,12 +2059,19 @@ struct TerminalInput {
 impl InputHandler for TerminalInput {
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Option<String> {
-        None
+        let view = self.view.upgrade()?;
+        let marked = &view.read(cx).marked;
+        if marked.is_empty() {
+            return None;
+        }
+        let (clamped, slice) = utf16_slice(marked, range);
+        *adjusted_range = Some(clamped);
+        Some(slice)
     }
 
     fn selected_text_range(
@@ -2072,7 +2096,7 @@ impl InputHandler for TerminalInput {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut App) {
         let _ = self.view.update(cx, |view, cx| {
-            view.marked.clear();
+            view.commit_marked();
             cx.notify();
         });
     }
@@ -2214,6 +2238,46 @@ impl InputHandler for TerminalInput {
     ) -> Option<usize> {
         None
     }
+}
+
+fn utf16_slice(text: &str, range: Range<usize>) -> (Range<usize>, String) {
+    let mut start_byte = text.len();
+    let mut end_byte = text.len();
+    let mut start_utf16 = 0;
+    let mut end_utf16 = 0;
+    let mut utf16_offset = 0;
+    let mut start_found = false;
+
+    for (byte_idx, ch) in text.char_indices() {
+        if !start_found && utf16_offset >= range.start {
+            start_byte = byte_idx;
+            start_utf16 = utf16_offset;
+            start_found = true;
+        }
+        if utf16_offset >= range.end {
+            end_byte = byte_idx;
+            end_utf16 = utf16_offset;
+            break;
+        }
+        utf16_offset += ch.len_utf16();
+    }
+
+    if !start_found {
+        start_utf16 = utf16_offset;
+        end_utf16 = utf16_offset;
+        return (start_utf16..end_utf16, String::new());
+    }
+    if end_byte == text.len() {
+        end_utf16 = utf16_offset;
+    }
+    if end_byte < start_byte {
+        end_byte = start_byte;
+        end_utf16 = start_utf16;
+    }
+    (
+        start_utf16..end_utf16,
+        text[start_byte..end_byte].to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -2506,5 +2570,13 @@ mod tests {
             ),
             8
         );
+    }
+
+    #[test]
+    fn slices_marked_text_by_utf16_range() {
+        assert_eq!(utf16_slice("한글a", 0..2), (0..2, "한글".to_owned()));
+        assert_eq!(utf16_slice("한글a", 1..10), (1..3, "글a".to_owned()));
+        assert_eq!(utf16_slice("a😀b", 0..3), (0..3, "a😀".to_owned()));
+        assert_eq!(utf16_slice("한", 5..8), (1..1, String::new()));
     }
 }
