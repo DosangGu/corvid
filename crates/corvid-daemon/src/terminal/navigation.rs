@@ -722,7 +722,7 @@ mod tests {
         assert!(matches!(
             cmd,
             Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Codex,
+                Provider::Claude,
                 None
             )))
         ));
@@ -733,7 +733,7 @@ mod tests {
         assert!(matches!(
             cmd,
             Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Claude,
+                Provider::Antigravity,
                 Some(Axis::Horizontal)
             )))
         ));
@@ -744,7 +744,7 @@ mod tests {
         assert!(matches!(
             cmd,
             Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Claude,
+                Provider::Antigravity,
                 Some(Axis::Vertical)
             )))
         ));
