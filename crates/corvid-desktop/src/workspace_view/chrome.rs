@@ -531,29 +531,7 @@ impl WorkspaceView {
         if let Some(error) = &self.error {
             return Some(error.clone());
         }
-        let ui = ui?;
-        if ui.connected && ui.inventory_offline {
-            return Some("Workspace updates stopped. The terminal is still connected.".into());
-        }
-        if ui.connected && !ui.inventory_ready {
-            return Some("Syncing workspaces…".into());
-        }
-        if ui.connected && ui.changing {
-            return Some("Updating terminal view…".into());
-        }
-        if ui.restore_results.iter().any(|result| {
-            result.location == ui.selected
-                && result
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| error.message == ui.message)
-        }) {
-            return None;
-        }
-        if !ui.connected || ui.message != "Attached to Corvid daemon" {
-            return Some(ui.message.clone());
-        }
-        None
+        ui_status_message(ui?)
     }
 
     fn restore_errors(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -780,6 +758,31 @@ impl Render for WorkspaceView {
     }
 }
 
+fn ui_status_message(ui: &Ui) -> Option<String> {
+    if ui.connected && ui.inventory_offline {
+        return Some("Workspace updates stopped. The terminal is still connected.".into());
+    }
+    if ui.connected && !ui.inventory_ready {
+        return Some("Syncing workspaces…".into());
+    }
+    if ui.connected && ui.changing {
+        return Some("Updating terminal view…".into());
+    }
+    if ui.restore_results.iter().any(|result| {
+        result.location == ui.selected
+            && result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.message == ui.message)
+    }) {
+        return None;
+    }
+    if !ui.connected || (!ui.message.is_empty() && ui.message != "Attached to Corvid daemon") {
+        return Some(ui.message.clone());
+    }
+    None
+}
+
 fn workspace_header_title(location: &str, workspace_label: Option<&str>) -> String {
     let location = corvid_core::layout::clean_title(location);
     workspace_label.map_or(location.clone(), |label| {
@@ -795,6 +798,57 @@ fn tab_display_title(tab_label: &str, program_summary: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
+        Ui {
+            restore_supported: false,
+            recovery_supported: false,
+            restore_results: Vec::new(),
+            restore_unavailable: false,
+            naming_supported: true,
+            split_target_supported: true,
+            create_view_agent_supported: false,
+            command_history_supported: false,
+            host_id: None,
+            epoch: None,
+            endpoint: None,
+            terminal_id: None,
+            selected: None,
+            inventory: None,
+            inventory_ready: true,
+            message: message.into(),
+            connected,
+            changing: false,
+            close_supported: true,
+            reorder_supported: false,
+            tab_preview_supported: false,
+            session_clients_supported: false,
+            closed_view: false,
+            ssh_offline: false,
+            reconnect_target: None,
+            inventory_offline: false,
+            remote_host: None,
+            daemon_upgrade_available: None,
+            direct_mode,
+        }
+    }
+
+    #[test]
+    fn ui_status_message_hides_connected_daemon_and_direct_idle_messages() {
+        assert_eq!(
+            ui_status_message(&test_ui(true, false, "Attached to Corvid daemon")),
+            None
+        );
+        assert_eq!(ui_status_message(&test_ui(true, true, "")), None);
+        assert_eq!(
+            ui_status_message(&test_ui(true, true, "Temporary warning")),
+            Some("Temporary warning".into())
+        );
+        assert_eq!(
+            ui_status_message(&test_ui(false, true, "Direct terminal closed.")),
+            Some("Direct terminal closed.".into())
+        );
+    }
 
     #[test]
     fn workspace_and_tab_titles_strip_bidi_and_control_chars_preserving_rtl() {
