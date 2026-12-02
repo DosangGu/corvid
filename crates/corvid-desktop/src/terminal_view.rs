@@ -51,6 +51,7 @@ pub struct TerminalView {
     selection: Option<Selection>,
     drag_pointer: Option<Point<Pixels>>,
     autoscroll_task: Option<Task<()>>,
+    selection_scrollback_unavailable: bool,
     mouse_capture: Option<MouseCapture>,
     last_hover_cell: Option<CellPosition>,
     history: Option<History>,
@@ -361,6 +362,10 @@ impl Selection {
     }
 }
 
+fn drag_scroll_allows_history(target: WheelTarget) -> bool {
+    !matches!(target, WheelTarget::Cursor { .. })
+}
+
 fn autoscroll_delta(bounds: Bounds<Pixels>, row_height: Pixels, position: Point<Pixels>) -> isize {
     let row_px = f32::from(row_height).max(1.0);
     if position.y < bounds.top() {
@@ -571,6 +576,7 @@ impl TerminalView {
             selection: None,
             drag_pointer: None,
             autoscroll_task: None,
+            selection_scrollback_unavailable: false,
             mouse_capture: None,
             last_hover_cell: None,
             history: None,
@@ -647,6 +653,7 @@ impl TerminalView {
     fn stop_autoscroll(&mut self) {
         self.autoscroll_task = None;
         self.drag_pointer = None;
+        self.selection_scrollback_unavailable = false;
     }
 
     fn clear_selection(&mut self) {
@@ -727,10 +734,13 @@ impl TerminalView {
             }
             return;
         }
+        if self.selection_scrollback_unavailable {
+            return;
+        }
         let Some((_, live)) = self.session.wheel_target(&self.pane) else {
             return;
         };
-        if matches!(live, WheelTarget::Mouse(_) | WheelTarget::Cursor { .. }) {
+        if !drag_scroll_allows_history(live) {
             return;
         }
         if self.pending_wheel_back > 0 {
@@ -1268,6 +1278,10 @@ impl TerminalView {
                         view.history = Some(history);
                     } else {
                         view.history_epoch = None;
+                        if view.is_dragging_selection() {
+                            view.selection_scrollback_unavailable = true;
+                            view.autoscroll_task = None;
+                        }
                     }
                     if copy && route == current {
                         view.copy_visible(cx);
@@ -1362,7 +1376,10 @@ impl TerminalView {
         let Some((epoch, live)) = self.session.wheel_target(&self.pane) else {
             return;
         };
-        let owner = if self.history.is_some() || live == WheelTarget::LegacyScrollback {
+        let owner = if self.history.is_some()
+            || self.is_dragging_selection()
+            || live == WheelTarget::LegacyScrollback
+        {
             WheelTarget::Scrollback
         } else {
             live
@@ -2578,5 +2595,17 @@ mod tests {
         assert_eq!(utf16_slice("한글a", 1..10), (1..3, "글a".to_owned()));
         assert_eq!(utf16_slice("a😀b", 0..3), (0..3, "a😀".to_owned()));
         assert_eq!(utf16_slice("한", 5..8), (1..1, String::new()));
+    }
+
+    #[test]
+    fn drag_scroll_allows_history_for_mouse_tracking_but_not_cursor_wheel() {
+        assert!(drag_scroll_allows_history(WheelTarget::Scrollback));
+        assert!(drag_scroll_allows_history(WheelTarget::LegacyScrollback));
+        assert!(drag_scroll_allows_history(WheelTarget::Mouse(
+            corvid_protocol::wire::WheelEncoding::Sgr
+        )));
+        assert!(!drag_scroll_allows_history(WheelTarget::Cursor {
+            application: true
+        }));
     }
 }
