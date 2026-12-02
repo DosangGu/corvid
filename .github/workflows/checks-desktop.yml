@@ -123,8 +123,8 @@ jobs:
           key: checks-desktop-fonts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-desktop.yml', 'Cargo.lock') }}
       - name: Workspace lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Build Desktop, Agent Deck, TUI, and the standalone daemon
-        run: cargo build --locked -p corvid-desktop -p corvid-agent-deck-ui -p corvid-daemon -p corvid-tui
+      - name: Build Desktop, TUI, and the standalone daemon
+        run: cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
       - name: Desktop font fallback and emoji presentation
         run: cargo test --locked -p corvid-desktop --test desktop_symbols
       - name: Relaunch a pinned macOS Desktop through the installed bundle

@@ -18,7 +18,7 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-agent-deck/` & `crates/corvid-agent-deck-core/`: Agent Deck UI and core state.
 - `plugins/agent-deck/`: separately launched Corvid Agent Deck binary.
 - `deploy/cargo-desktop/`: Desktop/installer packaging helper.
-- `spikes/terminal/`: terminal qualification spike.
+- `spikes/terminal/`: VT engine benchmark helper.
 
 The root `Cargo.toml` defines the workspace package version and direct
 dependency versions; workspace members inherit them and share `Cargo.lock`.

@@ -488,18 +488,10 @@ manager's lifetime according to host policy. On hosts that allow lingering,
 For A21, use a disposable systemd host with OpenSSH configured to register
 sessions through PAM and `pam_systemd`. Set up the unit, Corvid, Python 3, and the
 terminfo entry for a dedicated `operator` account and enable lingering for that
-account with operator authorization. Configure a separate `observer` account
-with noninteractive sudo and pin the host key for both SSH aliases. Run from the
-repository root on the client machine.
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/last_login.py ssh_config operator observer
-```
-
-The observer checks that each disconnect closes the only SSH login and that the
-user manager remains lingering. It compares the daemon epoch, daemon and child
-process incarnations, and PTY device while the child counter advances. The next
-attach must show the same child and retained screen.
+account with operator authorization. Verify that after disconnecting the last SSH
+login, the user manager remains lingering, the daemon epoch, daemon and child
+process incarnations, and PTY device are preserved while the child counter advances,
+and the next attach shows the same child and retained screen.
 
 ## Run Locally on Windows
 

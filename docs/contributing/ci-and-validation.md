@@ -11,7 +11,7 @@ source, shared dependencies, or build inputs. A documentation-only PR to
 | Workflow | Scope on a matching PR |
 | --- | --- |
 | **Checks / Core and daemon** | Linux Clippy and tests for async, core, wire protocol, daemon, and updater crates. Includes libghostty VT and history fixtures, the Compio-only protocol build, and a dependency graph check for Tokio. |
-| **Checks / TUI** | Linux client and companion tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `spikes/terminal/tests/interactive.py` and `crates/corvid-tui/tests/interactive.py --tty-only`. |
+| **Checks / TUI** | Linux client and companion tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `crates/corvid-tui/tests/interactive.py --tty-only`. |
 | **Checks / Desktop** | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
 | **Checks / Agent Deck** | Linux Agent Deck, Deck core, and presentation tests. |
 | **Checks / UI** | Desktop and Agent Deck smoke tests on all five release targets when the UI test harness changes. Also supports manual runs by platform and case. |
@@ -75,7 +75,7 @@ before GitHub Release publication. See [build and publish](../guides/release-and
 | All five targets | Runtime and workspace Rust tests, Clippy, and native builds. Tests cover protocol framing, identities, input fencing, and restoration through the daemon/client boundary. |
 | Windows | `windows_daemon.rs` runs real ConPTY sessions and private named pipes, including input/paste isolation, tab naming, detach/resume, multiple writers, provider observations, and daemon handoff. Daemon and client tests cover PowerShell history and delivery of queued events after pipe closure. |
 | Windows and macOS | The runtime jobs verify the Compio-only protocol build and check the native workspace dependency graph for Tokio. The macOS runtime tests exercise agent recovery with a delayed Claude confirmation. |
-| Linux and macOS | The terminal spike and `interactive.py --tty-only` exercise real PTYs: fragmented UTF-8, escape sequences, bracketed paste, terminal queries, resize, Ctrl-C, exit status, TTY restoration, pairing, tabs, and reattachment to the same child. Linux runs the full interactive suite instead of the TTY-only subset. |
+| Linux and macOS | `interactive.py --tty-only` exercises real PTYs: fragmented UTF-8, escape sequences, bracketed paste, terminal queries, resize, Ctrl-C, exit status, TTY restoration, pairing, tabs, and reattachment to the same child. Linux runs the full interactive suite instead of the TTY-only subset. |
 | Linux | The full interactive suite also checks automatic daemon startup, shell continuity across replacement, and synthetic agent notifications. The loopback OpenSSH fixture checks abrupt disconnects, companion resynchronization, and same-PTY reattachment under a transient systemd user service. |
 | All five Desktop targets | The packaged UI smoke suite opens Desktop, connects to the fixture daemon, and opens an Agent Deck window. |
 | Linux, Windows x64, and macOS Desktop | The packaged smoke suite pastes synthetic Unicode through the system clipboard and checks the receiving shell. Linux and Windows x64 also check tab isolation. |
@@ -112,11 +112,10 @@ bundled runtimes, and a real Desktop window.
 
 ## Reproduce locally
 
-From a checkout in a trusted directory, build the runtime and terminal spike:
+From a checkout in a trusted directory, build the runtime and run the PTY tests:
 
 ```sh
-cargo build --locked -p corvid-tui -p corvid-terminal-spike
-python3 spikes/terminal/tests/interactive.py target/debug/corvid-terminal-spike
+cargo build --locked -p corvid-tui -p corvid-daemon
 python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
 ```
 

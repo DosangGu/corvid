@@ -28,16 +28,8 @@ dependencies. Release qualification runs those checks on Windows and macOS.
 ### Linux workload qualification
 
 Build the default and experimental CLI from revision `295c14c`, which offered
-the two daemon backends. The workload
-requires `protoc` and creates four real PTYs and eight private snapshot watches.
-
-```sh
-cargo build --locked --release -p corvid-tui --bin corvid --target-dir /tmp/corvid-tokio
-cargo build --locked --release -p corvid-tui --bin corvid --target-dir /tmp/corvid-compio \
-  --features compio-daemon,compio-probe,compio-tui
-python3 -B crates/corvid-tui/tests/compio_workload.py \
-  /tmp/corvid-tokio/release/corvid /tmp/corvid-compio/release/corvid
-```
+the two daemon backends. The historical workload
+created four real PTYs and eight private snapshot watches.
 
 The report gives process CPU time and summed thread context switches for the
 daemon and the four attached clients. It includes p95 Ping round-trip and
@@ -183,7 +175,7 @@ History and snapshot catch-up tests in `crates/corvid-tui/tests/routing.rs` veri
 session continuity and snapshot resync without storing terminal prompt/question
 text in persisted metadata.
 
-### Remote reboot reproduction
+### Remote reboot qualification
 
 A11 ran on QEMU 11.1.3 with Debian 13, Linux 6.12.111, systemd 257.13, and
 OpenSSH 10.0p2. Use the dedicated `operator` and `observer` accounts and
@@ -206,17 +198,18 @@ os.write(1, b"REBOOT-READY")
 assert os.read(0, 4096) == b"q"
 ```
 
-The version probe selects the process-only adapter. The fixture checks that
-both SSH aliases refer to separate accounts in the same QEMU guest and uses
-the observer account to reboot it. The saved focus request travels over a
-fresh relay connection after reboot, so the rejection comes from the daemon.
+The version probe selects the process-only adapter. The qualification checked that
+both SSH aliases referred to separate accounts in the same QEMU guest and used
+the observer account to reboot it. The saved focus request traveled over a
+fresh relay connection after reboot, so the rejection came from the daemon.
 
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/remote_reboot.py \
-  ssh_config operator observer --reboot-disposable-vm
-```
+### Snapshot catch-up race qualification
 
-### Snapshot catch-up race reproduction
+The A8 qualification used Claude Code 2.1.318 and the loopback model server.
+It seeded 80 synthetic historical runs with 256 requests each
+so the base spanned multiple frames. A private Unix socket proxy forwarded
+`SnapshotBegin` to the normal `control watch` client, then paused reads while
+the real CLI asked a question and an explicit TUI action moved the agent tab.
 
 Snapshot catch-up and backpressure tests live in `crates/corvid-tui/tests/routing.rs`.
 
@@ -271,21 +264,13 @@ Esc after the outer probe sent the suffix. The measurements describe one
 active PTY and a loopback SSH link. Network delay on a remote deployment adds
 to the redraw time and can extend the gap seen by the decoder.
 
-### Version skew reproduction
+### Version skew qualification
 
-Build the historical `3d804e1` source with `cargo build --locked -p corvid`.
-In a separate copy of the current source, build two test clients with
+Recorded against historical `3d804e1` and two test clients with
 `PROTOCOL_MAJOR` and `PROTOCOL_MINOR` set to `1, 1` and `2, 0` in
-`crates/corvid-protocol/src/session.rs`. Preserve each binary after building
-and use separate Cargo target directories for the historical and current
-schemas.
+`crates/corvid-protocol/src/session.rs`.
 
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/version_skew.py \
-  /path/to/corvid-old /path/to/corvid-1.1 /path/to/corvid-2.0
-```
-
-The fixture keeps an old TUI attached to a live child while checking both
+The qualification kept an old TUI attached to a live child while checking both
 the major mismatch and a required capability introduced after `3d804e1`.
 The newer compatible client reattaches after an explicit detach and reads
 the same child's PID and advancing counter. The repository defaults to
@@ -297,47 +282,23 @@ It read the new daemon's host identity and snapshot after release profiles were
 added to Hello. The current CLI received `UnsupportedCapability` for its
 capability query against `3d804e1` and could still read that daemon's identity.
 
-### PID reuse reproduction
+### PID reuse qualification
 
-The A12 fixture ran on Linux 7.2.14. It uses a private PID namespace and procfs
-to set the next child PID before each launch. The two fixture runs use the
-same Python interpreter and different markers. The fixture checks that the
-first child has exited before it starts the replacement in the same pane.
+The A12 qualification ran on Linux 7.2.14. It used a private PID namespace and procfs
+to set the next child PID before each launch. The two runs used the
+same Python interpreter and different markers, verifying that the
+first child had exited before starting the replacement in the same pane.
 
-On Arch Linux with user namespaces, `unshare`, `bwrap`, Python, and `tic`,
-run from the repository root.
+### Unix socket and framing qualification
 
-```sh
-cargo build --locked -p corvid-tui
-unshare --user --map-root-user bwrap --unshare-pid --as-pid-1 \
-  --cap-add CAP_CHECKPOINT_RESTORE --proc /proc --dev /dev --ro-bind /usr /usr \
-  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --dir /run \
-  --ro-bind "$PWD/target/debug/corvid" /corvid \
-  --ro-bind "$PWD/crates/corvid-tui/tests" /fixtures \
-  --clearenv --setenv PATH /usr/bin --setenv PYTHONDONTWRITEBYTECODE 1 --chdir / \
-  -- /usr/bin/python3 /fixtures/pid_reuse.py /corvid
-```
-
-### Unix socket and framing reproduction
-
-The peer fixture ran on Linux 7.2.14 in a private mount and user namespace.
+The peer qualification ran on Linux 7.2.14 in a private mount and user namespace.
 The daemon UID mapped to the invoking host user, and the foreign peer mapped
-to a delegated subordinate UID. The fixture opens up only its temporary
-sockets to exercise the peer check after a successful connect. It also starts
+to a delegated subordinate UID. It opened up only its temporary
+sockets to exercise the peer check after a successful connect, and started
 a foreign listener behind an owner-matching socket file to check the client
-side. The original attached PTY remains usable throughout.
-
-On the Arch host used for the test, set `SUB_UID` and `SUB_GID` to one ID from
-the user's delegated ranges, then run from the repository root.
+side. The original attached PTY remained usable throughout.
 
 ```sh
-unshare --user --map-root-user --map-users="1:$SUB_UID:1" --map-groups="1:$SUB_GID:1" \
-  bwrap --unshare-pid --proc /proc --dev /dev --ro-bind /usr /usr \
-  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --dir /run \
-  --ro-bind "$PWD/target/debug/corvid" /corvid \
-  --ro-bind "$PWD/crates/corvid-tui/tests" /fixtures --setenv PYTHONDONTWRITEBYTECODE 1 \
-  --chdir / -- /usr/bin/python3 /fixtures/socket_peers.py /corvid
-
 cargo test --locked -p corvid-tui --test routing \
   malformed_and_stalled_frames_leave_the_existing_pty_usable -- --exact
 cargo test --locked -p corvid-protocol --test framing
@@ -351,26 +312,15 @@ headers, and complete render delivery. [Protocol Buffers encoding rules](https:/
 ### Reproducible Protobuf Builds
 
 Normal builds generate schema descriptors with `protox` 0.10.0 and Rust code
-with Prost 0.14.4. The comparison fixture uses the official `protoc` 36.1
-archive as a reference. Verify its SHA-256 before extracting it.
+with Prost 0.14.4. The historical comparison used the official `protoc` 36.1
+archive as a reference (`CORVID_SCHEMA_REFERENCE_PROTOC`) and verified
+byte-identical descriptor sets with source information.
 [Protobuf 36.1 release assets](https://github.com/protocolbuffers/protobuf/releases/expanded_assets/v36.1)
 
 | Archive | SHA-256 |
 |---|---|
 | `protoc-36.1-linux-x86_64.zip` | `c4bc672d9d49214dc8cafdceadf4df92182d6ca8e3ec65a56b2d7de5602669b4` |
 | `protoc-36.1-win64.zip` | `390e515cb456e6a978553bdb57baf087b054885077fd6da7f7ff0160279c07d6` |
-
-From a checkout under a trusted directory such as your home directory, run
-the A31 fixture on Linux x86-64 with Python 3.11 or newer, `tic`, and the
-pinned Rust toolchain. The fixture verifies the compiler archive and builds two
-copies of the tracked sources with the lockfile. The first uses the standard
-`protox` path with an invalid `PROTOC` setting. The second uses the archived
-compiler through `CORVID_SCHEMA_REFERENCE_PROTOC`. It compares the generated
-files byte for byte and runs the compiled tests with the compiler unavailable.
-
-```sh
-python3 crates/corvid-tui/tests/schema_reproducibility.py /path/to/protoc-36.1-linux-x86_64.zip
-```
 
 The official Linux compiler and the Windows compiler running under Wine
 also produced byte-identical descriptor sets with source information.
