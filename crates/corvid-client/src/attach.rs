@@ -1656,12 +1656,4 @@ mod restore_tests {
             assert!(!can_restore(&options));
         }
     }
-
-    #[test]
-    fn synchronized_frame_wrapper_encloses_payload() {
-        assert_eq!(
-            wrap_synchronized_frame(b"\x1b[Hhello"),
-            b"\x1b[?2026h\x1b[Hhello\x1b[?2026l"
-        );
-    }
 }

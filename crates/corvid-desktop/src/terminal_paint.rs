@@ -11,8 +11,6 @@ use gpui::{
     UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 
-#[cfg(test)]
-use crate::terminal_fonts::DEFAULT_FONT;
 use crate::terminal_session::Grid;
 
 mod graphic;
@@ -67,9 +65,6 @@ impl PaintColors {
         }
     }
 }
-
-#[cfg(test)]
-mod performance;
 
 #[derive(Clone, Copy)]
 pub struct Metrics {

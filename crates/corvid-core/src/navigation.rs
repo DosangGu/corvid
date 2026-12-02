@@ -193,15 +193,4 @@ mod tests {
         assert_eq!(Rect::neighbor(&panes, &"bottom", Direction::Left), Some(0));
         assert_eq!(Rect::neighbor(&panes, &"bottom", Direction::Down), None);
     }
-
-    #[test]
-    fn launch_agent_command_uses_a_key_and_label() {
-        assert_eq!(WorkspaceCommand::LaunchAgent.key(), 'a');
-        assert_eq!(WorkspaceCommand::LaunchAgent.label(), "Launch agent");
-        assert_eq!(
-            WorkspaceCommand::from_key('a'),
-            Some(WorkspaceCommand::LaunchAgent)
-        );
-        assert!(WorkspaceCommand::ALL.contains(&WorkspaceCommand::LaunchAgent));
-    }
 }

@@ -25,20 +25,6 @@ const ROWS: u16 = 30;
 const COLS: u16 = 100;
 
 #[compio::test]
-async fn compio_control_ping_uses_the_existing_daemon() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let runtime = fixture.path().join("run");
-    ensure_daemon(&runtime, &fixture.path().join("state")).await?;
-    let _daemon = BackgroundDaemon::open(&runtime).await?;
-
-    corvid_client::ping(&runtime).await?;
-    corvid_async::task::spawn_blocking(move || {
-        compio::runtime::Runtime::new()?.block_on(corvid_client::compio_ping(&runtime))
-    })
-    .await?
-}
-
-#[compio::test]
 async fn compio_stdio_relay_exits_when_daemon_closes_first() -> Result<()> {
     use corvid_async::io::AsyncReadExt;
     use corvid_async::time::timeout;

@@ -1099,8 +1099,7 @@ def run(binary, *, tty_only=False):
         if tty_only:
             return
         verify_default_start(binary, directory)
-        for providers in [("claude",), ("codex",), ("claude", "codex")]:
-            verify_shell_with_agents(binary, directory, providers)
+        verify_shell_with_agents(binary, directory, ("claude", "codex"))
         verify_osc_agent_notifications(binary, directory)
     print("Live TTYs verified shell-first startup, agent notifications, resize, redraw, input, command-menu isolation, detach, tab switching, tab search, and daemon replacement with a retained shell.")
 

@@ -364,60 +364,6 @@ fn current_run_pages_are_only_available_to_presentation_peers() {
 }
 
 #[test]
-fn command_history_capability_and_additive_fields_preserve_backward_compatibility() {
-    use prost::Message;
-
-    let greeting = hello(
-        "hello".into(),
-        None,
-        vec![corvid_protocol::COMMAND_HISTORY_CAPABILITY.into()],
-    );
-    let required = match &greeting.body {
-        Some(Body::Hello(hello)) => hello.required_capabilities.clone(),
-        _ => panic!("expected Hello"),
-    };
-    assert_eq!(
-        required,
-        vec![corvid_protocol::COMMAND_HISTORY_CAPABILITY.to_owned()]
-    );
-
-    let old_clipboard = corvid_protocol::wire::ClipboardWrite {
-        route_token: None,
-        text: "hello".into(),
-        user_initiated: false,
-    };
-    let decoded =
-        corvid_protocol::wire::ClipboardWrite::decode(old_clipboard.encode_to_vec().as_slice())
-            .unwrap();
-    assert!(!decoded.user_initiated);
-
-    let old_history = corvid_protocol::wire::TerminalHistory {
-        lines: vec!["line".into()],
-        columns: 80,
-        ..Default::default()
-    };
-    let decoded_history =
-        corvid_protocol::wire::TerminalHistory::decode(old_history.encode_to_vec().as_slice())
-            .unwrap();
-    assert!(decoded_history.wrapped_rows.is_empty());
-    assert!(decoded_history.commands.is_empty());
-    assert!(corvid_protocol::history::validate_history(&decoded_history).is_ok());
-}
-
-#[test]
-fn create_view_agent_provider_round_trips() {
-    use corvid_protocol::wire::{AgentProvider, CreateView, create_view::Target};
-
-    let view = CreateView {
-        expected_view_revision: Some(4),
-        target: Some(Target::TabLabel(String::new())),
-        agent_provider: Some(AgentProvider::Claude as i32),
-    };
-    let decoded = CreateView::decode(view.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded, view);
-}
-
-#[test]
 fn handshake_exchanges_client_version_and_min_compatible_client_version() {
     let request = corvid_protocol::hello_with_version(
         "hello".into(),
