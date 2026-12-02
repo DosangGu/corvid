@@ -24,11 +24,6 @@ PASTE_START = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
 PASTE = "한글".encode() + b"\x1dd\x1b[20X\n"
 KEYS = b"\x1b\x1bx\x1b[A" + "한글".encode() + b"\x1d\x03"
-PROVIDER_RELEASES = {
-    "baseline": {},
-    "older": {"CLAUDE": "2.1.300", "CODEX": "0.166.0"},
-    "newer": {"CLAUDE": "2.1.325", "CODEX": "0.168.0"},
-}
 
 
 def terminal_attributes(fd):
@@ -709,55 +704,16 @@ def verify_resume(binary, directory):
         stop(daemon)
 
 
-def verify_shell_agent_notifications(
-    binary, directory, ssh=None, shell_name="sh", *, release="baseline", broker=False,
-):
-    root = directory / f"notify-{shell_name}-{release}{'-broker' if broker else ''}"
+def verify_osc_agent_notifications(binary, directory, ssh=None):
+    root = directory / f"notify-osc{'-ssh' if ssh else ''}"
     root.mkdir()
-    programs = root / "bin"
-    programs.mkdir()
-    home = root / "home"
-    home.mkdir()
-    if shell_name == "sh":
-        shell = root / "shell"
-        shell.write_text("#!/bin/sh\nPS1='NOTIFY-SHELL> ' exec /bin/sh -i\n")
-        shell.chmod(0o700)
-    else:
-        shell = shutil.which(shell_name)
-        if shell_name == "zsh":
-            # Keep the real zsh integration and this fixture's .zshrc, without
-            # runner-wide completion setup prompting about unrelated directories.
-            (home / ".zshenv").write_text("unsetopt GLOBAL_RCS\n")
-        profile = ".bash_profile" if shell_name == "bash" else ".zshrc"
-        (home / profile).write_text(
-            f'export PATH={shlex.quote(str(programs))}:"$PATH"\n'
-            "PS1='NOTIFY-SHELL> '\n"
-        )
-    fixture = Path(__file__).with_name("fixtures") / "shell_agent.rs"
-    versions = fixture.parents[3] / "corvid-protocol/src/collector.rs"
-    build_env = os.environ.copy()
-    for name in ("CLAUDE", "CODEX"):
-        build_env[f"CORVID_FIXTURE_{name}"] = re.search(
-            rf'{name}_VERSION: &str = "([^"]+)"', versions.read_text(),
-        )[1]
-    for name, version in PROVIDER_RELEASES[release].items():
-        build_env[f"CORVID_FIXTURE_{name}"] = version
-    subprocess.run(["rustc", "--edition=2024", fixture, "-o", programs / "claude"], env=build_env, check=True)
-    (programs / "codex").hardlink_to(programs / "claude")
+    shell = root / "shell"
+    shell.write_text("#!/bin/sh\nPS1='NOTIFY-SHELL> ' exec /bin/sh -i\n")
+    shell.chmod(0o700)
 
     env = os.environ | {
-        "SHELL": str(shell), "HOME": str(home), "PS1": "NOTIFY-SHELL> ",
-        "PATH": str(programs), "CORVID_FIXTURE_BINARY": str(Path(binary).resolve()),
-        "CLAUDE_CONFIG_DIR": str(root / "claude-config"), "CODEX_HOME": str(root / "codex-home"),
+        "SHELL": str(shell), "HOME": str(root), "PS1": "NOTIFY-SHELL> ",
     }
-    env.pop("CORVID_FIXTURE_BROKER", None)
-    if broker:
-        target = f"{os.uname().machine}-unknown-linux-musl"
-        version = build_env["CORVID_FIXTURE_CODEX"]
-        executable = root / "packages/app-server-daemon/releases" / f"{version}-{target}/bin/codex"
-        executable.parent.mkdir(parents=True)
-        shutil.copy2(programs / "codex", executable)
-        env["CORVID_FIXTURE_BROKER"] = str(executable)
     for key in ("ENV", "BASH_ENV", "ZDOTDIR"):
         env.pop(key, None)
     client_env = os.environ.copy()
@@ -774,37 +730,26 @@ def verify_shell_agent_notifications(
         with OuterTerminal(attach, env=client_env) as terminal:
             terminal.expect(b"NOTIFY-SHELL>")
             assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
-            terminal.send(b"claude --version\n")
-            terminal.expect(build_env["CORVID_FIXTURE_CLAUDE"].encode() + rb" \(Claude Code\)")
+            terminal.send(b"printf '\\033]7501;state=working:app=claude\\007WORKING-osc\\n'\n")
+            terminal.expect(b"WORKING-osc")
+            agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
+            assert b"provider=Claude process=Running" in agents, agents
+            run_ids = [
+                line.split()[0] for line in agents.splitlines()
+                if b"provider=Claude " in line
+            ]
+            assert len(run_ids) == 1, agents
 
-            # A nested process cannot register its own run in the shell's PTY.
-            for provider in ("claude", "codex"):
-                terminal.send(f"/bin/sh -c '{provider}; :'\n".encode())
-                terminal.expect(f"NO-OBSERVERS-{provider}".encode())
-                assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
-            for provider in ("claude", "codex"):
-                terminal.output.clear()
-                terminal.send(f"{provider}\n".encode())
-                terminal.expect(f"READY-{provider}".encode())
-                agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
-                assert f"provider={provider.title()} process=Running".encode() in agents, agents
-                terminal.send(b"respond\n")
-                terminal.expect(b"\x07")
-                terminal.expect(f"DONE-{provider}".encode())
-                terminal.expect(rb"DONE-" + provider.encode() + rb"[\s\S]*NOTIFY-SHELL>")
-                assert terminal.output.count(b"\x07") == 1, terminal.output
-                # Deck consumes this same daemon attention through the companion.
-                run_ids = [
-                    line.split()[0] for line in agents.splitlines()
-                    if b"provider=" + provider.title().encode() + b" " in line
-                ]
-                assert len(run_ids) == 1, agents
-                attention = subprocess.check_output([*command, "control", "attention"], timeout=3)
-                responses = [
-                    line for line in attention.splitlines()
-                    if b"run_id=" + run_ids[0] + b" " in line and b"reason=Response " in line
-                ]
-                assert responses, attention
+            terminal.output.clear()
+            terminal.send(b"printf '\\033]7501;state=done:app=claude\\007DONE-osc\\n'\n")
+            terminal.expect(b"DONE-osc")
+            terminal.expect(rb"DONE-osc[\s\S]*NOTIFY-SHELL>")
+            attention = subprocess.check_output([*command, "control", "attention"], timeout=3)
+            responses = [
+                line for line in attention.splitlines()
+                if b"run_id=" + run_ids[0] + b" " in line and b"reason=Response " in line
+            ]
+            assert responses, attention
             terminal.send(b"exit\n")
             terminal.wait(0)
     finally:
@@ -1156,17 +1101,7 @@ def run(binary, *, tty_only=False):
         verify_default_start(binary, directory)
         for providers in [("claude",), ("codex",), ("claude", "codex")]:
             verify_shell_with_agents(binary, directory, providers)
-        verify_shell_agent_notifications(binary, directory)
-        for release in ("older", "newer"):
-            for broker in (False, True):
-                verify_shell_agent_notifications(
-                    binary, directory, release=release, broker=broker,
-                )
-        for shell in ("bash", "zsh"):
-            if shutil.which(shell):
-                verify_shell_agent_notifications(
-                    binary, directory, shell_name=shell, release="newer",
-                )
+        verify_osc_agent_notifications(binary, directory)
     print("Live TTYs verified shell-first startup, agent notifications, resize, redraw, input, command-menu isolation, detach, tab switching, tab search, and daemon replacement with a retained shell.")
 
 

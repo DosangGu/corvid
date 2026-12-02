@@ -9,8 +9,6 @@ use super::{
     target_gone, writer_required,
 };
 use crate::publication::Group;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_core::agent::ProcessLiveness;
 
 pub(crate) enum Closed {
     Unchanged,
@@ -217,13 +215,7 @@ impl Registry {
             if !panes.contains(&location.pane) {
                 return true;
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                if let Some(agent) = self.shells.remove(*id) {
-                    self.agents.retire_shell(agent, ProcessLiveness::Unknown);
-                }
-            }
-            self.agents.terminal_unavailable(*id);
+            self.agents.retire_osc_terminal(*id);
             projections.push((Group::Terminal(*id), Vec::new()));
             false
         });

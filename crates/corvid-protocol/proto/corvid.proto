@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 114, 124;
-  reserved "read_pane_preview", "request_writer_handoff";
+  reserved 60, 61, 62, 63, 114, 124;
+  reserved "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "read_pane_preview", "request_writer_handoff";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -57,10 +57,6 @@ message Envelope {
     FocusApplied focus_applied = 52;
     GetCapabilities get_capabilities = 53;
     HelloResult capabilities = 54;
-    CollectHook collect_hook = 60;
-    HookCollected hook_collected = 61;
-    RegisterShellAgent register_shell_agent = 62;
-    ShellAgentRegistered shell_agent_registered = 63;
     GetSnapshot get_snapshot = 70;
     SnapshotWatch snapshot_watch = 71;
     SnapshotBegin snapshot_begin = 72;
@@ -232,28 +228,11 @@ enum LayoutRecovery {
 }
 
 message ConnectionStatus {
+  reserved 4;
+  reserved "collector";
   bool terminal_live = 1;
   PersistenceState persistence = 2;
   LayoutRecovery layout_recovery = 3;
-  CollectorStatus collector = 4;
-}
-
-message CollectorStatus {
-  uint32 healthy_runs = 1;
-  uint32 not_registered_runs = 2;
-  uint32 degraded_runs = 3;
-  uint32 gap_detected_runs = 4;
-  uint32 unsupported_runs = 5;
-  CollectorTraffic traffic = 6;
-}
-
-message CollectorTraffic {
-  uint64 accepted_submissions = 1;
-  uint64 rejected_submissions = 2;
-  uint64 connection_failures = 3;
-  uint64 saturated_connections = 4;
-  uint64 verified_observer_checks = 5;
-  uint64 failed_observer_checks = 6;
 }
 
 message ListWorkspaces {}
@@ -1114,34 +1093,6 @@ enum HookEvent {
   HOOK_EVENT_MODEL_REQUESTED = 24;
   HOOK_EVENT_MODEL_ATTEMPT_FINISHED = 25;
   HOOK_EVENT_RESPONSE_FAILED = 26;
-}
-
-message CollectHook {
-  string launch_association = 1;
-  AgentProvider provider = 2;
-  HookEvent event = 3;
-  optional string session_id = 4;
-  optional string turn_id = 5;
-  optional string tool_id = 6;
-  optional string actor_id = 7;
-  // Tool-use IDs in one prompt whose batch finished. Carries no outcome.
-  repeated string finished_input_ids = 8;
-  // The actor that invoked the Agent tool for a nested link.
-  optional string parent_actor_id = 9;
-  // The observer's launch epoch. Only a verified retained launch may cross epochs.
-  optional string observer_epoch = 10;
-}
-
-message HookCollected {}
-
-message RegisterShellAgent {
-  string terminal_id = 1;
-  AgentProvider provider = 2;
-  bytes executable_path = 3;
-}
-
-message ShellAgentRegistered {
-  string launch_association = 1;
 }
 
 enum AttachRole {

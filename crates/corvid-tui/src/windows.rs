@@ -6,7 +6,6 @@ use clap::{Subcommand, ValueEnum};
 use corvid_client::{AttachOptions, check_tty, host, ping, runtime_path};
 use uuid::Uuid;
 
-use crate::hooks::{self, HookProvider};
 use corvid_client::daemon_control::{state_path, windows as daemon};
 pub(crate) use daemon::daemon_image;
 
@@ -50,25 +49,6 @@ pub(super) enum Command {
     /// Relay the interactive protocol over SSH stdio.
     #[command(hide = true)]
     TerminalRelay,
-    /// Print the provider observation hooks for explicit installation.
-    Hooks {
-        #[arg(value_enum)]
-        provider: HookProvider,
-        /// Install the Corvid observer hooks into the provider's global config.
-        #[arg(long, conflicts_with = "uninstall")]
-        install: bool,
-        /// Remove the Corvid observer hooks from the provider's global config.
-        #[arg(long, conflicts_with = "install")]
-        uninstall: bool,
-    },
-    /// Submit a provider observation from stdin.
-    #[command(hide = true)]
-    Observe {
-        #[arg(long, value_enum)]
-        provider: HookProvider,
-        #[arg(long, hide = true)]
-        neutral_json: bool,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -91,37 +71,9 @@ pub(super) async fn start(runtime: Option<PathBuf>) -> Result<u32> {
 pub(super) fn dispatch(
     command: Command,
     runtime: Option<PathBuf>,
-    started: Instant,
+    _started: Instant,
 ) -> Result<u32> {
     match command {
-        Command::Hooks {
-            provider,
-            install,
-            uninstall,
-        } => {
-            let mut args = vec![
-                "hooks",
-                match provider {
-                    HookProvider::Claude => "claude",
-                    HookProvider::Codex => "codex",
-                    HookProvider::Antigravity => "antigravity",
-                },
-            ];
-            if install {
-                args.push("--install");
-            }
-            if uninstall {
-                args.push("--uninstall");
-            }
-            crate::daemon_bootstrap::forward_cli(args)
-        }
-        Command::Observe {
-            provider,
-            neutral_json,
-        } => {
-            hooks::observe(provider, neutral_json, false, runtime, started);
-            Ok(0)
-        }
         Command::Daemon {
             state_dir,
             autostarted,

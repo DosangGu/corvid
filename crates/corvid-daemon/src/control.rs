@@ -22,8 +22,6 @@ use prost::Message;
 use crate::identity::Identity;
 use crate::incoming::Incoming;
 use crate::metadata::{MetadataView, Recovery, SaveState};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::provider::qualified_profiles;
 use crate::snapshot::{self, LiveWatch};
 use crate::workspaces::{ControllerCommand, Workspaces};
 
@@ -222,12 +220,11 @@ async fn status(metadata: &MetadataView, workspaces: &Workspaces) -> ConnectionS
         Recovery::Backup => LayoutRecovery::Backup,
         Recovery::Fresh => LayoutRecovery::Fresh,
     };
-    let (terminal_live, collector) = workspaces.runtime_status().await;
+    let terminal_live = workspaces.runtime_status().await;
     ConnectionStatus {
         terminal_live,
         persistence: persistence as i32,
         layout_recovery: recovery as i32,
-        collector: Some(collector),
     }
 }
 
@@ -279,12 +276,6 @@ pub(crate) async fn handshake(
         .next_envelope()
         .await?
         .context("missing control Hello")?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let profiles = match role {
-        PeerRole::Control | PeerRole::Tui => qualified_profiles(),
-        PeerRole::Collector | PeerRole::Presentation | PeerRole::Upgrade => &[],
-    };
-    #[cfg(windows)]
     let profiles = &[];
     match accept_hello_with_compatibility(
         &request,

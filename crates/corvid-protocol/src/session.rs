@@ -286,7 +286,6 @@ impl Session {
                 }
             }
             (PeerRole::Tui | PeerRole::Control | PeerRole::Presentation, Body::Ping(_))
-            | (PeerRole::Collector, Body::CollectHook(_) | Body::RegisterShellAgent(_))
             | (PeerRole::Upgrade, Body::UpgradeDaemon(_))
             | (
                 PeerRole::Presentation,

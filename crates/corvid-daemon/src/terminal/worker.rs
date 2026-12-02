@@ -7,13 +7,9 @@ use std::time::{Duration, Instant};
 
 use super::screen::ScreenSnapshot;
 use crate::executor::{self, Task};
-#[cfg(windows)]
-use anyhow::Context;
 use anyhow::Result;
 use corvid_async::{mpsc, oneshot, watch};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_core::agent::Source;
-use corvid_core::agent::{ProcessLiveness, Provider};
+use corvid_core::agent::Provider;
 use corvid_core::layout::{CwdSource, Layout, Location};
 use corvid_core::{InputRoute, KEY_LEADER, Viewport};
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault, RENDER_LIMIT};
@@ -21,14 +17,9 @@ use portable_pty::{CommandBuilder, ExitStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::agents::ManagedLaunch;
-use crate::collector::HookEnvironment;
 use crate::metadata::MetadataUpdates;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::process::{
-    self, Executable, Incarnation, Probe, ProbeBudget, ProbeResult, ProcessImage,
-};
+use crate::process::{Probe, ProbeBudget};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::provider;
 use crate::workspaces::WeakRegistry;
@@ -69,7 +60,6 @@ pub(crate) struct LaunchScope {
     pub(crate) boot_id: Option<Uuid>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) probes: Arc<ProbeBudget>,
-    pub(crate) hook_environment: Arc<HookEnvironment>,
     pub(crate) host: Option<HostConfig>,
 }
 
@@ -77,24 +67,6 @@ pub(crate) struct LaunchScope {
 pub(crate) struct RetainedTerminal {
     pub(crate) id: Uuid,
     shell: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) agent: Option<crate::agents::RetainedAgent>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serde(default)]
-    agent_handoff: bool,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<Provider>,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) observer_epoch: Option<Uuid>,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) observer_root: Option<crate::native_process::ProcessKey>,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) observer_contexts: Vec<crate::agents::RetainedContext>,
 }
 
 impl LaunchScope {
@@ -236,8 +208,6 @@ pub(crate) struct Render {
 }
 
 enum Command {
-    Restore(Launch, oneshot::Sender<Reply<Uuid>>),
-    CancelRestore(Uuid, oneshot::Sender<Reply<()>>),
     Transfer(
         InputRoute,
         AttachSpec,
@@ -280,22 +250,6 @@ pub(crate) struct TerminalHandle {
 }
 
 impl TerminalHandle {
-    pub(crate) async fn restore(&self, launch: Launch) -> Reply<Uuid> {
-        let (send, receive) = oneshot::channel();
-        self.commands
-            .try_send(Command::Restore(launch, send))
-            .map_err(|_| overloaded())?;
-        receive.await.map_err(|_| terminal_fault())?
-    }
-
-    pub(crate) async fn cancel_restore(&self, terminal: Uuid) -> Reply<()> {
-        let (send, receive) = oneshot::channel();
-        self.commands
-            .try_send(Command::CancelRestore(terminal, send))
-            .map_err(|_| overloaded())?;
-        receive.await.map_err(|_| terminal_fault())?
-    }
-
     pub(crate) fn start(scope: LaunchScope) -> (Self, Task) {
         Self::start_worker(scope, None)
     }
@@ -554,43 +508,6 @@ impl Worker {
         self.revoke_if_disconnected();
         let mode = self.input_mode();
         match command {
-            Command::Restore(launch, reply) => {
-                if !reply.is_closed() {
-                    let result = if self.terminal.is_some() || self.lease.is_some() {
-                        Err(ProtocolFault::new(
-                            "TerminalExists",
-                            "pane already has a terminal",
-                        ))
-                    } else {
-                        Running::spawn(launch, Viewport::new(112, 26).expect("valid restore size"), &self.scope)
-                            .map(|terminal| {
-                                let id = terminal.id;
-                                self.terminal = Some(terminal);
-                                self.live.store(true, Ordering::Release);
-                                self.bump_screen_version();
-                                id
-                            })
-                            .map_err(|_| ProtocolFault::new("TerminalStartFailed", "could not launch the provider; check its installation on the daemon host"))
-                    };
-                    let _ = reply.send(result);
-                }
-            }
-            Command::CancelRestore(id, reply) => {
-                let result = if self.lease.is_some() {
-                    Err(input_busy())
-                } else {
-                    if self
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|terminal| terminal.id == id)
-                    {
-                        self.terminal = None;
-                        self.live.store(false, Ordering::Release);
-                    }
-                    Ok(())
-                };
-                let _ = reply.send(result);
-            }
             Command::Attach(spec, reply) if !reply.is_closed() => {
                 let _ = reply.send(self.attach(spec));
             }
@@ -816,42 +733,9 @@ impl Worker {
             lease.naming = None;
         }
         self.retaining = retain;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let agent = {
-            let id = terminal.id;
-            Uuid::parse_str(&self.scope.hook_environment.identity.epoch)
-                .ok()
-                .and_then(|epoch| {
-                    self.scope
-                        .registry
-                        .request(move |registry| registry.agents.retain(id, epoch))
-                        .flatten()
-                })
-        };
-        #[cfg(windows)]
-        let (observer_epoch, observer_root, observer_contexts) = self
-            .scope
-            .registry
-            .request({
-                let id = terminal.id;
-                move |registry| registry.agents.observer_handoff(id)
-            })
-            .unwrap_or_default();
         Ok(live.then_some(RetainedTerminal {
             id: terminal.id,
             shell: terminal.shell,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            agent,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            agent_handoff: true,
-            #[cfg(windows)]
-            provider: terminal.provider,
-            #[cfg(windows)]
-            observer_epoch,
-            #[cfg(windows)]
-            observer_root,
-            #[cfg(windows)]
-            observer_contexts,
         }))
     }
 
@@ -1612,13 +1496,10 @@ struct Running {
     exit: Option<ExitStatus>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     process: TerminalProcess,
-    #[cfg(windows)]
-    provider: Option<Provider>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct TerminalProcess {
-    managed: Option<ManagedLaunch>,
     probe: Option<Probe>,
 }
 
@@ -1641,32 +1522,21 @@ impl Running {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session, process, shell) = {
             let cwd = launch.cwd.clone();
-            let (session, process, shell, identity) =
-                TerminalProcess::spawn(launch, viewport, scope, id)?;
-            let unmanaged = process.managed.is_none();
-            if unmanaged || cwd.is_some() {
-                let location = scope.location;
-                scope.registry.request(move |registry| {
-                    if unmanaged {
-                        if shell && let Some(root) = identity {
-                            registry.shell_started(id, root);
-                        }
-                        registry.terminal_started(id, location);
-                    }
-                    if let Some(cwd) = cwd {
-                        registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
-                    }
-                });
-            }
+            let (session, process, shell) = TerminalProcess::spawn(launch, viewport, scope, id)?;
+            let location = scope.location;
+            scope.registry.request(move |registry| {
+                registry.terminal_started(id, location);
+                if let Some(cwd) = cwd {
+                    registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
+                }
+            });
             (session, process, shell)
         };
         #[cfg(windows)]
-        let provider = launch.provider;
-        #[cfg(windows)]
-        let (session, shell) = (
-            Self::start_native(launch, viewport, scope, id)?,
-            provider.is_none(),
-        );
+        let (session, shell) = {
+            let shell = launch.provider.is_none() && launch.argv.is_empty();
+            (Self::start_native(launch, viewport, scope, id)?, shell)
+        };
         Ok(Self {
             id,
             registry: scope.registry.clone(),
@@ -1682,8 +1552,6 @@ impl Running {
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
-            #[cfg(windows)]
-            provider,
         })
     }
 
@@ -1695,41 +1563,17 @@ impl Running {
         id: Uuid,
     ) -> Result<Backend> {
         let cwd = launch.cwd.clone();
-        let provider = launch.provider;
-        let mut command = launch.into_command()?;
-        scope
-            .hook_environment
-            .configure(&mut command, Some(id), None);
-
-        // The child can submit its startup hook before ConPTY or the terminal
-        // host returns its process identity to this worker.
-        scope
-            .registry
-            .request(move |registry| registry.agents.expect_hook_root(id))
-            .context("reserving Windows hook ownership")?;
+        let command = launch.into_command()?;
         let session = Backend::start(scope.host.as_ref(), id, command, viewport);
-        let started = session.is_ok();
-        let key = session.as_ref().ok().and_then(Backend::process_key);
-        let location = scope.location;
-        scope.registry.request(move |registry| {
-            if started {
-                if let Some(provider) = provider {
-                    registry
-                        .agents
-                        .started(id, location, provider, ProcessLiveness::Running);
-                    if let Some(root) = key {
-                        registry.agents.track_managed(id, root);
-                    }
-                } else if let Some(root) = key {
-                    registry.agents.track_shell(id, root);
-                }
+        if session.is_ok() {
+            let location = scope.location;
+            scope.registry.request(move |registry| {
                 registry.terminal_started(id, location);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
                 }
-            }
-            registry.agents.finish_hook_root(id);
-        });
+            });
+        }
         session
     }
 
@@ -1749,91 +1593,14 @@ impl Running {
 
     fn recover(saved: RetainedTerminal, scope: &LaunchScope) -> Result<Self> {
         let root = &scope.host.as_ref().ok_or_else(terminal_fault)?.root;
-        let mut session = Backend::recover(root, saved.id)?;
+        let session = Backend::recover(root, saved.id)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let (process, identity) =
-            TerminalProcess::started(None, &mut session, scope, saved.id, None);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let recovered = saved.agent.filter(|agent| {
-            agent.valid() && identity.is_some_and(|root| agent.owner.belongs_to(root))
-        });
-        // v0.2.5 and earlier handed off only PTY identities. On Linux, bind
-        // their surviving foreground provider using its original UUID scope,
-        // saved conversation, process birth and qualified executable.
-        #[cfg(target_os = "linux")]
-        let recovered = recovered.or_else(|| {
-            if saved.agent_handoff {
-                return None;
-            }
-            crate::agents::RetainedAgent::legacy(
-                identity?,
-                scope.metadata.retained_session(saved.id)?,
-                Uuid::parse_str(&scope.hook_environment.identity.host_id).ok()?,
-            )
-        });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let recovered = recovered.map(|mut agent| {
-            agent.recover_restart_path();
-            agent
-        });
+        let process = TerminalProcess::started(&session, scope, saved.id);
         let location = scope.location;
-        #[cfg(windows)]
-        let liveness = if saved.provider.is_some() {
-            match session.status() {
-                Ok(None) => ProcessLiveness::Running,
-                Ok(Some(status)) => exited(&status),
-                Err(_) => ProcessLiveness::Unknown,
-            }
-        } else {
-            ProcessLiveness::Unknown
-        };
-        #[cfg(windows)]
-        let process_key = session.process_key();
         scope
             .registry
             .request(move |registry| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if saved.shell
-                    && let Some(root) = identity
-                {
-                    registry.shell_started(saved.id, root);
-                }
-                #[cfg(windows)]
-                if let Some(provider) = saved.provider {
-                    registry
-                        .agents
-                        .started(saved.id, location, provider, liveness);
-                    if let Some(root) = process_key {
-                        registry.agents.track_managed(saved.id, root);
-                    }
-                } else if let Some(root) = process_key {
-                    registry.agents.track_shell(saved.id, root);
-                }
-                #[cfg(windows)]
-                if let (Some(root), Some(epoch)) = (process_key, saved.observer_epoch)
-                    && saved
-                        .observer_root
-                        .is_none_or(|saved_root| saved_root == root)
-                {
-                    registry.agents.recover_observers(
-                        saved.id,
-                        location,
-                        root,
-                        epoch,
-                        saved.observer_contexts,
-                    );
-                }
                 registry.terminal_started(saved.id, location);
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(agent) = recovered {
-                    // Poll the retained owner independently of the shell/PTY process.
-                    registry.recover_agent(
-                        saved.id,
-                        identity.expect("verified root"),
-                        location,
-                        agent,
-                    );
-                }
             })
             .ok_or_else(terminal_fault)?;
         Ok(Self {
@@ -1905,12 +1672,7 @@ impl Running {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 self.process.probe = None;
-                if let Some(managed) = &self.process.managed {
-                    managed.observe(exited(&status), None, Source::ChildExit);
-                }
             }
-            #[cfg(windows)]
-            self.observe(exited(&status));
             self.exit = Some(status);
         } else {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1929,49 +1691,16 @@ impl Running {
             output: tick.output,
         })
     }
-
-    #[cfg(windows)]
-    fn observe(&self, liveness: ProcessLiveness) {
-        if self.provider.is_some() {
-            let id = self.id;
-            self.registry.request(move |registry| {
-                registry.agents.observe(id, liveness);
-                registry.publish(Vec::new());
-            });
-        }
-    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        if self.provider.is_some() && self.exit.is_none() && !self.session.is_retained() {
-            let status = self.session.stop();
-            self.observe(status.as_ref().map_or(ProcessLiveness::Unknown, exited));
+        if self.exit.is_none() && !self.session.is_retained() {
+            let _ = self.session.stop();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.exit.is_none()
-            && !self.session.is_retained()
-            && let Some(managed) = &self.process.managed
-        {
-            let status = self.session.stop();
-            let (liveness, source) = match status.as_ref() {
-                Some(status) => (exited(status), Source::ChildExit),
-                None => (ProcessLiveness::Unknown, Source::ProcessProbe),
-            };
-            managed.observe(liveness, None, source);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let association = self
-            .process
-            .managed
-            .as_ref()
-            .map(|managed| managed.association);
-        #[cfg(windows)]
-        let association = None;
         let id = self.id;
         self.registry
-            .request(move |registry| registry.terminal_closed(id, association));
+            .request(move |registry| registry.terminal_closed(id, None));
     }
 }
 
@@ -1982,7 +1711,7 @@ impl TerminalProcess {
         viewport: Viewport,
         scope: &LaunchScope,
         id: Uuid,
-    ) -> Result<(Backend, Self, bool, Option<Incarnation>)> {
+    ) -> Result<(Backend, Self, bool)> {
         let shell = launch.provider.is_none() && launch.argv.is_empty();
         let launcher = match launch.provider {
             Some(provider) => Some(provider::installed_program(provider).ok_or_else(|| {
@@ -1994,111 +1723,28 @@ impl TerminalProcess {
             })?),
             None => None,
         };
-        let program = launcher
-            .as_deref()
-            .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-        let observer = launch
-            .provider
-            .zip(program.as_deref())
-            .and_then(|(provider, path)| provider::qualify(provider, path));
-        let qualified = observer.is_some();
-        let restart_path = launcher
-            .as_deref()
-            .filter(|_| qualified && launch.provider == Some(Provider::Claude))
-            .map(Arc::from);
-        let reservation = launch
-            .provider
-            .map(|provider| {
-                ManagedLaunch::reserve(
-                    &scope.registry,
-                    scope.location,
-                    id,
-                    provider,
-                    qualified,
-                    restart_path.clone(),
-                )
-            })
-            .transpose()?;
-        let association = observer
-            .as_ref()
-            .and(reservation.as_ref())
-            .map(|launch| launch.association);
-        let mut command =
-            launch.into_command(program, observer.as_ref().map(|(_, version)| version));
-        scope
-            .hook_environment
-            .configure(&mut command, association, shell.then_some(id));
-
-        let mut session = Backend::start(scope.host.as_ref(), id, command, viewport)?;
-        let executable = observer.map(|(executable, _)| executable);
-        let (mut process, identity) =
-            Self::started(reservation, &mut session, scope, id, executable);
-        if let Some(probe) = &mut process.probe {
-            probe.allow_restart(restart_path);
-        }
-        Ok((session, process, shell, identity))
+        let command = launch.into_command(launcher);
+        let session = Backend::start(scope.host.as_ref(), id, command, viewport)?;
+        let process = Self::started(&session, scope, id);
+        Ok((session, process, shell))
     }
 
-    fn started(
-        managed: Option<ManagedLaunch>,
-        session: &mut Backend,
-        scope: &LaunchScope,
-        terminal: Uuid,
-        executable: Option<Executable>,
-    ) -> (Self, Option<Incarnation>) {
-        let (liveness, source) = match session.status() {
-            Ok(None) => (ProcessLiveness::Running, Source::ProcessProbe),
-            Ok(Some(status)) => (exited(&status), Source::ChildExit),
-            Err(_) => (ProcessLiveness::Unknown, Source::ProcessProbe),
-        };
-        let process = session
+    fn started(session: &Backend, scope: &LaunchScope, terminal: Uuid) -> Self {
+        let probe = session
             .pid()
             .zip(scope.boot_id)
-            .filter(|_| !matches!(liveness, ProcessLiveness::Exited { .. }));
-        let identity = process.and_then(|(pid, boot)| process::incarnation(pid, boot));
-        let owner = managed
-            .as_ref()
-            .and(identity)
-            .and_then(|incarnation| ProcessImage::capture_started(incarnation, executable));
-        let expected = executable.or(owner.map(|owner| owner.executable));
-        let probe = process.map(|(pid, boot)| {
-            Probe::new(
-                Arc::clone(&scope.probes),
-                pid,
-                boot,
-                terminal,
-                identity,
-                expected,
-            )
-        });
-        if let Some(managed) = &managed {
-            managed.started(liveness, source, identity, owner);
-        }
-        (Self { managed, probe }, identity)
+            .map(|(pid, boot)| Probe::new(Arc::clone(&scope.probes), pid, boot, terminal));
+        Self { probe }
     }
 
     fn sample(&mut self, output: bool) -> Option<PathBuf> {
-        let (result, cwd) = self.probe.as_mut()?.sample(output)?;
-        if let Some(managed) = &self.managed {
-            match result {
-                ProbeResult::Status(liveness, identity) => {
-                    managed.observe(liveness, identity, Source::ProcessProbe);
-                }
-                ProbeResult::ImageChanged(identity) => managed.image_changed(identity),
-            }
-        }
-        cwd
+        self.probe.as_mut()?.sample(output)
     }
 }
 
 impl Launch {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn into_command(
-        self,
-        program: Option<PathBuf>,
-        version: Option<&semver::Version>,
-    ) -> CommandBuilder {
-        let qualified_provider = self.provider.zip(version);
+    fn into_command(self, program: Option<PathBuf>) -> CommandBuilder {
         let mut argv = self.argv.into_iter();
         let program = program
             .map(PathBuf::into_os_string)
@@ -2110,17 +1756,7 @@ impl Launch {
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
             if self.provider.is_some() {
-                for (key, value) in provider::agent_environment() {
-                    command.env(key, value);
-                }
                 super::locale::configure_shell(&mut command);
-            }
-            if let Some((provider, version)) = qualified_provider {
-                command.args(provider::observer_arguments(
-                    provider,
-                    version,
-                    argv.as_slice(),
-                ));
             }
             command.args(argv);
             command
@@ -2144,7 +1780,7 @@ impl Launch {
         let mut argv = self.argv.into_iter();
         let program = match (self.provider, argv.as_slice().is_empty()) {
             (Some(provider), _) => {
-                let name = crate::provider::contract(provider).windows.program;
+                let name = crate::provider::program(provider);
                 std::env::var_os("PATH")
                     .as_ref()
                     .into_iter()
@@ -2177,12 +1813,6 @@ impl Launch {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         Ok(command)
-    }
-}
-
-fn exited(status: &ExitStatus) -> ProcessLiveness {
-    ProcessLiveness::Exited {
-        code: status.signal().is_none().then(|| status.exit_code()),
     }
 }
 

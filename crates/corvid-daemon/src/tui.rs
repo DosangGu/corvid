@@ -83,10 +83,6 @@ const CAPABILITIES: &[&str] = &[
     "agent_launch.v1",
     #[cfg(windows)]
     corvid_protocol::PROCESS_AGENT_LAUNCH_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    corvid_protocol::collector::CODEX_LAUNCH_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    corvid_protocol::collector::ANTIGRAVITY_LAUNCH_CAPABILITY,
 ];
 const MAX_INPUT_CHUNK: usize = 8192;
 // Leave room for new interactive clients even if several Desktop windows park.
@@ -428,7 +424,7 @@ impl TuiConnection<'_> {
                 }
                 Some(provider) = self.client_events.notices.recv() => {
                     self.send(None, Body::AgentResponded(AgentResponded {
-                        provider: crate::provider::contract(provider).wire_id,
+                        provider: crate::projection::provider(provider) as i32,
                     })).await?;
                 }
                 ready = self.pane_stream.next_ready() => {

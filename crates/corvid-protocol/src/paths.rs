@@ -15,6 +15,7 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
+pub(crate) const RUNTIME_DIR: &str = "CORVID_RUNTIME_DIR";
 const VIEW_STATE_DIR: &str = "CORVID_VIEW_STATE_DIR";
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 const COMPANION_SOCKET_NAME: &str = "corvid-companion";
@@ -169,9 +170,7 @@ trait PlatformPaths {
     }
 
     fn runtime(inputs: &impl PathInputs, explicit: Option<PathBuf>) -> Result<DaemonRuntime> {
-        if let Some(path) =
-            explicit.or_else(|| inputs.var(crate::collector::RUNTIME_DIR).map(PathBuf::from))
-        {
+        if let Some(path) = explicit.or_else(|| inputs.var(RUNTIME_DIR).map(PathBuf::from)) {
             return Ok(DaemonRuntime::Override(RuntimePath::direct(path)));
         }
         Ok(DaemonRuntime::Default(Self::default_runtime(inputs)?))

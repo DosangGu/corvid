@@ -144,21 +144,25 @@ pub(crate) struct DisplayLayout {
 pub(crate) struct MetadataUpdates(watch::Sender<Stored>, watch::Sender<DisplayLayout>);
 
 impl MetadataUpdates {
+    #[allow(dead_code)]
     #[cfg(target_os = "linux")]
     pub(crate) fn retained_session(&self, terminal: Uuid) -> Option<AgentSessionKey> {
         self.0.borrow().history.retained_session(terminal)
     }
+
+    #[allow(dead_code)]
     pub(crate) fn saved_session(&self, pane: Uuid) -> Option<SavedSession> {
         self.0.borrow().resumes.get(&pane).cloned()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn observe_session(&self, location: Location, key: Option<AgentSessionKey>) {
         self.0.send_if_modified(|stored| {
             if !stored.layout.contains(location) {
                 return false;
             }
             let previous = stored.resumes.get(&location.pane);
-            let next = match key.filter(crate::provider::valid_session) {
+            let next = match key.filter(AgentSessionKey::has_valid_id) {
                 Some(key) => SavedSession {
                     key,
                     cwd: stored.layout.last_cwd(location).cloned(),
@@ -516,7 +520,7 @@ fn valid_resumes(stored: &Stored) -> bool {
         .collect();
     stored.resumes.iter().all(|(pane, saved)| {
         panes.contains(pane)
-            && crate::provider::valid_session(&saved.key)
+            && saved.key.has_valid_id()
             && saved.cwd.as_ref().is_none_or(|cwd| {
                 !cwd.path.is_empty() && cwd.path.len() <= 4096 && !cwd.path.contains(&0)
             })

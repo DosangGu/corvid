@@ -7,23 +7,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Subcommand, ValueEnum};
 use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
-use corvid_protocol::ProtocolFault;
 use corvid_protocol::snapshot::{HISTORY_CAPABILITY, SynchronizedSnapshot};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentInfo, AgentLifecycle,
-    AgentProcessState, AgentProvider, AttentionReason, CollectorStatus, HelloResult, HookEvent,
-    InputRequestKind, InputRequestStatus, LayoutRecovery, PersistenceState, PromptObservation,
+    AgentProcessState, AgentProvider, AttentionReason, HelloResult, HookEvent, InputRequestKind,
+    InputRequestStatus, LayoutRecovery, PersistenceState, PromptObservation,
     ProviderCapabilityKind, ProviderCorrelation, ProviderExecutionMode, ProviderQualification,
     TuiInputMode,
 };
 use uuid::Uuid;
 
-use crate::hooks::HookProvider;
 use crate::runtime_path;
 
-use crate::{hooks, read_pairing_code};
+use crate::read_pairing_code;
 
 pub(super) use start::{desktop_handoff, ensure, start, upgrade};
 
@@ -95,29 +93,6 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: ControllerAction,
     },
-    /// Print an additive provider hook configuration for explicit installation.
-    Hooks {
-        #[arg(value_enum)]
-        provider: HookProvider,
-        /// Install the Corvid observer hooks into the provider's global config.
-        #[arg(long, conflicts_with = "uninstall")]
-        install: bool,
-        /// Remove the Corvid observer hooks from the provider's global config.
-        #[arg(long, conflicts_with = "install")]
-        uninstall: bool,
-    },
-    /// Submit one provider observation from stdin.
-    #[command(hide = true)]
-    Observe {
-        #[arg(long, value_enum)]
-        provider: HookProvider,
-        /// Emit a fixed empty object for Codex hooks that expect JSON.
-        #[arg(long, hide = true)]
-        neutral_json: bool,
-        /// Read the optional Claude input-batch hook.
-        #[arg(long, hide = true, conflicts_with = "neutral_json")]
-        claude_input_batch: bool,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -127,8 +102,6 @@ pub(super) enum ControlRequest {
     Capabilities,
     Ping,
     Status,
-    /// Show live run coverage and collector traffic for the daemon epoch.
-    CollectorStatus,
     Workspaces,
     Agents,
     /// Show recorded runs and requests from earlier daemon epochs.
@@ -169,44 +142,9 @@ pub(super) enum ControllerAction {
 pub(super) fn execute(
     command: Command,
     runtime_dir: Option<PathBuf>,
-    started: Instant,
+    _started: Instant,
 ) -> Result<u32> {
     match command {
-        Command::Observe {
-            provider,
-            neutral_json,
-            claude_input_batch,
-        } => {
-            hooks::observe(
-                provider,
-                neutral_json,
-                claude_input_batch,
-                runtime_dir,
-                started,
-            );
-            Ok(0)
-        }
-        Command::Hooks {
-            provider,
-            install,
-            uninstall,
-        } => {
-            let mut args = vec![
-                "hooks",
-                match provider {
-                    HookProvider::Claude => "claude",
-                    HookProvider::Codex => "codex",
-                    HookProvider::Antigravity => "antigravity",
-                },
-            ];
-            if install {
-                args.push("--install");
-            }
-            if uninstall {
-                args.push("--uninstall");
-            }
-            crate::daemon_bootstrap::forward_cli(args)
-        }
         Command::Daemon {
             state_dir,
             autostarted,
@@ -238,9 +176,6 @@ async fn run(command: Command, runtime_dir: Option<PathBuf>) -> Result<u32> {
         runtime_path(runtime_dir)?
     };
     match command {
-        Command::Hooks { .. } | Command::Observe { .. } => {
-            unreachable!("handled before daemon runtime")
-        }
         Command::Daemon { .. } => unreachable!("Compio daemon dispatched before the CLI executor"),
         Command::EnsureDaemon => crate::daemon_bootstrap::ensure_cli(&runtime)
             .await
@@ -343,17 +278,6 @@ async fn run(command: Command, runtime_dir: Option<PathBuf>) -> Result<u32> {
                 );
                 Ok(0)
             }
-            ControlRequest::CollectorStatus => {
-                let status = corvid_client::status(&runtime).await?;
-                let collector = status.collector.ok_or_else(|| {
-                    ProtocolFault::new(
-                        "UnsupportedCapability",
-                        "daemon does not report collector status",
-                    )
-                })?;
-                print_collector_status(collector);
-                Ok(0)
-            }
             ControlRequest::Workspaces => {
                 let list = corvid_client::workspaces(&runtime).await?;
                 for workspace in list.workspaces {
@@ -444,25 +368,6 @@ async fn run(command: Command, runtime_dir: Option<PathBuf>) -> Result<u32> {
                 }
             }
         },
-    }
-}
-
-fn print_collector_status(collector: CollectorStatus) {
-    println!("healthy_runs={}", collector.healthy_runs);
-    println!("not_registered_runs={}", collector.not_registered_runs);
-    println!("degraded_runs={}", collector.degraded_runs);
-    println!("gap_detected_runs={}", collector.gap_detected_runs);
-    println!("unsupported_runs={}", collector.unsupported_runs);
-    if let Some(traffic) = collector.traffic {
-        println!("accepted_submissions={}", traffic.accepted_submissions);
-        println!("rejected_submissions={}", traffic.rejected_submissions);
-        println!("connection_failures={}", traffic.connection_failures);
-        println!("saturated_connections={}", traffic.saturated_connections);
-        println!(
-            "verified_observer_checks={}",
-            traffic.verified_observer_checks
-        );
-        println!("failed_observer_checks={}", traffic.failed_observer_checks);
     }
 }
 

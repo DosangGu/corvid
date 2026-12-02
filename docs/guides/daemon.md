@@ -299,14 +299,7 @@ the same provider profiles. A managed launch checks the provider executable,
 and `corvid control agents` reports the resulting adapter and collection state
 for that run.
 
-Run `corvid control collector-status` to count current top-level managed runs
-by their observed collection state. The counters for accepted and rejected
-submissions, failed connections, and saturated admission reset each daemon
-epoch. Late connections count toward the epoch that receives them. A connection
-can fail while sending a reply after the collector has
-already accepted its submission. An unattributed transport failure affects
-the traffic counts only. Per-run gap evidence comes from the verified hook
-or process association.
+Run `corvid control agents` to inspect active OSC-observed runs and `corvid control attention` for pending attention records.
 
 The Unix socket checks both filesystem ownership and peer UID. A rejected
 peer is dropped before the handshake. Frame assembly has a five-second

@@ -19,16 +19,9 @@ retired capture returns `StaleBinding`. After one TUI detaches, a request
 still needs an explicit choice. These failures leave the daemon's snapshot
 and sequence unchanged.
 
-The A25 offline restart fixture holds a question open in Claude Code 2.1.318
-while the control socket is unavailable. A new companion restores the slot,
-badge, counts, and observation time. Attempts to focus or acknowledge return
-`ConnectionRequired`. The original TUI selection and pending question survive.
-After the control socket returns, a fresh capture focuses the same question.
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/claude_qualification.py \
-  --corvid target/debug/corvid --scenario offline-restart
-```
+The A25 offline restart fixture holds a run open while the control socket is
+unavailable; a new companion restores the slot, badge, counts, and observation
+time, and a fresh capture focuses the same run once reconnected.
 
 Linux desktop verification used Xvfb 21.1.25 with a synthetic Protobuf companion.
 The GUI retained the captured run and revisions above 2^53 across a slot

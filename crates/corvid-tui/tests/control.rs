@@ -6,21 +6,15 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
 
 use corvid_async::io::{AsyncReadExt, AsyncWriteExt};
-use corvid_async::time::{sleep, timeout};
-use corvid_protocol::collector::{
-    ANTIGRAVITY_VERSION, CAPABILITY as COLLECTOR_CAPABILITY, CLAUDE_VERSION, CODEX_VERSION,
-    HOST_ID, LAUNCH_ASSOCIATION, SERVER_EPOCH,
-};
+use corvid_async::time::timeout;
 use corvid_protocol::snapshot::{SnapshotAssembler, WATCH_CAPABILITY};
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentProvider, Attach, AttachRole, CollectHook, CollectorStatus, CollectorTraffic, Detach,
-    GetCapabilities, GetHost, HookEvent, HostInfo, LaunchCommand, Ping, ProviderCapabilityKind,
-    ProviderExecutionMode, ProviderQualification, SnapshotWatch, Viewport,
+    Attach, AttachRole, Detach, GetCapabilities, GetHost, HostInfo, LaunchCommand, Ping,
+    SnapshotWatch, Viewport,
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, FRAME_PREAMBLE, Frame, FrameReader, FrameRole,
@@ -260,7 +254,6 @@ async fn relays_real_control_session_over_binary_stdio() {
         session.validate_scope(&reply).unwrap();
         assert_eq!(reply.request_id.as_deref(), Some("features"));
         assert_eq!(reply.body, Some(Body::Capabilities(session.description())));
-        verify_qualified_profiles(&session.provider_profiles);
 
         let request = session.envelope(Some("host".into()), Body::GetHost(GetHost {}));
         writer.envelope(&request).await.unwrap();
@@ -284,15 +277,6 @@ async fn relays_real_control_session_over_binary_stdio() {
             .await
             .unwrap();
         assert!(output.status.success(), "{:?}", output.stderr);
-        let output = String::from_utf8(output.stdout).unwrap();
-        assert!(output.contains(&format!(
-            "provider=Claude qualified_version={CLAUDE_VERSION}"
-        )));
-        assert!(output.contains(&format!("provider=Codex qualified_version={CODEX_VERSION}")));
-        assert!(output.contains(&format!(
-            "provider=Antigravity qualified_version={ANTIGRAVITY_VERSION}"
-        )));
-        assert!(output.contains("observation=ExplicitQuestion qualification=Partial"));
         assert!(
             corvid_client::agents(&runtime)
                 .await
@@ -307,133 +291,6 @@ async fn relays_real_control_session_over_binary_stdio() {
     })
     .await
     .unwrap();
-}
-
-fn verify_qualified_profiles(profiles: &[corvid_protocol::wire::ProviderProfile]) {
-    assert_eq!(profiles.len(), 3);
-    for (provider, version) in [
-        (AgentProvider::Claude, CLAUDE_VERSION),
-        (AgentProvider::Codex, CODEX_VERSION),
-        (AgentProvider::Antigravity, ANTIGRAVITY_VERSION),
-    ] {
-        let profile = profiles
-            .iter()
-            .find(|profile| profile.provider == provider as i32)
-            .unwrap();
-        assert_eq!(profile.version, version);
-        let adapter = profile.adapter.as_ref().unwrap();
-        assert_eq!(adapter.mode, ProviderExecutionMode::InteractiveCli as i32);
-        let expected_question = if provider == AgentProvider::Antigravity {
-            ProviderQualification::Unavailable
-        } else {
-            ProviderQualification::Partial
-        };
-        assert!(adapter.capabilities.iter().any(|capability| {
-            capability.kind == ProviderCapabilityKind::ExplicitQuestion as i32
-                && capability.qualification == expected_question as i32
-        }));
-    }
-}
-
-#[compio::test]
-async fn collector_status_separates_rejected_submissions_from_connection_failures() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
-    let runtime = temporary.path().join("runtime");
-    let state = temporary.path().join("state");
-    let mut first = daemon(&runtime, &state).await;
-    let empty = CollectorStatus {
-        traffic: Some(CollectorTraffic::default()),
-        ..Default::default()
-    };
-    let directory = RuntimeDir::open(&runtime).unwrap();
-
-    timeout(WAIT, async {
-        assert_eq!(
-            corvid_client::status(&runtime)
-                .await
-                .unwrap()
-                .collector
-                .as_ref(),
-            Some(&empty)
-        );
-        let peer = directory.connect(SocketRole::Collector).await.unwrap();
-        let reader = FrameReader::start(corvid_async::io::adapt(peer), FrameRole::Collector)
-            .await
-            .unwrap();
-        drop(reader);
-        loop {
-            let status = corvid_client::status(&runtime)
-                .await
-                .unwrap()
-                .collector
-                .unwrap();
-            if status.traffic.unwrap().connection_failures == 1 {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-
-        reject_unowned_hook(&directory).await;
-        let status = corvid_client::status(&runtime)
-            .await
-            .unwrap()
-            .collector
-            .unwrap();
-        assert_eq!(
-            status,
-            CollectorStatus {
-                traffic: Some(CollectorTraffic {
-                    connection_failures: 1,
-                    rejected_submissions: 1,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        );
-        assert!(
-            corvid_client::agents(&runtime)
-                .await
-                .unwrap()
-                .agents
-                .is_empty()
-        );
-    })
-    .await
-    .unwrap();
-    first.kill().unwrap();
-    first.status().await.unwrap();
-    let _second = daemon(&runtime, &state).await;
-    assert_eq!(
-        corvid_client::status(&runtime).await.unwrap().collector,
-        Some(empty)
-    );
-}
-
-async fn reject_unowned_hook(directory: &RuntimeDir) {
-    let (read, write) =
-        corvid_async::io::split_native(directory.connect(SocketRole::Collector).await.unwrap());
-    let mut writer = FrameWriter::start(write, FrameRole::Collector)
-        .await
-        .unwrap();
-    let mut reader = FrameReader::start(read, FrameRole::Collector)
-        .await
-        .unwrap();
-    let greeting = hello("collector".into(), None, vec![COLLECTOR_CAPABILITY.into()]);
-    writer.envelope(&greeting).await.unwrap();
-    let reply = reader.next_envelope().await.unwrap().unwrap();
-    let session = check_hello_result(&greeting, &reply, PeerRole::Collector).unwrap();
-
-    let observation = Body::CollectHook(CollectHook {
-        launch_association: Uuid::new_v4().to_string(),
-        provider: AgentProvider::Claude as i32,
-        event: HookEvent::Startup as i32,
-        session_id: Some(Uuid::new_v4().to_string()),
-        ..Default::default()
-    });
-    let request = session.envelope(Some(Uuid::new_v4().to_string()), observation);
-    writer.envelope(&request).await.unwrap();
-    let reply = reader.next_envelope().await.unwrap().unwrap();
-    assert!(matches!(reply.body, Some(Body::Error(fault)) if fault.code == "Unauthorized"));
 }
 
 #[compio::test]
@@ -590,56 +447,6 @@ async fn incompatible_daemon_framing_is_reported_locally_and_through_the_relay()
     timeout(WAIT, async { corvid_async::join!(legacy, client) })
         .await
         .unwrap();
-}
-
-#[compio::test]
-async fn observers_exit_neutrally_with_missing_daemon_and_bad_or_stalled_input() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
-    let runtime = temporary.path().join("missing");
-    let valid = br#"{"hook_event_name":"SessionStart","source":"startup","session_id":"session"}"#;
-    let oversized = vec![b'x'; 65 * 1024];
-    for (args, expected) in [
-        (&["observe", "--provider", "claude"][..], b"".as_slice()),
-        (
-            &["observe", "--provider", "codex", "--neutral-json"][..],
-            b"{}\n".as_slice(),
-        ),
-    ] {
-        for (input, close_stdin) in [
-            (valid.as_slice(), true),
-            (b"{".as_slice(), true),
-            (oversized.as_slice(), true),
-            (b"{".as_slice(), false),
-        ] {
-            let mut child = command(&runtime)
-                .args(args)
-                .env(HOST_ID, Uuid::new_v4().to_string())
-                .env(SERVER_EPOCH, Uuid::new_v4().to_string())
-                .env(LAUNCH_ASSOCIATION, Uuid::new_v4().to_string())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            let write = timeout(Duration::from_millis(250), stdin.write_all(input))
-                .await
-                .unwrap();
-            // An oversized pipe can close as soon as the helper reaches its bound.
-            if input.len() < 64 * 1024 {
-                write.unwrap();
-            }
-            let _held_open = (!close_stdin).then_some(stdin);
-            let output = timeout(Duration::from_millis(250), child.output())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(output.status.success());
-            assert_eq!(output.stdout, expected);
-            assert!(output.stderr.is_empty());
-            assert!(!runtime.exists());
-        }
-    }
 }
 
 #[compio::test]

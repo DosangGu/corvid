@@ -308,6 +308,7 @@ impl Backend {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn status(&mut self) -> Result<Option<ExitStatus>> {
         match self {
             Self::Local(session) => Ok(session.try_wait()?),

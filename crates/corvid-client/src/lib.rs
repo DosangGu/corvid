@@ -3,8 +3,6 @@ mod compio_relay;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod daemon_control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod hooks;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use compio_relay::{compio_relay, compio_relay_tui};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -13,8 +11,6 @@ mod compio_connection;
 pub use compio_connection::{compio_host, compio_ping};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod attach;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod collector;
 mod connection;
 mod control;
 mod endpoint;
@@ -40,10 +36,6 @@ pub mod view_state;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use attach::{AttachOptions, attach, check_tty};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use collector::register_shell_agent;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use collector::submit_hook;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use compio_relay::{compio_relay as relay, compio_relay_tui as relay_tui};
 pub use control::{ControllerRequest, ControllerScope};

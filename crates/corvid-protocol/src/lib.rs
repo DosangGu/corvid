@@ -53,7 +53,6 @@ pub use session::{
     accept_hello_with_compatibility, accept_hello_with_profiles, check_hello_result,
     evaluate_compatibility, hello, hello_with_version,
 };
-pub mod collector;
 pub mod controller;
 
 pub const CLAIM_WORKSPACE_CAPABILITY: &str = "claim_workspace.v1";

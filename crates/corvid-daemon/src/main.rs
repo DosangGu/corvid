@@ -2,12 +2,11 @@
 mod cli {
     use std::path::PathBuf;
     use std::process::ExitCode;
-    use std::time::Instant;
 
     use anyhow::Result;
     use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
     use corvid_client::daemon_control;
-    use corvid_daemon::command::{self, hooks};
+    use corvid_daemon::command;
     use uuid::Uuid;
 
     #[derive(Parser)]
@@ -59,35 +58,13 @@ mod cli {
         },
         /// Relay the interactive writer protocol over stdio.
         TerminalRelay,
-        /// Print the provider observation hooks for explicit installation.
-        Hooks {
-            #[arg(value_enum)]
-            provider: hooks::HookProvider,
-            /// Install the Corvid observer hooks into the provider's global config.
-            #[arg(long, conflicts_with = "uninstall")]
-            install: bool,
-            /// Remove the Corvid observer hooks from the provider's global config.
-            #[arg(long, conflicts_with = "install")]
-            uninstall: bool,
-        },
-        #[command(hide = true)]
-        Observe {
-            #[arg(long, value_enum)]
-            provider: hooks::HookProvider,
-            #[arg(long, hide = true)]
-            neutral_json: bool,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            #[arg(long, hide = true)]
-            claude_input_batch: bool,
-        },
     }
 
     pub fn main() -> ExitCode {
         if let Some(code) = command::run_helper() {
             return code;
         }
-        let started = Instant::now();
-        match run(parse_options(), started) {
+        match run(parse_options()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("corvidd: {error:#}");
@@ -107,7 +84,7 @@ mod cli {
         Options::from_arg_matches_mut(&mut args).unwrap_or_else(|error| error.exit())
     }
 
-    fn run(options: Options, started: Instant) -> Result<()> {
+    fn run(options: Options) -> Result<()> {
         let runtime = options.runtime_dir;
         match options.command {
             None | Some(Command::Daemon) => {
@@ -160,40 +137,6 @@ mod cli {
                     expected_host,
                     ssh,
                 ))
-            }
-            Some(Command::Hooks {
-                provider,
-                install,
-                uninstall,
-            }) => {
-                if install {
-                    let path = corvid_daemon::install_hooks(provider.provider())?;
-                    println!("Installed corvid-observer hooks in {}", path.display());
-                } else if uninstall {
-                    match corvid_daemon::uninstall_hooks(provider.provider())? {
-                        Some(path) => {
-                            println!("Removed corvid-observer hooks from {}", path.display());
-                        }
-                        None => println!("corvid-observer hooks are not installed"),
-                    }
-                } else {
-                    println!(
-                        "{:#}",
-                        corvid_daemon::observer_settings(provider.provider())?
-                    );
-                }
-                Ok(())
-            }
-            Some(Command::Observe {
-                provider,
-                neutral_json,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                claude_input_batch,
-            }) => {
-                #[cfg(windows)]
-                let claude_input_batch = false;
-                hooks::observe(provider, neutral_json, claude_input_batch, runtime, started);
-                Ok(())
             }
             Some(Command::Control { stdio: _ }) => {
                 let runtime = corvid_client::runtime_path(runtime)?;

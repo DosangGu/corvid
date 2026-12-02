@@ -138,50 +138,6 @@ impl OscAgents {
         self.dirty.insert(terminal_id);
     }
 
-    pub(crate) fn apply_status_to_existing_run(
-        &mut self,
-        terminal_id: Uuid,
-        run: &mut AgentRun,
-        status: Option<&ProgramStatus>,
-    ) -> bool {
-        let Some(status) = status else {
-            return self.clear_status(terminal_id, Some(run));
-        };
-        let Some(phase) = to_osc_phase(status.phase) else {
-            return false;
-        };
-        let state = self.states.entry(terminal_id).or_default();
-        state.uses_osc_7501 |= status.osc_7501;
-        Self::apply_phase_to_run(state, run, phase, status, osc_evidence());
-        true
-    }
-
-    pub(crate) fn promote_blocked_on_healthy_run(
-        &mut self,
-        terminal_id: Uuid,
-        run: &mut AgentRun,
-        status: Option<&ProgramStatus>,
-    ) -> bool {
-        let Some(status) = status else {
-            self.states.remove(&terminal_id);
-            return run.clear_osc_blocked();
-        };
-        let Some(phase) = to_osc_phase(status.phase) else {
-            return false;
-        };
-        let wait_kind = ProgramWaitKind::try_from(status.wait_kind).unwrap_or_default();
-        let state = self.states.entry(terminal_id).or_default();
-        state.uses_osc_7501 |= status.osc_7501;
-        let emit = state.last_phase != Some(OscPhase::Blocked) || state.last_wait_kind != wait_kind;
-        state.last_phase = Some(phase);
-        state.last_wait_kind = wait_kind;
-        if phase == OscPhase::Blocked {
-            run.promote_osc_blocked(emit, &osc_evidence()).is_some() || emit
-        } else {
-            run.clear_osc_blocked()
-        }
-    }
-
     fn apply_phase_to_run(
         state: &mut OscTerminalState,
         run: &mut AgentRun,
@@ -409,6 +365,13 @@ impl OscAgents {
             && !matches!(record.run.lifecycle.value, Lifecycle::Ended(_))
             && record.run.process.value == ProcessLiveness::Running)
             .then_some(record.run.identity.terminal_id)
+    }
+
+    pub(crate) fn relocate_terminal(&mut self, terminal_id: Uuid, location: Location) {
+        if let Some(record) = self.runs.get_mut(&terminal_id) {
+            record.location = location;
+            self.dirty.insert(terminal_id);
+        }
     }
 }
 
