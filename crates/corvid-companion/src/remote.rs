@@ -175,7 +175,10 @@ impl Remote {
                             .and_then(|id| requests.get(&(alert.agent_run_id.as_str(), id)));
                         match AttentionReason::try_from(alert.reason) {
                             Ok(AttentionReason::Input)
-                                if request.is_some_and(|request| pending(request)) =>
+                                if request.is_some_and(|request| pending(request))
+                                    || (request.is_none()
+                                        && run.display.last_badge
+                                            == AgentBadge::NeedsInput as i32) =>
                             {
                                 run.note_pending_since(alert.created_unix_ms);
                             }

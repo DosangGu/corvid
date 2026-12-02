@@ -1021,8 +1021,27 @@ impl Render for RunDetails {
     }
 }
 
-fn provider(run: &PresentedRun) -> &'static str {
-    corvid_agent_deck_core::provider::display_name(run.provider)
+fn provider(run: &PresentedRun) -> &str {
+    if let Some(name) = corvid_agent_deck_core::provider::known_display_name(run.provider) {
+        return name;
+    }
+    if let Some(app) = run
+        .program_status
+        .as_ref()
+        .map(|status| status.app.trim())
+        .filter(|app| !app.is_empty())
+    {
+        return app;
+    }
+    if let Some(title) = run
+        .session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title;
+    }
+    "Agent"
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusColor {
@@ -1113,7 +1132,7 @@ impl Colors {
         let mut view = column()
             .child(div().truncate().child(title.to_owned()))
             .child(div().text_color(self.status(color)).child(label))
-            .child(self.muted(provider(run)))
+            .child(self.muted(provider(run).to_owned()))
             .child(self.muted(evidence_label(run)))
             .child(self.muted(format!(
                 "{} pending · {} unverified · {} unseen",
@@ -1320,6 +1339,7 @@ mod tests {
             (AgentProvider::Claude as i32, "Claude"),
             (AgentProvider::Codex as i32, "Codex"),
             (AgentProvider::Antigravity as i32, "Antigravity"),
+            (AgentProvider::Terminal as i32, "Agent"),
             (AgentProvider::Unspecified as i32, "Agent"),
             (99, "Agent"),
         ] {
@@ -1327,6 +1347,19 @@ mod tests {
             run.provider = raw;
             assert_eq!(provider(&run), label);
         }
+
+        let mut terminal_with_app = available(AgentBadge::Working);
+        terminal_with_app.provider = AgentProvider::Terminal as i32;
+        terminal_with_app.program_status = Some(corvid_protocol::wire::ProgramStatus {
+            app: "cargo".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(provider(&terminal_with_app), "cargo");
+
+        let mut terminal_with_title = available(AgentBadge::Ready);
+        terminal_with_title.provider = AgentProvider::Terminal as i32;
+        terminal_with_title.session_title = Some("build".to_owned());
+        assert_eq!(provider(&terminal_with_title), "build");
 
         let renderer = SvgRenderer::new(Arc::new(chrome::DeckAssets));
         for (color, asset) in [

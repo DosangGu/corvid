@@ -17,6 +17,7 @@ pub enum Provider {
     Claude,
     Codex,
     Antigravity,
+    Terminal,
     #[cfg(feature = "test-provider")]
     Fixture,
     #[cfg(feature = "test-provider")]
@@ -33,6 +34,7 @@ impl Provider {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::Terminal => "Terminal",
             #[cfg(feature = "test-provider")]
             Self::Fixture => "Fixture",
             #[cfg(feature = "test-provider")]
@@ -74,6 +76,7 @@ pub enum Source {
     ProcessProbe,
     ChildExit,
     Collector,
+    TerminalOsc,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +329,15 @@ pub struct RunIdentity {
     pub actor: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OscPhase {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
 pub struct AgentRun {
     pub identity: RunIdentity,
     pub lifecycle: Observed<Lifecycle>,
@@ -339,6 +351,7 @@ pub struct AgentRun {
     pub active_turns: BTreeMap<String, Evidence>,
     pub work: BTreeMap<WorkKey, Evidence>,
     correlation: Correlation,
+    osc_blocked: bool,
 }
 
 impl AgentRun {
@@ -357,7 +370,143 @@ impl AgentRun {
             active_turns: BTreeMap::new(),
             work: BTreeMap::new(),
             correlation: Correlation::default(),
+            osc_blocked: false,
         }
+    }
+
+    pub fn new_osc(identity: RunIdentity, evidence: Evidence) -> Self {
+        let mut run = Self::new(identity, evidence.clone());
+        run.lifecycle = Observed::new(Lifecycle::Live, &evidence);
+        run.process = Observed::new(ProcessLiveness::Running, &evidence);
+        run.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
+        run.collection = Observed::new(Collection::Healthy, &evidence);
+        run
+    }
+
+    pub fn observe_osc_status(
+        &mut self,
+        phase: OscPhase,
+        emit_attention: bool,
+        evidence: Evidence,
+    ) -> Option<Uuid> {
+        self.lifecycle = Observed::new(Lifecycle::Live, &evidence);
+        self.process = Observed::new(ProcessLiveness::Running, &evidence);
+        self.collection = Observed::new(Collection::Healthy, &evidence);
+        match phase {
+            OscPhase::Working => {
+                self.osc_blocked = false;
+                self.correlation.response_for_prompt = false;
+                self.activity = Observed::new(Activity::Working, &evidence);
+                None
+            }
+            OscPhase::Blocked => {
+                self.osc_blocked = true;
+                self.correlation.response_for_prompt = false;
+                self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
+                emit_attention.then(|| self.push_osc_attention(AttentionCause::Input, &evidence))
+            }
+            OscPhase::Done => {
+                self.osc_blocked = false;
+                self.correlation.response_for_prompt = true;
+                self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
+                self.recent_response = Some(Observed::new(
+                    Response {
+                        turn: None,
+                        outcome: ResponseOutcome::Observed,
+                    },
+                    &evidence,
+                ));
+                emit_attention.then(|| self.push_osc_attention(AttentionCause::Response, &evidence))
+            }
+            OscPhase::Error => {
+                self.osc_blocked = false;
+                self.correlation.response_for_prompt = false;
+                self.activity = Observed::new(Activity::Error, &evidence);
+                self.recent_response = Some(Observed::new(
+                    Response {
+                        turn: None,
+                        outcome: ResponseOutcome::Failed,
+                    },
+                    &evidence,
+                ));
+                emit_attention.then(|| self.push_osc_attention(AttentionCause::Failure, &evidence))
+            }
+            OscPhase::Idle => {
+                self.osc_blocked = false;
+                self.correlation.response_for_prompt = false;
+                self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
+                None
+            }
+        }
+    }
+
+    pub fn observe_osc_notification(&mut self, evidence: Evidence) -> Uuid {
+        self.lifecycle = Observed::new(Lifecycle::Live, &evidence);
+        self.process = Observed::new(ProcessLiveness::Running, &evidence);
+        self.collection = Observed::new(Collection::Healthy, &evidence);
+        self.osc_blocked = false;
+        self.correlation.response_for_prompt = true;
+        self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
+        self.recent_response = Some(Observed::new(
+            Response {
+                turn: None,
+                outcome: ResponseOutcome::Observed,
+            },
+            &evidence,
+        ));
+        self.push_osc_attention(AttentionCause::Response, &evidence)
+    }
+
+    pub fn promote_osc_blocked(
+        &mut self,
+        emit_attention: bool,
+        evidence: &Evidence,
+    ) -> Option<Uuid> {
+        let has_pending = self
+            .requests
+            .values()
+            .any(|request| request.state.value == RequestStatus::Pending);
+        if has_pending {
+            self.osc_blocked = false;
+            return None;
+        }
+        self.osc_blocked = true;
+        emit_attention.then(|| self.push_osc_attention(AttentionCause::Input, evidence))
+    }
+
+    pub fn clear_osc_blocked(&mut self) -> bool {
+        std::mem::replace(&mut self.osc_blocked, false)
+    }
+
+    pub fn retire_osc(&mut self, evidence: Evidence) {
+        self.osc_blocked = false;
+        self.lifecycle = Observed::new(Lifecycle::Ended(EndReason::ProcessExited), &evidence);
+        self.process = Observed::new(ProcessLiveness::Exited { code: None }, &evidence);
+    }
+
+    fn push_osc_attention(&mut self, cause: AttentionCause, evidence: &Evidence) -> Uuid {
+        const MAX_ATTENTION: usize = 256;
+        if self.attention.len() >= MAX_ATTENTION
+            && let Some(oldest) = self
+                .attention
+                .iter()
+                .min_by_key(|(id, item)| (item.created_unix_ms, *id))
+                .map(|(id, _)| *id)
+        {
+            self.attention.remove(&oldest);
+        }
+        let id = Uuid::new_v4();
+        self.attention.insert(
+            id,
+            Attention {
+                id,
+                cause,
+                created_unix_ms: evidence.observed_unix_ms,
+                acknowledged_unix_ms: None,
+                request_id: None,
+            },
+        );
+        id
     }
 
     pub fn prompt_observation(&self) -> Option<PromptObservation> {
@@ -399,6 +548,9 @@ impl AgentRun {
             .count();
         if pending > 0 {
             return Badge::NeedsInput(pending);
+        }
+        if self.osc_blocked {
+            return Badge::NeedsInput(1);
         }
         if self.lifecycle.value == Lifecycle::Unknown
             || self.collection.value != Collection::Healthy

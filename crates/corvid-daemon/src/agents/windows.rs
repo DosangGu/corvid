@@ -21,6 +21,7 @@ use crate::handoff::RetainedCoverage;
 use crate::handoff::input::{RetainedInput, valid_id};
 use crate::hook_data::{Hook, assign_local_turn};
 use crate::native_process::{Found, HookOwner, Process, ProcessKey};
+use crate::osc_agents::OscAgents;
 use crate::projection;
 use crate::publication::{Group, Projection};
 
@@ -53,6 +54,7 @@ pub(crate) struct Agents {
     retained_observers: BTreeMap<Uuid, (ProcessKey, Uuid)>,
     retired: VecDeque<Uuid>,
     dirty: BTreeSet<Uuid>,
+    osc: OscAgents,
 }
 
 struct Run {
@@ -132,13 +134,16 @@ impl Agents {
     }
 
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
-        self.runs
+        let mut panes: BTreeSet<Uuid> = self
+            .runs
             .values()
             .filter(|run| {
                 run.live() && matches!(run.state.badge(), corvid_core::agent::Badge::NeedsInput(_))
             })
             .map(|run| run.location.pane)
-            .collect()
+            .collect();
+        panes.extend(self.osc.pending_input_panes());
+        panes
     }
 
     pub(crate) fn resume_observations(
@@ -777,24 +782,118 @@ impl Agents {
     }
 
     pub(crate) fn focus_terminal(&self, id: Uuid) -> Option<Uuid> {
-        let run = self.runs.get(&id)?;
-        run.live().then_some(run.state.identity.terminal_id)
+        if let Some(run) = self.runs.get(&id) {
+            return run.live().then_some(run.state.identity.terminal_id);
+        }
+        self.osc.focus_terminal(id)
+    }
+
+    pub(crate) fn acknowledge(&mut self, run: Uuid, attention: Uuid) -> Option<u64> {
+        if let Some(record) = self.runs.get_mut(&run) {
+            if record.state.acknowledge(attention, unix_ms()) {
+                self.dirty.insert(run);
+            }
+            return record.state.attention.get(&attention)?.acknowledged_unix_ms;
+        }
+        self.osc.acknowledge(run, attention)
+    }
+
+    fn active_hook_run_id(&self, terminal_id: Uuid) -> Option<Uuid> {
+        self.active
+            .get(&terminal_id)
+            .copied()
+            .filter(|id| self.runs.get(id).is_some_and(Run::live))
+    }
+
+    pub(crate) fn record_program_status(
+        &mut self,
+        terminal_id: Uuid,
+        location: Location,
+        status: Option<&corvid_protocol::wire::ProgramStatus>,
+    ) {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let changed = if record.state.collection.value == Collection::Healthy {
+                self.osc
+                    .promote_blocked_on_healthy_run(terminal_id, &mut record.state, status)
+            } else {
+                self.osc
+                    .apply_status_to_existing_run(terminal_id, &mut record.state, status)
+            };
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return;
+        }
+        self.osc
+            .record_program_status(terminal_id, location, status);
+    }
+
+    pub(crate) fn record_terminal_notifications(
+        &mut self,
+        terminal_id: Uuid,
+        location: Location,
+        notifications: &[corvid_protocol::wire::TerminalNotification],
+    ) -> bool {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let healthy = record.state.collection.value == Collection::Healthy;
+            let changed = self.osc.record_terminal_notifications(
+                terminal_id,
+                location,
+                notifications,
+                Some(&mut record.state),
+                healthy,
+            );
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return changed;
+        }
+        self.osc
+            .record_terminal_notifications(terminal_id, location, notifications, None, false)
+    }
+
+    pub(crate) fn record_terminal_input(&mut self, terminal_id: Uuid) -> bool {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let changed = self
+                .osc
+                .record_terminal_input(terminal_id, Some(&mut record.state));
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return changed;
+        }
+        self.osc.record_terminal_input(terminal_id, None)
+    }
+
+    pub(crate) fn retire_osc_terminal(&mut self, terminal_id: Uuid) {
+        self.osc.retire_terminal(terminal_id);
     }
 
     pub(crate) fn take_projections(&mut self) -> impl Iterator<Item = Projection> + '_ {
-        std::mem::take(&mut self.dirty).into_iter().map(|id| {
-            let entries = self
-                .runs
-                .get(&id)
-                .map_or_else(Vec::new, |run| projection::agent(&run.state, run.info()));
-            (Group::Agent(id), entries)
-        })
+        let mut projections: Vec<Projection> = std::mem::take(&mut self.dirty)
+            .into_iter()
+            .map(|id| {
+                let entries = self
+                    .runs
+                    .get(&id)
+                    .map_or_else(Vec::new, |run| projection::agent(&run.state, run.info()));
+                (Group::Agent(id), entries)
+            })
+            .collect();
+        projections.extend(self.osc.take_projections());
+        projections.into_iter()
     }
 
     pub(crate) fn inventory(&self) -> AgentList {
-        AgentList {
-            agents: self.runs.values().map(Run::info).collect(),
-        }
+        let mut agents: Vec<AgentInfo> = self.runs.values().map(Run::info).collect();
+        agents.extend(self.osc.inventory());
+        AgentList { agents }
     }
 }
 

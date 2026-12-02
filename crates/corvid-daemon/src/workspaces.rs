@@ -1404,11 +1404,35 @@ impl Registry {
             .unwrap_or_default();
         self.metadata
             .publish_program_status(location.pane, status.clone());
+        self.agents
+            .record_program_status(id, location, status.as_ref());
         self.publish(vec![terminal_projection(
             id, location, status, directory, context, user_vars,
         )]);
         if check_observer {
             self.check_observer(id);
+        }
+    }
+
+    pub(crate) fn record_terminal_notifications(
+        &mut self,
+        id: Uuid,
+        notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    ) {
+        let Some(&location) = self.terminals.get(&id) else {
+            return;
+        };
+        if self
+            .agents
+            .record_terminal_notifications(id, location, &notifications)
+        {
+            self.publish(Vec::new());
+        }
+    }
+
+    pub(crate) fn record_terminal_input(&mut self, id: Uuid) {
+        if self.terminals.contains_key(&id) && self.agents.record_terminal_input(id) {
+            self.publish(Vec::new());
         }
     }
 
@@ -1549,6 +1573,7 @@ impl Registry {
         if let Some(agent) = self.shells.remove(id) {
             self.agents.retire_shell(agent, ProcessLiveness::Unknown);
         }
+        self.agents.retire_osc_terminal(id);
         if let Some(location) = self.terminals.remove(&id) {
             self.metadata.publish_program_status(location.pane, None);
             self.metadata

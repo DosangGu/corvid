@@ -1,16 +1,16 @@
 use corvid_core::agent::{
     Activity, Attention, AttentionCause, Confidence, EndReason, Evidence, Lifecycle,
-    ProcessLiveness, RequestKind, RequestStatus, Source,
+    ProcessLiveness, Provider, RequestKind, RequestStatus, Source,
 };
 use corvid_core::agent::{AgentRun, PromptObservation, ResponseOutcome};
 use corvid_core::layout::{Axis, Layout, Location, Node};
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
 use corvid_protocol::wire::{
-    AgentActivity, AgentEndReason, AgentLifecycle, AgentProcessState, AttentionReason,
-    AttentionState, EvidenceConfidence, EvidenceSource, EvidenceState, InputRequestKind,
-    InputRequestStatus, LayoutNodeState, SnapshotEntity, SplitAxis, SplitState, TabState,
-    ViewSelection, WorkspaceState,
+    AgentActivity, AgentEndReason, AgentLifecycle, AgentProcessState, AgentProvider,
+    AttentionReason, AttentionState, EvidenceConfidence, EvidenceSource, EvidenceState,
+    InputRequestKind, InputRequestStatus, LayoutNodeState, SnapshotEntity, SplitAxis, SplitState,
+    TabState, ViewSelection, WorkspaceState,
 };
 use corvid_protocol::wire::{AgentInfo, AgentResponse, AgentState, RequestState};
 
@@ -122,6 +122,17 @@ pub(crate) fn agent(run: &AgentRun, summary: AgentInfo) -> Vec<SnapshotEntity> {
     }
     entries.push(entry(Body::Agent(Box::new(agent_state(run, summary)))));
     entries
+}
+
+pub(crate) fn provider(value: Provider) -> AgentProvider {
+    match value {
+        Provider::Claude => AgentProvider::Claude,
+        Provider::Codex => AgentProvider::Codex,
+        Provider::Antigravity => AgentProvider::Antigravity,
+        Provider::Terminal => AgentProvider::Terminal,
+        #[allow(unreachable_patterns)]
+        _ => AgentProvider::Unspecified,
+    }
 }
 
 pub(crate) fn lifecycle(value: Lifecycle) -> AgentLifecycle {
@@ -245,6 +256,7 @@ pub(crate) fn evidence(value: &Evidence) -> EvidenceState {
         Source::ProcessProbe => EvidenceSource::ProcessProbe,
         Source::ChildExit => EvidenceSource::ChildExit,
         Source::Collector => EvidenceSource::Collector,
+        Source::TerminalOsc => EvidenceSource::TerminalOsc,
     };
     let confidence = match value.confidence {
         Confidence::Confirmed => EvidenceConfidence::Confirmed,

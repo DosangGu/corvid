@@ -1097,17 +1097,26 @@ impl Worker {
                 bytes,
             } => {
                 lease.check_input(route, sequence, terminal)?;
+                let passthrough = lease.input_mode() == InputMode::Passthrough && !bytes.is_empty();
                 let display = lease
                     .keymap
                     .workspace_ui
                     .then(|| self.scope.metadata.display());
-                match lease.keys(
+                let command = lease.keys(
                     sequence,
                     bytes,
                     &mut terminal.session,
                     display.as_ref().map(|display| display.layout.as_ref()),
                     &self.scope,
-                )? {
+                )?;
+                if passthrough && command.is_none() && lease.input_mode() == InputMode::Passthrough
+                {
+                    let id = terminal.id;
+                    self.scope
+                        .registry
+                        .request(move |registry| registry.record_terminal_input(id));
+                }
+                match command {
                     Some(KeyCommand::BeginRename) => {
                         let display = display.unwrap_or_else(|| self.scope.metadata.display());
                         let (label, manual) = display
@@ -1280,12 +1289,17 @@ impl Worker {
                 let bytes = paste.finish();
                 if let Some(editor) = &mut lease.naming {
                     editor.append(&String::from_utf8_lossy(&bytes));
-                } else if lease.picker.is_none()
-                    && lease.overlay.is_none()
-                    && !lease.command_help
-                    && !terminal.session.paste(bytes)
-                {
-                    return Err(input_busy());
+                } else if lease.picker.is_none() && lease.overlay.is_none() && !lease.command_help {
+                    let non_empty = !bytes.is_empty();
+                    if !terminal.session.paste(bytes) {
+                        return Err(input_busy());
+                    }
+                    if non_empty {
+                        let id = terminal.id;
+                        self.scope
+                            .registry
+                            .request(move |registry| registry.record_terminal_input(id));
+                    }
                 }
             }
             Action::Resize {
@@ -1457,6 +1471,13 @@ impl Worker {
                 route,
                 text,
                 user_initiated: false,
+            });
+        }
+        if !notifications.is_empty() {
+            let id = terminal.id;
+            let registry_notifications = notifications.clone();
+            self.scope.registry.request(move |registry| {
+                registry.record_terminal_notifications(id, registry_notifications)
             });
         }
         if let Some(lease) = &self.lease

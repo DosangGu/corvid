@@ -6,7 +6,7 @@ pub fn known_display_name(raw: i32) -> Option<&'static str> {
         AgentProvider::Claude => Some("Claude"),
         AgentProvider::Codex => Some("Codex"),
         AgentProvider::Antigravity => Some("Antigravity"),
-        AgentProvider::Unspecified => None,
+        AgentProvider::Terminal | AgentProvider::Unspecified => None,
     }
 }
 
@@ -34,6 +34,7 @@ mod tests {
             Some("Antigravity")
         );
         assert_eq!(known_display_name(AgentProvider::Unspecified as i32), None);
+        assert_eq!(known_display_name(AgentProvider::Terminal as i32), None);
         assert_eq!(known_display_name(99), None);
 
         assert_eq!(display_name(AgentProvider::Claude as i32), "Claude");
