@@ -336,7 +336,7 @@ impl Registry {
         let terminal = self
             .agents
             .focus_terminal(run)
-            .filter(|(_, owner)| owner.is_current())
+            .filter(|(_, owner)| owner.is_none_or(|owner| owner.is_current()))
             .map(|(terminal, _)| terminal);
         #[cfg(windows)]
         let terminal = self.agents.focus_terminal(run);

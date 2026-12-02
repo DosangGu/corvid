@@ -756,7 +756,10 @@ impl ResponseNotification {
         match (self, provider) {
             (
                 Self::Bell,
-                AgentProvider::Claude | AgentProvider::Codex | AgentProvider::Antigravity,
+                AgentProvider::Claude
+                | AgentProvider::Codex
+                | AgentProvider::Antigravity
+                | AgentProvider::Terminal,
             ) => Some(b"\x07"),
             (Self::Osc9, AgentProvider::Claude) => {
                 Some(b"\x1b]9;Corvid: Claude response observed\x1b\\")
@@ -766,6 +769,9 @@ impl ResponseNotification {
             }
             (Self::Osc9, AgentProvider::Antigravity) => {
                 Some(b"\x1b]9;Corvid: Antigravity response observed\x1b\\")
+            }
+            (Self::Osc9, AgentProvider::Terminal) => {
+                Some(b"\x1b]9;Corvid: Terminal response observed\x1b\\")
             }
             (_, AgentProvider::Unspecified) => None,
         }

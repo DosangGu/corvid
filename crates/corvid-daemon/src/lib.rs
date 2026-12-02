@@ -15,6 +15,7 @@ mod incoming;
 mod metadata;
 #[cfg(windows)]
 mod native_process;
+mod osc_agents;
 mod platform;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;

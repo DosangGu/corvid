@@ -20,6 +20,7 @@ use corvid_protocol::wire::{
 use uuid::Uuid;
 
 use crate::history::RunRecord;
+use crate::osc_agents::OscAgents;
 use crate::process::{HookProducer, Incarnation, ProcessImage};
 use crate::projection;
 use crate::provider::qualified_version;
@@ -38,6 +39,7 @@ pub(crate) struct Agents {
     retired: VecDeque<Uuid>,
     launches: BTreeMap<Uuid, Launch>,
     dirty: BTreeSet<Uuid>,
+    osc: OscAgents,
 }
 
 struct Launch {
@@ -107,14 +109,17 @@ impl Agents {
     }
 
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
-        self.runs
+        let mut panes: BTreeSet<Uuid> = self
+            .runs
             .values()
             .filter(|record| {
                 record.terminal_available
                     && matches!(record.run.badge(), corvid_core::agent::Badge::NeedsInput(_))
             })
             .map(|record| record.location.pane)
-            .collect()
+            .collect();
+        panes.extend(self.osc.pending_input_panes());
+        panes
     }
 
     pub(crate) fn resume_observations(
@@ -284,16 +289,21 @@ impl Agents {
     }
 
     pub(crate) fn take_projections(&mut self) -> impl Iterator<Item = Projection> + '_ {
-        std::mem::take(&mut self.dirty).into_iter().map(|id| {
-            let entries = self
-                .runs
-                .get(&id)
-                .filter(|record| record.published)
-                .map_or_else(Vec::new, |record| {
-                    projection::agent(&record.run, record.info())
-                });
-            (Group::Agent(id), entries)
-        })
+        let mut projections: Vec<Projection> = std::mem::take(&mut self.dirty)
+            .into_iter()
+            .map(|id| {
+                let entries = self
+                    .runs
+                    .get(&id)
+                    .filter(|record| record.published)
+                    .map_or_else(Vec::new, |record| {
+                        projection::agent(&record.run, record.info())
+                    });
+                (Group::Agent(id), entries)
+            })
+            .collect();
+        projections.extend(self.osc.take_projections());
+        projections.into_iter()
     }
 
     pub(crate) fn changed_history(&self, epoch: Uuid) -> impl Iterator<Item = RunRecord> + '_ {
@@ -304,12 +314,13 @@ impl Agents {
     }
 
     pub(crate) fn inventory(&self) -> AgentList {
-        let agents = self
+        let mut agents: Vec<AgentInfo> = self
             .runs
             .values()
             .filter(|record| record.published)
             .map(ManagedRun::info)
             .collect();
+        agents.extend(self.osc.inventory());
         AgentList { agents }
     }
 
@@ -359,25 +370,112 @@ impl Agents {
     }
 
     pub(crate) fn acknowledge(&mut self, run: Uuid, attention: Uuid) -> Option<u64> {
-        let record = self.runs.get_mut(&run).filter(|record| record.published)?;
-        if record.run.acknowledge(attention, unix_ms()) {
-            self.dirty.insert(run);
+        if let Some(record) = self.runs.get_mut(&run).filter(|record| record.published) {
+            if record.run.acknowledge(attention, unix_ms()) {
+                self.dirty.insert(run);
+            }
+            return record.run.attention.get(&attention)?.acknowledged_unix_ms;
         }
-        record.run.attention.get(&attention)?.acknowledged_unix_ms
+        self.osc.acknowledge(run, attention)
     }
 
-    pub(crate) fn focus_terminal(&self, run: Uuid) -> Option<(Uuid, ProcessImage)> {
-        let record = self.runs.get(&run)?;
-        let identity = &record.run.identity;
-        let launch = self.launches.get(&identity.launch_association)?;
-        let owner = launch.owner?;
-        (launch.current == run
-            && identity.parent_run_id.is_none()
-            && record.published
-            && record.terminal_available
-            && !matches!(record.run.lifecycle.value, Lifecycle::Ended(_))
-            && record.run.process.value == ProcessLiveness::Running)
-            .then_some((identity.terminal_id, owner))
+    pub(crate) fn focus_terminal(&self, run: Uuid) -> Option<(Uuid, Option<ProcessImage>)> {
+        if let Some(record) = self.runs.get(&run) {
+            let identity = &record.run.identity;
+            let launch = self.launches.get(&identity.launch_association)?;
+            let owner = launch.owner?;
+            return (launch.current == run
+                && identity.parent_run_id.is_none()
+                && record.published
+                && record.terminal_available
+                && !matches!(record.run.lifecycle.value, Lifecycle::Ended(_))
+                && record.run.process.value == ProcessLiveness::Running)
+                .then_some((identity.terminal_id, Some(owner)));
+        }
+        self.osc
+            .focus_terminal(run)
+            .map(|terminal| (terminal, None))
+    }
+
+    fn active_hook_run_id(&self, terminal_id: Uuid) -> Option<Uuid> {
+        self.launches.values().find_map(|launch| {
+            let record = self.runs.get(&launch.current)?;
+            (record.run.identity.terminal_id == terminal_id
+                && record.published
+                && record.terminal_available
+                && !matches!(record.run.lifecycle.value, Lifecycle::Ended(_)))
+            .then_some(launch.current)
+        })
+    }
+
+    pub(crate) fn record_program_status(
+        &mut self,
+        terminal_id: Uuid,
+        location: Location,
+        status: Option<&corvid_protocol::wire::ProgramStatus>,
+    ) {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let changed = if record.run.collection.value == Collection::Healthy {
+                self.osc
+                    .promote_blocked_on_healthy_run(terminal_id, &mut record.run, status)
+            } else {
+                self.osc
+                    .apply_status_to_existing_run(terminal_id, &mut record.run, status)
+            };
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return;
+        }
+        self.osc
+            .record_program_status(terminal_id, location, status);
+    }
+
+    pub(crate) fn record_terminal_notifications(
+        &mut self,
+        terminal_id: Uuid,
+        location: Location,
+        notifications: &[corvid_protocol::wire::TerminalNotification],
+    ) -> bool {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let healthy = record.run.collection.value == Collection::Healthy;
+            let changed = self.osc.record_terminal_notifications(
+                terminal_id,
+                location,
+                notifications,
+                Some(&mut record.run),
+                healthy,
+            );
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return changed;
+        }
+        self.osc
+            .record_terminal_notifications(terminal_id, location, notifications, None, false)
+    }
+
+    pub(crate) fn record_terminal_input(&mut self, terminal_id: Uuid) -> bool {
+        if let Some(run_id) = self.active_hook_run_id(terminal_id)
+            && let Some(record) = self.runs.get_mut(&run_id)
+        {
+            let changed = self
+                .osc
+                .record_terminal_input(terminal_id, Some(&mut record.run));
+            if changed {
+                self.dirty.insert(run_id);
+            }
+            return changed;
+        }
+        self.osc.record_terminal_input(terminal_id, None)
+    }
+
+    pub(crate) fn retire_osc_terminal(&mut self, terminal_id: Uuid) {
+        self.osc.retire_terminal(terminal_id);
     }
 
     pub(crate) fn binding(&self, association: Uuid) -> HookBinding {
@@ -618,6 +716,7 @@ impl ManagedLaunch {
             agents.dirty.insert(launch.current);
             let terminal = record.run.identity.terminal_id;
             let location = record.location;
+            agents.osc.retire_terminal(terminal);
             registry.terminal_started(terminal, location);
         });
     }
