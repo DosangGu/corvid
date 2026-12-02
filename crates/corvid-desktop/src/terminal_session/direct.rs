@@ -537,14 +537,6 @@ impl DirectWorkspace {
             })
             .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
-        let message = match &self.destination {
-            Destination::DirectSsh(alias) => format!("Direct SSH · {}", alias.as_str()),
-            #[cfg(windows)]
-            Destination::DirectWsl(distribution) => {
-                format!("Direct WSL · {}", distribution.as_str())
-            }
-            _ => "Direct local terminal".to_owned(),
-        };
 
         shared.edit(move |state: &mut Snapshot| {
             let ui = Arc::make_mut(&mut state.ui);
@@ -561,7 +553,7 @@ impl DirectWorkspace {
             ui.restore_supported = false;
             ui.session_clients_supported = false;
             ui.daemon_upgrade_available = None;
-            ui.message = message;
+            ui.message.clear();
 
             state.pane_screens = Arc::new(pane_screens);
             state.pane_order = pane_order;
@@ -920,6 +912,7 @@ mod tests {
         }
         assert!(session.ui().connected);
         assert!(session.ui().direct_mode);
+        assert!(session.ui().message.is_empty());
 
         let initial_tabs = session.ui().inventory.as_ref().unwrap().workspaces[0]
             .tabs
