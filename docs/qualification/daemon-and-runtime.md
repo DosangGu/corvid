@@ -179,13 +179,9 @@ listener, and a transient user unit. It ran with other user sessions active and
 lingering disabled. Use the last-login fixture to qualify the logout policy on
 the intended deployment host.
 
-Reproduce the A23 history check with Claude Code 2.1.318 and the loopback
-provider fixture. It also checks that the synthetic prompt and question are
-absent from the stored metadata.
-
-```sh
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario restart
-```
+History and snapshot catch-up tests in `crates/corvid-tui/tests/routing.rs` verify
+session continuity and snapshot resync without storing terminal prompt/question
+text in persisted metadata.
 
 ### Remote reboot reproduction
 
@@ -222,24 +218,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/remote_reboot.py \
 
 ### Snapshot catch-up race reproduction
 
-The A8 fixture uses Claude Code 2.1.318 and the loopback model server.
-It seeds 80 synthetic historical runs with 256 requests each
-so the base spans multiple frames. A private Unix socket proxy forwards
-`SnapshotBegin` to the normal `control watch` client, then pauses reads while
-the real CLI asks a question and an explicit TUI action moves the agent tab.
-
-```sh
-cargo build --locked -p corvid-tui
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/claude_qualification.py \
-  --corvid target/debug/corvid --scenario snapshot-race
-```
-
-The fixture verifies the first published view against a separate snapshot.
-Three runs on Linux 7.2.14 sent four base chunks each and reported the tab
-move's commit sequence as the ready watermark.
-It reattaches in the destination to the same terminal, process, and pending
-request. Answering in that TUI resolves the original request ID. The gap and
-overflow tests separately verify invalidation and fresh snapshot recovery.
+Snapshot catch-up and backpressure tests live in `crates/corvid-tui/tests/routing.rs`.
 
 ### Backpressure measurements
 

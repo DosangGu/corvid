@@ -1,15 +1,14 @@
-//! Provider-independent state derived from authenticated agent observations.
-
-mod reducer;
-#[cfg(test)]
-mod tests;
+//! Provider-independent state derived from terminal OSC observations.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use reducer::Correlation;
+#[derive(Default)]
+struct Correlation {
+    response_for_prompt: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +106,7 @@ impl<T> Observed<T> {
 }
 
 impl Evidence {
+    #[allow(dead_code)]
     fn uncertain(&self, reason: &str) -> Self {
         let mut evidence = self.clone();
         evidence.confidence = Confidence::Unknown;
@@ -162,6 +162,7 @@ pub enum PromptObservation {
 }
 
 impl PromptObservation {
+    #[allow(dead_code)]
     fn confirms_execution(self) -> bool {
         matches!(
             self,
@@ -261,49 +262,6 @@ pub struct Attention {
 pub struct WorkKey {
     pub turn: Option<String>,
     pub item: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObservationKind {
-    ContextObserved,
-    TurnStarted(String),
-    /// Another interactive submission was observed without a result for the prior prompt.
-    InteractivePromptSubmitted(String),
-    ModelRequested(String),
-    ModelAttemptFinished(String),
-    ToolExecuted(WorkKey),
-    WorkStarted(WorkKey),
-    WorkFinished(WorkKey),
-    /// A key is present only when the adapter can prove its correlation scope.
-    InputRequested {
-        key: Option<RequestKey>,
-        kind: RequestKind,
-    },
-    InputResolved {
-        key: RequestKey,
-        resolution: Resolution,
-    },
-    InputBatchFinished {
-        turn: String,
-        tools: Vec<String>,
-    },
-    Response {
-        response: Response,
-        final_boundary: bool,
-    },
-    PromptReady,
-    ContextEnded(EndReason),
-    Process(ProcessLiveness),
-    Collection(Collection),
-    /// Delivery failed while ownership of the registered context remained verifiable.
-    HookDeliveryGap,
-}
-
-pub struct Observation {
-    pub run_id: Uuid,
-    pub delivery_id: Uuid,
-    pub evidence: Evidence,
-    pub kind: ObservationKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

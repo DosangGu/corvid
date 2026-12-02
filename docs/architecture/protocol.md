@@ -11,7 +11,6 @@ Proposed paths (directories 0700, files/sockets 0600, owner is the daemon UID):
 ```text
 $XDG_RUNTIME_DIR/corvid/client.sock
 $XDG_RUNTIME_DIR/corvid/control.sock
-$XDG_RUNTIME_DIR/corvid/collector.sock
 $XDG_STATE_HOME/corvid/identity.json
 $XDG_STATE_HOME/corvid/state.json
 ```
@@ -27,7 +26,7 @@ On Linux, verify connecting UID using `SO_PEERCRED` on stream sockets as well as
 permissions. The client verifies daemon ownership too. This mechanism is documented in
 [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html), checked 2026-11-07.
 Separate socket roles constrain accidental misuse: only the TUI role can submit input;
-control has no input/spawn/approve methods; collector accepts only observations. This
+control has no input/spawn/approve methods. This
 is a single-OS-user trust boundary, not isolation from malicious code already running
 as that same user. A launch token is correlation data, not a substitute for authentication.
 

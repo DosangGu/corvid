@@ -152,16 +152,6 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         #[cfg(windows)]
         required.push(corvid_protocol::PROCESS_AGENT_LAUNCH_CAPABILITY.into());
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    match options.agent {
-        Some(AgentProvider::Codex) => {
-            required.push(corvid_protocol::collector::CODEX_LAUNCH_CAPABILITY.into());
-        }
-        Some(AgentProvider::Antigravity) => {
-            required.push(corvid_protocol::collector::ANTIGRAVITY_LAUNCH_CAPABILITY.into());
-        }
-        _ => {}
-    }
     let store = options.remember_view.then(view_state::tui_store).flatten();
     let saved_target = view_state::tui_target(runtime)?;
     let offer_recovery = can_restore(&options);

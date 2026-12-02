@@ -3,7 +3,7 @@ use super::inspection::{
     ProcessObservation,
 };
 use super::{Executable, Stat};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::ops::Range;
@@ -118,12 +118,6 @@ impl ProcessDirectory {
         bytes.truncate(length);
         self.stat()?;
         Ok(bytes)
-    }
-
-    pub(super) fn search_path(&self) -> Option<OsString> {
-        let bytes = self.procargs().ok()?;
-        let end = argument_range(&bytes).ok()?.end;
-        super::environment_path(&bytes[end..])
     }
 }
 

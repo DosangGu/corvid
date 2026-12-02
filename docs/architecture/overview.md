@@ -11,7 +11,7 @@
 
 - [Protocol & IPC](protocol.md) — Discovery, SSH transport, Public protocol v1, framing, schema evolution, snapshot/watch barrier
 - [Terminal Runtime](terminal-runtime.md) — PTY/screen pipeline, rendering, writer ownership, input protocols, overload bounds
-- [Providers & Focus](providers-and-focus.md) — Provider adapters, AgentMonitor, observation-only hooks, FocusAgent & WezTerm registration
+- [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`OscAgents`), FocusAgent & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
 - [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract
 
@@ -81,7 +81,7 @@ disproves it. It does not mean a feature is built or compatibility is establishe
 | PTY size | One canonical size per PTY, derived from its workspace writer | Client viewport is separate; last size survives writer departure |
 | Input path | Modal controls plus byte-preserving passthrough first | Legacy bytes do not always identify unambiguous keys |
 | Rendering | Server composition and per-client frame state | Ratatui is a composition/diff tool, not a VT engine or recovery protocol |
-| Agent observation | Independent provider adapters plus provenance | Hook evidence first; process/OSC heuristics cannot prove work completion |
+| Agent observation | Terminal OSC signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`) | Unified per-PTY observation in `OscAgents` without provider hooks |
 | Public control format | Protobuf with explicit application versions and capabilities | Shared schema and generated types across daemon, TUI, and companion; independent of Rust domain enums |
 | Internal structured messages | The same Protobuf schema family in bounded length-prefixed frames | One structured wire format; Rust evaluation baseline is `prost` / `prost-build` 0.14.4 |
 | Render payload | Small Protobuf header plus raw ANSI bytes in a separate frame kind | Custom encoding is limited to framing; no bulk terminal data over the control subscription |
@@ -104,7 +104,6 @@ Existing terminal  ---- with PTY ----->   corvid attach         ---- client.sock
 Corvid Desktop     ---- without PTY -->   corvid terminal-relay ---- client.sock --> daemon
                   `---- without PTY -->   corvid control --stdio --- control.sock -> daemon
 Deck -> companion ----- without PTY -->   corvid control --stdio --- control.sock -> daemon
-                                           Agent observation hook -- collector.sock > daemon
 ```
 
 The working SSH PTY hosts the remote TUI client; the daemon owns separate PTYs for
