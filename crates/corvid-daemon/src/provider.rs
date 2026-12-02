@@ -1,40 +1,44 @@
-mod contracts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) mod hooks;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) mod hooks_install;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod profile;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod shell;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix;
-#[cfg(windows)]
-pub(crate) mod windows_hooks;
+use std::path::PathBuf;
 
-use corvid_core::agent::AgentSessionKey;
-#[cfg(windows)]
 use corvid_core::agent::Provider;
+use corvid_protocol::wire::AgentProvider;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use contracts::InProcessResume;
-pub(crate) use contracts::{CONTRACTS, TurnCorrelation, contract, from_wire};
-pub(crate) use contracts::{Resume, ResumeConfirmation};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use profile::adapter;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::*;
-
-pub(crate) fn valid_session(key: &AgentSessionKey) -> bool {
-    contracts::registered(key.provider).is_some_and(|integration| {
-        key.has_valid_id() && (integration.valid_session_id)(&key.provider_session_id)
-    })
+pub(crate) fn from_wire(raw: i32) -> Option<Provider> {
+    match AgentProvider::try_from(raw).ok()? {
+        AgentProvider::Claude => Some(Provider::Claude),
+        AgentProvider::Codex => Some(Provider::Codex),
+        AgentProvider::Antigravity => Some(Provider::Antigravity),
+        AgentProvider::Terminal | AgentProvider::Unspecified => None,
+    }
 }
 
-#[cfg(windows)]
-pub(crate) fn windows_provider(name: &str) -> Option<Provider> {
-    CONTRACTS
-        .iter()
-        .find(|integration| name.eq_ignore_ascii_case(integration.windows.program))
-        .map(|integration| integration.provider)
+pub(crate) const fn program(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+        Provider::Antigravity => "agy",
+        Provider::Terminal => "",
+        #[allow(unreachable_patterns)]
+        _ => "claude",
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn installed_program(provider: Provider) -> Option<PathBuf> {
+    let name = program(provider);
+    if name.is_empty() {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }

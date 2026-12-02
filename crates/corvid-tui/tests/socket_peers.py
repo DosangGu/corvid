@@ -11,7 +11,7 @@ import tempfile
 from interactive import OuterTerminal, stop, wait_for_daemon
 
 
-SOCKETS = ("client.sock", "control.sock", "collector.sock")
+SOCKETS = ("client.sock", "control.sock")
 
 FOREIGN_CONNECT = """
 import socket

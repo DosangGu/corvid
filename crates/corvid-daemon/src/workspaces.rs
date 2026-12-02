@@ -3,20 +3,16 @@ mod close;
 mod controllers;
 mod focus;
 mod restore;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod shell;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::executor::time::timeout;
 use crate::executor::{Task, blocking};
 use anyhow::Result;
 use corvid_async::{mpsc, oneshot};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_core::agent::ProcessLiveness;
 use corvid_core::agent::Provider;
 use corvid_core::layout::{
     Axis, CloseTarget, CwdObservation, CwdSource, Layout, Location, TabPlacement,
@@ -24,19 +20,16 @@ use corvid_core::layout::{
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentList, ClientKeymap, ClientList, ClientState, CollectorStatus, PaneWriterView, TabMoved,
-    TerminalState, TuiInputMode, Viewport as WireViewport, WriterLeaseState,
+    AgentList, ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalState,
+    TuiInputMode, Viewport as WireViewport, WriterLeaseState,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
 use crate::agents::Agents;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::agents::{Hook, HookBinding};
-use crate::collector::{CollectorDiagnostics, HookEnvironment};
 use crate::metadata::MetadataUpdates;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::process::{self, HookProducer, Incarnation, ProbeBudget, ProcessImage};
+use crate::process::{self, ProbeBudget};
 use crate::projection;
 use crate::publication::{Capture, Group, Projection, Publication};
 use crate::terminal::{
@@ -50,8 +43,6 @@ pub(crate) use close::Closed;
 pub(crate) use controllers::ControllerCommand;
 use controllers::Controllers;
 pub(crate) use focus::{FocusDispatch, FocusRecovery};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use shell::Shells;
 
 pub(crate) const MAX_PTY_WORKERS: usize = 32;
 const EVENT_CAPACITY: usize = 4;
@@ -151,29 +142,21 @@ struct ReservedSwitch {
 
 #[derive(Clone)]
 pub(crate) struct Workspaces {
-    pub(crate) collector: Arc<CollectorDiagnostics>,
     registry: RegistryActor,
     metadata: MetadataUpdates,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     boot_id: Option<Uuid>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
-    hook_environment: Arc<HookEnvironment>,
     host: Option<HostConfig>,
 }
 
 pub(crate) struct Registry {
     pub(crate) agents: Agents,
-    collector: Arc<CollectorDiagnostics>,
-    observer_checks: HashMap<Uuid, (Uuid, Instant)>,
     metadata: MetadataUpdates,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    epoch: Uuid,
     publication: Publication,
     titles: Arc<HashMap<Uuid, String>>,
     terminals: HashMap<Uuid, Location>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    shells: Shells,
     clients: HashMap<Uuid, Client>,
     controllers: Controllers,
     generation: u64,
@@ -194,6 +177,7 @@ struct Client {
     workspaces: HashMap<Uuid, Location>,
     focuses: mpsc::Sender<FocusDispatch>,
     disconnect: Option<oneshot::Sender<()>>,
+    #[allow(dead_code)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     notices: Option<mpsc::Sender<Provider>>,
 }
@@ -244,25 +228,15 @@ impl Workspaces {
             })
             .await
     }
-    pub(crate) fn new(metadata: MetadataUpdates, hook_environment: Arc<HookEnvironment>) -> Self {
+    pub(crate) fn new(metadata: MetadataUpdates) -> Self {
         let publication = Publication::seed(projection::layout(&metadata.layout()));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let epoch = Uuid::parse_str(&hook_environment.identity.epoch).expect("valid daemon epoch");
-        let collector = Arc::new(CollectorDiagnostics::default());
         Self {
-            collector: Arc::clone(&collector),
             registry: RegistryActor::start(Registry {
                 agents: Agents::default(),
-                collector,
-                observer_checks: HashMap::new(),
                 metadata: metadata.clone(),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                epoch,
                 publication,
                 titles: Arc::default(),
                 terminals: HashMap::new(),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                shells: Shells::default(),
                 clients: HashMap::new(),
                 controllers: Controllers::default(),
                 generation: 0,
@@ -278,7 +252,6 @@ impl Workspaces {
             boot_id: process::boot_id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
-            hook_environment,
             host: None,
         }
     }
@@ -383,7 +356,6 @@ impl Workspaces {
             boot_id: self.boot_id,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::clone(&self.probes),
-            hook_environment: Arc::clone(&self.hook_environment),
             host: self.host.clone(),
         }
     }
@@ -401,81 +373,6 @@ impl Workspaces {
     pub(crate) async fn agents(&self) -> AgentList {
         self.registry
             .request(|registry| registry.agents.inventory())
-            .await
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn tick_native_agents(&self) {
-        let roots = self
-            .registry
-            .request(|registry| registry.agents.roots())
-            .await;
-        let found = if roots.is_empty() {
-            Vec::new()
-        } else {
-            blocking(move || crate::native_process::scan(&roots))
-                .await
-                .unwrap_or_default()
-        };
-        self.registry
-            .request(move |registry| {
-                let Registry {
-                    agents, terminals, ..
-                } = registry;
-                if agents.sample_shells(found, terminals) {
-                    registry.publish(Vec::new());
-                }
-            })
-            .await;
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn apply_native_hook(
-        &self,
-        hook: crate::hook_data::Hook,
-        pid: u32,
-    ) -> Reply<()> {
-        let current_epoch =
-            Uuid::parse_str(&self.hook_environment.identity.epoch).expect("daemon epoch");
-        let unauthorized =
-            || ProtocolFault::new("Unauthorized", "hook has no verified Windows agent owner");
-        let association = hook.association;
-        let observer_epoch = hook.observer_epoch;
-        let root = self
-            .registry
-            .request(move |registry| {
-                registry.agents.validate_observer_epoch(
-                    association,
-                    observer_epoch,
-                    current_epoch,
-                )?;
-                registry
-                    .agents
-                    .hook_binding(association)
-                    .ok_or_else(unauthorized)
-            })
-            .await?
-            .root()
-            .await
-            .ok_or_else(unauthorized)?;
-        let provider = hook.provider;
-        let owner = blocking(move || crate::native_process::verify_hook(pid, root, provider))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(unauthorized)?;
-        self.registry
-            .request(move |registry| {
-                let location = *registry
-                    .terminals
-                    .get(&hook.association)
-                    .ok_or_else(unauthorized)?;
-                let result = registry
-                    .agents
-                    .apply_hook(hook, owner, location, current_epoch);
-                registry.publish(Vec::new());
-                result
-            })
             .await
     }
 
@@ -505,83 +402,15 @@ impl Workspaces {
             .await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn tick_agents(&self) {
-        self.poll_shell_agents().await;
+    pub(crate) async fn runtime_status(&self) -> bool {
         self.registry
             .request(|registry| {
-                registry.agents.tick();
-                registry.publish(Vec::new());
+                registry
+                    .slots
+                    .values()
+                    .any(|slot| slot.terminal.has_live_terminal())
             })
-            .await;
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn hook_binding(&self, association: Uuid) -> HookBinding {
-        self.registry
-            .request(move |registry| registry.agents.binding(association))
             .await
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn apply_hook(
-        &self,
-        hook: Hook,
-        previous: ProcessImage,
-        owner: ProcessImage,
-        producer: HookProducer,
-    ) -> Reply<()> {
-        self.transaction(move |registry, workspaces| {
-            let current =
-                Uuid::parse_str(&workspaces.hook_environment.identity.epoch).expect("daemon epoch");
-            if !registry.agents.accepts_observer_epoch(
-                hook.association,
-                hook.observer_epoch.unwrap_or(current),
-                current,
-            ) {
-                return Err(ProtocolFault::new(
-                    "EpochMismatch",
-                    "observer launch epoch was not retained",
-                ));
-            }
-            let notice = if owner == previous {
-                registry.agents.apply_hook(hook, owner, producer)?
-            } else {
-                let association = hook.association;
-                let terminal = registry
-                    .agents
-                    .restart_hook(hook, previous, owner, producer)?;
-                registry.shells.restarted(terminal, association, owner);
-                None
-            };
-            registry.publish(Vec::new());
-            if let Some((location, provider)) = notice
-                && let Some(claim) = registry.writer_at(location)
-                && let Some(client) = registry.clients.get(&claim.client)
-                && client.view.is_some()
-                && let Some(notices) = &client.notices
-            {
-                let _ = notices.try_send(provider);
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    pub(crate) async fn runtime_status(&self) -> (bool, CollectorStatus) {
-        self.transaction(move |registry, workspaces| {
-            let terminal_live = registry
-                .slots
-                .values()
-                .any(|slot| slot.terminal.has_live_terminal());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let mut collector = registry.agents.collector_status();
-            #[cfg(windows)]
-            let mut collector = CollectorStatus::default();
-            collector.traffic = Some(workspaces.collector.traffic());
-            (terminal_live, collector)
-        })
-        .await
     }
 
     pub(crate) async fn attach(
@@ -1328,21 +1157,7 @@ impl Registry {
     }
 
     fn commit(&mut self, mut projections: Vec<Projection>, layout: Option<Arc<Layout>>) {
-        for (location, key) in self.agents.resume_observations() {
-            // A failed native resume must not replace the requested conversation.
-            if !self
-                .restores
-                .get(&location.pane)
-                .is_some_and(|attempt| attempt.is_starting())
-            {
-                self.metadata.observe_session(location, key);
-            }
-        }
         let layout_changed = layout.is_some();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.metadata
-            .update(layout, self.agents.changed_history(self.epoch));
-        #[cfg(windows)]
         self.metadata.update(layout, std::iter::empty());
         if layout_changed {
             self.metadata.publish_display(&self.titles);
@@ -1393,7 +1208,6 @@ impl Registry {
         let Some(&location) = self.terminals.get(&id) else {
             return;
         };
-        let check_observer = status.as_ref().is_some_and(|status| status.osc_7501);
         let display = self.metadata.display();
         let directory = display.reported_directories.get(&location.pane).cloned();
         let context = display.execution_contexts.get(&location.pane).cloned();
@@ -1409,9 +1223,6 @@ impl Registry {
         self.publish(vec![terminal_projection(
             id, location, status, directory, context, user_vars,
         )]);
-        if check_observer {
-            self.check_observer(id);
-        }
     }
 
     pub(crate) fn record_terminal_notifications(
@@ -1501,33 +1312,6 @@ impl Registry {
         )]);
     }
 
-    fn check_observer(&mut self, terminal: Uuid) {
-        let Some(check) = self.agents.observer_check(terminal) else {
-            return;
-        };
-        let now = Instant::now();
-        if self
-            .observer_checks
-            .get(&terminal)
-            .is_some_and(|(run, next)| *run == check.run && now < *next)
-        {
-            return;
-        }
-        self.observer_checks
-            .insert(terminal, (check.run, now + Duration::from_secs(5)));
-        let collector = Arc::clone(&self.collector);
-        crate::executor::spawn(async move {
-            let valid = blocking(move || check.verify()).await.unwrap_or(false);
-            collector.observer_checked(valid);
-        })
-        .detach();
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn shell_started(&mut self, id: Uuid, root: Incarnation) {
-        self.shells.add(id, root);
-    }
-
     pub(crate) fn record_cwd(&self, terminal: Uuid, cwd: &Path, source: CwdSource) {
         let Some(&location) = self.terminals.get(&terminal) else {
             return;
@@ -1558,25 +1342,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn terminal_closed(&mut self, id: Uuid, association: Option<Uuid>, retained: bool) {
-        self.observer_checks.remove(&id);
-        #[cfg(windows)]
-        {
-            let _ = (association, retained);
-            self.agents.retire_terminal(id);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(association) = association {
-            self.agents.retire_launch(association);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(agent) = self.shells.remove(id) {
-            if retained {
-                self.agents.retire_launch(agent);
-            } else {
-                self.agents.retire_shell(agent, ProcessLiveness::Unknown);
-            }
-        }
+    pub(crate) fn terminal_closed(&mut self, id: Uuid, _association: Option<Uuid>) {
         self.agents.retire_osc_terminal(id);
         if let Some(location) = self.terminals.remove(&id) {
             self.metadata.publish_program_status(location.pane, None);
@@ -2564,7 +2330,6 @@ mod title_tests {
 
     use super::{Destination, Registry, View, projection, resolve_switch};
     use crate::agents::Agents;
-    use crate::collector::CollectorDiagnostics;
     use crate::metadata::MetadataUpdates;
     use crate::publication::Publication;
     use crate::terminal::{TabCommand, TuiViewport};
@@ -2577,16 +2342,10 @@ mod title_tests {
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
             agents: Agents::default(),
-            collector: Arc::new(CollectorDiagnostics::default()),
-            observer_checks: HashMap::new(),
             metadata,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            epoch: Uuid::new_v4(),
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            shells: super::Shells::default(),
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,

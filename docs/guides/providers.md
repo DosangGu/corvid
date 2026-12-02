@@ -1,281 +1,77 @@
-# Provider Hooks and Observers
+# Terminal OSC Agent Integration
 
-> For captured provider traces, working-activity qualification, and local reproduction scripts, see
-> [Provider Qualification](../qualification/providers.md).
+> For architecture details, see [Providers and Exact Focus](../architecture/providers-and-focus.md).
+> For verification coverage, see [Provider Qualification](../qualification/providers.md).
 
-## Provider compatibility and extension
+## Overview
 
-Linux and macOS recognize each registered provider's version banner without an
-exact-version allowlist or a minimum version. Claude uses `<version> (Claude Code)`,
-Codex uses `codex-cli <version>`, and Antigravity uses `<version>` (bare semantic
-version from `agy --version`), with a valid semantic version. Older and
-newer releases can use the existing observer contract; malformed or unrelated
-version output is rejected. Ordinary provider commands in Corvid shells and
-`corvid attach --agent` use this policy. Windows observation does not use this
-version gate.
+Corvid observes AI coding agents and interactive terminal tools directly through
+standard **terminal OSC escape sequences** on every live PTY — no provider
+hooks, shell wrappers, or separate collector sockets are required.
 
-The captured releases remain each adapter's qualification baseline, not a
-claim that every accepted release has been exercised. `ProviderProfile.version` and
-`AgentInfo.qualified_provider_version` identify that baseline; hook evidence
-identifies the parser contract as `claude-hooks.v4`, `codex-hooks.v2`, or
-`agy-hooks.v1`. The collector enforces bounded payloads,
-correlation requirements, and process ownership checks. Linux and macOS register
-Codex model request observers for 0.165.0 and later. Earlier releases receive the
-existing prompt, tool, and response groups.
+Any program running inside a Corvid PTY (launched via `corvid attach --agent`,
+the TUI/Desktop agent launcher, or typed directly in a shell) automatically
+surfaces in `Snapshot`, `corvid-companion`, **Agent Deck**, **Corvid Desktop**,
+and the **TUI** as soon as it emits supported OSC status or notification
+sequences.
 
-The synthetic shell fixture reports Claude 2.1.300/2.1.325 and Codex
-0.166.0/0.168.0. It exercises registration, response attention, and duplicate bell
-suppression through local PTYs and SSH, including hooks from Codex's managed
-broker. This is a regression check for version admission and event delivery, not
-captured traces from those installed releases. An accepted version must still
-support the configured hooks and their required fields for observation to work.
+## Supported OSC Signals
 
-Codex broker recognition accepts semantic-version release directories for the
-current target inside `packages/app-server-daemon/releases/`. It still requires
-the managed launcher's direct child, the expected executable name and local
-server arguments, a private executable owned by the user, and stable process and
-executable identities. A new installation layout needs adapter support; a version
-update within that layout does not.
+### 1. Primary: `OSC 7501` (`ProgramStatus`)
 
-The Unix adapter registry is
-[`provider/contracts.rs`](../../crates/corvid-daemon/src/provider/contracts.rs).
-It supplies command names, banner recognition, fixture baselines, and hook schema
-revisions to launch admission, shell wrappers, capability profiles, and evidence.
-The bounded collector, domain reducer, companion attention feed, and Deck
-notification handling remain shared. Adding an agent requires an explicit adapter:
+Structured key-value status reports emitted by tools such as Antigravity CLI
+(`agy`), or any CLI/script that implements the Program Status Protocol:
 
-1. Add its domain and protocol provider identity without reusing enum numbers,
-   and register its command, banner, fixture baseline, and schema revision.
-2. Generate its observation-only hooks and normalize supported payloads into the
-   existing `CollectHook` events. Validate provider-specific ownership and
-   correlation fields; advertise only the capabilities that the adapter handles.
-3. Add provider labels and qualification fixtures, including older/newer version
-   admission, malformed input, unrelated processes, and local/SSH attention.
-
-An unregistered executable does not become a trusted agent from its name, title,
-or terminal text. New provider events require explicit normalization; missing
-hooks or correlation fields must not invent activity, completion, or approval.
-
-## Windows hook setup and fixture coverage
-
-Generate the observer groups with `corvid hooks claude` or
-`corvid hooks codex`. Merge the printed groups into Claude's user or project
-settings or into Codex's `hooks.json`. Use the provider's normal review and
-trust controls. Corvid does not edit provider configuration files. For Codex
-releases older than 0.165.0, omit the `PreModelRequest` and `PostModelRequest`
-groups when merging the generated settings.
-
-Run the provider inside a newly opened Corvid shell or use
-`corvid attach --agent`. The hook helper sends only allowlisted event fields
-over a private collector pipe. Corvid verifies the helper's peer process, the
-provider process and its creation time, and the owning ConPTY ancestry.
-Claude uses exec-form hooks. The generated Codex command expects Windows
-PowerShell and emits a fixed empty JSON object for Stop. A process remains
-visible as process-only until a matching SessionStart is observed.
-
-Windows integration fixtures exercise the generated command for both providers,
-including neutral output, context registration, response attention, and
-rejection of an unrelated process.
-
-On 2026-11-12, Codex CLI 0.167.0-alpha.3.2 and Claude Code 2.1.318 each ran
-inside PowerShell in a Corvid ConPTY with an isolated provider profile and the
-generated hooks. A loopback model endpoint supplied a synthetic response.
-For each CLI, the daemon associated `SessionStart` with its native run and
-published response attention after `Stop`. This run covered a single response
-per provider. The wider Claude interaction coverage below was exercised on Linux.
-
-
-## Corvid Collector
-
-A fresh `corvid attach --agent claude` uses the daemon's PATH, probes the release,
-and supplies exec-form observers through Claude's session settings. Matching
-groups in the user settings file are reused. Corvid leaves configuration files
-untouched. When you pass your own `--settings` to Claude, manage the observers in
-your settings. `corvid hooks claude` prints the groups for manual use. The daemon
-verifies the provider's executable and process incarnation on submission. The
-hook must run as a direct child of the managed CLI.
-
-The current adapter records submitted prompts with inferred confidence and
-`Stop` as response evidence. It correlates questions and plan approvals by
-session, prompt, and tool IDs. Permission observations without a tool ID remain
-unverified. The `PostToolBatch` handler marks matching open questions or plan
-approvals Unverified when their batch finishes without a matching result. It
-sends only the session, prompt, and input
-tool-use IDs. It skips batches that exceed the observer's input or ID limits.
-A new prompt also makes unresolved requests from the previous prompt unverified.
-An exact result can still settle those requests.
-A confirmed `/clear` boundary gets a fresh run under the same terminal. An observed
-manual compaction retains the run and its request records. During an in-process
-resume, Corvid fences focus on the outgoing run and matches the start to the end
-by prompt ID within five seconds. A matching pair creates a new run in the same
-terminal with an empty request history. If the launch has seen that session ID
-before, the new run is navigable and its activity remains uncertain. Later hooks
-lack a context generation, so Corvid quarantines their activity and request
-updates for the reused session.
-
-```sh
-cargo build --locked -p corvid-tui
-export PYTHONDONTWRITEBYTECODE=1
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario clear
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario resume
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario cancel
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario plan
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario plan-rejected
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario child
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario child-sync
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario child-nested
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario forged-output
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario offline-pair
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --fault missing-helper
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --fault missing-collector
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario plan --fault missing-helper
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario cancel --fault missing-collector
-for fault in timeout collector-saturated malformed-result; do
-  python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --fault "$fault"
-done
-python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario plan --fault collector-saturated
-for scenario in answer plan plan-rejected child-nested resume cancel; do
-  python3 crates/corvid-tui/tests/claude_qualification.py --corvid target/debug/corvid --scenario "$scenario" --fault helper-crash
-done
+```text
+ESC ] 7501 ; state=<state>[:kind=<wait_kind>][:app=<name>] BEL
 ```
 
-The managed PTY test observed a pending question, its matching resolution, a
-separately unverified permission request, and a replacement run. After the local
-companion restarted, it restored the slot and revalidated the live TUI binding.
-A fresh virtual-slot click selected the pending run from a shell tab. The TUI
-redrew the question, which stayed pending after the companion acknowledged its
-alert. A click captured before `/clear` failed once the slot held the new run. A process
-outside the qualified CLI used the test launch scope and left the pending count
-unchanged. Claude completed the fixture question and response with either the
-observer executable or the collector socket absent. The helper also passed
-isolated checks for malformed JSON, oversized input, and an open stalled pipe.
-The A26 fixture compacted its first conversation, cleared to a second one, then
-resumed the first by its exact session ID. The Claude PID and Corvid terminal
-stayed the same across both context switches. The original resolved question
-remained in history, and the resumed run accepted focus through a fresh slot.
+- `state=working` → **Working** activity (`AgentProcessState::Running`, clears
+  transient completion badges).
+- `state=blocked` (`kind=permission`, `kind=question`, etc.) → **Needs Input**
+  (`AttentionReason::Input`), creating a high-priority attention alert and slot
+  in Agent Deck / Desktop.
+- `state=done` (transitioning from `working` or `blocked`) → **Response
+  Observed** (`AttentionReason::Response`).
+- `state=error` → **Error** (`AttentionReason::Error`).
+- `state=idle` → **Idle** (`AgentProcessState::WaitingForInput`).
+- `app=<name>` → Maps known agent names (`claude`, `codex`, `antigravity`/`agy`)
+  to their provider identity, and any other name to `AgentProvider::Terminal`
+  with the reported app name shown in Agent Deck / Desktop.
 
-The plan fixture observed a typed pending approval and its exact resolution.
-The rejection fixture observed the same approval become Unverified before the
-next prompt and retain its request and attention IDs. The companion updated its
-pending and unverified counts while preserving the slot revision. Corvid records
-the response boundary separately from the approval outcome.
-The dismissal fixture observed the same run move from one pending question to
-an unverified question after the next submission. The approval completed with
-the observer absent, and dismissal completed with the collector socket absent.
+### 2. Progress Fallback: `OSC 9;4`
 
-For A5 and A7, the offline pair fixture stopped the companion before submitting
-prompts to two Claude Code 2.1.318 sessions in the same directory. Both TTYs
-showed pending questions with the same provider tool-use ID and distinct
-Corvid RequestIds. A fresh companion snapshot restored both slot placements
-and displayed both pending questions under the same daemon epoch. The hook
-trace was unchanged across resync. Answering the first question resolved only
-its RequestId. The second stayed pending, and the uncorrelated permission
-records stayed Unverified.
+ConEmu/Windows Terminal progress sequences (`ESC ] 9 ; 4 ; <state> ; <progress> BEL`)
+are tracked as a fallback `ProgramStatus` until the terminal receives an
+explicit `OSC 7501` report (and restored after a full terminal reset `RIS`):
 
-The A17 timeout fixture observed Claude terminate the stalled Stop helper and
-complete the interactive turn. The typed question result had already arrived.
-The saturation fixture confirmed 32 admitted handshakes and refused the next
-connection before each observer invocation. Both the question and plan approval
-completed in the CLI while Corvid received no usable observations. Loss before
-the daemon receives a frame can leave collection coverage unchanged.
-`corvid control collector-status` reports the refused connections from the
-saturation fixture. The run's last recorded collection state is NotRegistered.
+- `state=1` (normal) / `state=3` (indeterminate) → `Working`
+- `state=2` (error) → `Error`
+- `state=4` (paused) → `Blocked` (`kind=unspecified`)
+- `state=0` (clear) → `Idle`
 
-The crash fixture runs the generated matchers and failure policy with an
-observer that records its event name and dies from `SIGKILL` before sending
-output or contacting the collector. It is the sole handler for each matched
-event. The question, plan, nested child, and conversation scenarios reached
-all configured event types. The loopback model verified manual plan rejection
-from the matching tool result's error flag. Claude also completed question
-dismissal, compaction, and resume. The daemon reported zero hook submissions
-and left collection NotRegistered.
+### 3. Notification Supplement: `OSC 9`, `OSC 777;notify`, `OSC 99`
 
-For A22, the fixture disconnected the local companion while a question was
-pending. It sent the result's hook metadata to the observer with an invalid
-tool-use ID. The verified observer reported a collection gap. A fresh
-companion snapshot retained the same run, slot, and slot revision with
-`GapDetected` and the unverified question. The separately unverified permission
-record remained present.
-The collector summary changed from one Healthy run to one GapDetected run.
+Terminal notification sequences (`OSC 9;<msg>`, `OSC 777;notify;<title>;<body>`,
+`OSC 99;...`) emitted by tools such as Claude Code, Codex CLI, or build scripts
+automatically create/update an `OscAgents` run when `OSC 7501` is not active on
+that PTY:
 
-The A9 child fixture ran a background `Agent` while the parent waited on an
-interactive question. The child became visible after the start and the parent's
-tool result agreed on session, prompt, and actor IDs. `SubagentStop` closed the
-child's work and recorded its response while the parent's question stayed
-pending. The foreground fixture sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`
-in its isolated environment. Corvid publishes the child after the parent's exact
-tool result establishes ownership and applies the earlier child response. The
-parent then presents its own pending question. In both modes, the companion
-assigned a slot only to the parent. Direct child focus returned `TargetGone`
-without changing the attached view. The child's OS process liveness stays
-Unknown, and its context retires with the parent.
-[Claude subagent execution modes](https://code.claude.com/docs/en/sub-agents#let-claude-wait-for-a-subagent)
+- Raises a `ResponseObserved` attention record and surfaces the terminal in
+  Agent Deck / Desktop.
+- Automatically clears transient notification badges on the next user keyboard
+  input to that PTY or an `OSC 99` close event.
+- Suppressed when `OSC 7501` is already active on the same PTY to avoid
+  duplicate alerts.
 
-The nested fixture reused a tool-use ID under two distinct invoking actors.
-The grandchild's result confirmed its immediate parent. The root remained the
-only published run until the outer result confirmed the remaining link. Both
-descendants then appeared under their exact parents with their own response
-records. Only the root received a slot and its question stayed pending.
+## Direct Agent Launchers
 
-Early child responses have five seconds to match a start and immediate owner
-link. A matched response is retained while the remaining parent chain is
-pending. The nested fixture held the outer result longer than that window.
-Conflicting links and registry exhaustion report a child coverage gap.
-Use the control snapshot for inventories larger than one control frame.
-Exact manual cancellation outcomes remain unqualified.
+`corvid attach --agent <claude|codex|agy>` and the TUI/Desktop agent launcher
+remain available as convenient direct launchers:
 
-The A18 fixture writes raw bytes to the managed Claude PTY while a real
-question is pending. It sends a title with shell syntax, clipboard set and
-query operations, a window resize, and a notification containing a forged
-result with the real question's correlation IDs. It also draws shell syntax
-and hook-shaped text using a bidirectional override. The outer TTY receives
-literal text after display filtering. The registered view, slot capture,
-request counts, and exact attention records match their pre-injection values.
-The question resolves after the fixture enters the answer in the TTY.
-
-
-### Codex CLI observer setup
-
-
-Corvid adds the observation groups through Codex's session settings. Matching
-groups in the user `hooks.json` are reused. Review new commands through Codex's
-normal trust prompt or `/hooks`. `corvid hooks codex` still prints the groups for
-manual configuration. To manage all Corvid observers yourself for a launch, pass
-`-- -c 'hooks={}'` after the Corvid options to omit the session groups.
-
-```sh
-corvid attach --agent codex
-corvid attach --agent codex -- resume <session-id>
-corvid control agents
-```
-
-For the qualified release, Corvid passes `-c features.daemon_auto_start=false`
-to keep each managed launch independent. Later CLI arguments can override the
-setting. With `--enable daemon_auto_start`, a broker can supply observations
-when its executable and arguments match the qualified local app server and it
-is a direct child of the launcher. An already running broker can serve the
-CLI while the new Corvid run has no verified hook producer. The observer
-inherits the host, epoch, and launch scope. Corvid verifies the launcher and
-pins the producer's PID, start time, and executable identity. An unqualified
-release reports process-only coverage.
-
-
-### Antigravity CLI observer setup
-
-
-`agy` does not accept `hooks` via `--settings`, so Corvid never edits configuration files
-automatically during launch. Print the flat-array `corvid-observer` entry with
-`corvid hooks antigravity` (or alias `agy`), or install/remove only the `"corvid-observer"`
-key in `~/.gemini/config/hooks.json` explicitly:
-
-```sh
-corvid hooks antigravity
-corvid hooks antigravity --install
-corvid hooks antigravity --uninstall
-corvid attach --agent antigravity
-corvid attach --agent agy
-```
-
-Without hooks installed, `agy` running inside a Corvid PTY still reports `working`,
-`blocked` (`permission` / `question` / `auth`), `done`, and `error` via OSC 7501
-`ProgramStatus`.
+- Resolves `claude`, `codex`, or `agy` from the daemon's `PATH`.
+- Opens a new tab/pane running that binary directly with its provider label —
+  without injecting `--settings`, `hooks.json`, shell wrappers, or environment
+  overrides.
+- When the launched process exits, the run retires cleanly while the pane/tab
+  lifecycle follows normal terminal rules.

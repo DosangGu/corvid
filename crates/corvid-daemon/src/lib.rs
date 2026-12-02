@@ -1,7 +1,5 @@
-#[cfg_attr(windows, path = "agents/windows.rs")]
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod agents;
-mod collector;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod command;
 mod control;
@@ -9,7 +7,6 @@ mod directories;
 mod executor;
 mod handoff;
 mod history;
-mod hook_data;
 mod identity;
 mod incoming;
 mod metadata;
@@ -49,21 +46,11 @@ use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::collector::HookEnvironment;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::identity::Identity;
 use crate::publication::MAX_WATCHES;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::workspaces::Workspaces;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use provider::hooks::observer_settings;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use provider::hooks_install::{install_hooks, uninstall_hooks};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use provider::shell as shell_agent;
-#[cfg(windows)]
-pub use provider::windows_hooks::observer_settings;
 #[cfg(windows)]
 pub use windows::run;
 #[cfg(windows)]
@@ -90,8 +77,6 @@ pub fn stored_host_id(state_path: &std::path::Path) -> anyhow::Result<Option<uui
 // Keep room for ordinary requests when the snapshot watch limit is full.
 const MAX_CONTROL_CONNECTIONS: usize = MAX_WATCHES + 8;
 const MAX_TUI_CONNECTIONS: usize = 8;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const MAX_COLLECTOR_CONNECTIONS: usize = 32;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn run(
@@ -118,18 +103,12 @@ async fn serve_daemon(
     let (metadata, updates, saver) = metadata::start(state, lock)?;
     let control_socket = platform::bind(&instance, SocketRole::Control).await?;
     let client_socket = platform::bind(&instance, SocketRole::Client).await?;
-    let collector_socket = platform::bind(&instance, SocketRole::Collector).await?;
     let upgrade_socket = if autostarted {
         Some(platform::bind(&instance, SocketRole::Upgrade).await?)
     } else {
         None
     };
-    let hook_environment = Arc::new(HookEnvironment {
-        runtime: runtime.path().to_owned(),
-        identity: Arc::clone(&identity),
-        shell_commands: shell_agent::Commands::install(runtime.path()).ok(),
-    });
-    let workspaces = Workspaces::new(updates, hook_environment);
+    let workspaces = Workspaces::new(updates);
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime.path())?
     } else {
@@ -141,8 +120,6 @@ async fn serve_daemon(
     }
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
-    let mut collectors = PeerTasks::new();
-    let mut agent_clock = crate::executor::time::interval(Duration::from_millis(250));
     let incoming_upgrade = upgrade::listen(upgrade_socket.as_ref(), &identity);
     corvid_async::pin!(incoming_upgrade);
     corvid_async::pin!(shutdown);
@@ -151,14 +128,12 @@ async fn serve_daemon(
     // operation can discard the peer it has already accepted.
     let mut incoming_control = std::pin::pin!(control_socket.accept());
     let mut incoming_client = std::pin::pin!(client_socket.accept());
-    let mut incoming_collector = std::pin::pin!(collector_socket.accept());
 
     loop {
         corvid_async::select! {
             () = &mut shutdown => break,
             _ = controls.join_next() if !controls.is_empty() => {}
             _ = clients.join_next() if !clients.is_empty() => {}
-            _ = collectors.join_next() if !collectors.is_empty() => {}
             request = &mut incoming_upgrade => {
                 let preserve = request.preserve_terminals;
                 let prepare = async {
@@ -170,20 +145,6 @@ async fn serve_daemon(
                 let _ = handoff::cancel(runtime.path(), &identity, &workspaces).await;
                 incoming_upgrade.set(upgrade::listen(upgrade_socket.as_ref(), &identity));
             }
-            _ = agent_clock.tick() => workspaces.tick_agents().await,
-            peer = &mut incoming_collector => {
-                incoming_collector.set(collector_socket.accept());
-                match peer {
-                    Ok(Some(stream)) if collectors.len() < MAX_COLLECTOR_CONNECTIONS => {
-                        let identity = Arc::clone(&identity);
-                        let workspaces = Arc::clone(&workspaces);
-                        collectors.spawn(async move { collector::serve(stream, &identity, &workspaces).await });
-                    }
-                    Ok(Some(_)) => workspaces.collector.admission_refused(),
-                    Ok(None) => {}
-                    Err(_) => crate::executor::time::sleep(Duration::from_millis(25)).await,
-                }
-            },
             peer = &mut incoming_control => {
                 incoming_control.set(control_socket.accept());
                 match peer {
@@ -213,7 +174,6 @@ async fn serve_daemon(
     }
     controls.shutdown().await;
     clients.shutdown().await;
-    collectors.shutdown().await;
     workspaces.shutdown().await?;
     drop(workspaces);
     crate::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())

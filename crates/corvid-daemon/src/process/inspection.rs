@@ -16,6 +16,7 @@ pub(super) const ARGUMENT_LIMIT: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct BirthIdentity(u64);
 
+#[allow(dead_code)]
 impl BirthIdentity {
     pub(crate) fn from_raw(value: u64) -> Self {
         Self(value)
@@ -33,6 +34,7 @@ impl BirthIdentity {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ObservationError {
     /// The queried process/entry is absent. Only an absent process at open is
@@ -65,6 +67,7 @@ impl From<nix::errno::Errno> for ObservationError {
 
 pub(super) type Observation<T> = Result<T, ObservationError>;
 
+#[allow(dead_code)]
 pub(super) trait ProcessInspector {
     type Handle: ProcessObservation;
 
@@ -77,6 +80,7 @@ pub(super) trait ProcessInspector {
     }
 }
 
+#[allow(dead_code)]
 pub(super) trait ProcessObservation {
     fn stat(&self) -> Observation<Stat>;
     fn executable(&self) -> Observation<Executable>;
@@ -91,11 +95,13 @@ pub(super) trait ProcessObservation {
     fn cwd(&self) -> Observation<PathBuf>;
 }
 
+#[allow(dead_code)]
 pub(super) trait Clock {
     fn now(&self) -> Instant;
     fn sleep(&self, duration: Duration);
 }
 
+#[allow(dead_code)]
 pub(super) struct SystemClock;
 
 impl Clock for SystemClock {

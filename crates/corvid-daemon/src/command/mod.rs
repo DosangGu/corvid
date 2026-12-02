@@ -1,28 +1,15 @@
 //! Process entry points shared by corvidd and the legacy Corvid CLI.
 
-pub use corvid_client::hooks;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod shell_agent;
-
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
 
-/// Dispatch terminal hosts and provider wrappers before parsing CLI options.
+/// Dispatch terminal hosts before parsing CLI options.
 pub fn run_helper() -> Option<ExitCode> {
     let mut args = std::env::args_os();
-    let invoked_as = args.next()?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(provider) = crate::shell_agent::invoked_provider(&invoked_as) {
-        return Some(ExitCode::from(shell_agent::execute(
-            provider,
-            args.collect(),
-        )));
-    }
-    #[cfg(windows)]
-    let _ = invoked_as;
+    let _invoked_as = args.next()?;
 
     if args.next().as_deref() != Some(OsStr::new(crate::terminal::HOST_COMMAND)) {
         return None;

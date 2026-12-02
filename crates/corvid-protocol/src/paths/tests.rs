@@ -161,7 +161,7 @@ fn runtime_precedence<P: PlatformPaths>(env: &[(&str, &str)], expected_default: 
     assert_eq!(resolved.path(), Path::new(expected_default));
     for value in ["/custom", ""] {
         let inputs = Inputs {
-            env: &[(crate::collector::RUNTIME_DIR, value)],
+            env: &[(super::RUNTIME_DIR, value)],
             ..Default::default()
         };
         let resolved = P::runtime(&inputs, None).unwrap();
@@ -208,10 +208,7 @@ fn linux_presentation_uses_xdg_directly_and_only_monitor_has_fallbacks() {
     ];
     for (xdg, user_runtime, local, expected) in cases {
         let inputs = Inputs {
-            env: &[
-                ("XDG_RUNTIME_DIR", xdg),
-                (crate::collector::RUNTIME_DIR, "/override"),
-            ],
+            env: &[("XDG_RUNTIME_DIR", xdg), (super::RUNTIME_DIR, "/override")],
             user_runtime,
             ..Default::default()
         };
@@ -291,7 +288,7 @@ fn macos_endpoints_follow_boot_and_keep_controller_scope() {
         }
     }
     let inputs = Inputs {
-        env: &[(crate::collector::RUNTIME_DIR, "/override")],
+        env: &[(super::RUNTIME_DIR, "/override")],
         ..Default::default()
     };
     for (role, name) in roles {

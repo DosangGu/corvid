@@ -308,18 +308,11 @@ impl Backend {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn status(&mut self) -> Result<Option<ExitStatus>> {
         match self {
             Self::Local(session) => Ok(session.try_wait()?),
             Self::Hosted(client) => Ok(client.command(Operation::Poll, Vec::new())?.status()),
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn process_key(&self) -> Option<crate::native_process::ProcessKey> {
-        match self {
-            Self::Local(session) => session.process_key(),
-            Self::Hosted(client) => client.process_key,
         }
     }
 

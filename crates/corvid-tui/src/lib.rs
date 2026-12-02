@@ -2,8 +2,6 @@
 mod attach_args;
 mod companion;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use corvid_client::hooks;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod daemon_bootstrap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
@@ -201,7 +199,7 @@ pub fn run_daemon_helper() -> Option<ExitCode> {
     }
 
     match std::env::args_os().nth(1)?.to_str()? {
-        "daemon" | "desktop-handoff" | "companion" | "observe" => Some(run()),
+        "daemon" | "desktop-handoff" | "companion" => Some(run()),
         _ => None,
     }
 }

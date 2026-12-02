@@ -530,11 +530,6 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
             "CORVID_SHELL_COMMANDS",
             "CORVID_ORIGINAL_ZDOTDIR",
             "ZDOTDIR",
-            corvid_protocol::collector::HOST_ID,
-            corvid_protocol::collector::SERVER_EPOCH,
-            corvid_protocol::collector::LAUNCH_ASSOCIATION,
-            corvid_protocol::collector::SHELL_TERMINAL,
-            corvid_protocol::collector::RUNTIME_DIR,
         ]
         .into_iter()
         .map(OsString::from),

@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,13 +19,13 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentBadge, AgentCollection, AgentEndReason, AgentInfo, AgentProcessState, AgentProvider,
-    Attach, AttachRole, ClaimWorkspaceWriter, ClientKeymap, ClientState, CloseView,
-    CompanionConnection, CreateView, EntityKind, Envelope, FocusAgentRequest, FocusApplied,
-    FocusSlot, FrameApplied, GetPresentationSlots, GetSnapshot, InputChunk, IssuePairingCode,
-    LaunchCommand, ListClients, MoveTab, PairTerminal, PasteBegin, PasteChunk, PasteEnd, Ping,
-    PresentationSlots, PresentedSlot, PresentedSlotToken, ReorderTab, ResizeViewport, RouteToken,
-    SelectView, SnapshotWatch, SplitAxis, TabStep, TuiInputMode, ViewSelection, Viewport,
+    AgentBadge, AgentInfo, AgentProvider, Attach, AttachRole, ClaimWorkspaceWriter, ClientKeymap,
+    ClientState, CloseView, CompanionConnection, CreateView, EntityKind, Envelope,
+    FocusAgentRequest, FocusApplied, FocusSlot, FrameApplied, GetPresentationSlots, GetSnapshot,
+    InputChunk, IssuePairingCode, LaunchCommand, ListClients, MoveTab, PairTerminal, PasteBegin,
+    PasteChunk, PasteEnd, Ping, PresentationSlots, PresentedSlot, PresentedSlotToken, ReorderTab,
+    ResizeViewport, RouteToken, SelectView, SnapshotWatch, SplitAxis, TabStep, TuiInputMode,
+    ViewSelection, Viewport,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CONTROL_LIMIT, CREATE_VIEW_CAPABILITY, FRAME_PREAMBLE, Frame, FrameError,
@@ -38,7 +38,7 @@ type OwnedReadHalf = corvid_async::io::ReadHalf<Socket>;
 type OwnedWriteHalf = corvid_async::io::WriteHalf<Socket>;
 use uuid::Uuid;
 
-use common::{WAIT, command, daemon, start_daemon, wait_for_daemon};
+use common::{WAIT, command, daemon, start_daemon};
 
 const PRESSURE_MOVES: usize = 48;
 const PRESSURE_WATCHES: usize = 8;
@@ -71,7 +71,6 @@ async fn compio_daemon_terminates_cleanly_and_releases_its_sockets() -> anyhow::
     assert!(timeout(WAIT, first.status()).await??.success());
     assert!(!runtime.join("control.sock").exists());
     assert!(!runtime.join("client.sock").exists());
-    assert!(!runtime.join("collector.sock").exists());
 
     let _second = daemon(&runtime, &state).await;
     let after = corvid_client::host(&runtime).await?;
@@ -1527,505 +1526,115 @@ fn echo_fixture(label: &str) -> LaunchCommand {
 }
 
 #[compio::test]
-async fn managed_pty_runs_keep_distinct_identity_across_exit_and_relaunch() {
+async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane() {
     let temporary = fixture_directory().unwrap();
     let runtime = temporary.path().join("runtime");
-    let fixture = temporary.path().join("claude");
-    std::fs::write(
-        &fixture,
-        "#!/bin/sh\nprintf '%s-READY\\n' \"$1\"\nIFS= read -r code\nexit \"$code\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut daemon_command = command(&runtime);
-    daemon_command.env("PATH", temporary.path());
-    let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
-    let launch = |name: &str| LaunchCommand {
-        argv: vec![name.as_bytes().to_vec()],
-        cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
-        agent_provider: Some(AgentProvider::Claude as i32),
-    };
+    let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
-        let mut first = Tui::attach_command(&runtime, Some(launch("ONE"))).await;
-        let mut other = Tui::attach_target(
+        let mut first = Tui::attach_command(
+            &runtime,
+            Some(LaunchCommand {
+                argv: vec![
+                    b"/bin/sh".to_vec(),
+                    b"-c".to_vec(),
+                    br#"printf '\033]7501;state=working:app=claude\007\033]7501;state=blocked:kind=permission:app=claude\007OSC-ONE\n'; IFS= read -r _; exit 0"#.to_vec(),
+                ],
+                cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
+                agent_provider: None,
+            }),
+        )
+        .await;
+        let mut second = Tui::attach_target(
             &runtime,
             Attach {
-                create_workspace: Some("Another".into()),
-                launch: Some(launch("TWO")),
+                create_workspace: Some("Second".into()),
+                launch: Some(LaunchCommand {
+                    argv: vec![
+                        b"/bin/sh".to_vec(),
+                        b"-c".to_vec(),
+                        br#"printf '\033]9;Build finished\007OSC-TWO\n'; IFS= read -r _; exit 0"#.to_vec(),
+                    ],
+                    cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
+                    agent_provider: None,
+                }),
                 ..Default::default()
             },
         )
         .await;
-        let (mut first_output, mut other_output) = (Vec::new(), Vec::new());
-        wait_for_text(&mut first, &mut first_output, "ONE-READY").await;
-        wait_for_text(&mut other, &mut other_output, "TWO-READY").await;
+        let (mut first_output, mut second_output) = (Vec::new(), Vec::new());
+        wait_for_text(&mut first, &mut first_output, "OSC-ONE").await;
+        wait_for_text(&mut second, &mut second_output, "OSC-TWO").await;
+
         let one = wait_for_agent(&runtime, &first.route.terminal_id, |agent| {
-            agent.process_identity.is_some()
+            agent.terminal_available && agent.badge == AgentBadge::NeedsInput as i32
         })
         .await;
-        let two = wait_for_agent(&runtime, &other.route.terminal_id, |agent| {
-            agent.process_identity.is_some()
+        assert_eq!(one.provider, AgentProvider::Claude as i32);
+        let two = wait_for_agent(&runtime, &second.route.terminal_id, |agent| {
+            agent.terminal_available && agent.badge == AgentBadge::ResponseObserved as i32
         })
         .await;
-        assert_ne!(one.agent_run_id, two.agent_run_id);
-        assert_eq!(one.location.as_ref(), Some(&first.selection));
-        assert_eq!(two.location.as_ref(), Some(&other.selection));
-        assert_eq!(one.process, AgentProcessState::Running as i32);
-        assert_eq!(one.badge, AgentBadge::Unknown as i32);
-        let collector = corvid_client::status(&runtime)
-            .await
-            .unwrap()
-            .collector
-            .unwrap();
-        assert_eq!(collector.unsupported_runs, 2);
-        assert_eq!(collector.healthy_runs, 0);
-        let one_process = one.process_identity.unwrap();
-        let two_process = two.process_identity.unwrap();
-        assert_ne!(one_process.pid, two_process.pid);
-        assert_eq!(one_process.boot_id, two_process.boot_id);
-        assert!(one_process.start_ticks > 0);
-        assert!(one_process.foreground_group.is_some());
+        assert_eq!(two.provider, AgentProvider::Terminal as i32);
 
         let (_companion, mut companion) =
-            start_companion(&runtime, temporary.path(), &first.session.host_id, 1).await;
+            start_companion(&runtime, temporary.path(), &first.session.host_id, 2).await;
         let placements = presented(&mut companion, |view| {
             view.connection == CompanionConnection::Ready as i32
+                && slot_run(view, 0).is_some()
+                && slot_run(view, 1).is_some()
         })
         .await;
-        assert_eq!(slot_run(&placements, 0), Some(one.agent_run_id.as_str()));
-        assert_eq!(placements.overflow_count, 1);
-        assert_eq!(
-            placements.overflow[0].key.as_ref().unwrap().agent_run_id,
-            two.agent_run_id
-        );
+        let runs: Vec<_> = placements
+            .slots
+            .iter()
+            .filter_map(|slot| slot.run.as_ref())
+            .collect();
+        assert!(runs.iter().any(|run| run.key.as_ref().unwrap().agent_run_id == one.agent_run_id && run.unseen_attention >= 1));
+        assert!(runs.iter().any(|run| run.key.as_ref().unwrap().agent_run_id == two.agent_run_id && run.unseen_attention >= 1));
 
-        first.input(first.route.clone(), 1, b"7\n").await;
-        assert!(matches!(
-            first.next_body(&mut first_output).await,
-            Body::TerminalExited(_)
-        ));
-        let exited = wait_for_agent(&runtime, &one.terminal_id, |agent| {
-            !agent.terminal_available
-        })
-        .await;
-        assert_eq!(exited.agent_run_id, one.agent_run_id);
-        assert_eq!(exited.exit_code, Some(7));
-        assert_eq!(exited.badge, AgentBadge::Ended as i32);
-        let collector = corvid_client::status(&runtime)
-            .await
-            .unwrap()
-            .collector
-            .unwrap();
-        assert_eq!(collector.unsupported_runs, 1);
-        assert!(first.reader.next_frame().await.unwrap().is_none());
-        drop(first);
-
-        let compacted = presented(&mut companion, |view| {
-            slot_run(view, 0) == Some(two.agent_run_id.as_str()) && view.overflow_count == 0
-        })
-        .await;
-        assert!(compacted.slots[0].revision > placements.slots[0].revision);
-        assert_eq!(compacted.recent_ended[0].agent_run_id, one.agent_run_id);
-
-        let mut replacement = Tui::attach_command(&runtime, Some(launch("NEW"))).await;
-        let fresh = wait_for_agent(&runtime, &replacement.route.terminal_id, |agent| {
-            agent.terminal_available
-        })
-        .await;
-        assert_eq!(fresh.location, exited.location);
-        assert_ne!(fresh.agent_run_id, exited.agent_run_id);
-        assert_ne!(fresh.terminal_id, exited.terminal_id);
-        let unchanged = wait_for_agent(&runtime, &two.terminal_id, |_| true).await;
-        assert_eq!(unchanged.agent_run_id, two.agent_run_id);
-        assert_eq!(unchanged.process, AgentProcessState::Running as i32);
-        let relaunched = presented(&mut companion, |view| {
-            view.overflow.iter().any(|run| {
-                run.key
-                    .as_ref()
-                    .is_some_and(|key| key.agent_run_id == fresh.agent_run_id)
-            })
-        })
-        .await;
-        assert_eq!(slot_run(&relaunched, 0), Some(two.agent_run_id.as_str()));
-        assert_eq!(relaunched.slots[0].revision, compacted.slots[0].revision);
-
-        replacement
-            .send(Body::CloseView(CloseView {
-                expected_view_revision: Some(replacement.route.view_revision),
-                workspace_id: replacement.selection.workspace_id.clone(),
-                tab_id: Some(replacement.selection.tab_id.clone()),
-                pane_id: Some(replacement.selection.pane_id.clone()),
+        // Focus the first OSC run from a second tab on the same workspace.
+        first
+            .send(Body::CreateView(CreateView {
+                expected_view_revision: Some(first.route.view_revision),
+                target: Some(Target::TabLabel("Other".into())),
+                agent_provider: None,
             }))
             .await;
-        let mut replacement_output = Vec::new();
-        assert!(matches!(
-            replacement.next_body(&mut replacement_output).await,
-            Body::Detach(_)
-        ));
-        let closed = presented(&mut companion, |view| {
-            slot_run(view, 0) == Some(two.agent_run_id.as_str()) && view.overflow_count == 0
-        })
-        .await;
-        assert_eq!(closed.slots[0].revision, compacted.slots[0].revision);
-        assert_eq!(
-            closed
-                .recent_ended
-                .iter()
-                .map(|run| run.agent_run_id.as_str())
-                .collect::<Vec<_>>(),
-            [fresh.agent_run_id.as_str(), one.agent_run_id.as_str()]
-        );
-    })
-    .await
-    .unwrap();
-}
+        let Body::ViewChanged(other_view) = first.next_body(&mut first_output).await else {
+            panic!("expected ViewChanged for Other tab");
+        };
+        first.selection = other_view.selection.unwrap();
+        first.route = other_view.route_token.unwrap();
+        assert_ne!(first.selection.tab_id, one.location.as_ref().unwrap().tab_id);
 
-#[compio::test]
-async fn agent_cli_exit_retires_the_card_while_the_shell_remains_open() {
-    let fixture = fixture_directory().unwrap();
-    let runtime = fixture.path().join("run");
-    let provider = fixture.path().join("claude");
-    compile_shell_agent(&provider);
-    let paths = std::iter::once(fixture.path().to_owned())
-        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
-    let mut daemon_command = command(&runtime);
-    daemon_command
-        .env("PATH", std::env::join_paths(paths).unwrap())
-        .env("SHELL", "/bin/bash")
-        .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"))
-        .env("CORVID_FIXTURE_HANDOFF", "1");
-    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
-
-    timeout(WAIT, async {
-        let mut tui = Tui::attach_command(&runtime, Some(LaunchCommand::default())).await;
-        let mut output = Vec::new();
-        tui.input(tui.route.clone(), 1, b"claude\n").await;
-        wait_for_text(&mut tui, &mut output, "RETAINED-claude").await;
-        let terminal = tui.route.terminal_id.clone();
-        let original = wait_for_agent(&runtime, &terminal, |agent| agent.terminal_available).await;
-        let (_companion, mut companion) =
-            start_companion(&runtime, fixture.path(), &tui.session.host_id, 1).await;
-        let before = presented(&mut companion, |view| {
-            slot_run(view, 0) == Some(original.agent_run_id.as_str())
-        })
-        .await;
-
-        tui.input(tui.route.clone(), 2, b"exit\n").await;
-        let after = presented(&mut companion, |view| {
-            view.recent_ended
-                .iter()
-                .any(|run| run.agent_run_id == original.agent_run_id)
-        })
-        .await;
-        assert_eq!(slot_run(&after, 0), None);
-        assert_eq!(after.overflow_count, 0);
-        assert!(after.slots[0].revision > before.slots[0].revision);
-
-        tui.input(
-            tui.route.clone(),
-            3,
-            b"printf '%s%s\\n' SHELL- STILL-OPEN\n",
-        )
-        .await;
-        wait_for_text(&mut tui, &mut output, "SHELL-STILL-OPEN").await;
-        assert_eq!(
-            tui.client_state(&runtime).await.terminal_id.as_deref(),
-            Some(terminal.as_str())
-        );
-    })
-    .await
-    .unwrap();
-}
-
-#[compio::test]
-async fn claude_update_restart_resynchronizes_the_deck_in_the_same_pty() {
-    verify_claude_update_restart(false).await;
-}
-
-#[compio::test]
-async fn claude_update_restart_resynchronizes_after_a_legacy_handoff() {
-    verify_claude_update_restart(true).await;
-}
-
-async fn verify_claude_update_restart(legacy_handoff: bool) {
-    let fixture = fixture_directory().unwrap();
-    let first = fixture.path().join("first");
-    let updated = fixture.path().join("updated");
-    std::fs::create_dir(&first).unwrap();
-    std::fs::create_dir(&updated).unwrap();
-    compile_shell_agent(&first.join("claude"));
-    std::fs::copy(first.join("claude"), updated.join("claude")).unwrap();
-
-    for managed in [true, false] {
-        let directory = tempfile::tempdir_in(fixture.path()).unwrap();
-        let runtime = directory.path().join("run");
-        let state = directory.path().join("state");
-        let launcher = directory.path().join("claude");
-        symlink(first.join("claude"), &launcher).unwrap();
-        let paths = std::iter::once(directory.path().to_owned())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
-            .collect::<Vec<_>>();
-        let mut daemon = wait_for_daemon(
-            command(&runtime)
-                .env("PATH", std::env::join_paths(paths).unwrap())
-                .env("SHELL", "/bin/bash")
-                .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"))
-                .env("CORVID_FIXTURE_RESTART", &launcher)
-                .args(["daemon", "--autostarted", "--state-dir"])
-                .arg(&state)
-                .spawn()
-                .unwrap(),
-            &runtime,
-        )
-        .await;
-
-        timeout(WAIT, async {
-            let mut tui = Tui::attach_command(
-                &runtime,
-                Some(LaunchCommand {
-                    agent_provider: managed.then_some(AgentProvider::Claude as i32),
-                    ..Default::default()
-                }),
-            )
-            .await;
-            if !managed {
-                tui.input(tui.route.clone(), 1, b"claude\n").await;
-            }
-            let terminal = tui.route.terminal_id.clone();
-            let original =
-                wait_for_agent(&runtime, &terminal, |agent| agent.pending_requests == 1).await;
-            let (before, input_sequence) = if legacy_handoff {
-                corvid_client::prepare_upgrade(&RuntimeDir::open(&runtime).unwrap())
-                    .await
-                    .unwrap();
-                assert!(daemon.status().await.unwrap().success());
-                let handoff = runtime.join("handoff.json");
-                let mut payload: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&handoff).unwrap()).unwrap();
-                let retained = &mut payload["terminals"][0][1]["agent"];
-                assert!(
-                    retained
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("restart_path")
-                        .is_some()
-                );
-                std::fs::write(handoff, serde_json::to_vec(&payload).unwrap()).unwrap();
-
-                // The new daemon does not inherit the previous launcher's PATH.
-                daemon = wait_for_daemon(
-                    command(&runtime)
-                        .args(["daemon", "--autostarted", "--state-dir"])
-                        .arg(&state)
-                        .spawn()
-                        .unwrap(),
-                    &runtime,
-                )
-                .await;
-                let old_epoch = tui.session.server_epoch.clone();
-                tui = Tui::attach_target(
-                    &runtime,
-                    Attach {
-                        workspace_id: Some(tui.selection.workspace_id.clone()),
-                        tab_id: Some(tui.selection.tab_id.clone()),
-                        pane_id: Some(tui.selection.pane_id.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await;
-                assert_ne!(tui.session.server_epoch, old_epoch);
-                assert_eq!(tui.route.terminal_id, terminal);
-                let recovered = wait_for_agent(&runtime, &terminal, |agent| {
-                    agent.collection == AgentCollection::Degraded as i32
-                })
-                .await;
-                assert_eq!(recovered.process_identity, original.process_identity);
-                (recovered, 1)
-            } else {
-                (original, if managed { 1 } else { 2 })
-            };
-            let (_companion, mut companion) =
-                start_companion(&runtime, directory.path(), &tui.session.host_id, 1).await;
-            presented(&mut companion, |view| {
-                slot_run(view, 0) == Some(before.agent_run_id.as_str())
-            })
-            .await;
-
-            let staging = directory.path().join("launcher-new");
-            symlink(updated.join("claude"), &staging).unwrap();
-            std::fs::rename(staging, launcher).unwrap();
-            tui.input(tui.route.clone(), input_sequence, b"/restart\n")
-                .await;
-            wait_for_text(&mut tui, &mut Vec::new(), "REEXECUTED").await;
-            let after = wait_for_agent(&runtime, &terminal, |agent| {
-                agent.agent_run_id != before.agent_run_id
-                    && agent.response_observed_unix_ms.is_some()
-            })
-            .await;
-            assert_eq!(after.location, before.location);
-            assert_eq!(after.provider_session_id, before.provider_session_id);
-            assert_eq!(after.process_identity, before.process_identity);
-            assert_eq!(after.collection, AgentCollection::Healthy as i32);
-            assert_eq!(after.pending_requests, 0);
-            assert!(after.terminal_available);
-            presented(&mut companion, |view| {
-                slot_run(view, 0) == Some(after.agent_run_id.as_str())
-            })
-            .await;
-            tui.input(
-                tui.route.clone(),
-                input_sequence + 1,
-                if managed { b"\n" } else { b"\nexit\n" },
-            )
-            .await;
-        })
-        .await
-        .unwrap_or_else(|error| panic!("restart timed out (managed={managed}): {error}"));
-    }
-}
-
-fn compile_shell_agent(destination: &Path) {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shell_agent.rs");
-    let compiled = std::process::Command::new("rustc")
-        .args(["--edition", "2024"])
-        .arg(source)
-        .arg("-o")
-        .arg(destination)
-        .env(
-            "CORVID_FIXTURE_CLAUDE",
-            corvid_protocol::collector::CLAUDE_VERSION,
-        )
-        .env(
-            "CORVID_FIXTURE_CODEX",
-            corvid_protocol::collector::CODEX_VERSION,
-        )
-        .output()
-        .unwrap();
-    assert!(
-        compiled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-}
-
-#[compio::test]
-async fn silent_foreground_and_exec_changes_cannot_retarget_a_managed_run() {
-    let temporary = fixture_directory().unwrap();
-    let runtime = temporary.path().join("runtime");
-    let fixture = temporary.path().join("claude");
-    std::fs::write(
-        &fixture,
-        r#"#!/bin/bash
-[ "$1" = --version ] && exit 1
-/bin/stty -echo
-set -m
-printf 'PROBE-READY\n'
-IFS= read -r
-/bin/cat >/dev/null
-IFS= read -r
-exec /bin/sleep 30
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut daemon_command = command(&runtime);
-    daemon_command.env("PATH", temporary.path());
-    let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
-
-    timeout(WAIT, async {
-        let mut tui = Tui::attach_command(
-            &runtime,
-            Some(LaunchCommand {
-                agent_provider: Some(AgentProvider::Claude as i32),
-                ..Default::default()
-            }),
-        )
-        .await;
-        wait_for_text(&mut tui, &mut Vec::new(), "PROBE-READY").await;
-        let terminal = tui.route.terminal_id.clone();
-        let run = wait_for_agent(&runtime, &terminal, |agent| {
-            agent.process_identity.as_ref().is_some_and(|identity| {
-                identity.foreground_group == i32::try_from(identity.pid).ok()
-            })
-        })
-        .await;
-        let shell = run.process_identity.as_ref().unwrap();
-        let scope = controller_scope(&tui, "process-probe");
-        let client = Uuid::parse_str(&tui.route.client_id).unwrap();
-        let code = issue_pairing(&mut tui).await;
-        let reply = controller(
+        let scope = controller_scope(&first, "osc-controller");
+        let client = Uuid::parse_str(&first.route.client_id).unwrap();
+        let code = issue_pairing(&mut first).await;
+        let Body::ClientBindingRegistered(binding) = controller(
             &runtime,
             &scope,
-            "bind-probe".into(),
+            "bind".into(),
             ControllerRequest::Register { code },
         )
         .await
-        .unwrap();
-        let Body::ClientBindingRegistered(binding) = reply else {
+        .unwrap() else {
             panic!("missing binding");
         };
-        let revision = binding.binding_revision;
-        let applied = focus(&runtime, &scope, "before-exec", client, revision, &run)
-            .await
-            .unwrap();
-        assert_eq!(applied.client_id, tui.route.client_id);
-        assert_eq!(applied.agent_run_id, run.agent_run_id);
-        assert_eq!(applied.terminal_id, terminal);
-        assert_eq!(applied.selection, Some(tui.selection.clone()));
-        assert_eq!(applied.view_revision, tui.route.view_revision);
-
-        tui.input(tui.route.clone(), 1, b"\n").await;
-        let job = wait_for_agent(&runtime, &terminal, |agent| {
-            agent.process_identity.as_ref().is_some_and(|identity| {
-                identity.foreground_group.is_some()
-                    && identity.foreground_group != shell.foreground_group
-            })
-        })
-        .await;
-        let job_group = job.process_identity.unwrap().foreground_group.unwrap();
-        let job_image = process_image(job_group as u32).unwrap();
-        assert!(job_image.ends_with("cat"));
-        assert_eq!(job.agent_run_id, run.agent_run_id);
-        assert_eq!(job.badge, AgentBadge::Unknown as i32);
-
-        tui.input(tui.route.clone(), 2, b"\x04").await;
-        wait_for_agent(&runtime, &terminal, |agent| {
-            agent.process_identity.as_ref() == Some(shell)
-        })
-        .await;
-        tui.input(tui.route.clone(), 3, b"\n").await;
-        while !process_image(shell.pid).is_ok_and(|image| image.ends_with("sleep")) {
-            sleep(Duration::from_millis(5)).await;
-        }
-        let cached = corvid_client::agents(&runtime).await.unwrap();
-        assert!(
-            cached.agents.iter().any(|agent| {
-                agent.agent_run_id == run.agent_run_id && agent.terminal_available
-            })
-        );
-        let gone = focus(&runtime, &scope, "after-exec", client, revision, &run)
-            .await
-            .unwrap_err();
-        assert_eq!(gone.code, "TargetGone");
-
-        let ended = wait_for_agent(&runtime, &terminal, |agent| {
-            agent.end_reason == AgentEndReason::ContextReplaced as i32
-        })
-        .await;
-        assert_eq!(ended.agent_run_id, run.agent_run_id);
-        assert_eq!(ended.process_identity.as_ref(), Some(shell));
-        assert_eq!(ended.process, AgentProcessState::Running as i32);
-        assert!(!ended.terminal_available);
-        assert!(
-            corvid_client::clients(&runtime)
-                .await
-                .unwrap()
-                .clients
-                .iter()
-                .any(|view| view.terminal_id.as_deref() == Some(terminal.as_str()))
-        );
+        let applied = focus(
+            &runtime,
+            &scope,
+            "focus-one",
+            client,
+            binding.binding_revision,
+            &one,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.terminal_id, one.terminal_id);
+        first
+            .moved(&mut first_output, one.location.as_ref().unwrap())
+            .await;
     })
     .await
     .unwrap();
@@ -2332,7 +1941,7 @@ async fn registered_focus_fences_input_and_changes_only_the_named_client() {
             "#!/bin/sh\n",
             "[ \"$1\" != --version ] || exit 1\n",
             "stty -echo\n",
-            "printf '%s-READY\\n' \"$1\"\n",
+            "printf '\\033]7501;state=working:app=claude\\007%s-READY\\n' \"$1\"\n",
             "while IFS= read -r line; do printf '%s=%s\\n' \"$1\" \"$line\"; done\n",
         ),
     )
@@ -3808,17 +3417,6 @@ async fn assert_watch_disconnected(watch: &mut ControlWire) {
     }).await.unwrap();
 }
 
-fn process_image(pid: u32) -> std::io::Result<std::path::PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        corvid_protocol::macos::process_path(pid)
-    }
-}
-
 #[compio::test]
 async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
     let fixture = fixture_directory().unwrap();
@@ -3826,7 +3424,12 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
     let bin = fixture.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let provider = bin.join("claude");
-    compile_shell_agent(&provider);
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nprintf '\\033]7501;state=idle:app=claude\\007READY-claude\\n'\nIFS= read -r _\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut daemon_command = command(&runtime);
     daemon_command

@@ -332,15 +332,7 @@ impl Registry {
 
     pub(super) fn agent_terminal(&self, run: Uuid) -> Reply<(Location, Uuid)> {
         self.require_publication()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let terminal = self
-            .agents
-            .focus_terminal(run)
-            .filter(|(_, owner)| owner.is_none_or(|owner| owner.is_current()))
-            .map(|(terminal, _)| terminal);
-        #[cfg(windows)]
-        let terminal = self.agents.focus_terminal(run);
-        let terminal = terminal.ok_or_else(target_gone)?;
+        let terminal = self.agents.focus_terminal(run).ok_or_else(target_gone)?;
         let location = *self.terminals.get(&terminal).ok_or_else(target_gone)?;
         if !self
             .slots
@@ -380,40 +372,23 @@ impl Registry {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::time::Instant;
 
     use crate::executor::time::timeout;
     use corvid_async::mpsc;
-    use corvid_core::agent::{ProcessLiveness, Provider, Source};
     use corvid_core::layout::Layout;
     use corvid_core::{KEY_LEADER, Viewport};
     use corvid_protocol::COMMAND_TIMEOUT;
     use corvid_protocol::wire::TuiInputMode;
 
     use super::*;
-    use crate::agents::ManagedLaunch;
-    use crate::collector::HookEnvironment;
-    use crate::identity::Identity;
     use crate::metadata::MetadataUpdates;
-    use crate::process::{self, ProcessImage};
     use crate::terminal::{Action, Event, Keymap, Launch, TuiViewport};
     use crate::workspaces::{AttachTarget, ControllerCommand};
 
     fn workspaces() -> Workspaces {
         let metadata = MetadataUpdates::in_memory(Layout::empty_terminal());
-        let identity = Identity {
-            host_id: Uuid::new_v4().to_string(),
-            epoch: Uuid::new_v4().to_string(),
-        };
-        Workspaces::new(
-            metadata,
-            Arc::new(HookEnvironment {
-                shell_commands: None,
-                runtime: PathBuf::from("/tmp"),
-                identity: Arc::new(identity),
-            }),
-        )
+        Workspaces::new(metadata)
     }
 
     fn attach_target(tab: Option<&str>, agent_run: Option<Uuid>) -> AttachTarget {
@@ -460,42 +435,33 @@ mod tests {
         (active, receiver)
     }
 
-    async fn observe_agent(workspaces: &Workspaces, target: &Active) -> (Uuid, ManagedLaunch) {
-        let registry = workspaces.registry.downgrade();
-        let location = target.location;
+    async fn observe_agent(workspaces: &Workspaces, target: &Active) -> Uuid {
         let terminal = target.route.terminal_id;
-        let managed = crate::executor::blocking(move || {
-            let managed = ManagedLaunch::reserve(
-                &registry,
-                location,
-                terminal,
-                Provider::Claude,
-                false,
-                None,
-            )
-            .unwrap();
-            let incarnation = process::incarnation(std::process::id(), process::boot_id().unwrap());
-            let owner =
-                incarnation.and_then(|incarnation| ProcessImage::capture(incarnation, None));
-            managed.started(
-                ProcessLiveness::Running,
-                Source::ProcessProbe,
-                incarnation,
-                owner,
-            );
-            managed
-        })
-        .await
-        .unwrap();
-        let run = Uuid::parse_str(&workspaces.agents().await.agents[0].agent_run_id).unwrap();
-        (run, managed)
+        workspaces
+            .registry
+            .request(move |registry| {
+                registry.record_program_status(
+                    terminal,
+                    Some(corvid_protocol::wire::ProgramStatus {
+                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                        wait_kind: 0,
+                        progress: None,
+                        app: "claude".to_owned(),
+                        title: String::new(),
+                        message: String::new(),
+                        osc_7501: true,
+                    }),
+                );
+            })
+            .await;
+        Uuid::parse_str(&workspaces.agents().await.agents[0].agent_run_id).unwrap()
     }
 
     #[compio::test]
     async fn attaching_by_run_opens_its_exact_pane_and_respects_the_existing_writer() {
         let workspaces = workspaces();
         let (target, _mailbox) = attach(&workspaces, Some("Agent")).await;
-        let (run, _managed) = observe_agent(&workspaces, &target).await;
+        let run = observe_agent(&workspaces, &target).await;
         let (sender, _receiver) = mpsc::channel(1);
         let fault = workspaces
             .attach(
@@ -548,7 +514,7 @@ mod tests {
     async fn revoking_binding_after_fence_restores_source_with_a_new_input_token() {
         let workspaces = workspaces();
         let (target, _target_mailbox) = attach(&workspaces, None).await;
-        let (run, managed) = observe_agent(&workspaces, &target).await;
+        let run = observe_agent(&workspaces, &target).await;
         workspaces.release(target.route.client_id).await;
         drop(target);
 
@@ -670,7 +636,6 @@ mod tests {
         .unwrap();
         workspaces.release(client).await;
         drop(old);
-        drop(managed);
         workspaces.shutdown().await.unwrap();
     }
 }

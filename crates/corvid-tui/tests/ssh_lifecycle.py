@@ -18,8 +18,7 @@ import uuid
 
 from companion_fixture import Companion, fields
 from input_latency import measure_input
-from interactive import OuterTerminal, stop, verify_shell_agent_notifications
-from agent_handoff import verify as verify_agent_handoff
+from interactive import OuterTerminal, stop, verify_osc_agent_notifications
 
 
 def key(path):
@@ -123,7 +122,7 @@ def check_control(ssh, command, schema):
     assert len(replies) == 3 and b"hello_result {" in replies[0] and b"host_info {" in replies[1]
     assert fields["host_id"].encode() in replies[1]
     assert fields["server_epoch"].encode() in replies[1]
-    assert b"connection_status {" in replies[2] and b"collector {" in replies[2]
+    assert b"connection_status {" in replies[2]
     assert b"traffic {" in replies[2]
 
 
@@ -418,11 +417,7 @@ def run(binary, *, measure_keys=False):
                 check_workspace_directories(ssh, command, schema, directory)
                 check_working_ssh(ssh, command, directory)
                 check_companion_ssh(ssh, command, directory)
-                for release in ("older", "newer"):
-                    verify_shell_agent_notifications(
-                        command[0], directory, ssh, release=release, broker=True,
-                    )
-                verify_agent_handoff(command[0], directory, ssh, legacy=True, broker=True)
+                verify_osc_agent_notifications(command[0], directory, ssh)
                 if measure_keys:
                     measure_input(ssh, command, directory)
                 assert unit_pid(unit) == pid

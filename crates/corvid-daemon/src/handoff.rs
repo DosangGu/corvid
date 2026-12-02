@@ -1,9 +1,6 @@
-pub(crate) mod input;
-
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use corvid_core::agent::{AgentRun, Collection, ObservationKind};
 use corvid_core::layout::Location;
 use serde::{Deserialize, Serialize};
 
@@ -15,45 +12,6 @@ use crate::workspaces::{MAX_PTY_WORKERS, Workspaces};
 
 const FILE: &str = "handoff.json";
 const LIMIT: u64 = 4 * 1024 * 1024;
-
-#[derive(Clone, Copy)]
-pub(crate) enum RetainedCoverage {
-    Healthy,
-    DeliveryGap,
-    ContextGap,
-}
-
-impl RetainedCoverage {
-    pub(crate) fn from_run(run: &AgentRun) -> Self {
-        Self::from_record(
-            run.collection.value == Collection::GapDetected,
-            run.has_hook_delivery_gap(),
-        )
-    }
-
-    pub(crate) fn from_record(gap: bool, delivery_gap: bool) -> Self {
-        match (gap, delivery_gap) {
-            (true, true) => Self::DeliveryGap,
-            (true, false) => Self::ContextGap,
-            _ => Self::Healthy,
-        }
-    }
-
-    pub(crate) fn record(self) -> (bool, bool) {
-        (
-            !matches!(self, Self::Healthy),
-            matches!(self, Self::DeliveryGap),
-        )
-    }
-
-    pub(crate) fn observation(self) -> ObservationKind {
-        match self {
-            Self::Healthy => ObservationKind::Collection(Collection::Healthy),
-            Self::DeliveryGap => ObservationKind::HookDeliveryGap,
-            Self::ContextGap => ObservationKind::Collection(Collection::GapDetected),
-        }
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 struct Handoff {
@@ -146,18 +104,6 @@ pub(crate) async fn recover(
         handoff.epoch != identity.epoch,
         "cannot adopt the current daemon handoff"
     );
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut associations = std::collections::HashSet::new();
-        ensure!(
-            handoff
-                .terminals
-                .iter()
-                .filter_map(|(_, terminal)| terminal.agent.as_ref())
-                .all(|agent| agent.valid() && associations.insert(agent.association)),
-            "invalid retained agent identity"
-        );
-    }
     let mut panes = std::collections::HashSet::new();
     let mut ids = std::collections::HashSet::new();
     ensure!(
@@ -167,23 +113,6 @@ pub(crate) async fn recover(
             .all(|(location, terminal)| { panes.insert(location.pane) && ids.insert(terminal.id) }),
         "duplicate terminal handoff identity"
     );
-    #[cfg(windows)]
-    {
-        let epoch = uuid::Uuid::parse_str(&handoff.epoch)?;
-        ensure!(!epoch.is_nil(), "invalid daemon handoff epoch");
-        for (_, terminal) in &mut handoff.terminals {
-            let observer_epoch = terminal.observer_epoch.get_or_insert(epoch);
-            ensure!(
-                !observer_epoch.is_nil()
-                    && terminal
-                        .observer_root
-                        .is_none_or(crate::native_process::ProcessKey::valid)
-                    && (terminal.observer_root.is_some() || terminal.observer_contexts.is_empty())
-                    && crate::agents::RetainedContext::valid_all(&terminal.observer_contexts),
-                "invalid retained Windows observer identity"
-            );
-        }
-    }
     let terminals = std::mem::take(&mut handoff.terminals);
     let recovered = async {
         workspaces.recover_terminals(terminals).await?;
