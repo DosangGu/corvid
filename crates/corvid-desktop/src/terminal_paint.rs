@@ -389,13 +389,7 @@ impl Frame {
         {
             let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
             if marked.is_empty() {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: cell.origin,
-                        size: size(px(2.), metrics.row),
-                    },
-                    rgb(cursor.color),
-                ));
+                paint_cursor(cell, cursor, window);
             } else {
                 let style = Style {
                     fg: 0xededf0,
@@ -420,36 +414,6 @@ impl Frame {
                 let origin = cell.origin + point(px(0.), metrics.baseline - marked_baseline);
                 let _ = marked.paint(origin, metrics.row, gpui::TextAlign::Left, None, window, cx);
             }
-        } else if let Some(cursor) = self.cursor {
-            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
-            let snapped = graphic::snap(cell, window.scale_factor());
-            match cursor.shape {
-                CursorShape::Bar => {
-                    window.paint_quad(fill(
-                        Bounds::new(snapped.origin, size(px(2.), snapped.size.height)),
-                        rgb(cursor.color),
-                    ));
-                }
-                CursorShape::Underline => {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            snapped.origin + point(px(0.), snapped.size.height - px(2.)),
-                            size(snapped.size.width, px(2.)),
-                        ),
-                        rgb(cursor.color),
-                    ));
-                }
-                CursorShape::BlockHollow => {
-                    window.paint_quad(gpui::outline(
-                        snapped,
-                        rgb(cursor.color),
-                        gpui::BorderStyle::Solid,
-                    ));
-                }
-                CursorShape::Block => {
-                    window.paint_quad(fill(snapped, gpui::rgba((cursor.color << 8) | 0x55)));
-                }
-            }
         }
         paint_image_layer(
             bounds,
@@ -458,6 +422,37 @@ impl Frame {
             corvid_protocol::wire::ImageLayer::AboveText,
             window,
         );
+    }
+}
+
+fn paint_cursor(cell: Bounds<Pixels>, cursor: PaintCursor, window: &mut Window) {
+    let snapped = graphic::snap(cell, window.scale_factor());
+    match cursor.shape {
+        CursorShape::Bar => {
+            window.paint_quad(fill(
+                Bounds::new(snapped.origin, size(px(2.), snapped.size.height)),
+                rgb(cursor.color),
+            ));
+        }
+        CursorShape::Underline => {
+            window.paint_quad(fill(
+                Bounds::new(
+                    snapped.origin + point(px(0.), snapped.size.height - px(2.)),
+                    size(snapped.size.width, px(2.)),
+                ),
+                rgb(cursor.color),
+            ));
+        }
+        CursorShape::BlockHollow => {
+            window.paint_quad(gpui::outline(
+                snapped,
+                rgb(cursor.color),
+                gpui::BorderStyle::Solid,
+            ));
+        }
+        CursorShape::Block => {
+            window.paint_quad(fill(snapped, gpui::rgba((cursor.color << 8) | 0x55)));
+        }
     }
 }
 
