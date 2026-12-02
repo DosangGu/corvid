@@ -780,10 +780,14 @@ impl WorkspaceView {
                 });
             self.error = None;
             self.selected = Some(selected);
+            let workspace = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
                 let mut view = TerminalView::new(session, pane, window, cx);
                 view.pending_pane_click(click);
                 view.set_leader_active(self.leader, cx);
+                view.set_leader_handler(Rc::new(move |text, window, cx| {
+                    let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
+                }));
                 view
             }));
             if !self.switcher_open

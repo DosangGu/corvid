@@ -295,6 +295,13 @@ impl WorkspaceView {
             if leader {
                 cx.stop_propagation();
                 if !event.is_held {
+                    if self
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.read(cx).has_marked_text())
+                    {
+                        shortcuts::complete_ime_composition(window, cx);
+                    }
                     self.set_leader(true, cx);
                     cx.notify();
                 }
@@ -365,42 +372,9 @@ impl WorkspaceView {
                 }
                 self.navigation = Some(Overlay::Commands { query, index });
             }
-            Overlay::Agents { mut index } => {
-                let count = Provider::LAUNCHABLE.len();
-                if count == 0 {
-                    cx.notify();
-                    return;
-                }
-                index = index.min(count - 1);
-                let provider = Provider::LAUNCHABLE[index];
-                match name {
-                    "up" | "k" => index = index.saturating_sub(1),
-                    "down" | "j" => index = (index + 1).min(count - 1),
-                    "enter" => {
-                        self.launch_agent(provider, Target::TabLabel(String::new()), window, cx);
-                        return;
-                    }
-                    "r" => {
-                        self.launch_agent(
-                            provider,
-                            Target::SplitAxis(SplitAxis::Horizontal as i32),
-                            window,
-                            cx,
-                        );
-                        return;
-                    }
-                    "d" => {
-                        self.launch_agent(
-                            provider,
-                            Target::SplitAxis(SplitAxis::Vertical as i32),
-                            window,
-                            cx,
-                        );
-                        return;
-                    }
-                    _ => {}
-                }
-                self.navigation = Some(Overlay::Agents { index });
+            Overlay::Agents { index } => {
+                self.agent_mode_key(name, index, window, cx);
+                return;
             }
             Overlay::Tabs {
                 workspace_id,
@@ -408,64 +382,180 @@ impl WorkspaceView {
             } => {
                 self.tab_mode_key(name, workspace_id, tab_id, window, cx);
             }
-            Overlay::Panes(mut target) => {
-                match name {
-                    "enter" => {
-                        self.dismiss_overlay(window, cx);
-                        self.select(target, false, window, cx);
-                        return;
-                    }
-                    "r" | "d" => {
-                        self.dismiss_overlay(window, cx);
-                        let axis = if name == "r" {
-                            SplitAxis::Horizontal
-                        } else {
-                            SplitAxis::Vertical
-                        } as i32;
-                        if self.selected.as_ref() == Some(&target) {
-                            self.create(Target::SplitAxis(axis));
-                        } else if self
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session.ui().split_target_supported)
-                        {
-                            self.create(Target::SplitPane(SplitPane {
-                                pane_id: target.pane_id,
-                                axis,
-                            }));
-                        } else {
-                            self.error = Some(
-                                "Focus that pane before splitting on this daemon version.".into(),
-                            );
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "x" => {
-                        if self.close_highlighted(
-                            CloseView {
-                                workspace_id: target.workspace_id.clone(),
-                                tab_id: Some(target.tab_id.clone()),
-                                pane_id: Some(target.pane_id.clone()),
-                                ..Default::default()
-                            },
-                            window,
-                            cx,
-                        ) {
-                            return;
-                        }
-                    }
-                    key => {
-                        if let Some(next) = pane_direction(key)
-                            .and_then(|direction| self.neighbor(&target, direction))
-                        {
-                            target = next;
-                        }
-                    }
-                }
-                self.navigation = Some(Overlay::Panes(target));
+            Overlay::Panes(target) => {
+                self.pane_mode_key(name, target, window, cx);
+                return;
             }
         }
+        cx.notify();
+    }
+
+    pub(super) fn leader_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leader || text.is_empty() {
+            return;
+        }
+        self.set_leader(false, cx);
+        if let Some(command) = workspace_command_from_text(text) {
+            self.run_command(Command::Workspace(command), window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn navigation_text(
+        &mut self,
+        text: &str,
+        committed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if self.leader {
+            shortcuts::cancel_ime_composition(window, cx);
+            self.leader_text(text, window, cx);
+            return;
+        }
+        let Some(overlay) = self.navigation.take() else {
+            return;
+        };
+        match overlay {
+            Overlay::Tabs {
+                workspace_id,
+                tab_id,
+            } => {
+                shortcuts::cancel_ime_composition(window, cx);
+                self.tab_mode_key(shortcuts::ime_key(text), workspace_id, tab_id, window, cx);
+                cx.notify();
+            }
+            Overlay::Panes(target) => {
+                shortcuts::cancel_ime_composition(window, cx);
+                self.pane_mode_key(shortcuts::ime_key(text), target, window, cx);
+            }
+            Overlay::Agents { index } => {
+                shortcuts::cancel_ime_composition(window, cx);
+                self.agent_mode_key(shortcuts::ime_key(text), index, window, cx);
+            }
+            Overlay::Commands {
+                mut query,
+                mut index,
+            } => {
+                if committed && query.len() + text.len() <= 256 {
+                    query.push_str(text);
+                    index = 0;
+                }
+                self.navigation = Some(Overlay::Commands { query, index });
+                cx.notify();
+            }
+        }
+    }
+
+    fn agent_mode_key(
+        &mut self,
+        name: &str,
+        mut index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = Provider::LAUNCHABLE.len();
+        if count == 0 {
+            cx.notify();
+            return;
+        }
+        index = index.min(count - 1);
+        let provider = Provider::LAUNCHABLE[index];
+        match name {
+            "up" | "k" => index = index.saturating_sub(1),
+            "down" | "j" => index = (index + 1).min(count - 1),
+            "enter" => {
+                self.launch_agent(provider, Target::TabLabel(String::new()), window, cx);
+                return;
+            }
+            "r" => {
+                self.launch_agent(
+                    provider,
+                    Target::SplitAxis(SplitAxis::Horizontal as i32),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            "d" => {
+                self.launch_agent(
+                    provider,
+                    Target::SplitAxis(SplitAxis::Vertical as i32),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            _ => {}
+        }
+        self.navigation = Some(Overlay::Agents { index });
+        cx.notify();
+    }
+
+    fn pane_mode_key(
+        &mut self,
+        name: &str,
+        mut target: ViewSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match name {
+            "enter" => {
+                self.dismiss_overlay(window, cx);
+                self.select(target, false, window, cx);
+                return;
+            }
+            "r" | "d" => {
+                self.dismiss_overlay(window, cx);
+                let axis = if name == "r" {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                } as i32;
+                if self.selected.as_ref() == Some(&target) {
+                    self.create(Target::SplitAxis(axis));
+                } else if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.ui().split_target_supported)
+                {
+                    self.create(Target::SplitPane(SplitPane {
+                        pane_id: target.pane_id,
+                        axis,
+                    }));
+                } else {
+                    self.error =
+                        Some("Focus that pane before splitting on this daemon version.".into());
+                    cx.notify();
+                }
+                return;
+            }
+            "x" => {
+                if self.close_highlighted(
+                    CloseView {
+                        workspace_id: target.workspace_id.clone(),
+                        tab_id: Some(target.tab_id.clone()),
+                        pane_id: Some(target.pane_id.clone()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                ) {
+                    return;
+                }
+            }
+            key => {
+                if let Some(next) =
+                    pane_direction(key).and_then(|direction| self.neighbor(&target, direction))
+                {
+                    target = next;
+                }
+            }
+        }
+        self.navigation = Some(Overlay::Panes(target));
         cx.notify();
     }
 
@@ -791,6 +881,13 @@ fn matching<'a, T: 'a>(
         .collect()
 }
 
+fn workspace_command_from_text(text: &str) -> Option<WorkspaceCommand> {
+    let [suffix] = shortcuts::ime_key(text).as_bytes() else {
+        return None;
+    };
+    WorkspaceCommand::from_key(char::from(*suffix))
+}
+
 fn workspace_command(key: &gpui::Keystroke) -> Option<WorkspaceCommand> {
     let text = key_text(key)?;
     let name = match (dubeolsik_key(text), key.key.as_bytes()) {
@@ -906,6 +1003,26 @@ mod tests {
         }
         for stroke in ["k->ㅏ", "c->ㅊ", "shift-t->ㅆ", "ctrl-ㅅ", "t->한글"] {
             assert_eq!(workspace_command(&Keystroke::parse(stroke).unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn leader_text_maps_korean_ime_jamo_to_commands() {
+        for (text, command) in [
+            ("ㅈ", WorkspaceCommand::Workspaces),
+            ("ㅅ", WorkspaceCommand::Tabs),
+            ("ㅔ", WorkspaceCommand::Panes),
+            ("ㅁ", WorkspaceCommand::LaunchAgent),
+            ("ㅇ", WorkspaceCommand::Detach),
+            (".", WorkspaceCommand::RenameTab),
+            ("?", WorkspaceCommand::Commands),
+            ("[", WorkspaceCommand::PreviousTab),
+            ("]", WorkspaceCommand::NextTab),
+        ] {
+            assert_eq!(workspace_command_from_text(text), Some(command));
+        }
+        for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", ""] {
+            assert_eq!(workspace_command_from_text(text), None);
         }
     }
 
