@@ -1,4 +1,4 @@
-"""Start real managed terminals backed by the synthetic Claude hook producer."""
+"""Start real managed terminals backed by a synthetic OSC 7501 agent."""
 import errno
 import fcntl
 import os
@@ -15,7 +15,7 @@ def agent_environment(cli, root, env):
     fixture = Path(__file__).with_name("fixtures") / "deck_focus_agent.rs"
     subprocess.run(["rustc", "--edition=2024", fixture, "-o", root / "claude"],
                    check=True, timeout=30)
-    return dict(env, CORVID_FIXTURE_BINARY=str(cli), CORVID_FIXTURE_DIR=str(root),
+    return dict(env, CORVID_FIXTURE_DIR=str(root),
                 PATH=str(root) + os.pathsep + env["PATH"])
 
 
