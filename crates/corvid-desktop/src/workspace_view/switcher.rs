@@ -712,7 +712,9 @@ pub(super) fn machine_label(destination: &Destination) -> String {
             format!("SSH · {}", alias.as_str())
         }
         #[cfg(windows)]
-        Destination::Wsl(distribution) => format!("WSL · {}", distribution.as_str()),
+        Destination::Wsl(distribution) | Destination::DirectWsl(distribution) => {
+            format!("WSL · {}", distribution.as_str())
+        }
     }
 }
 

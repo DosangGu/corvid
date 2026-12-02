@@ -628,7 +628,7 @@ impl WorkspaceView {
             } else {
                 label
             };
-            let directory = (matches!(draft.destination, Destination::DirectLocal)
+            let directory = (supports_direct_folder(&draft.destination)
                 && !draft.folder.value.is_empty())
             .then(|| draft.folder.value.clone());
             let destination = draft.destination.with_daemon_mode(false);
@@ -793,113 +793,102 @@ impl WorkspaceView {
                     .truncate()
                     .child(format!("New workspace on {}", machine_label(&draft.destination))),
             )
-            .when(
-                matches!(
-                    draft.destination,
-                    Destination::Local
-                        | Destination::DirectLocal
-                        | Destination::Ssh(_)
-                        | Destination::DirectSsh(_)
-                ),
-                |panel| {
-                    panel.child(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_none()
+                    .p(ui_px(8.))
+                    .rounded_sm()
+                    .bg(rgb(0x18181b))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .flex_none()
-                            .p(ui_px(8.))
-                            .rounded_sm()
-                            .bg(rgb(0x18181b))
-                            .border_1()
-                            .border_color(rgb(BORDER))
+                            .gap(ui_px(6.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(ui_px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(ui_px(13.))
-                                            .child("Use Corvid daemon"),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .child(
-                                                div()
-                                                    .id("daemon-mode-help")
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .w(ui_px(16.))
-                                                    .h(ui_px(16.))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(rgb(BORDER))
-                                                    .text_size(ui_px(11.))
-                                                    .text_color(rgb(MUTED))
-                                                    .cursor_default()
-                                                    .on_hover(cx.listener(
-                                                        |view, hovered: &bool, _, cx| {
-                                                            if let Some(draft) =
-                                                                &mut view.creation
-                                                                && draft.daemon_help_hovered
-                                                                    != *hovered
-                                                            {
-                                                                draft.daemon_help_hovered =
-                                                                    *hovered;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                                    .child("?"),
-                                            )
-                                            .when(draft.daemon_help_hovered, |help| {
-                                                help.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_full()
-                                                        .left_0()
-                                                        .mt(ui_px(4.))
-                                                        .child(deferred(
-                                                            anchored()
-                                                                .anchor(Anchor::TopLeft)
-                                                                .snap_to_window()
-                                                                .child(
-                                                                    div()
-                                                                        .w(ui_px(320.))
-                                                                        .px(ui_px(8.))
-                                                                        .py(ui_px(6.))
-                                                                        .rounded_sm()
-                                                                        .bg(rgb(PANEL))
-                                                                        .border_1()
-                                                                        .border_color(rgb(BORDER))
-                                                                        .text_size(ui_px(11.))
-                                                                        .text_color(rgb(TEXT))
-                                                                        .child("Keep sessions alive after closing, attach from other clients, and track agents."),
-                                                                ),
-                                                        )),
-                                                )
-                                            }),
-                                    ),
+                                    .text_size(ui_px(13.))
+                                    .child("Use Corvid daemon"),
                             )
                             .child(
-                                button(
-                                    "toggle-daemon-mode",
-                                    if draft.use_daemon { "ON" } else { "OFF" },
-                                    draft.use_daemon,
-                                )
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.toggle_creation_daemon_mode(window, cx);
-                                })),
+                                div()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id("daemon-mode-help")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(ui_px(16.))
+                                            .h(ui_px(16.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_size(ui_px(11.))
+                                            .text_color(rgb(MUTED))
+                                            .cursor_default()
+                                            .on_hover(cx.listener(
+                                                |view, hovered: &bool, _, cx| {
+                                                    if let Some(draft) =
+                                                        &mut view.creation
+                                                        && draft.daemon_help_hovered
+                                                            != *hovered
+                                                    {
+                                                        draft.daemon_help_hovered =
+                                                            *hovered;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child("?"),
+                                    )
+                                    .when(draft.daemon_help_hovered, |help| {
+                                        help.child(
+                                            div()
+                                                .absolute()
+                                                .top_full()
+                                                .left_0()
+                                                .mt(ui_px(4.))
+                                                .child(deferred(
+                                                    anchored()
+                                                        .anchor(Anchor::TopLeft)
+                                                        .snap_to_window()
+                                                        .child(
+                                                            div()
+                                                                .w(ui_px(320.))
+                                                                .px(ui_px(8.))
+                                                                .py(ui_px(6.))
+                                                                .rounded_sm()
+                                                                .bg(rgb(PANEL))
+                                                                .border_1()
+                                                                .border_color(rgb(BORDER))
+                                                                .text_size(ui_px(11.))
+                                                                .text_color(rgb(TEXT))
+                                                                .child("Keep sessions alive after closing, attach from other clients, and track agents."),
+                                                        ),
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
-                },
+                    .child(
+                        button(
+                            "toggle-daemon-mode",
+                            if draft.use_daemon { "ON" } else { "OFF" },
+                            draft.use_daemon,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_creation_daemon_mode(window, cx);
+                        })),
+                    ),
             )
             .when(!draft.use_daemon, |panel| {
                 panel
-                    .when(matches!(draft.destination, Destination::DirectLocal), |panel| {
+                    .when(supports_direct_folder(&draft.destination), |panel| {
                         panel.child(self.creation_field(
                             Field::Folder,
                             "Folder path (optional)",
@@ -1202,6 +1191,15 @@ fn folder_button(
         }))
 }
 
+fn supports_direct_folder(destination: &Destination) -> bool {
+    match destination {
+        Destination::DirectLocal => true,
+        #[cfg(windows)]
+        Destination::DirectWsl(_) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::browser::Update;
@@ -1350,5 +1348,22 @@ mod tests {
             ssh_direct.destination.with_daemon_mode(true),
             Destination::Ssh(alias)
         );
+
+        #[cfg(windows)]
+        {
+            let distro = corvid_client::WslDistribution::new("Ubuntu".into()).unwrap();
+            let wsl_direct = Draft::new(
+                Destination::DirectWsl(distro.clone()),
+                false,
+                "Workspace 3".into(),
+            );
+            assert!(!wsl_direct.use_daemon);
+            assert!(wsl_direct.can_submit());
+            assert!(supports_direct_folder(&wsl_direct.destination));
+            assert_eq!(
+                wsl_direct.destination.with_daemon_mode(true),
+                Destination::Wsl(distro)
+            );
+        }
     }
 }
