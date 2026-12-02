@@ -625,7 +625,7 @@ def verify_shell_with_agents(binary, directory, providers):
             "#!/bin/sh\n"
             "printf '%s\\n' \"$0\" >> \"$CORVID_AGENT_LOG\"\n"
             "if [ \"$1\" = --version ]; then echo 'fixture version'; exit; fi\n"
-            f"printf 'AGENT-{provider}=%s\\n' \"$$\"\n"
+            f"printf '\\033]7501;state=working:app={provider}\\007AGENT-{provider}=%s\\n' \"$$\"\n"
             "read -r line\n"
         )
         script.chmod(0o700)
