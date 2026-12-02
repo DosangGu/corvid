@@ -1437,4 +1437,20 @@ mod tests {
         );
         assert!(!retired.terminal_available);
     }
+
+    #[test]
+    fn retire_launch_preserves_live_lifecycle_for_retained_handoff() {
+        let mut fixture = Fixture::new(Provider::Claude);
+        fixture.apply("conv-1", HookEvent::Startup);
+        let run_id = fixture.current().run.identity.id;
+        assert!(fixture.agents.runs[&run_id].terminal_available);
+
+        fixture.agents.retire_launch(fixture.association);
+
+        assert!(!fixture.agents.launches.contains_key(&fixture.association));
+        let retained = &fixture.agents.runs[&run_id];
+        assert_eq!(retained.run.process.value, ProcessLiveness::Running);
+        assert_eq!(retained.run.lifecycle.value, Lifecycle::Live);
+        assert!(!retained.terminal_available);
+    }
 }

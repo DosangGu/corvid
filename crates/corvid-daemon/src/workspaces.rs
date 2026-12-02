@@ -1534,11 +1534,11 @@ impl Registry {
         }
     }
 
-    pub(crate) fn terminal_closed(&mut self, id: Uuid, association: Option<Uuid>) {
+    pub(crate) fn terminal_closed(&mut self, id: Uuid, association: Option<Uuid>, retained: bool) {
         self.observer_checks.remove(&id);
         #[cfg(windows)]
         {
-            let _ = association;
+            let _ = (association, retained);
             self.agents.retire_terminal(id);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1547,7 +1547,11 @@ impl Registry {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(agent) = self.shells.remove(id) {
-            self.agents.retire_shell(agent, ProcessLiveness::Unknown);
+            if retained {
+                self.agents.retire_launch(agent);
+            } else {
+                self.agents.retire_shell(agent, ProcessLiveness::Unknown);
+            }
         }
         if let Some(location) = self.terminals.remove(&id) {
             self.metadata.publish_program_status(location.pane, None);

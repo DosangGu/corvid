@@ -1949,8 +1949,9 @@ impl Drop for Running {
         #[cfg(windows)]
         let association = None;
         let id = self.id;
+        let retained = self.session.is_retained();
         self.registry
-            .request(move |registry| registry.terminal_closed(id, association));
+            .request(move |registry| registry.terminal_closed(id, association, retained));
     }
 }
 
