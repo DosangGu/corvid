@@ -1416,4 +1416,25 @@ mod tests {
         assert_eq!(working.current().run.collection.value, Collection::Degraded);
         assert_eq!(working.current().run.activity.value, Activity::Working);
     }
+
+    #[test]
+    fn retire_shell_with_unknown_liveness_ends_context_without_fabricating_exit() {
+        let mut fixture = Fixture::new(Provider::Claude);
+        fixture.apply("conv-1", HookEvent::Startup);
+        let run_id = fixture.current().run.identity.id;
+        assert!(fixture.agents.runs[&run_id].terminal_available);
+
+        fixture
+            .agents
+            .retire_shell(fixture.association, ProcessLiveness::Unknown);
+
+        assert!(!fixture.agents.launches.contains_key(&fixture.association));
+        let retired = &fixture.agents.runs[&run_id];
+        assert_eq!(retired.run.process.value, ProcessLiveness::Unknown);
+        assert_eq!(
+            retired.run.lifecycle.value,
+            Lifecycle::Ended(EndReason::ContextReplaced)
+        );
+        assert!(!retired.terminal_available);
+    }
 }

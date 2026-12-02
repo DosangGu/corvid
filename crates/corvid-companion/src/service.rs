@@ -402,17 +402,18 @@ impl Service {
             ));
         }
         let remote = Remote::read(watch.state(), &self.controller)?;
+        let runs = observations(&remote);
         let mut removed = self
             .store
             .layout()
             .retired_runs(remote.epoch, &remote.panes);
+        removed.extend(self.store.layout().superseded_runs(&runs));
         removed.extend(
             remote
                 .runs
                 .iter()
-                .filter_map(|(key, run)| run.process_exited.then_some(*key)),
+                .filter_map(|(key, run)| run.retire.then_some(*key)),
         );
-        let runs = observations(&remote);
         let now = now_ms();
         self.store
             .update(|layout| {
