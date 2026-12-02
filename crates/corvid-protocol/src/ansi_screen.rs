@@ -150,8 +150,8 @@ impl Cell {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
-    #[default]
     Block,
+    #[default]
     Bar,
     Underline,
     BlockHollow,

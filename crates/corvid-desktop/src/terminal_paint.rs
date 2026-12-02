@@ -126,6 +126,7 @@ impl Metrics {
 struct PaintCursor {
     row: u16,
     col: u16,
+    width: u16,
     shape: CursorShape,
     color: u32,
 }
@@ -293,10 +294,16 @@ impl Frame {
         let cursor_color = screen.cursor.color.map_or(colors.foreground, |(r, g, b)| {
             u32::from_be_bytes([0, r, g, b])
         });
+        let cursor_col = col.min(grid.cols.get() - 1);
+        let cursor_width = screen
+            .cell(row, cursor_col)
+            .filter(|cell| cell.is_wide() && cursor_col + 1 < grid.cols.get())
+            .map_or(1, |_| 2);
         let cursor = (selection.is_none() && !screen.hide_cursor() && row < grid.rows.get())
             .then_some(PaintCursor {
                 row,
-                col: col.min(grid.cols.get() - 1),
+                col: cursor_col,
+                width: cursor_width,
                 shape: screen.cursor.shape,
                 color: cursor_color,
             });
@@ -382,10 +389,11 @@ impl Frame {
         if let Some(marked) = marked
             && let Some(cursor) = self.cursor
         {
-            let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
             if marked.is_empty() {
+                let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, cursor.width);
                 paint_cursor(cell, cursor, window);
             } else {
+                let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
                 let style = Style {
                     fg: 0xededf0,
                     bg: 0x252529,
