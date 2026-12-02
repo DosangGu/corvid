@@ -26,7 +26,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub const LAUNCHABLE: &[Self] = &[Self::Claude, Self::Codex, Self::Antigravity];
+    pub const LAUNCHABLE: &[Self] = &[Self::Antigravity, Self::Claude, Self::Codex];
 
     pub const fn label(self) -> &'static str {
         match self {

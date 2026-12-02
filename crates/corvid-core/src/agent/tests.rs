@@ -673,3 +673,16 @@ fn request_capacity_invalidates_coverage_without_fabricating_resolutions() {
             .all(|request| request.state.value == RequestStatus::Unverified)
     );
 }
+
+#[test]
+fn launchable_providers_are_sorted_alphabetically() {
+    assert_eq!(
+        Provider::LAUNCHABLE,
+        &[Provider::Antigravity, Provider::Claude, Provider::Codex]
+    );
+    assert!(
+        Provider::LAUNCHABLE.windows(2).all(
+            |pair| pair[0].label().to_ascii_lowercase() <= pair[1].label().to_ascii_lowercase()
+        )
+    );
+}
