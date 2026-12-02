@@ -98,6 +98,7 @@ pub enum AttachTarget {
     Default,
     FreshDefault,
     Direct {
+        workspace_id: Option<String>,
         label: Option<String>,
         directory: Option<String>,
     },

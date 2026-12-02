@@ -85,6 +85,7 @@ pub struct Lifetime(Rc<RefCell<WindowConnections>>);
 struct WindowConnections {
     active: Option<Job>,
     preparing: Option<Job>,
+    direct: HashMap<String, Job>,
     shutdown: Option<watch::Receiver<()>>,
     retiring: Vec<Job>,
     parked: ParkedConnections,
@@ -93,6 +94,45 @@ struct WindowConnections {
 impl Lifetime {
     fn parked(&self) -> ParkedConnections {
         self.0.borrow().parked.clone()
+    }
+
+    fn insert_direct(&self, workspace_id: String, job: Job) {
+        self.prune_direct();
+        self.0.borrow_mut().direct.insert(workspace_id, job);
+    }
+
+    fn retire_active(&self, park: bool) {
+        let mut connections = self.0.borrow_mut();
+        connections.retiring.retain(|old| !old.finished());
+        if let Some(mut old) = connections.active.take() {
+            old.stop(park);
+            connections.retiring.push(old);
+        }
+    }
+
+    fn direct_finished(&self, workspace_id: &str) -> bool {
+        self.0
+            .borrow()
+            .direct
+            .get(workspace_id)
+            .is_none_or(Job::finished)
+    }
+
+    fn prune_direct(&self) {
+        let finished: Vec<Job> = {
+            let mut connections = self.0.borrow_mut();
+            let done: Vec<String> = connections
+                .direct
+                .iter()
+                .filter_map(|(id, job)| job.finished().then_some(id.clone()))
+                .collect();
+            done.into_iter()
+                .filter_map(|id| connections.direct.remove(&id))
+                .collect()
+        };
+        for job in finished {
+            job.join();
+        }
     }
 
     fn replace(&self, job: Job, park_previous: bool) {
@@ -118,7 +158,11 @@ impl Lifetime {
 
     pub(crate) fn stop(&self) {
         self.retire(false);
-        if let Some(job) = self.0.borrow_mut().preparing.as_mut() {
+        let mut connections = self.0.borrow_mut();
+        if let Some(job) = connections.preparing.as_mut() {
+            job.stop(false);
+        }
+        for job in connections.direct.values_mut() {
             job.stop(false);
         }
     }
@@ -157,12 +201,18 @@ impl Lifetime {
 
         let active = connections.active.take();
         let preparing = connections.preparing.take();
+        let direct = std::mem::take(&mut connections.direct);
         let retiring = std::mem::take(&mut connections.retiring);
         let parked = std::mem::take(&mut connections.parked);
         let (finished, shutdown) = watch::channel(());
         connections.shutdown = Some(shutdown.clone());
         std::thread::spawn(move || {
-            for job in active.into_iter().chain(preparing).chain(retiring) {
+            for job in active
+                .into_iter()
+                .chain(preparing)
+                .chain(direct.into_values())
+                .chain(retiring)
+            {
                 job.join();
             }
             parked.clear();
@@ -203,6 +253,46 @@ fn shutdown_tracks_preparing_sessions_and_retains_ownership_until_cleanup() {
     assert!(lifetime.available());
 }
 
+#[cfg(test)]
+#[test]
+fn direct_jobs_survive_active_retire_and_stop_on_shutdown() {
+    let lifetime = Lifetime::default();
+    let (direct_job, direct_stopping, direct_release) = Job::delayed_shutdown();
+    lifetime.insert_direct("direct-1".into(), direct_job);
+    assert!(lifetime.available());
+    assert!(!lifetime.direct_finished("direct-1"));
+
+    let (daemon_job, daemon_stopping, daemon_release) = Job::delayed_shutdown();
+    lifetime.replace(daemon_job, false);
+    assert!(direct_stopping.try_recv().is_err());
+
+    lifetime.retire_active(true);
+    assert!(
+        daemon_stopping
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    );
+    daemon_release.send(()).unwrap();
+    assert!(direct_stopping.try_recv().is_err());
+
+    let (removed, cleaned) = std::sync::mpsc::channel();
+    let shutdown = lifetime.start_shutdown(move || removed.send(()).unwrap());
+    assert!(
+        !direct_stopping
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    );
+    assert!(cleaned.try_recv().is_err());
+
+    direct_release.send(()).unwrap();
+    cleaned.recv_timeout(Duration::from_secs(5)).unwrap();
+    corvid_async::task::block_on(crate::desktop_windows::wait_for_shutdown(vec![shutdown]))
+        .unwrap();
+    lifetime.resume();
+    assert!(lifetime.direct_finished("direct-1"));
+    assert!(lifetime.available());
+}
+
 pub struct WorkspaceView {
     windows: DesktopWindows,
     store: ViewStore,
@@ -224,6 +314,8 @@ pub struct WorkspaceView {
     host_switch: Option<Task<()>>,
     session: Option<Session>,
     destination: Option<Destination>,
+    direct_sessions: HashMap<String, LiveDirectSession>,
+    active_direct_id: Option<String>,
     known_sessions: HashMap<Destination, KnownSessions>,
     host_lookups: HashMap<Destination, Task<()>>,
     lookup_errors: HashMap<Destination, &'static str>,
@@ -258,6 +350,14 @@ struct KnownSessions {
     inventory: Option<Arc<Inventory>>,
     live: bool,
     watch: Option<(Instant, Task<()>)>,
+}
+
+#[derive(Clone)]
+struct LiveDirectSession {
+    destination: Destination,
+    workspace_id: String,
+    fallback_label: String,
+    session: Session,
 }
 
 impl WorkspaceView {
@@ -307,6 +407,8 @@ impl WorkspaceView {
             host_switch: None,
             session: None,
             destination: None,
+            direct_sessions: HashMap::new(),
+            active_direct_id: None,
             known_sessions: HashMap::new(),
             host_lookups: HashMap::new(),
             lookup_errors: HashMap::new(),
@@ -355,9 +457,15 @@ impl WorkspaceView {
 
     pub(crate) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_switch = None;
+        self.direct_sessions.clear();
+        self.active_direct_id = None;
         self.lifetime.resume();
         if let Some(destination) = self.destination.clone() {
-            self.connect(destination, AttachTarget::Default, false, window, cx);
+            if destination.is_direct() {
+                self.start_direct_session(destination, AttachTarget::Default, false, window, cx);
+            } else {
+                self.connect(destination, AttachTarget::Default, false, window, cx);
+            }
         }
     }
 
@@ -473,6 +581,9 @@ impl WorkspaceView {
         {
             self.focus_terminal(window, cx);
             cx.notify();
+        } else if destination.is_direct() {
+            window.focus(&self.setup_focus, cx);
+            self.start_direct_session(destination, target, true, window, cx);
         } else if self.lifetime.available() {
             window.focus(&self.setup_focus, cx);
             self.connect(destination, target, true, window, cx);
@@ -536,6 +647,150 @@ impl WorkspaceView {
         );
     }
 
+    fn prune_direct_sessions(&mut self) {
+        self.lifetime.prune_direct();
+        self.direct_sessions.retain(|workspace_id, live| {
+            let ui = live.session.ui();
+            !self.lifetime.direct_finished(workspace_id) && (ui.connected || ui.changing)
+        });
+        if self
+            .active_direct_id
+            .as_ref()
+            .is_some_and(|id| !self.direct_sessions.contains_key(id))
+        {
+            self.active_direct_id = None;
+        }
+    }
+
+    fn live_direct_count(&self, destination: &Destination) -> usize {
+        self.direct_sessions
+            .values()
+            .filter(|live| {
+                if &live.destination != destination
+                    || self.lifetime.direct_finished(&live.workspace_id)
+                {
+                    return false;
+                }
+                let ui = live.session.ui();
+                ui.connected || ui.changing
+            })
+            .count()
+    }
+
+    fn has_live_direct_sessions(&self, destination: &Destination) -> bool {
+        self.live_direct_count(destination) > 0
+    }
+
+    fn focus_direct_session(
+        &mut self,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.prune_direct_sessions();
+        let Some(live) = self.direct_sessions.get(workspace_id).cloned() else {
+            return false;
+        };
+        self.lifetime.retire_active(true);
+
+        self.restore_picker_shown = false;
+        self.error = None;
+        self.terminal = None;
+        self.selected = None;
+        self.tab_bar = tab_bar::TabBar::default();
+        self.zoom_pane = false;
+        if self.destination.as_ref() != Some(&live.destination) {
+            self.preferred_tabs.clear();
+            self.preferred_panes.clear();
+        }
+        let previous = self.destination.replace(live.destination.clone());
+        self.host_lookups.remove(&live.destination);
+        self.lookup_errors.remove(&live.destination);
+        if let Some(previous) =
+            previous.filter(|previous| !previous.is_direct() && previous != &live.destination)
+        {
+            self.watch_host(previous, window, cx);
+        }
+        self.active_direct_id = Some(workspace_id.to_owned());
+        let changes = live.session.changes();
+        let mut view_changes = live.session.view_changes();
+        self.session = Some(live.session);
+        self.sync(window, cx);
+        self.updates = Some(cx.spawn_in(window, async move |view, cx| {
+            watch_on_frames(changes, cx, move |(), window, cx| {
+                view.update(cx, |view, cx| view.sync(window, cx)).is_ok()
+            })
+            .await;
+        }));
+        self.events = Some(cx.spawn_in(window, async move |view, cx| {
+            while view_changes.changed().await.is_ok() {
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        view.sync(window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+        true
+    }
+
+    fn start_direct_session(
+        &mut self,
+        destination: Destination,
+        target: AttachTarget,
+        explicit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (label, directory) = match target {
+            AttachTarget::Direct {
+                label, directory, ..
+            } => (label, directory),
+            _ => (None, None),
+        };
+        let workspace_id = uuid::Uuid::new_v4().to_string();
+        let fallback_label = label
+            .clone()
+            .unwrap_or_else(|| destination.label().to_owned());
+        let result = Session::start(
+            destination.clone(),
+            self.agent_deck.clone(),
+            self.store.clone(),
+            AttachTarget::Direct {
+                workspace_id: Some(workspace_id.clone()),
+                label,
+                directory,
+            },
+            explicit,
+            self.lifetime.parked(),
+        );
+        let (session, job, _prompts, _activations) = match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.creation_failed(error.clone());
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.lifetime.insert_direct(workspace_id.clone(), job);
+        self.direct_sessions.insert(
+            workspace_id.clone(),
+            LiveDirectSession {
+                destination,
+                workspace_id: workspace_id.clone(),
+                fallback_label,
+                session,
+            },
+        );
+        self.focus_direct_session(&workspace_id, window, cx);
+    }
+
     fn connect(
         &mut self,
         destination: Destination,
@@ -578,6 +833,7 @@ impl WorkspaceView {
         self.lifetime
             .replace(job, self.destination.as_ref() != Some(&destination));
 
+        self.active_direct_id = None;
         self.restore_picker_shown = false;
         self.error = None;
         self.terminal = None;
@@ -594,7 +850,9 @@ impl WorkspaceView {
             known.watch = None;
             known.live = false;
         }
-        if let Some(previous) = previous.filter(|previous| previous != &destination) {
+        if let Some(previous) =
+            previous.filter(|previous| !previous.is_direct() && previous != &destination)
+        {
             self.watch_host(previous, window, cx);
         }
         let changes = session.changes();
@@ -705,10 +963,11 @@ impl WorkspaceView {
             return;
         };
         self.sync_creation(&ui, window, cx);
-        if ui.closed_view {
+        if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             self.naming = None;
             self.selected = None;
             self.terminal = None;
+            self.prune_direct_sessions();
         }
         if ui.inventory_ready
             && let (Some(destination), Some(host_id), Some(endpoint), Some(inventory)) =
@@ -895,6 +1154,22 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if destination.is_direct() {
+            self.prune_direct_sessions();
+            if self.active_direct_id.as_deref() == Some(id.as_str())
+                && self
+                    .session
+                    .as_ref()
+                    .map(Session::ui)
+                    .is_some_and(|ui| ui.connected)
+            {
+                self.focus_terminal(window, cx);
+                cx.notify();
+                return;
+            }
+            self.focus_direct_session(&id, window, cx);
+            return;
+        }
         if self.destination.as_ref() == Some(&destination)
             && let Some(ui) = self.session.as_ref().map(Session::ui).filter(Ui::can_write)
         {

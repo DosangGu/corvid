@@ -194,8 +194,13 @@ impl DirectWorkspace {
         grid: Grid,
         events_tx: mpsc::UnboundedSender<PtyEvent>,
     ) -> Result<Self> {
-        let (workspace_label, directory) = match target {
-            AttachTarget::Direct { label, directory } => (
+        let (requested_workspace_id, workspace_label, directory) = match target {
+            AttachTarget::Direct {
+                workspace_id,
+                label,
+                directory,
+            } => (
+                workspace_id.clone(),
                 label
                     .clone()
                     .unwrap_or_else(|| destination.label().to_owned()),
@@ -203,10 +208,10 @@ impl DirectWorkspace {
             ),
             AttachTarget::NewWorkspace {
                 label, directory, ..
-            } => (label.clone(), directory.clone()),
-            _ => (destination.label().to_owned(), None),
+            } => (None, label.clone(), directory.clone()),
+            _ => (None, destination.label().to_owned(), None),
         };
-        let workspace_id = Uuid::new_v4().to_string();
+        let workspace_id = requested_workspace_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let tab_id = Uuid::new_v4().to_string();
         let pane_id = Uuid::new_v4().to_string();
         let mut workspace = Self {
@@ -568,6 +573,12 @@ impl DirectWorkspace {
     }
 }
 
+impl Drop for DirectWorkspace {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn build_command(destination: &Destination, directory: Option<&str>) -> Result<CommandBuilder> {
     let mut command = match destination {
         Destination::DirectLocal => {
@@ -894,6 +905,7 @@ mod tests {
             std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
+                workspace_id: None,
                 label: Some("Direct Test".into()),
                 directory: None,
             },
@@ -996,5 +1008,55 @@ mod tests {
         screen.resize(Viewport::new(20, 4).unwrap()).unwrap();
         let history = screen.history().unwrap();
         assert!(history.lines.iter().any(|line| line == "abcdefghijkl"));
+    }
+
+    #[compio::test]
+    async fn direct_session_preserves_requested_workspace_id_and_stops_cleanly() {
+        let requested_id = "direct-workspace-123".to_owned();
+        let (session, mut job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: Some(requested_id.clone()),
+                label: Some("Direct Preserved".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ui = session.ui();
+        assert!(ui.connected);
+        assert_eq!(
+            ui.selected
+                .as_ref()
+                .map(|selected| selected.workspace_id.as_str()),
+            Some(requested_id.as_str())
+        );
+        assert_eq!(
+            ui.inventory
+                .as_ref()
+                .and_then(|inv| inv.workspaces.first())
+                .map(|ws| ws.workspace_id.as_str()),
+            Some(requested_id.as_str())
+        );
+
+        job.stop(false);
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !job.finished() && std::time::Instant::now() < stop_deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(job.finished());
+        job.join();
+
+        let ui = session.ui();
+        assert!(!ui.connected);
+        assert!(ui.closed_view);
     }
 }

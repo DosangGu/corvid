@@ -3,14 +3,18 @@ use std::collections::HashSet;
 
 impl WorkspaceView {
     pub(super) fn ssh_destinations(&self) -> Vec<Destination> {
-        let mut hosts = self.destinations(|destination| matches!(destination, Destination::Ssh(_)));
+        let mut hosts = self.destinations(|destination| {
+            matches!(destination, Destination::Ssh(_) | Destination::DirectSsh(_))
+        });
         hosts.extend(self.hosts.iter().flatten().cloned().map(Destination::Ssh));
         sorted_destinations(hosts)
     }
 
     #[cfg(windows)]
     pub(super) fn wsl_destinations(&self) -> Vec<Destination> {
-        let mut hosts = self.destinations(|destination| matches!(destination, Destination::Wsl(_)));
+        let mut hosts = self.destinations(|destination| {
+            matches!(destination, Destination::Wsl(_) | Destination::DirectWsl(_))
+        });
         hosts.extend(
             self.distributions
                 .iter()
@@ -25,8 +29,9 @@ impl WorkspaceView {
         self.known_sessions
             .keys()
             .chain(self.destination.iter())
+            .chain(self.direct_sessions.values().map(|live| &live.destination))
             .filter(|destination| matches(destination))
-            .cloned()
+            .map(|destination| destination.with_daemon_mode(true))
             .collect()
     }
 

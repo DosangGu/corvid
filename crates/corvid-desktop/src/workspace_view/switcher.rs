@@ -76,6 +76,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn show_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_direct_sessions();
         self.menu_open = false;
         self.switcher_open = true;
         self.switcher = Picker::default();
@@ -86,7 +87,7 @@ impl WorkspaceView {
         let destination = self.destination.clone().unwrap_or(Destination::Local);
         self.load_machine(destination.clone(), cx);
         let rows = self.picker_rows();
-        let machine = RowKey::Machine(destination);
+        let machine = RowKey::Machine(destination.with_daemon_mode(true));
         if let Some(index) = rows
             .iter()
             .position(|row| row.status == "Current")
@@ -105,11 +106,14 @@ impl WorkspaceView {
             .get(destination)
             .copied()
             .unwrap_or_else(|| {
-                self.destination.as_ref() == Some(destination)
+                self.destination
+                    .as_ref()
+                    .is_some_and(|active| active.with_daemon_mode(true) == *destination)
                     || self
                         .known_sessions
                         .get(destination)
                         .is_some_and(|known| known.inventory.is_some())
+                    || self.has_live_direct_sessions(&destination.with_daemon_mode(false))
             })
     }
 
@@ -124,22 +128,48 @@ impl WorkspaceView {
         let mut rows = Vec::new();
         for destination in destinations {
             let label = machine_label(&destination);
+            let direct_destination = destination.with_daemon_mode(false);
             let current = self.destination.as_ref() == Some(&destination);
+            let current_direct = self.destination.as_ref() == Some(&direct_destination);
             let current_ui = ui.as_ref().filter(|_| current);
+            let current_direct_ui = ui.as_ref().filter(|_| current_direct);
             let known = self.known_sessions.get(&destination);
             let inventory = known.and_then(|known| known.inventory.as_deref());
             let error = self.lookup_errors.get(&destination).copied();
             let loading = self.host_lookups.contains_key(&destination)
-                || current_ui.is_some_and(|ui| ui.changing && !ui.connected);
+                || current_ui.is_some_and(|ui| ui.changing && !ui.connected)
+                || current_direct_ui.is_some_and(|ui| ui.changing && !ui.connected);
             let live = known.is_some_and(|known| known.live);
             let mut workspaces: Vec<_> = inventory
                 .into_iter()
                 .flat_map(|inventory| &inventory.workspaces)
                 .filter(|workspace| matches_query(&query, &label, Some(&workspace.label)))
                 .collect();
+            let direct_workspaces = collect_direct_workspace_entries(
+                self.direct_sessions.values().filter_map(|live| {
+                    if live.destination != direct_destination
+                        || self.lifetime.direct_finished(&live.workspace_id)
+                    {
+                        return None;
+                    }
+                    let ui = live.session.ui();
+                    if !ui.connected && !ui.changing {
+                        return None;
+                    }
+                    let workspace_label = ui
+                        .inventory
+                        .as_ref()
+                        .and_then(|inventory| inventory.workspaces.first())
+                        .map(|workspace| workspace.label.clone())
+                        .unwrap_or_else(|| live.fallback_label.clone());
+                    Some((live.workspace_id.clone(), workspace_label))
+                }),
+                &query,
+                &label,
+            );
 
             let machine_matches = matches_query(&query, &label, None);
-            if !machine_matches && workspaces.is_empty() {
+            if !machine_matches && workspaces.is_empty() && direct_workspaces.is_empty() {
                 continue;
             }
             workspaces.sort_unstable_by(|left, right| {
@@ -150,11 +180,13 @@ impl WorkspaceView {
 
             let expanded = self.machine_expanded(&destination)
                 || (!query.is_empty()
-                    && !workspaces.is_empty()
+                    && (!workspaces.is_empty() || !direct_workspaces.is_empty())
                     && !self.switcher.expanded.contains_key(&destination));
             let status = if loading {
                 "Loading…"
-            } else if current_ui.is_some_and(|ui| ui.connected) {
+            } else if current_ui.is_some_and(|ui| ui.connected)
+                || current_direct_ui.is_some_and(|ui| ui.connected)
+            {
                 ""
             } else if live && inventory.is_some_and(|inventory| inventory.workspaces.is_empty()) {
                 "No workspaces"
@@ -209,35 +241,27 @@ impl WorkspaceView {
                         },
                     });
                 }
-            } else if current
-                && let Some(ui) = current_ui.filter(|ui| ui.direct_mode && ui.connected)
-                && let Some(inventory) = ui.inventory.as_ref()
-            {
-                for workspace in &inventory.workspaces {
-                    if !matches_query(&self.switcher.query, &label, Some(&workspace.label)) {
-                        continue;
-                    }
-                    let selected = self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.workspace_id == workspace.workspace_id);
-                    rows.push(Row {
-                        key: RowKey::Workspace {
-                            destination: destination.clone(),
-                            host_id: String::new(),
-                            workspace_id: workspace.workspace_id.clone(),
-                        },
-                        title: corvid_core::layout::clean_title(&workspace.label),
-                        badge: Some("Direct"),
-                        expanded: false,
-                        status: if selected { "Current" } else { "" },
-                    });
-                }
+            }
+            for (workspace_id, workspace_label) in &direct_workspaces {
+                let selected = self.active_direct_id.as_deref() == Some(workspace_id.as_str());
+                rows.push(Row {
+                    key: RowKey::Workspace {
+                        destination: direct_destination.clone(),
+                        host_id: String::new(),
+                        workspace_id: workspace_id.clone(),
+                    },
+                    title: corvid_core::layout::clean_title(workspace_label),
+                    badge: Some("Direct"),
+                    expanded: false,
+                    status: if selected { "Current" } else { "" },
+                });
             }
             if machine_matches
                 && !loading
                 && !current_ui.is_some_and(|ui| ui.connected)
+                && !current_direct_ui.is_some_and(|ui| ui.connected)
                 && inventory.is_none_or(|inventory| inventory.workspaces.is_empty())
+                && direct_workspaces.is_empty()
             {
                 rows.push(Row {
                     key: RowKey::Connect(destination),
@@ -726,6 +750,19 @@ fn matches_query(query: &str, machine: &str, workspace: Option<&str>) -> bool {
     })
 }
 
+fn collect_direct_workspace_entries(
+    entries: impl IntoIterator<Item = (String, String)>,
+    query: &str,
+    machine_label: &str,
+) -> Vec<(String, String)> {
+    let mut workspaces: Vec<(String, String)> = entries
+        .into_iter()
+        .filter(|(_, label)| matches_query(query, machine_label, Some(label)))
+        .collect();
+    workspaces.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+    workspaces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,6 +794,39 @@ mod tests {
         assert_eq!(
             picker.selected_index(&[workspace(lab, "lab"), workspace(work, "replacement")]),
             None
+        );
+    }
+
+    #[test]
+    fn collect_direct_workspace_entries_filters_and_sorts_deterministically() {
+        let entries = vec![
+            ("id-2".to_owned(), "Zeta".to_owned()),
+            ("id-3".to_owned(), "Alpha".to_owned()),
+            ("id-1".to_owned(), "Alpha".to_owned()),
+        ];
+
+        assert_eq!(
+            collect_direct_workspace_entries(entries.clone(), "", "Local"),
+            vec![
+                ("id-1".to_owned(), "Alpha".to_owned()),
+                ("id-3".to_owned(), "Alpha".to_owned()),
+                ("id-2".to_owned(), "Zeta".to_owned()),
+            ]
+        );
+        assert_eq!(
+            collect_direct_workspace_entries(entries.clone(), "alp", "Local"),
+            vec![
+                ("id-1".to_owned(), "Alpha".to_owned()),
+                ("id-3".to_owned(), "Alpha".to_owned()),
+            ]
+        );
+        assert_eq!(
+            collect_direct_workspace_entries(entries, "loc", "Local"),
+            vec![
+                ("id-1".to_owned(), "Alpha".to_owned()),
+                ("id-3".to_owned(), "Alpha".to_owned()),
+                ("id-2".to_owned(), "Zeta".to_owned()),
+            ]
         );
     }
 }
