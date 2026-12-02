@@ -384,6 +384,7 @@ impl OscAgents {
             .map(|record| record.location.pane)
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn acknowledge(&mut self, run_id: Uuid, attention_id: Uuid) -> Option<u64> {
         let record = self.runs.get_mut(&run_id)?;
         if record.run.acknowledge(attention_id, unix_ms()) {

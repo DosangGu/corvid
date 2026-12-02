@@ -788,6 +788,7 @@ impl Agents {
         self.osc.focus_terminal(id)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn acknowledge(&mut self, run: Uuid, attention: Uuid) -> Option<u64> {
         if let Some(record) = self.runs.get_mut(&run) {
             if record.state.acknowledge(attention, unix_ms()) {
