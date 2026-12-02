@@ -753,6 +753,30 @@ impl Render for WorkspaceView {
             .when(self.creation.is_some(), |root| {
                 root.child(self.creation_panel(window, cx))
             })
+            .when(
+                self.naming.is_none()
+                    && self.creation.is_none()
+                    && (self.leader || self.navigation.is_some() || self.switcher_open),
+                |root| {
+                    let entity = cx.entity();
+                    let focus = self.setup_focus.clone();
+                    root.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus,
+                                    gpui::ElementInputHandler::new(bounds, entity.clone()),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .w_0()
+                        .h_0(),
+                    )
+                },
+            )
     }
 }
 

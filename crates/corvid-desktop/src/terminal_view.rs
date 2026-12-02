@@ -33,6 +33,7 @@ use wheel::WheelGesture;
 type CellPosition = (u16, u16);
 type CellRange = Range<CellPosition>;
 pub(crate) type SurfaceGeometry = (Bounds<Pixels>, Metrics);
+type LeaderTextHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 pub struct TerminalView {
     focus: FocusHandle,
@@ -40,6 +41,7 @@ pub struct TerminalView {
     pane: String,
     marked: String,
     leader_active: bool,
+    leader_handler: Option<LeaderTextHandler>,
     pending_pane_click: Option<(u16, u16)>,
     surface: Cell<Option<SurfaceGeometry>>,
     displayed: RefCell<Option<DisplayedScreen>>,
@@ -381,6 +383,7 @@ impl TerminalView {
             pane,
             marked: String::new(),
             leader_active: false,
+            leader_handler: None,
             pending_pane_click: None,
             surface: Cell::new(None),
             displayed: RefCell::new(None),
@@ -418,8 +421,18 @@ impl TerminalView {
         }
     }
 
-    fn accepts_text_input(&self) -> bool {
-        accepts_text_input_for(self.leader_active, self.history.as_ref())
+    pub(crate) fn set_leader_handler(&mut self, handler: LeaderTextHandler) {
+        self.leader_handler = Some(handler);
+    }
+
+    pub(crate) fn has_marked_text(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    fn explicit_history_browse(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.search.is_none() && !history.wheel_browse)
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -1065,6 +1078,42 @@ impl TerminalView {
         }
     }
 
+    fn history_browse_shortcut(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let height = self.visible_rows();
+        let Some(history) = &mut self.history else {
+            return false;
+        };
+        if history.search.is_some() {
+            return false;
+        }
+        match name {
+            "[" | "p" => {
+                let _ = history.jump_command(true, height);
+            }
+            "]" | "n" => {
+                let _ = history.jump_command(false, height);
+            }
+            "c" => {
+                self.copy_command_output(cx);
+                return true;
+            }
+            "q" => {
+                self.clear_history();
+                self.selection = None;
+                cx.notify();
+                return true;
+            }
+            "k" => {
+                let _ = history.scroll(-1, height);
+            }
+            "j" => self.move_in_history(1, height),
+            _ => return false,
+        }
+        self.selection = None;
+        cx.notify();
+        true
+    }
+
     fn history_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         let height = self.visible_rows();
         if key.key == "escape" {
@@ -1074,15 +1123,20 @@ impl TerminalView {
             cx.notify();
             return true;
         }
+        let command = cfg!(target_os = "macos") && key.modifiers.platform;
+        let name = shortcuts::key(key);
+        let control = key.modifiers.control || command;
+        let shift = key.modifiers.shift || command;
+        if !control
+            && (!shift || matches!(name, "[" | "]"))
+            && self.history_browse_shortcut(name, cx)
+        {
+            return true;
+        }
         let Some(history) = &mut self.history else {
             return false;
         };
-        let command = cfg!(target_os = "macos") && key.modifiers.platform;
-        match (
-            shortcuts::key(key),
-            key.modifiers.control || command,
-            key.modifiers.shift || command,
-        ) {
+        match (name, control, shift) {
             ("c", true, true) => {
                 self.copy_visible(cx);
                 return true;
@@ -1094,28 +1148,12 @@ impl TerminalView {
             }
             ("backspace", false, _) if history.search.is_some() => history.edit_query(None),
             ("enter", false, shift) if history.search.is_some() => history.find(shift),
-            ("[", false, _) | ("p", false, _) | ("up", false, true) if history.search.is_none() => {
+            ("up", false, true) if history.search.is_none() => {
                 history.jump_command(true, height);
             }
-            ("]", false, _) | ("n", false, _) | ("down", false, true)
-                if history.search.is_none() =>
-            {
+            ("down", false, true) if history.search.is_none() => {
                 history.jump_command(false, height);
             }
-            ("c", false, false) if history.search.is_none() => {
-                self.copy_command_output(cx);
-                return true;
-            }
-            ("q", false, false) if history.search.is_none() => {
-                self.clear_history();
-                self.selection = None;
-                cx.notify();
-                return true;
-            }
-            ("k", false, false) if history.search.is_none() => {
-                let _ = history.scroll(-1, height);
-            }
-            ("j", false, false) if history.search.is_none() => self.move_in_history(1, height),
             ("up", false, _) => {
                 let _ = history.scroll(-1, height);
             }
@@ -1654,12 +1692,6 @@ struct TerminalInput {
 }
 
 impl InputHandler for TerminalInput {
-    fn accepts_text_input(&mut self, _: &mut Window, cx: &mut App) -> bool {
-        self.view
-            .upgrade()
-            .is_some_and(|view| view.read(cx).accepts_text_input())
-    }
-
     fn text_for_range(
         &mut self,
         _: Range<usize>,
@@ -1701,30 +1733,57 @@ impl InputHandler for TerminalInput {
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self.view.update(cx, |view, cx| {
-            // Allow committing an in-progress marked composition (e.g. when Windows
-            // completes the IME on leader/browse entry), but ignore stray text
-            // while text input is disabled.
-            if !view.accepts_text_input() && view.marked.is_empty() {
-                return;
+        enum Intercept {
+            Leader(LeaderTextHandler),
+            HistoryBrowse,
+        }
+
+        let intercept = self
+            .view
+            .update(cx, |view, cx| -> Option<Intercept> {
+                if view.leader_active && view.marked.is_empty() {
+                    return (!text.is_empty())
+                        .then(|| view.leader_handler.clone())
+                        .flatten()
+                        .map(Intercept::Leader);
+                }
+                if view.explicit_history_browse() {
+                    if !text.is_empty() {
+                        view.history_browse_shortcut(shortcuts::ime_key(text), cx);
+                        return Some(Intercept::HistoryBrowse);
+                    }
+                    return None;
+                }
+                view.cancel_pending_wheel();
+                if view.wheel_browse() {
+                    view.clear_history();
+                }
+                view.marked.clear();
+                view.selection = None;
+                if let Some(history) = &mut view.history {
+                    history.edit_query(Some(text));
+                } else if !text.is_empty() {
+                    view.session
+                        .send(&view.pane, text.as_bytes().to_vec(), text.len() > 8192);
+                }
+                cx.notify();
+                None
+            })
+            .ok()
+            .flatten();
+        match intercept {
+            Some(Intercept::Leader(handler)) => {
+                shortcuts::cancel_ime_composition(window, cx);
+                handler(text, window, cx);
             }
-            view.cancel_pending_wheel();
-            if view.wheel_browse() {
-                view.clear_history();
+            Some(Intercept::HistoryBrowse) => {
+                shortcuts::cancel_ime_composition(window, cx);
             }
-            view.marked.clear();
-            view.selection = None;
-            if let Some(history) = &mut view.history {
-                history.edit_query(Some(text));
-            } else if !text.is_empty() {
-                view.session
-                    .send(&view.pane, text.as_bytes().to_vec(), text.len() > 8192);
-            }
-            cx.notify();
-        });
+            None => {}
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1732,24 +1791,54 @@ impl InputHandler for TerminalInput {
         _: Option<Range<usize>>,
         text: &str,
         _: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self.view.update(cx, |view, cx| {
-            if !view.accepts_text_input() {
-                return;
+        enum Intercept {
+            Leader(LeaderTextHandler),
+            HistoryBrowse,
+        }
+
+        let intercept = self
+            .view
+            .update(cx, |view, cx| -> Option<Intercept> {
+                if view.leader_active {
+                    return (!text.is_empty())
+                        .then(|| view.leader_handler.clone())
+                        .flatten()
+                        .map(Intercept::Leader);
+                }
+                if view.explicit_history_browse() {
+                    if !text.is_empty() {
+                        view.history_browse_shortcut(shortcuts::ime_key(text), cx);
+                        return Some(Intercept::HistoryBrowse);
+                    }
+                    return None;
+                }
+                view.cancel_pending_wheel();
+                if view.wheel_browse() {
+                    view.clear_history();
+                }
+                view.marked = text
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(256)
+                    .collect();
+                cx.notify();
+                None
+            })
+            .ok()
+            .flatten();
+        match intercept {
+            Some(Intercept::Leader(handler)) => {
+                shortcuts::cancel_ime_composition(window, cx);
+                handler(text, window, cx);
             }
-            view.cancel_pending_wheel();
-            if view.wheel_browse() {
-                view.clear_history();
+            Some(Intercept::HistoryBrowse) => {
+                shortcuts::cancel_ime_composition(window, cx);
             }
-            view.marked = text
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(256)
-                .collect();
-            cx.notify();
-        });
+            None => {}
+        }
     }
 
     fn bounds_for_range(
@@ -1777,10 +1866,6 @@ impl InputHandler for TerminalInput {
     ) -> Option<usize> {
         None
     }
-}
-
-fn accepts_text_input_for(leader_active: bool, history: Option<&History>) -> bool {
-    !leader_active && history.is_none_or(|history| history.search.is_some() || history.wheel_browse)
 }
 
 #[cfg(test)]
@@ -1973,20 +2058,14 @@ mod tests {
     }
 
     #[test]
-    fn disables_text_input_during_leader_and_explicit_history_browse() {
-        let browse = History::new(false);
-        let search = History::new(true);
-        let mut wheel = History::new(false);
-        wheel.wheel_browse = true;
-
-        assert!(accepts_text_input_for(false, None));
-        assert!(!accepts_text_input_for(true, None));
-        assert!(!accepts_text_input_for(false, Some(&browse)));
-        assert!(!accepts_text_input_for(true, Some(&browse)));
-        assert!(accepts_text_input_for(false, Some(&search)));
-        assert!(!accepts_text_input_for(true, Some(&search)));
-        assert!(accepts_text_input_for(false, Some(&wheel)));
-        assert!(!accepts_text_input_for(true, Some(&wheel)));
+    fn maps_korean_ime_jamo_to_history_browse_shortcuts() {
+        assert_eq!(shortcuts::ime_key("ㅓ"), "j");
+        assert_eq!(shortcuts::ime_key("ㅏ"), "k");
+        assert_eq!(shortcuts::ime_key("ㅔ"), "p");
+        assert_eq!(shortcuts::ime_key("ㅜ"), "n");
+        assert_eq!(shortcuts::ime_key("ㅊ"), "c");
+        assert_eq!(shortcuts::ime_key("ㅂ"), "q");
+        assert_eq!(shortcuts::ime_key("한글"), "한글");
     }
 
     #[cfg(windows)]

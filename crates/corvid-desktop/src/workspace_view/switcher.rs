@@ -349,7 +349,7 @@ impl WorkspaceView {
         self.switcher.scroll.scroll_to_item(index);
     }
 
-    fn filter_changed(&mut self) {
+    pub(super) fn filter_changed(&mut self) {
         self.switcher.expanded.clear();
         let rows = self.picker_rows();
         self.switcher.scroll.scroll_to_top_of_item(0);
@@ -695,7 +695,7 @@ impl Picker {
         rows.iter().position(|row| row.key == *selected)
     }
 
-    fn append_query(&mut self, text: &str) {
+    pub(super) fn append_query(&mut self, text: &str) {
         for ch in text.chars().filter(|ch| !ch.is_control()) {
             if self.query.len() + ch.len_utf8() > 256 {
                 break;

@@ -253,7 +253,7 @@ impl EntityInputHandler for WorkspaceView {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.creation.is_some() {
@@ -262,8 +262,18 @@ impl EntityInputHandler for WorkspaceView {
         }
         if let Some(draft) = &mut self.naming {
             draft.append(text);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        if self.switcher_open {
+            if !text.is_empty() {
+                self.switcher.append_query(text);
+                self.filter_changed();
+                cx.notify();
+            }
+            return;
+        }
+        self.navigation_text(text, true, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -271,7 +281,7 @@ impl EntityInputHandler for WorkspaceView {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.creation.is_some() {
@@ -284,8 +294,12 @@ impl EntityInputHandler for WorkspaceView {
                 draft.selected = false;
             }
             draft.marked = corvid_core::layout::clean_title(text);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        if !self.switcher_open {
+            self.navigation_text(text, false, window, cx);
+        }
     }
 
     fn bounds_for_range(
