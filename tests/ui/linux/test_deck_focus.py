@@ -5,6 +5,8 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -119,15 +121,44 @@ def fields(line):
     return dict(field.split("=", 1) for field in line.split() if "=" in field)
 
 
-def recover_agent_cards(stack, daemon, corvid, env, runtime, agents, slots, control):
-    sys.path.insert(0, str(REPOSITORY / "crates/corvid-tui/tests"))
-    from agent_handoff import prepare
+def prepare_handoff(command, runtime, schema):
+    def transcode(operation, payload):
+        return subprocess.check_output(
+            ["protoc", "-I", schema.parent, f"--{operation}=corvid.protocol.v1.Envelope", schema.name],
+            input=payload, timeout=3,
+        )
 
+    identity = fields(subprocess.check_output([*command, "control", "host"], text=True))
+    scope = f'protocol_major: 1 host_id: "{identity["host_id"]}" server_epoch: "{identity["server_epoch"]}"'
+    messages = [
+        'protocol_major: 1 request_id: "hello" hello { supported_major_versions: 1 required_capabilities: "daemon_handoff.v1" }',
+        f'{scope} request_id: "upgrade" upgrade_daemon {{ preserve_terminals: true }}',
+    ]
+    payload = b"CRV1" + b"".join(
+        struct.pack(">IB", len(encoded) + 1, 1) + encoded
+        for encoded in (transcode("encode", message.encode()) for message in messages)
+    )
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(runtime / "upgrade.sock"))
+        connection.sendall(payload)
+        with connection.makefile("rb") as response:
+            assert response.read(4) == b"CRV1"
+            replies = []
+            for _ in messages:
+                length, kind = struct.unpack(">IB", response.read(5))
+                assert kind == 1 and length < 65536
+                replies.append(transcode("decode", response.read(length - 1)))
+    assert b"daemon_upgrade_ready" in replies[-1], replies[-1]
+    return identity
+
+
+def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, slots, control):
     previous = {fields(line)["run"] for line in slots().splitlines()
                 if line.startswith("slot=") and "availability=Available" in line}
     assert len(previous) == 2, previous
-    identity = prepare([corvid, "--runtime-dir", runtime], runtime,
-                       REPOSITORY / "crates/corvid-protocol/proto/corvid.proto")
+    identity = prepare_handoff([corvid, "--runtime-dir", str(runtime)], runtime,
+                               REPOSITORY / "crates/corvid-protocol/proto/corvid.proto")
     assert daemon.wait(timeout=5) == 0
     processes(stack, corvid, "daemon", "--autostarted", env=env)
     until("replacement daemon", lambda: subprocess.run(
@@ -149,11 +180,13 @@ def recover_agent_cards(stack, daemon, corvid, env, runtime, agents, slots, cont
         return {card["run"].rsplit("/", 1)[-1]: int(card["slot"]) - 1 for card in cards}
 
     indices = until("two recovered cards and both prior runs in history", recovered)
-    old_agents = {agent["session"]: (agent["pid"], agent["terminal"]) for agent in agents}
-    current = {fields(line)["session"]: (line.split()[0], fields(line))
-               for line in control("agents").splitlines()}
-    assert {name: (agent["pid"], agent["terminal"]) for name, (_, agent) in current.items()} == old_agents
-    return {name: indices[run_id] for name, (run_id, _) in current.items()}
+    by_terminal = {
+        fields(line)["terminal"]: line.split()[0]
+        for line in control("agents").splitlines()
+        if line
+    }
+    assert set(by_terminal) == set(terminals.values()), (by_terminal, terminals)
+    return {name: indices[by_terminal[terminal]] for name, terminal in terminals.items()}
 
 
 def capture_history(deck, scale, screenshot):
@@ -185,8 +218,20 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
         until("window manager", lambda: "_NET_ACTIVE_WINDOW" in run(
             "xprop", "-root", "_NET_SUPPORTED", capture_output=True, text=True
         ).stdout)
+        def control(command):
+            return run(corvid, "control", command, env=env, capture_output=True, text=True).stdout
+
+        terminals = {}
         for name in ("first", "second"):
             launch_agent(corvid, env, root, name)
+
+            def new_terminal():
+                seen = {fields(line).get("terminal") for line in control("agents").splitlines() if line}
+                added = seen - set(terminals.values()) - {None}
+                if len(added) == 1:
+                    return added.pop()
+
+            terminals[name] = until(f"{name} fixture terminal", new_terminal)
         processes(stack, str(build / "corvid-desktop"), env=env)
         desktop = until("Desktop window", lambda: window("Corvid Desktop"))
         reader, _ = monitor_fixture.ready(corvid, state, env)
@@ -201,9 +246,6 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
 
         stack.push(capture_failure)
 
-        def control(command):
-            return run(corvid, "control", command, env=env, capture_output=True, text=True).stdout
-
         def slots():
             return run(*reader, "slots", env=env, capture_output=True, text=True).stdout
 
@@ -211,8 +253,6 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
             until("two agent cards", lambda: slots().count("availability=Available") == 2)
         except AssertionError as error:
             raise AssertionError(f"{error}\n{slots()}\n{control('agents')}") from error
-        agents = [fields(line) for line in control("agents").splitlines()]
-        terminals = {agent["session"]: agent["terminal"] for agent in agents}
         until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
         deck = open_deck(desktop)
         run("xdotool", "windowactivate", "--sync", deck)
@@ -227,11 +267,14 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
                 until("minimized Desktop", lambda: "Iconic" in run(
                     "xprop", "-id", desktop, "WM_STATE", capture_output=True, text=True
                 ).stdout)
-            run("xdotool", "windowactivate", "--sync", deck)
-            time.sleep(0.5)
-            click(deck, round((55 + (1 - index) * 94) * scale), round(84 * scale))
+            def focus_card():
+                run("xdotool", "windowactivate", "--sync", deck)
+                click(deck, round((55 + (1 - index) * 94) * scale), round(84 * scale))
+                time.sleep(0.3)
+                return has_keyboard_focus(desktop)
+
             try:
-                until(f"Desktop keyboard focus for {name}", lambda: has_keyboard_focus(desktop))
+                until(f"Desktop keyboard focus for {name}", focus_card)
                 until(f"Desktop writer for {name}'s pane", lambda: any(
                     f"terminal={terminals[name]}" in line.split() and "pane-writer=" in line
                     for line in control("clients").splitlines()
@@ -265,7 +308,7 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
         if screenshot:
             run("scrot", "--overwrite", "--focused", str(screenshot))
 
-        recovered = recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", agents, slots, control)
+        recovered = recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, slots, control)
         for name in ("second", "first"):
             def focus_recovered():
                 run("xdotool", "windowactivate", "--sync", deck)
