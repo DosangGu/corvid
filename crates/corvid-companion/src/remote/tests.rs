@@ -784,11 +784,13 @@ fn presented_attention_propagates_session_title() {
 
 #[test]
 fn excludes_confirmed_process_exits_from_admission_with_an_open_pane() {
-    let location = ViewSelection {
-        workspace_id: Uuid::new_v4().to_string(),
-        tab_id: Uuid::new_v4().to_string(),
-        pane_id: Uuid::new_v4().to_string(),
-    };
+    let locations: Vec<_> = (0..3)
+        .map(|_| ViewSelection {
+            workspace_id: Uuid::new_v4().to_string(),
+            tab_id: Uuid::new_v4().to_string(),
+            pane_id: Uuid::new_v4().to_string(),
+        })
+        .collect();
     let bodies = [
         AgentProcessState::Running,
         AgentProcessState::Unknown,
@@ -796,14 +798,14 @@ fn excludes_confirmed_process_exits_from_admission_with_an_open_pane() {
     ]
     .into_iter()
     .enumerate()
-    .map(|(index, process)| {
-        let mut agent = agent(Uuid::new_v4(), &location, index as u64 + 1);
+    .flat_map(|(index, process)| {
+        let location = &locations[index];
+        let mut agent = agent(Uuid::new_v4(), location, index as u64 + 1);
         agent.summary.as_mut().unwrap().process = process as i32;
-        Body::Agent(Box::new(agent))
+        [workspace(location), Body::Agent(Box::new(agent))]
     });
     let cache = snapshot(
-        std::iter::once(workspace(&location))
-            .chain(bodies)
+        bodies
             .map(|body| SnapshotEntity { body: Some(body) })
             .collect(),
     );
@@ -812,13 +814,97 @@ fn excludes_confirmed_process_exits_from_admission_with_an_open_pane() {
     for run in remote.runs.values() {
         assert!(run.observation.ended);
         assert!(!run.observation.navigable);
-        assert_eq!(run.observation.eligible, !run.process_exited);
+        assert_eq!(run.observation.eligible, !run.retire);
         if run.observation.eligible {
             eligible.push(run.observation.created_sequence.unwrap());
         }
     }
     eligible.sort_unstable();
     assert_eq!(eligible, [1, 2]);
+}
+
+#[test]
+fn retires_context_replaced_runs_even_when_pane_stays_open() {
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let running_replaced = Uuid::new_v4();
+    let unknown_replaced = Uuid::new_v4();
+    let second_location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let mut first = agent(running_replaced, &location, 1);
+    first.summary.as_mut().unwrap().end_reason = AgentEndReason::ContextReplaced as i32;
+    let mut second = agent(unknown_replaced, &second_location, 2);
+    second.summary.as_mut().unwrap().process = AgentProcessState::Unknown as i32;
+    second.summary.as_mut().unwrap().end_reason = AgentEndReason::ContextReplaced as i32;
+
+    let cache = snapshot(
+        [
+            workspace(&location),
+            workspace(&second_location),
+            Body::Agent(Box::new(first)),
+            Body::Agent(Box::new(second)),
+        ]
+        .into_iter()
+        .map(|body| SnapshotEntity { body: Some(body) })
+        .collect(),
+    );
+    let remote = Remote::read(&cache, &Uuid::new_v4().to_string()).unwrap();
+    for run in remote.runs.values() {
+        assert!(!run.observation.eligible);
+        assert!(run.retire);
+    }
+}
+
+#[test]
+fn deduplicates_same_pane_runs_and_supersedes_older_unknown_or_ended_runs() {
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let stale_id = Uuid::new_v4();
+    let live_id = Uuid::new_v4();
+
+    let mut stale = agent(stale_id, &location, 1);
+    stale.summary.as_mut().unwrap().process = AgentProcessState::Unknown as i32;
+    stale.summary.as_mut().unwrap().badge = AgentBadge::Unknown as i32;
+
+    let mut live = agent(live_id, &location, 2);
+    live.lifecycle = AgentLifecycle::Live as i32;
+    let live_terminal = {
+        let live_summary = live.summary.as_mut().unwrap();
+        live_summary.badge = AgentBadge::Working as i32;
+        live_summary.terminal_available = true;
+        live_summary.terminal_id.clone()
+    };
+
+    let cache = snapshot(
+        [
+            workspace(&location),
+            Body::Terminal(TerminalState {
+                terminal_id: live_terminal,
+                location: Some(location),
+                ..Default::default()
+            }),
+            Body::Agent(Box::new(stale)),
+            Body::Agent(Box::new(live)),
+        ]
+        .into_iter()
+        .map(|body| SnapshotEntity { body: Some(body) })
+        .collect(),
+    );
+    let remote = Remote::read(&cache, &Uuid::new_v4().to_string()).unwrap();
+    let find = |id| remote.runs.iter().find(|(key, _)| key.run == id).unwrap().1;
+    assert!(!find(stale_id).observation.eligible);
+    assert!(find(stale_id).retire);
+    assert!(find(live_id).observation.eligible);
+    assert!(!find(live_id).retire);
 }
 
 #[test]
@@ -830,11 +916,17 @@ fn bounded_attention_includes_queued_runs_and_request_metadata() {
         tab_id: Uuid::new_v4().to_string(),
         pane_id: Uuid::new_v4().to_string(),
     };
+    let queued_location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
     let request = Uuid::new_v4().to_string();
     let mut bodies = vec![
         workspace(&location),
+        workspace(&queued_location),
         Body::Agent(Box::new(agent(first, &location, 1))),
-        Body::Agent(Box::new(agent(queued, &location, 2))),
+        Body::Agent(Box::new(agent(queued, &queued_location, 2))),
         Body::Request(RequestState {
             agent_run_id: queued.to_string(),
             request_id: request.clone(),
@@ -896,7 +988,10 @@ fn bounded_attention_includes_queued_runs_and_request_metadata() {
     );
     assert_eq!(
         remote.panes,
-        BTreeSet::from([Uuid::parse_str(&location.pane_id).unwrap()])
+        BTreeSet::from([
+            Uuid::parse_str(&location.pane_id).unwrap(),
+            Uuid::parse_str(&queued_location.pane_id).unwrap(),
+        ])
     );
 }
 

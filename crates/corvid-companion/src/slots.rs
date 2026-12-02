@@ -123,6 +123,29 @@ impl SlotLayout {
             .collect()
     }
 
+    pub(crate) fn superseded_runs(
+        &self,
+        runs: &BTreeMap<RunKey, RunObservation>,
+    ) -> BTreeSet<RunKey> {
+        let mut eligible_by_pane: BTreeMap<Uuid, RunKey> = BTreeMap::new();
+        for (&key, obs) in runs {
+            if obs.eligible
+                && let Some(pane) = obs.pane
+            {
+                eligible_by_pane.entry(pane).or_insert(key);
+            }
+        }
+        self.owners
+            .iter()
+            .filter(|owner| {
+                eligible_by_pane
+                    .get(&owner.pane)
+                    .is_some_and(|&replacement| replacement != owner.run)
+            })
+            .map(|owner| owner.run)
+            .collect()
+    }
+
     pub fn exact_slot(&self, id: u32, revision: u64, run: Option<RunKey>) -> Result<&Slot> {
         id.checked_sub(1)
             .and_then(|index| self.slots.get(index as usize))
@@ -546,5 +569,51 @@ mod tests {
         assert!(!layout.slots()[0].pinned);
         assert_eq!(layout.slots()[1].run, Some(new_pinned));
         assert!(layout.slots()[1].pinned);
+    }
+
+    #[test]
+    fn superseded_runs_retires_stale_owner_and_preserves_slot_for_same_pane_replacement() {
+        let host = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let pane = Uuid::new_v4();
+        let old_key = RunKey {
+            host,
+            epoch,
+            run: Uuid::from_u128(1),
+        };
+        let new_key = RunKey {
+            host,
+            epoch,
+            run: Uuid::from_u128(2),
+        };
+        let obs = |seq| RunObservation {
+            pane: Some(pane),
+            created_sequence: Some(seq),
+            eligible: true,
+            navigable: true,
+            ended: false,
+        };
+
+        let mut layout = SlotLayout::new(2).unwrap();
+        layout
+            .reconcile(&BTreeMap::from([(old_key, obs(1))]), &BTreeSet::new())
+            .unwrap();
+        let old_revision = layout.slots()[0].revision;
+        layout.pin(1, old_revision, Some(old_key), true).unwrap();
+        let pinned_revision = layout.slots()[0].revision;
+
+        // Even after old_key is pruned from runs, a new eligible run on the same pane
+        // supersedes old_key and takes over its exact slot and pin.
+        let new_runs = BTreeMap::from([(new_key, obs(2))]);
+        let mut removed = layout.retired_runs(epoch, &BTreeSet::from([pane]));
+        removed.extend(layout.superseded_runs(&new_runs));
+        assert_eq!(removed, BTreeSet::from([old_key]));
+
+        layout.reconcile(&new_runs, &removed).unwrap();
+        assert!(layout.validate(2, host));
+        assert_eq!(layout.slots()[0].run, Some(new_key));
+        assert!(layout.slots()[0].pinned);
+        assert!(layout.slots()[0].revision > pinned_revision);
+        assert_eq!(layout.ended().collect::<Vec<_>>(), [old_key]);
     }
 }

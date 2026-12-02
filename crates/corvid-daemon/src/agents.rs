@@ -180,6 +180,18 @@ impl Agents {
                 && record.published
         }) {
             record.observe_process(liveness, None, Source::ProcessProbe);
+            if liveness == ProcessLiveness::Unknown
+                && !matches!(record.run.lifecycle.value, Lifecycle::Ended(_))
+            {
+                let mut observed = evidence(Source::ProcessProbe, Confidence::Confirmed);
+                observed.uncertainty =
+                    Some("shell agent launch retired without process exit evidence".to_owned());
+                record.apply(
+                    Uuid::new_v4(),
+                    ObservationKind::ContextEnded(EndReason::ContextReplaced),
+                    observed,
+                );
+            }
             self.dirty.insert(record.run.identity.id);
         }
         self.retire_launch(association);
