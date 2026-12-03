@@ -13,6 +13,7 @@ mod service;
 mod slots;
 mod store;
 
+pub use corvid_hub as hub;
 #[cfg(windows)]
 pub use doctor::{Check, CheckStatus, diagnose};
 pub use ipc::run_native;

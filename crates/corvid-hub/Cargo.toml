@@ -1,0 +1,25 @@
+[package]
+name = "corvid-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Multi-host state, snapshot extraction, and event-diff core for Corvid"
+publish = ["crates-io"]
+
+[dependencies]
+anyhow.workspace = true
+corvid-protocol = { workspace = true, features = ["compio"] }
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+corvid-protocol = { workspace = true, features = ["compio"] }
+
+[lints]
+workspace = true
