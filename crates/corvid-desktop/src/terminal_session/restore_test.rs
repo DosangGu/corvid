@@ -189,6 +189,11 @@ impl AttachedSession {
             job: Some(job),
         })
     }
+
+    async fn detach(self) -> Result<()> {
+        corvid_async::task::spawn_blocking(move || drop(self)).await?;
+        Ok(())
+    }
 }
 
 impl Drop for AttachedSession {
@@ -326,7 +331,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
     );
     // The test daemon shares this executor. Let it process the detach while
     // the Desktop shutdown waits for the acknowledgement on its own thread.
-    corvid_async::task::spawn_blocking(move || drop(first)).await?;
+    first.detach().await?;
     ensure!(
         corvid_client::clients(runtime).await?.clients.is_empty(),
         "Desktop finished detaching before the daemon released its writer"
@@ -354,7 +359,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
     wait_screen(&second.session, &view.pane_id, "CHECK_kept").await?;
     second.session.select(initial.clone(), false);
     wait_view(&second.session, |ui| ui.selected.as_ref() == Some(&initial)).await?;
-    corvid_async::task::spawn_blocking(move || drop(second)).await?;
+    second.detach().await?;
     ensure!(
         store
             .last()
@@ -386,7 +391,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             .send(&view.pane_id, b"exit\r".to_vec(), false)
     );
     wait_disconnected(&reopened.session).await?;
-    drop(reopened);
+    reopened.detach().await?;
     wait_for_client_release(runtime).await?;
 
     let empty = AttachedSession::start(state)?;
@@ -408,7 +413,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             .is_some_and(|saved| saved.location.pane.to_string() == view.pane_id),
         "failed restoration overwrote the saved view"
     );
-    drop(empty);
+    empty.detach().await?;
     let empty = AttachedSession::with_target(
         state,
         store,
@@ -428,7 +433,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
                 && result.status() == corvid_protocol::wire::PaneRestoreStatus::Empty),
         "explicit restore did not preserve the empty shell pane"
     );
-    drop(empty);
+    empty.detach().await?;
     Ok(())
 }
 
@@ -464,7 +469,7 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
         expected.push((selected.selected, selected.terminal_id));
         sessions.push(attached);
     }
-    drop(sessions);
+    corvid_async::task::spawn_blocking(move || drop(sessions)).await?;
     wait_for_client_release(runtime).await?;
     drop(windows);
 
@@ -489,7 +494,7 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
         sessions[0].session.ui().connected,
         "restoration displaced the existing writer"
     );
-    drop(duplicate);
+    duplicate.detach().await?;
     let occupied = sessions[0].session.ui();
     let duplicate = AttachedSession::with_target(
         state,
@@ -509,8 +514,9 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
         }) && sessions[0].session.ui().connected,
         "agent restore displaced an existing writer"
     );
-    drop(duplicate);
-    drop(sessions);
+    duplicate.detach().await?;
+    corvid_async::task::spawn_blocking(move || drop(sessions)).await?;
+    wait_for_client_release(runtime).await?;
     let mut windows = windows;
     registry.close(windows.remove(0))?;
     let remaining_id = windows[0].id;

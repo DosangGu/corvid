@@ -111,8 +111,12 @@ pub(crate) async fn serve_daemon(
             }
         }
     }
-    controls.shutdown().await;
-    clients.shutdown().await;
+    crate::executor::time::timeout(COMMAND_TIMEOUT, controls.shutdown())
+        .await
+        .context("control peer shutdown timed out")?;
+    crate::executor::time::timeout(COMMAND_TIMEOUT, clients.shutdown())
+        .await
+        .context("client peer shutdown timed out")?;
     workspaces.shutdown().await?;
     drop(workspaces);
     crate::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())
