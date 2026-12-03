@@ -370,25 +370,44 @@ impl DirectWorkspace {
                 };
             }
             Target::SplitAxis(raw_axis) => {
-                let axis = match SplitAxis::try_from(raw_axis) {
-                    Ok(SplitAxis::Horizontal) => SplitAxis::Horizontal,
-                    Ok(SplitAxis::Vertical) => SplitAxis::Vertical,
-                    _ => SplitAxis::Horizontal,
-                };
-                let new_pane_id = Uuid::new_v4().to_string();
-                let pane = self.spawn_pane(&new_pane_id, self.grid)?;
                 let target_pane = self.selected.pane_id.clone();
-                let target_tab = self.selected.tab_id.clone();
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.tab_id == target_tab)
-                    && tab
-                        .layout
-                        .split_pane(&target_pane, axis, new_pane_id.clone())
-                {
-                    self.panes.insert(new_pane_id.clone(), pane);
-                    self.selected.pane_id = new_pane_id;
-                }
+                self.split_pane(&target_pane, raw_axis)?;
+            }
+            Target::SplitPane(split) => {
+                self.split_pane(&split.pane_id, split.axis)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn split_pane(&mut self, target_pane: &str, raw_axis: i32) -> Result<()> {
+        let axis = match SplitAxis::try_from(raw_axis) {
+            Ok(SplitAxis::Horizontal) => SplitAxis::Horizontal,
+            Ok(SplitAxis::Vertical) => SplitAxis::Vertical,
+            _ => SplitAxis::Horizontal,
+        };
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.layout.contains(target_pane))
+        else {
+            return Ok(());
+        };
+        let new_pane_id = Uuid::new_v4().to_string();
+        let pane = self.spawn_pane(&new_pane_id, self.grid)?;
+        let tab = &mut self.tabs[tab_index];
+        if tab
+            .layout
+            .split_pane(target_pane, axis, new_pane_id.clone())
+        {
+            let tab_id = tab.tab_id.clone();
+            self.panes.insert(new_pane_id.clone(), pane);
+            self.selected = ViewSelection {
+                workspace_id: self.workspace_id.clone(),
+                tab_id,
+                pane_id: new_pane_id,
+            };
         }
         Ok(())
     }
@@ -916,13 +935,21 @@ pub(super) async fn run(
                             }
                         }
                         Action::Rename(rename) => {
-                            if let Some(tab) = workspace
-                                .tabs
-                                .iter_mut()
-                                .find(|tab| tab.tab_id == workspace.selected.tab_id)
+                            if !rename.pane
+                                && let Some((index, tab)) = workspace
+                                    .tabs
+                                    .iter_mut()
+                                    .enumerate()
+                                    .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
                             {
-                                tab.label = rename.name.clone();
-                                tab.manual_name = Some(rename.name);
+                                let trimmed = rename.name.trim();
+                                if trimmed.is_empty() {
+                                    tab.manual_name = None;
+                                    tab.label = format!("Shell {}", index + 1);
+                                } else {
+                                    tab.label = trimmed.to_owned();
+                                    tab.manual_name = Some(trimmed.to_owned());
+                                }
                                 shared.update_inventory(workspace.inventory(), Vec::new());
                             }
                         }
@@ -1018,6 +1045,7 @@ mod tests {
     fn destination_direct_mode_helpers_round_trip() {
         assert!(!Destination::Local.is_direct());
         assert!(Destination::DirectLocal.is_direct());
+        assert_eq!(Destination::DirectLocal.remote_host_label(), None);
         assert_eq!(
             Destination::Local.with_daemon_mode(false),
             Destination::DirectLocal
@@ -1033,6 +1061,7 @@ mod tests {
         assert!(!ssh.is_direct());
         assert!(direct_ssh.is_direct());
         assert!(direct_ssh.remote().is_none());
+        assert_eq!(direct_ssh.remote_host_label().as_deref(), Some("build"));
         assert_eq!(ssh.with_daemon_mode(false), direct_ssh);
         assert_eq!(direct_ssh.with_daemon_mode(true), ssh);
 
@@ -1044,6 +1073,7 @@ mod tests {
             assert!(!wsl.is_direct());
             assert!(direct_wsl.is_direct());
             assert!(direct_wsl.remote().is_none());
+            assert_eq!(direct_wsl.remote_host_label().as_deref(), Some("Ubuntu"));
             assert_eq!(wsl.with_daemon_mode(false), direct_wsl);
             assert_eq!(direct_wsl.with_daemon_mode(true), wsl);
         }
@@ -1711,5 +1741,119 @@ mod tests {
             .process(b"\x1b]10;?\x07")
             .unwrap();
         assert_eq!(reply, b"\x1b]10;rgb:1111/2222/3333\x07");
+    }
+
+    #[compio::test]
+    async fn direct_session_splits_explicit_target_pane() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Split Target".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pane_a = session.ui().selected.as_ref().unwrap().pane_id.clone();
+
+        session.create(Target::SplitAxis(SplitAxis::Horizontal as i32));
+        let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .is_none_or(|inv| inv.terminals.len() < 2)
+            && std::time::Instant::now() < split_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pane_b = session.ui().selected.as_ref().unwrap().pane_id.clone();
+        assert_ne!(pane_a, pane_b);
+
+        session.create(Target::SplitPane(corvid_protocol::wire::SplitPane {
+            pane_id: pane_a.clone(),
+            axis: SplitAxis::Vertical as i32,
+        }));
+        let split2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .is_none_or(|inv| inv.terminals.len() < 3)
+            && std::time::Instant::now() < split2_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let inv = session.ui().inventory.as_ref().unwrap().clone();
+        assert_eq!(inv.workspaces[0].tabs.len(), 1);
+        assert_eq!(inv.terminals.len(), 3);
+        let pane_c = session.ui().selected.as_ref().unwrap().pane_id.clone();
+        assert_ne!(pane_c, pane_a);
+        assert_ne!(pane_c, pane_b);
+    }
+
+    #[compio::test]
+    async fn direct_session_renames_and_resets_tab_name_without_bumping_epoch() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Rename".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let epoch_before = session.tab_reorder_view().unwrap().view_epoch;
+
+        session.rename_tab("Custom".into(), session.view_revision());
+        let rename_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .is_none_or(|inv| inv.workspaces[0].tabs[0].manual_name.as_deref() != Some("Custom"))
+            && std::time::Instant::now() < rename_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            session.ui().inventory.as_ref().unwrap().workspaces[0].tabs[0].label,
+            "Custom"
+        );
+
+        session.rename_tab("   ".into(), session.view_revision());
+        let reset_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .is_none_or(|inv| inv.workspaces[0].tabs[0].manual_name.is_some())
+            && std::time::Instant::now() < reset_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ui = session.ui();
+        let tab = &ui.inventory.as_ref().unwrap().workspaces[0].tabs[0];
+        assert_eq!(tab.manual_name, None);
+        assert_eq!(tab.label, "Shell 1");
+        assert_eq!(session.tab_reorder_view().unwrap().view_epoch, epoch_before);
     }
 }

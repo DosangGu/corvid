@@ -215,6 +215,17 @@ impl Destination {
             Self::Wsl(distribution) => Some(RemoteHost::Wsl(distribution.clone())),
         }
     }
+
+    pub(crate) fn remote_host_label(&self) -> Option<String> {
+        match self {
+            Self::Local | Self::DirectLocal => None,
+            Self::Ssh(alias) | Self::DirectSsh(alias) => Some(alias.as_str().to_owned()),
+            #[cfg(windows)]
+            Self::Wsl(distribution) | Self::DirectWsl(distribution) => {
+                Some(distribution.as_str().to_owned())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +584,7 @@ impl Shared {
                 ssh_offline: false,
                 reconnect_target: None,
                 inventory_offline: false,
-                remote_host: destination.remote().map(|_| destination.label().to_owned()),
+                remote_host: destination.remote_host_label(),
                 daemon_upgrade_available: None,
                 direct_mode: destination.is_direct(),
             }),
