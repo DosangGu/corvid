@@ -7,11 +7,11 @@ mod restore;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::executor::time::timeout;
 use crate::executor::{Task, blocking};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use corvid_async::{mpsc, oneshot};
 use corvid_core::agent::Provider;
 use corvid_core::layout::{
@@ -24,6 +24,7 @@ use corvid_protocol::wire::{
     TuiInputMode, Viewport as WireViewport, WriterLeaseState,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use uuid::Uuid;
 
 use crate::agents::Agents;
@@ -46,6 +47,7 @@ pub(crate) use focus::{FocusDispatch, FocusRecovery};
 
 pub(crate) const MAX_PTY_WORKERS: usize = 32;
 const EVENT_CAPACITY: usize = 4;
+const WORKSPACE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Reply<T> = Result<T, ProtocolFault>;
 
@@ -1002,22 +1004,21 @@ impl Workspaces {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
-        let (slots, mut workers) = self
-            .registry
-            .request(|registry| {
+        let (slots, mut workers) = timeout(
+            COMMAND_TIMEOUT,
+            self.registry.request(|registry| {
                 (
                     std::mem::take(&mut registry.slots),
                     std::mem::take(&mut registry.retired),
                 )
-            })
-            .await;
+            }),
+        )
+        .await
+        .context("workspace registry shutdown timed out")?;
         for slot in slots.into_values() {
             workers.push(slot.task);
         }
-        for worker in workers {
-            worker.finish().await?;
-        }
-        Ok(())
+        shutdown_workers(workers, WORKSPACE_SHUTDOWN_TIMEOUT).await
     }
 
     fn reserve_slot(
@@ -2398,5 +2399,58 @@ mod title_tests {
         titles.insert(location.pane, "✳ Working on task".to_owned());
         let displayed = layout.display(&titles);
         assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Working on task");
+    }
+}
+
+async fn shutdown_workers(workers: Vec<Task>, limit: Duration) -> Result<()> {
+    let mut pending: FuturesUnordered<_> = workers.into_iter().map(Task::finish).collect();
+    let drain = async {
+        while let Some(result) = pending.next().await {
+            result?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match timeout(limit, drain).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "workspace terminal shutdown timed out ({} worker(s) remaining)",
+            pending.len()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::time::Duration;
+
+    use corvid_async::oneshot;
+
+    use super::shutdown_workers;
+    use crate::executor::{spawn, spawn_worker};
+
+    #[test]
+    fn shutdown_workers_drains_finished_workers_and_reports_remaining_on_timeout() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let immediate = spawn(async {});
+            shutdown_workers(vec![immediate], Duration::from_secs(1))
+                .await
+                .unwrap();
+
+            let (release, released) = oneshot::channel::<()>();
+            let blocked = spawn_worker(move || {
+                let _ = released.blocking_recv();
+            });
+            let error = shutdown_workers(vec![blocked], Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            let _ = release.send(());
+            assert!(
+                error
+                    .to_string()
+                    .contains("workspace terminal shutdown timed out (1 worker(s) remaining)"),
+                "unexpected error: {error:#}"
+            );
+        });
     }
 }
