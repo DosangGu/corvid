@@ -9,8 +9,21 @@ const USER_LIMIT: usize = 128 * 1024;
 const REPLY_LIMIT: usize = 64 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn format_paste(bytes: Vec<u8>, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        [
+            PASTE_START.as_slice(),
+            bytes.as_slice(),
+            PASTE_END.as_slice(),
+        ]
+        .concat()
+    } else {
+        bytes
+    }
+}
+
 #[derive(Default)]
-pub(super) struct InputQueue {
+pub struct InputQueue {
     user: VecDeque<(Vec<u8>, Kind)>,
     replies: VecDeque<Vec<u8>>,
     user_bytes: usize,
@@ -20,16 +33,16 @@ pub(super) struct InputQueue {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub enum Kind {
     Keys,
     Paste,
     Reply,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WriteFailure {
-    pub(super) kind: Kind,
-    pub(super) partial: bool,
+pub struct WriteFailure {
+    pub kind: Kind,
+    pub partial: bool,
 }
 
 struct Batch {
@@ -40,12 +53,11 @@ struct Batch {
 }
 
 impl InputQueue {
-    #[cfg(target_os = "linux")]
-    pub(super) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.user.is_empty() && self.replies.is_empty()
     }
 
-    pub(super) fn user(&mut self, bytes: Vec<u8>) -> bool {
+    pub fn user(&mut self, bytes: Vec<u8>) -> bool {
         if self.user_bytes + bytes.len() > USER_LIMIT {
             return false;
         }
@@ -54,11 +66,11 @@ impl InputQueue {
         true
     }
 
-    pub(super) fn paste_pending(&self) -> bool {
+    pub fn paste_pending(&self) -> bool {
         self.paste_pending
     }
 
-    pub(super) fn interrupted_paste(&self) -> Option<WriteFailure> {
+    pub fn interrupted_paste(&self) -> Option<WriteFailure> {
         self.paste_pending.then(|| WriteFailure {
             kind: Kind::Paste,
             partial: self
@@ -68,20 +80,11 @@ impl InputQueue {
         })
     }
 
-    pub(super) fn paste(&mut self, bytes: Vec<u8>, bracketed: bool) -> bool {
+    pub fn paste(&mut self, bytes: Vec<u8>, bracketed: bool) -> bool {
         if self.paste_pending || bytes.len() > MAX_PASTE_BYTES {
             return false;
         }
-        let bytes = if bracketed {
-            [
-                PASTE_START.as_slice(),
-                bytes.as_slice(),
-                PASTE_END.as_slice(),
-            ]
-            .concat()
-        } else {
-            bytes
-        };
+        let bytes = format_paste(bytes, bracketed);
         if !bytes.is_empty() {
             self.user.push_back((bytes, Kind::Paste));
             self.paste_pending = true;
@@ -89,7 +92,7 @@ impl InputQueue {
         true
     }
 
-    pub(super) fn reply(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub fn reply(&mut self, bytes: Vec<u8>) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -102,7 +105,7 @@ impl InputQueue {
         Ok(())
     }
 
-    pub(super) fn fence(&mut self) {
+    pub fn fence(&mut self) {
         self.user.clear();
         self.user_bytes = 0;
         self.paste_pending = false;
@@ -115,7 +118,7 @@ impl InputQueue {
         }
     }
 
-    pub(super) fn flush(&mut self, writer: &mut impl Write) -> Result<(), WriteFailure> {
+    pub fn flush(&mut self, writer: &mut impl Write) -> Result<(), WriteFailure> {
         for _ in 0..16 {
             if self.active.is_none() {
                 self.active = self.next_batch();
@@ -141,7 +144,7 @@ impl InputQueue {
         Ok(())
     }
 
-    pub(super) fn record_written(&mut self, written: usize) {
+    pub fn record_written(&mut self, written: usize) {
         let batch = self.active.as_mut().expect("PTY write has an active batch");
         batch.sent += written;
         batch.progress = Instant::now();

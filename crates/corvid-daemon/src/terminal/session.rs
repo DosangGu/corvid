@@ -5,8 +5,8 @@ use corvid_core::Viewport;
 use corvid_protocol::wire::TerminalHistory;
 use portable_pty::{CommandBuilder, ExitStatus};
 
-use super::input::{InputQueue, WriteFailure};
 use super::{TerminalPty, TerminalScreen};
+use corvid_vt::input::{InputQueue, WriteFailure};
 
 pub(super) enum ReadState {
     Drained,

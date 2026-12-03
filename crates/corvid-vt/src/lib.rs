@@ -10,8 +10,10 @@ mod ghostty;
 #[cfg(test)]
 mod ghostty_qualification;
 mod history;
+pub mod input;
 mod reply_filter;
 mod sgr;
+pub mod shell;
 mod snapshot;
 
 pub use corvid_protocol::ansi_screen::Width as CellWidth;

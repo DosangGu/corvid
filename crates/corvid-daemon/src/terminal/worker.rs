@@ -29,13 +29,13 @@ use super::commands;
 use super::composition::{Composition, HeaderMotion};
 use super::history_view::{HistoryAction, HistoryView};
 use super::host::HostConfig;
-use super::input::{Kind, WriteFailure};
 use super::keys::{InputMode, KeyCommand, Keymap, TabCommand};
 use super::navigation::{self, Mouse, Overlay};
 use super::paste::Paste;
 use super::status::{self, TuiViewport};
 use super::tabs::{PickerAction, TabPicker};
 use super::title_motion::TitleMotion;
+use corvid_vt::input::{Kind, WriteFailure};
 
 const COMMAND_CAPACITY: usize = 32;
 const TICK: Duration = Duration::from_millis(8);
@@ -1757,13 +1757,13 @@ impl Launch {
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
             if self.provider.is_some() {
-                super::locale::configure_shell(&mut command);
+                corvid_vt::shell::configure_shell(&mut command);
             }
             command.args(argv);
             command
         } else {
             let mut command = CommandBuilder::new_default_prog();
-            super::locale::configure_shell(&mut command);
+            corvid_vt::shell::configure_shell(&mut command);
             command
         };
         if let Some(cwd) = self.cwd {

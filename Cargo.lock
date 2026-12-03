@@ -1517,6 +1517,7 @@ dependencies = [
  "corvid-protocol",
  "ghostty-vt",
  "image",
+ "portable-pty",
  "prost",
  "serde_json",
  "unicode-width 0.2.3",

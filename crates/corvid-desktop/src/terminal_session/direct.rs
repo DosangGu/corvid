@@ -663,33 +663,19 @@ impl Drop for DirectWorkspace {
 }
 
 fn pty_size(grid: Grid) -> PtySize {
-    let pixel_width = u16::try_from(u32::from(grid.cols.get()).saturating_mul(grid.cell_width_px))
-        .unwrap_or(u16::MAX);
-    let pixel_height =
-        u16::try_from(u32::from(grid.rows.get()).saturating_mul(grid.cell_height_px))
-            .unwrap_or(u16::MAX);
-    PtySize {
-        rows: grid.rows.get(),
-        cols: grid.cols.get(),
-        pixel_width,
-        pixel_height,
-    }
+    let viewport = Viewport {
+        cols: grid.cols,
+        rows: grid.rows,
+    };
+    corvid_vt::shell::pty_size(viewport, grid.cell_width_px, grid.cell_height_px)
 }
 
 fn build_command(destination: &Destination, directory: Option<&str>) -> Result<CommandBuilder> {
     let mut command = match destination {
         Destination::DirectLocal => {
-            #[cfg(windows)]
-            let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-            #[cfg(not(windows))]
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-            let mut cmd = CommandBuilder::new(shell);
-            if let Some(dir) = directory
-                && Path::new(dir).is_dir()
-            {
-                cmd.cwd(dir);
-            }
-            cmd
+            return Ok(corvid_vt::shell::default_shell_command(
+                directory.map(Path::new),
+            ));
         }
         Destination::DirectSsh(alias) => {
             ensure!(
@@ -901,13 +887,11 @@ pub(super) async fn run(
                             if view_epoch == shared.snapshot().view_epoch
                                 && let Some(pane) = workspace.active_pane_mut()
                             {
-                                if paste && pane.screen.bracketed_paste() {
-                                    let _ = pane.writer.write_all(corvid_core::PASTE_START);
-                                    let _ = pane.writer.write_all(&bytes);
-                                    let _ = pane.writer.write_all(corvid_core::PASTE_END);
-                                } else {
-                                    let _ = pane.writer.write_all(&bytes);
-                                }
+                                let data = corvid_vt::input::format_paste(
+                                    bytes,
+                                    paste && pane.screen.bracketed_paste(),
+                                );
+                                let _ = pane.writer.write_all(&data);
                                 let _ = pane.writer.flush();
                             }
                         }
