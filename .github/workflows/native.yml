@@ -161,16 +161,73 @@ jobs:
         run: cargo build --locked --release --target ${{ matrix.desktop }} -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui
       - name: Workspace tests
         if: inputs.qualify
-        run: xvfb-run -a cargo test --locked --release --target ${{ matrix.desktop }} --workspace
+        run: xvfb-run -a cargo test --locked --release --target ${{ matrix.desktop }} --workspace --exclude corvid-tui --exclude corvid-daemon --exclude corvid-client --exclude corvid-update
       - name: Workspace lints
         if: inputs.qualify
         run: cargo clippy --locked --release --target ${{ matrix.desktop }} --workspace --all-targets -- -D warnings
-      - name: Linux Desktop title synchronization over SSH
+      - name: Stage Linux UI binaries
         if: inputs.qualify
+        shell: bash
+        run: |
+          mkdir -p target/linux-ui-binaries
+          cp target/${{ matrix.desktop }}/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck} target/linux-ui-binaries/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify
+        with:
+          name: linux-ui-binaries-${{ matrix.desktop }}
+          path: target/linux-ui-binaries/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Stage binaries for Desktop integration
+        if: inputs.package
+        shell: bash
+        run: |
+          mkdir -p target/desktop-binaries
+          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck} target/desktop-binaries/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.package
+        with:
+          name: binaries-desktop-${{ matrix.desktop }}
+          path: target/desktop-binaries/
+          if-no-files-found: error
+
+  linux-desktop-ui:
+    name: Linux Desktop UI (${{ matrix.runner }})
+    if: inputs.qualify
+    needs: linux-desktop
+    strategy: *linux-targets
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zig
+      - name: Install Linux Desktop dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential ncurses-bin libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji
+      - name: Prepare Linux Desktop test environment
+        run: |
+          sudo mkdir -p /run/sshd
+          mkdir -p "$HOME/.corvid-tests"
+          chmod 700 "$HOME/.corvid-tests"
+          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *desktop-cache
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - run: rustup target add ${{ matrix.desktop }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-ui-binaries-${{ matrix.desktop }}
+          path: target/${{ matrix.desktop }}/release
+      - name: Make downloaded UI binaries executable
+        shell: bash
+        run: chmod +x target/${{ matrix.desktop }}/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck}
+      - name: Linux Desktop title synchronization over SSH
         timeout-minutes: 10
         run: python3 tests/ui/linux/test_title_ssh.py --binary target/${{ matrix.desktop }}/release/corvid --target ${{ matrix.desktop }} --release
       - name: Linux Desktop UI interactions
-        if: inputs.qualify
         timeout-minutes: 10
         env:
           CORVID_AGENT_DECK_SCREENSHOT: target/agent-deck-ready.png
@@ -182,18 +239,15 @@ jobs:
           CORVID_SCROLL_PREVIEW_DIR: target
         run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case desktop-lifecycle
       - name: Connected managed SSH updates
-        if: inputs.qualify
         timeout-minutes: 10
         run: xvfb-run -a python3 tests/ui/linux/test_remote_update.py --build target/${{ matrix.desktop }}/release --target ${{ matrix.desktop }} --screenshot target/remote-update-prompt.png
       - name: Linux Agent Deck card focus
-        if: inputs.qualify
         timeout-minutes: 5
         env:
           CORVID_DECK_HISTORY_SCREENSHOT: target/agent-deck-run-history.png
           CORVID_DECK_TOOLTIP_SCREENSHOT: target/agent-deck-tooltip.png
         run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case deck-focus
       - name: Linux Agent Deck UI tests
-        if: inputs.qualify
         timeout-minutes: 5
         env:
           CORVID_MULTI_HOST_GRID_SCREENSHOT: ${{ github.workspace }}/target/agent-deck-multi-host.png
@@ -202,13 +256,11 @@ jobs:
           trap 'rm -rf -- "$runtime"' EXIT
           XDG_RUNTIME_DIR="$runtime" xvfb-run -a cargo test --locked --release --target ${{ matrix.desktop }} -p corvid-agent-deck-ui --features ui-tests --test linux_deck -- --nocapture --test-threads=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.qualify
         with:
           name: remote-update-preview-${{ matrix.desktop }}
           path: target/remote-update-prompt.png
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.qualify
         with:
           name: agent-deck-preview-${{ matrix.desktop }}
           path: |
@@ -219,7 +271,6 @@ jobs:
             target/agent-deck-tooltip.png
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.qualify
         with:
           name: workspace-directory-preview-${{ matrix.desktop }}
           path: |
@@ -239,18 +290,6 @@ jobs:
           name: native-ui-failure-${{ matrix.desktop }}
           path: target/ui-tests/
           if-no-files-found: ignore
-      - name: Stage binaries for Desktop integration
-        if: inputs.package
-        shell: bash
-        run: |
-          mkdir -p target/desktop-binaries
-          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck} target/desktop-binaries/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.package
-        with:
-          name: binaries-desktop-${{ matrix.desktop }}
-          path: target/desktop-binaries/
-          if-no-files-found: error
 
   windows-runtime:
     name: Windows Runtime (${{ matrix.runner }})

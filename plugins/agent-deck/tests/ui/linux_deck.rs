@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use async_process::{Child, Command};
@@ -322,16 +322,25 @@ async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() 
         deck.try_status()?.is_none(),
         "the original Deck exited during relaunch"
     );
-    let visible = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--name", "^Corvid Agent Deck$"])
-        .output()
-        .await?;
-    assert_eq!(
-        String::from_utf8(visible.stdout)?
+    let visible_deadline = Instant::now() + COMMAND_TIMEOUT;
+    loop {
+        let visible = Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--name", "^Corvid Agent Deck$"])
+            .output()
+            .await?;
+        let windows = String::from_utf8(visible.stdout)?
             .lines()
-            .collect::<Vec<_>>(),
-        [window.as_str()]
-    );
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if windows == [window.as_str()] {
+            break;
+        }
+        ensure!(
+            Instant::now() < visible_deadline,
+            "timed out waiting for visible Corvid Agent Deck window {window:?}; last={windows:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
 
     // A Deck opened from Desktop still uses the shared endpoint for its own
     // host, even when a legacy registration is present.
