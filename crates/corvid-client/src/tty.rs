@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -6,12 +7,13 @@ use anyhow::{Context, Result, ensure};
 use compio::runtime::fd::PollFd as TtyFd;
 use corvid_core::Viewport;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
-use nix::libc::{O_NOCTTY, O_NONBLOCK};
+use nix::libc::{O_NOCTTY, O_NONBLOCK, STDOUT_FILENO, TIOCGWINSZ, ioctl, winsize};
 use nix::sys::termios::{FlushArg, tcflush};
 
 pub(crate) struct Tty {
     input: TtyFd<File>,
     output: TtyFd<File>,
+    kitty_graphics: Cell<bool>,
 }
 
 impl Tty {
@@ -26,6 +28,37 @@ impl Tty {
     pub(crate) fn viewport() -> Result<Viewport> {
         let (cols, rows) = size()?;
         Viewport::new(cols, rows).with_context(|| format!("terminal reports {cols}×{rows} cells"))
+    }
+
+    pub(crate) fn viewport_with_cell_size() -> Result<(Viewport, u32, u32)> {
+        let mut ws = winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // Safety: `ws` is a valid, stack-allocated `winsize` struct passed to `TIOCGWINSZ`.
+        let rc = unsafe { ioctl(STDOUT_FILENO, TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            let viewport = Viewport::new(ws.ws_col, ws.ws_row)
+                .with_context(|| format!("terminal reports {}×{} cells", ws.ws_col, ws.ws_row))?;
+            let cell_width_px = if ws.ws_xpixel > 0 {
+                u32::from(ws.ws_xpixel) / u32::from(ws.ws_col)
+            } else {
+                0
+            };
+            let cell_height_px = if ws.ws_ypixel > 0 {
+                u32::from(ws.ws_ypixel) / u32::from(ws.ws_row)
+            } else {
+                0
+            };
+            return Ok((viewport, cell_width_px, cell_height_px));
+        }
+        Ok((Self::viewport()?, 0, 0))
+    }
+
+    pub(crate) fn enable_kitty_graphics(&self) {
+        self.kitty_graphics.set(true);
     }
 
     pub(crate) fn enter(_mouse: bool) -> Result<Self> {
@@ -49,7 +82,11 @@ impl Tty {
             .open(output_path)?;
         let (input, output) = (TtyFd::new(input)?, TtyFd::new(output)?);
         enable_raw_mode()?;
-        let tty = Self { input, output };
+        let tty = Self {
+            input,
+            output,
+            kitty_graphics: Cell::new(false),
+        };
         tty.discard_input()?;
         Ok(tty)
     }
@@ -107,6 +144,9 @@ impl Tty {
 impl Drop for Tty {
     fn drop(&mut self) {
         let mut output = self.output_file();
+        if self.kitty_graphics.get() {
+            let _ = output.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
         let _ = output.write_all(
             b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l",
         );
