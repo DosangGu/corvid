@@ -1022,7 +1022,10 @@ impl Render for RunDetails {
 }
 
 fn provider(run: &PresentedRun) -> &str {
-    if let Some(name) = corvid_agent_deck_core::provider::known_display_name(run.provider) {
+    if let Some(name) = corvid_agent_deck_core::provider::known_display_name_with_id(
+        run.provider_id.as_deref(),
+        run.provider,
+    ) {
         return name;
     }
     if let Some(app) = run
@@ -1430,5 +1433,13 @@ mod tests {
         unverified.collection = AgentCollection::Degraded as i32;
         unverified.unverified_requests = 1;
         assert_eq!(status(&unverified, false).0, "Check terminal");
+    }
+
+    #[test]
+    fn provider_displays_extensible_provider_id_for_terminal_runs() {
+        let mut run = available(AgentBadge::Working);
+        run.provider = corvid_protocol::wire::AgentProvider::Terminal as i32;
+        run.provider_id = Some("aider".to_owned());
+        assert_eq!(provider(&run), "aider");
     }
 }

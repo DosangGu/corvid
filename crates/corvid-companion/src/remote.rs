@@ -392,6 +392,7 @@ impl ObservedRun {
                 unverified_requests: summary.unverified_requests,
                 last_response_unix_ms: summary.response_observed_unix_ms,
                 last_observed_unix_ms,
+                provider_id: summary.provider_id.clone(),
                 ..Default::default()
             },
             retire: process_exited || context_replaced,

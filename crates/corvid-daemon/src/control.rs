@@ -14,7 +14,7 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_REGISTRY_CAPABILITY, PeerRole, ProtocolFault, Session,
     accept_hello_with_compatibility,
 };
 use prost::Message;
@@ -37,6 +37,7 @@ const CAPABILITIES: &[&str] = &[
     SNAPSHOT_CAPABILITY,
     WATCH_CAPABILITY,
     HISTORY_CAPABILITY,
+    PROVIDER_REGISTRY_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     PAIR_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]

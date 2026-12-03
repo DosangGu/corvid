@@ -18,6 +18,7 @@ mod platform;
 mod process;
 mod projection;
 mod provider;
+mod provider_registry;
 mod publication;
 mod snapshot;
 pub mod terminal;
