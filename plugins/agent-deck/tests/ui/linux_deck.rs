@@ -466,10 +466,28 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     .await
     .context("waiting for initial Agent Deck run sync")??;
 
-    // Capture inside the initial 1.2s pause, then inside the active scroll phase.
-    sleep(Duration::from_millis(350)).await;
+    // Wait for the initial card paint to settle before capturing frame1.
     let frame1_path = root.path().join("frame1.png");
-    capture_focused(&frame1_path).await?;
+    let frame1 = timeout(COMMAND_TIMEOUT, async {
+        let mut prev: Option<image::DynamicImage> = None;
+        loop {
+            capture_focused(&frame1_path).await?;
+            let candidate = image::open(&frame1_path)?;
+            let (w, h) = candidate.dimensions();
+            let band = card_title_band(0, w, h);
+            let painted = band_has_multiple_colors(&candidate, band);
+            let settled = prev.as_ref().is_some_and(|previous| {
+                previous.dimensions() == (w, h) && diff_pixels(previous, &candidate, band) == 0
+            });
+            if painted && settled {
+                return Ok::<image::DynamicImage, anyhow::Error>(candidate);
+            }
+            prev = Some(candidate);
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .context("waiting for initial Agent Deck card paint to settle")??;
     sleep(Duration::from_millis(1800)).await;
     let frame2_path = root.path().join("frame2.png");
     capture_focused(&frame2_path).await?;
@@ -481,7 +499,6 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
         std::fs::copy(&frame2_path, dir.join("deck-marquee-frame2.png"))?;
     }
 
-    let frame1 = image::open(&frame1_path)?;
     let frame2 = image::open(&frame2_path)?;
     ensure!(
         frame1.dimensions() == frame2.dimensions(),
@@ -516,6 +533,24 @@ fn card_title_band(index: u32, image_width: u32, image_height: u32) -> (u32, u32
     let y0 = row0_bottom.saturating_sub(34);
     let y1 = row0_bottom.saturating_sub(4).min(image_height);
     (x0, y0, x1, y1)
+}
+
+fn band_has_multiple_colors(
+    image: &image::DynamicImage,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+) -> bool {
+    if x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    let first = image.get_pixel(x0, y0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if image.get_pixel(x, y) != first {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn diff_pixels(
