@@ -397,19 +397,30 @@ impl Ghostty {
         self.commands.push_back(command);
     }
 
-    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
-        if enabled {
+    pub(super) fn set_kitty_graphics_policy(
+        &mut self,
+        policy: crate::KittyGraphicsPolicy,
+    ) -> Result<()> {
+        if policy.enabled {
             self.terminal
                 .set_kitty_image_storage_limit(32 * 1024 * 1024)?;
             self.terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
-            self.terminal.set_kitty_image_from_file_allowed(false)?;
             self.terminal
-                .set_kitty_image_from_shared_mem_allowed(false)?;
+                .set_kitty_image_from_file_allowed(policy.allow_file_transfer)?;
+            self.terminal
+                .set_kitty_image_from_shared_mem_allowed(policy.allow_file_transfer)?;
+            let temp_dir = policy.allow_file_transfer.then(std::env::temp_dir);
+            self.terminal
+                .set_kitty_image_temp_file_dir(temp_dir.as_deref().and_then(|p| p.to_str()))?;
         } else {
             self.terminal.set_kitty_image_storage_limit(0)?;
             self.terminal.set_apc_max_bytes_kitty(Some(4096))?;
+            self.terminal.set_kitty_image_from_file_allowed(false)?;
+            self.terminal
+                .set_kitty_image_from_shared_mem_allowed(false)?;
+            self.terminal.set_kitty_image_temp_file_dir(None)?;
         }
-        self.kitty_graphics_enabled = enabled;
+        self.kitty_graphics_enabled = policy.enabled;
         Ok(())
     }
 

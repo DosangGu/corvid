@@ -27,7 +27,7 @@ pub struct TerminalPty {
 impl TerminalPty {
     pub fn spawn(command: CommandBuilder, viewport: Viewport) -> Result<Self> {
         let interactive_shell = interactive_shell(&command);
-        let pair = native_pty_system().openpty(size(viewport))?;
+        let pair = native_pty_system().openpty(size(viewport, 0, 0))?;
         let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let output = output_thread(reader)?;
@@ -53,8 +53,14 @@ impl TerminalPty {
         })
     }
 
-    pub fn resize(&self, viewport: Viewport) -> Result<()> {
-        self.master.resize(size(viewport))
+    pub fn resize(
+        &self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
+        self.master
+            .resize(size(viewport, cell_width_px, cell_height_px))
     }
 
     pub(super) fn foreground_shell(&self, _marked_prompt: bool) -> bool {
@@ -242,11 +248,15 @@ fn input_thread(mut writer: impl Write + Send + 'static) -> io::Result<InputPipe
     Ok((input, completion))
 }
 
-fn size(viewport: Viewport) -> PtySize {
+fn size(viewport: Viewport, cell_width_px: u32, cell_height_px: u32) -> PtySize {
+    let pixel_width = u16::try_from(u32::from(viewport.cols.get()).saturating_mul(cell_width_px))
+        .unwrap_or(u16::MAX);
+    let pixel_height = u16::try_from(u32::from(viewport.rows.get()).saturating_mul(cell_height_px))
+        .unwrap_or(u16::MAX);
     PtySize {
         rows: viewport.rows.get(),
         cols: viewport.cols.get(),
-        pixel_width: 0,
-        pixel_height: 0,
+        pixel_width,
+        pixel_height,
     }
 }

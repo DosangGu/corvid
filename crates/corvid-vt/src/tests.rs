@@ -1241,6 +1241,55 @@ fn supports_kitty_graphics_queries_placements_png_encoding_and_cell_size() {
 }
 
 #[test]
+fn enforces_kitty_graphics_file_transfer_policy() {
+    use base64::Engine as _;
+
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+    let allowed_path = temp_dir.join(format!("tty-graphics-protocol-corvid-{pid}-ok.rgba"));
+    let denied_path = temp_dir.join(format!("tty-graphics-protocol-corvid-{pid}-deny.rgba"));
+    std::fs::write(&allowed_path, [255, 0, 0, 255]).unwrap();
+    std::fs::write(&denied_path, [0, 255, 0, 255]).unwrap();
+
+    let denied_b64 =
+        base64::engine::general_purpose::STANDARD.encode(denied_path.to_string_lossy().as_bytes());
+    let mut remote = terminal(20, 6);
+    remote
+        .set_kitty_graphics_policy(crate::KittyGraphicsPolicy::remote())
+        .unwrap();
+    let _ = remote
+        .resize_with_cell_size(Viewport::new(20, 6).unwrap(), 8, 16)
+        .unwrap();
+    let deny_seq = format!("\x1b_Gi=10,a=T,t=t,f=32,s=1,v=1,c=1,r=1;{denied_b64}\x1b\\");
+    let _ = remote.process(deny_seq.as_bytes()).unwrap();
+    assert!(remote.image_placements().unwrap().is_empty());
+    let _ = std::fs::remove_file(&denied_path);
+
+    let allowed_b64 =
+        base64::engine::general_purpose::STANDARD.encode(allowed_path.to_string_lossy().as_bytes());
+    let mut local = terminal(20, 6);
+    local
+        .set_kitty_graphics_policy(crate::KittyGraphicsPolicy::local())
+        .unwrap();
+    let _ = local
+        .resize_with_cell_size(Viewport::new(20, 6).unwrap(), 8, 16)
+        .unwrap();
+    let allow_seq = format!("\x1b_Gi=11,a=T,t=t,f=32,s=1,v=1,c=1,r=1;{allowed_b64}\x1b\\");
+    let reply = local.process(allow_seq.as_bytes()).unwrap();
+    assert_eq!(
+        reply,
+        b"\x1b_Gi=11;OK\x1b\\",
+        "reply={}",
+        String::from_utf8_lossy(&reply)
+    );
+    let placements = local.image_placements().unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, 11);
+    assert!(local.encode_image_png(11).unwrap().is_some());
+    let _ = std::fs::remove_file(&allowed_path);
+}
+
+#[test]
 fn tracks_osc72_dnd_registration_requests_and_resets() {
     let mut terminal = terminal(20, 4);
     assert!(terminal.dnd_accept_mimes().is_empty());

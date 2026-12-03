@@ -20,6 +20,35 @@ pub use snapshot::ScreenSnapshot;
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KittyGraphicsPolicy {
+    pub enabled: bool,
+    pub allow_file_transfer: bool,
+}
+
+impl KittyGraphicsPolicy {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            allow_file_transfer: false,
+        }
+    }
+
+    pub const fn local() -> Self {
+        Self {
+            enabled: true,
+            allow_file_transfer: true,
+        }
+    }
+
+    pub const fn remote() -> Self {
+        Self {
+            enabled: true,
+            allow_file_transfer: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedTerminalImage {
     pub generation: u64,
@@ -149,7 +178,15 @@ impl TerminalScreen {
     }
 
     pub fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.engine.set_kitty_graphics_enabled(enabled)
+        self.set_kitty_graphics_policy(if enabled {
+            KittyGraphicsPolicy::remote()
+        } else {
+            KittyGraphicsPolicy::disabled()
+        })
+    }
+
+    pub fn set_kitty_graphics_policy(&mut self, policy: KittyGraphicsPolicy) -> Result<()> {
+        self.engine.set_kitty_graphics_policy(policy)
     }
 
     pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {

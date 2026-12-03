@@ -7,12 +7,16 @@ use corvid_core::Viewport;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 
-fn pty_size(viewport: Viewport) -> PtySize {
+fn pty_size(viewport: Viewport, cell_width_px: u32, cell_height_px: u32) -> PtySize {
+    let pixel_width = u16::try_from(u32::from(viewport.cols.get()).saturating_mul(cell_width_px))
+        .unwrap_or(u16::MAX);
+    let pixel_height = u16::try_from(u32::from(viewport.rows.get()).saturating_mul(cell_height_px))
+        .unwrap_or(u16::MAX);
     PtySize {
         rows: viewport.rows.get(),
         cols: viewport.cols.get(),
-        pixel_width: 0,
-        pixel_height: 0,
+        pixel_width,
+        pixel_height,
     }
 }
 
@@ -24,7 +28,7 @@ pub struct TerminalPty {
 
 impl TerminalPty {
     pub fn spawn(command: CommandBuilder, viewport: Viewport) -> Result<Self> {
-        let pair = native_pty_system().openpty(pty_size(viewport))?;
+        let pair = native_pty_system().openpty(pty_size(viewport, 0, 0))?;
         let raw_fd = pair
             .master
             .as_raw_fd()
@@ -44,8 +48,14 @@ impl TerminalPty {
         })
     }
 
-    pub fn resize(&self, viewport: Viewport) -> Result<()> {
-        self.master.resize(pty_size(viewport))
+    pub fn resize(
+        &self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
+        self.master
+            .resize(pty_size(viewport, cell_width_px, cell_height_px))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {

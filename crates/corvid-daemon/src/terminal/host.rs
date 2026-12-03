@@ -81,6 +81,8 @@ struct Request {
     image_id: u32,
     #[prost(uint64, tag = "14")]
     now_ms: u64,
+    #[prost(bool, tag = "15")]
+    allow_file_transfer: bool,
 }
 
 #[derive(Message)]
@@ -424,10 +426,14 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+    pub(super) fn set_kitty_graphics_policy(
+        &mut self,
+        policy: corvid_vt::KittyGraphicsPolicy,
+    ) -> Result<()> {
         let response = self.call(Request {
             operation: Operation::SetKittyGraphics as i32,
-            incremental: enabled,
+            incremental: policy.enabled,
+            allow_file_transfer: policy.allow_file_transfer,
             ..Default::default()
         })?;
         ensure!(
@@ -867,7 +873,10 @@ impl Host {
             Operation::SetKittyGraphics => {
                 self.session
                     .screen
-                    .set_kitty_graphics_enabled(request.incremental)?;
+                    .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy {
+                        enabled: request.incremental,
+                        allow_file_transfer: request.allow_file_transfer,
+                    })?;
             }
             Operation::GetImage => {
                 if let Some(image) = self.session.screen.encode_image_png(request.image_id)? {
