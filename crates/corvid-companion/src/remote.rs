@@ -32,6 +32,7 @@ pub(crate) struct ObservedRun {
     pub(crate) retire: bool,
     latest_alert: Option<(u64, String)>,
     latest_result: Option<(u64, bool)>,
+    latest_unlinked_input: Option<u64>,
 }
 
 impl Remote {
@@ -175,12 +176,17 @@ impl Remote {
                             .and_then(|id| requests.get(&(alert.agent_run_id.as_str(), id)));
                         match AttentionReason::try_from(alert.reason) {
                             Ok(AttentionReason::Input)
-                                if request.is_some_and(|request| pending(request))
-                                    || (request.is_none()
-                                        && run.display.last_badge
-                                            == AgentBadge::NeedsInput as i32) =>
+                                if request.is_some_and(|request| pending(request)) =>
                             {
                                 run.note_pending_since(alert.created_unix_ms);
+                            }
+                            Ok(AttentionReason::Input)
+                                if alert.request_id.is_none()
+                                    && run.display.last_badge == AgentBadge::NeedsInput as i32
+                                    && alert.created_unix_ms != 0 =>
+                            {
+                                run.latest_unlinked_input =
+                                    run.latest_unlinked_input.max(Some(alert.created_unix_ms));
                             }
                             Ok(AttentionReason::Response | AttentionReason::Failure) => {
                                 run.latest_result = run.latest_result.max(Some((
@@ -246,6 +252,11 @@ impl Remote {
             .attention
             .truncate(crate::PRESENTATION_ATTENTION_LIMIT);
         for run in remote.runs.values_mut() {
+            if run.display.pending_since_unix_ms.is_none()
+                && let Some(time) = run.latest_unlinked_input
+            {
+                run.note_pending_since(time);
+            }
             let active = run.display.last_badge == AgentBadge::Working as i32
                 || PromptObservation::try_from(run.display.prompt_observation).is_ok_and(
                     |observation| {
@@ -281,6 +292,7 @@ impl ObservedRun {
             retire: false,
             latest_alert: None,
             latest_result: None,
+            latest_unlinked_input: None,
         }
     }
 
@@ -384,6 +396,7 @@ impl ObservedRun {
             retire: process_exited || context_replaced,
             latest_alert: None,
             latest_result: None,
+            latest_unlinked_input: None,
         }
     }
 }
