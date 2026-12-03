@@ -1073,6 +1073,99 @@ fn priority_uses_request_opening_time_and_only_the_latest_unread_result() {
 }
 
 #[test]
+fn unlinked_input_alerts_use_latest_timestamp_instead_of_earlier_turns() {
+    let osc_run = Uuid::new_v4();
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let mut state = agent(osc_run, &location, 1);
+    state.summary.as_mut().unwrap().badge = AgentBadge::NeedsInput as i32;
+    let mut bodies = vec![workspace(&location), Body::Agent(Box::new(state))];
+    for (created, acknowledged) in [(10, Some(20)), (50, None), (100, None)] {
+        bodies.push(Body::Attention(AttentionState {
+            agent_run_id: osc_run.to_string(),
+            attention_id: Uuid::new_v4().to_string(),
+            reason: AttentionReason::Input as i32,
+            created_unix_ms: created,
+            acknowledged_unix_ms: acknowledged,
+            request_id: None,
+        }));
+    }
+    let cache = snapshot(
+        bodies
+            .into_iter()
+            .map(|body| SnapshotEntity { body: Some(body) })
+            .collect(),
+    );
+    let remote = Remote::read(&cache, &Uuid::new_v4().to_string()).unwrap();
+    let display = &remote.runs.values().next().unwrap().display;
+    assert_eq!(display.pending_since_unix_ms, Some(100));
+}
+
+#[test]
+fn pending_request_ignores_older_unlinked_and_resolved_input_alerts() {
+    let run_id = Uuid::new_v4();
+    let location = ViewSelection {
+        workspace_id: Uuid::new_v4().to_string(),
+        tab_id: Uuid::new_v4().to_string(),
+        pane_id: Uuid::new_v4().to_string(),
+    };
+    let resolved_request = Uuid::new_v4().to_string();
+    let active_request = Uuid::new_v4().to_string();
+    let mut state = agent(run_id, &location, 1);
+    state.summary.as_mut().unwrap().badge = AgentBadge::NeedsInput as i32;
+    let mut bodies = vec![
+        workspace(&location),
+        Body::Agent(Box::new(state)),
+        Body::Request(RequestState {
+            agent_run_id: run_id.to_string(),
+            request_id: resolved_request.clone(),
+            kind: InputRequestKind::Question as i32,
+            status: InputRequestStatus::Resolved as i32,
+            evidence: Some(EvidenceState {
+                observed_unix_ms: 6,
+                ..evidence()
+            }),
+        }),
+        Body::Request(RequestState {
+            agent_run_id: run_id.to_string(),
+            request_id: active_request.clone(),
+            kind: InputRequestKind::Question as i32,
+            status: InputRequestStatus::Pending as i32,
+            evidence: Some(EvidenceState {
+                observed_unix_ms: 80,
+                ..evidence()
+            }),
+        }),
+    ];
+    for (created, request_id) in [
+        (5, Some(resolved_request)),
+        (10, None),
+        (70, Some(active_request)),
+    ] {
+        bodies.push(Body::Attention(AttentionState {
+            agent_run_id: run_id.to_string(),
+            attention_id: Uuid::new_v4().to_string(),
+            reason: AttentionReason::Input as i32,
+            created_unix_ms: created,
+            acknowledged_unix_ms: None,
+            request_id,
+        }));
+    }
+    let cache = snapshot(
+        bodies
+            .into_iter()
+            .map(|body| SnapshotEntity { body: Some(body) })
+            .collect(),
+    );
+    let remote = Remote::read(&cache, &Uuid::new_v4().to_string()).unwrap();
+    let display = &remote.runs.values().next().unwrap().display;
+    assert_eq!(display.pending_since_unix_ms, Some(70));
+}
+
+#[test]
 fn degraded_recovered_runs_project_inferred_badge_while_keeping_degraded_collection() {
     let working_run = Uuid::new_v4();
     let ready_run = Uuid::new_v4();
