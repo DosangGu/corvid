@@ -425,6 +425,7 @@ impl TuiConnection<'_> {
                 Some(provider) = self.client_events.notices.recv() => {
                     self.send(None, Body::AgentResponded(AgentResponded {
                         provider: crate::projection::provider(provider) as i32,
+                        provider_id: None,
                     })).await?;
                 }
                 ready = self.pane_stream.next_ready() => {
@@ -1607,6 +1608,7 @@ mod tests {
             expected_view_revision: Some(2),
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: None,
         };
         assert!(matches!(
             create_destination(&new_tab, 2).await,
@@ -1620,6 +1622,7 @@ mod tests {
             expected_view_revision: Some(2),
             target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
             agent_provider: Some(AgentProvider::Codex as i32),
+            agent_provider_id: None,
         };
         assert!(matches!(
             create_destination(&split, 2).await,
@@ -1633,6 +1636,7 @@ mod tests {
                 axis: SplitAxis::Vertical as i32,
             })),
             agent_provider: Some(AgentProvider::Antigravity as i32),
+            agent_provider_id: None,
         };
         assert!(matches!(
             create_destination(&split_pane, 2).await,
@@ -1651,6 +1655,7 @@ mod tests {
                 pane_id: pane_id.to_string(),
             })),
             agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: None,
         };
         assert!(matches!(
             create_destination(&open_pane, 2).await,
@@ -1661,6 +1666,7 @@ mod tests {
             expected_view_revision: Some(2),
             target: Some(Target::WorkspaceLabel("ws".into())),
             agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: None,
         };
         assert!(create_destination(&workspace_target, 2).await.is_err());
     }

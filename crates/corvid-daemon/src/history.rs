@@ -213,6 +213,7 @@ impl RunRecord {
                 .collect(),
             agent_run_id: run_id,
             last_exit_code,
+            provider_id: None,
         }
     }
 }

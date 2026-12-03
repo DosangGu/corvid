@@ -44,6 +44,96 @@ impl Provider {
     }
 }
 
+/// Extensible provider identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderId(String);
+
+impl ProviderId {
+    pub const CLAUDE: &'static str = "claude";
+    pub const CODEX: &'static str = "codex";
+    pub const ANTIGRAVITY: &'static str = "antigravity";
+    pub const TERMINAL: &'static str = "terminal";
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        Self::is_valid(&normalized).then_some(Self(normalized))
+    }
+
+    pub fn is_valid(raw: &str) -> bool {
+        !raw.is_empty()
+            && raw.len() <= 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn from_provider(provider: Provider) -> Self {
+        let raw = match provider {
+            Provider::Claude => Self::CLAUDE,
+            Provider::Codex => Self::CODEX,
+            Provider::Antigravity => Self::ANTIGRAVITY,
+            Provider::Terminal => Self::TERMINAL,
+            #[cfg(feature = "test-provider")]
+            Provider::Fixture => "fixture",
+            #[cfg(feature = "test-provider")]
+            Provider::FixtureManual => "fixture_manual",
+            #[cfg(feature = "test-provider")]
+            Provider::FixtureUnverified => "fixture_unverified",
+        };
+        Self(raw.to_owned())
+    }
+
+    pub fn into_known_provider(&self) -> Option<Provider> {
+        match self.0.as_str() {
+            Self::CLAUDE => Some(Provider::Claude),
+            Self::CODEX => Some(Provider::Codex),
+            Self::ANTIGRAVITY => Some(Provider::Antigravity),
+            Self::TERMINAL => Some(Provider::Terminal),
+            #[cfg(feature = "test-provider")]
+            "fixture" => Some(Provider::Fixture),
+            #[cfg(feature = "test-provider")]
+            "fixture_manual" => Some(Provider::FixtureManual),
+            #[cfg(feature = "test-provider")]
+            "fixture_unverified" => Some(Provider::FixtureUnverified),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ProviderId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Provider> for ProviderId {
+    fn from(provider: Provider) -> Self {
+        Self::from_provider(provider)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDescriptor {
+    pub id: ProviderId,
+    pub display_name: String,
+    pub osc_app_names: Vec<String>,
+    pub command_names: Vec<String>,
+    pub launchable: bool,
+    pub icon_hint: Option<String>,
+    pub accent_color: Option<String>,
+}
+
 /// A provider conversation, independent of a process, pane, or daemon epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionKey {
@@ -550,5 +640,45 @@ impl AgentRun {
         let acked = self.acknowledge(attention_id, unix_ms);
         let cleared_response = std::mem::replace(&mut self.correlation.response_for_prompt, false);
         acked || cleared_response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_id_parse_and_validation() {
+        assert_eq!(
+            ProviderId::parse("  Aider-CLI_2 ")
+                .as_ref()
+                .map(ProviderId::as_str),
+            Some("aider-cli_2")
+        );
+        assert!(ProviderId::is_valid("aider-cli_2"));
+        assert!(!ProviderId::is_valid("Aider"));
+        assert!(!ProviderId::is_valid(""));
+        assert!(!ProviderId::is_valid("a\nb"));
+        assert!(!ProviderId::is_valid("a.b"));
+        assert!(!ProviderId::is_valid(&"a".repeat(65)));
+        assert!(ProviderId::is_valid(&"a".repeat(64)));
+        assert!(ProviderId::parse("").is_none());
+        assert!(ProviderId::parse("bad/id").is_none());
+        assert!(ProviderId::parse(&"x".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn provider_id_round_trips_known_providers() {
+        for provider in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Antigravity,
+            Provider::Terminal,
+        ] {
+            let id = ProviderId::from_provider(provider);
+            assert_eq!(id.into_known_provider(), Some(provider));
+        }
+        let custom = ProviderId::parse("gemini-cli").unwrap();
+        assert_eq!(custom.into_known_provider(), None);
     }
 }
