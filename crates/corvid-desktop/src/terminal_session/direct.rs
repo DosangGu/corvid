@@ -721,6 +721,17 @@ pub(super) async fn run(
                 std::future::pending::<()>().await;
             }
         };
+        let hold_deadline = workspace
+            .active_pane()
+            .and_then(|pane| pane.screen.render_hold_deadline());
+        let hold_sleep = async {
+            if let Some(deadline) = hold_deadline {
+                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         corvid_async::select! {
             _ = anim_sleep => {
                 if let Some(pane) = workspace.active_pane_mut() {
@@ -729,6 +740,14 @@ pub(super) async fn run(
                     if !pane.screen.is_render_held(std::time::Instant::now()) {
                         workspace.publish_active_screen(shared);
                     }
+                }
+            },
+            _ = hold_sleep => {
+                if workspace
+                    .active_pane_mut()
+                    .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+                {
+                    workspace.publish_active_screen(shared);
                 }
             },
             event = events_rx.recv() => match event {
@@ -832,9 +851,22 @@ pub(super) async fn run(
                         other => other,
                     };
                     match action {
-                        Action::Input { bytes, .. } => {
-                            if let Some(pane) = workspace.active_pane_mut() {
-                                let _ = pane.writer.write_all(&bytes);
+                        Action::Input {
+                            view_epoch,
+                            bytes,
+                            paste,
+                            ..
+                        } => {
+                            if view_epoch == shared.snapshot().view_epoch
+                                && let Some(pane) = workspace.active_pane_mut()
+                            {
+                                if paste && pane.screen.bracketed_paste() {
+                                    let _ = pane.writer.write_all(corvid_core::PASTE_START);
+                                    let _ = pane.writer.write_all(&bytes);
+                                    let _ = pane.writer.write_all(corvid_core::PASTE_END);
+                                } else {
+                                    let _ = pane.writer.write_all(&bytes);
+                                }
                                 let _ = pane.writer.flush();
                             }
                         }
@@ -1423,6 +1455,131 @@ mod tests {
             session.tab_reorder_view().unwrap().view_epoch,
             epoch_before,
             "reordering tabs must not bump view_epoch"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[compio::test]
+    async fn direct_session_wraps_bracketed_paste_and_checks_epoch() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Paste".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert!(session.send(
+            &active_pane,
+            b"printf '\\033[?2004h'; sh -c 'stty -echo raw; printf \"PASTE-%s\\n\" READY; dd bs=1 count=17 2>/dev/null | od -An -tx1; stty sane'\n".to_vec(),
+            false,
+        ));
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut ready = false;
+        while std::time::Instant::now() < ready_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && screen.contents().contains("PASTE-READY")
+            {
+                ready = true;
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ready, "expected paste reader to become ready");
+
+        assert!(session.send(&active_pane, b"hello".to_vec(), true));
+        let paste_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_bracketed = false;
+        while std::time::Instant::now() < paste_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane) {
+                let compact: String = screen.contents().split_whitespace().collect();
+                if compact.contains("1b5b3230307e68656c6c6f1b5b3230317e") {
+                    saw_bracketed = true;
+                    break;
+                }
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_bracketed,
+            "expected pasted bytes to be wrapped with bracketed paste markers"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[compio::test]
+    async fn direct_session_flushes_stalled_synchronized_output_after_hold_timeout() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Sync".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert!(session.send(
+            &active_pane,
+            b"printf '\\033[?2026hSTALLED-SYNC\\n'\n".to_vec(),
+            false,
+        ));
+        let flush_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut flushed = false;
+        while std::time::Instant::now() < flush_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && screen.contents().contains("STALLED-SYNC")
+            {
+                flushed = true;
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            flushed,
+            "expected stalled synchronized output to flush after hold timeout"
         );
     }
 }
