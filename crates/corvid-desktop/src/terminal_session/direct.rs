@@ -186,6 +186,7 @@ struct DirectWorkspace {
     selected: ViewSelection,
     events_tx: mpsc::UnboundedSender<PtyEvent>,
     grid: Grid,
+    terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
 }
 
 impl DirectWorkspace {
@@ -229,6 +230,7 @@ impl DirectWorkspace {
             },
             events_tx,
             grid,
+            terminal_colors: None,
         };
         let pane = workspace.spawn_pane(&pane_id, grid)?;
         workspace.panes.insert(pane_id.clone(), pane);
@@ -294,6 +296,12 @@ impl DirectWorkspace {
             ),
         })?;
         screen.configure_clipboard(true, true);
+        if grid.cell_width_px > 0 && grid.cell_height_px > 0 {
+            let _ = screen.resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px);
+        }
+        if let Some(colors) = &self.terminal_colors {
+            let _ = screen.set_colors(colors);
+        }
         Ok(DirectPane {
             pane_id: pane_id.to_owned(),
             terminal_id: Uuid::new_v4().to_string(),
@@ -902,6 +910,7 @@ pub(super) async fn run(
                                 };
                                 if next_selected != workspace.selected {
                                     workspace.selected = next_selected;
+                                    workspace.resize_active(workspace.grid)?;
                                     workspace.publish_view(shared, true);
                                 }
                             }
@@ -973,6 +982,7 @@ pub(super) async fn run(
                                 .send(Err("Agent focus is unavailable in Direct mode.".into()));
                         }
                         Action::UpdateTerminalColors(colors) => {
+                            workspace.terminal_colors = Some(colors.clone());
                             for pane in workspace.panes.values_mut() {
                                 let _ = pane.screen.set_colors(&colors);
                             }
@@ -1595,5 +1605,111 @@ mod tests {
             flushed,
             "expected stalled synchronized output to flush after hold timeout"
         );
+    }
+
+    #[compio::test]
+    async fn direct_session_resizes_switched_tab_to_latest_grid() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Resize".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let first_sel = session.ui().selected.clone().unwrap();
+
+        session.create(Target::TabLabel("Second".into()));
+        let tab_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .selected
+            .as_ref()
+            .is_none_or(|sel| sel.tab_id == first_sel.tab_id)
+            && std::time::Instant::now() < tab_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let second_sel = session.ui().selected.clone().unwrap();
+
+        let target_grid = Grid::with_cell_size(30, 100, 9, 18);
+        session.resize(&second_sel.pane_id, target_grid);
+        let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .screen_snapshot(&second_sel.pane_id)
+            .is_none_or(|screen| {
+                let (rows, cols) = screen.size();
+                (rows.get(), cols.get()) != (30, 100)
+            })
+            && std::time::Instant::now() < resize_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        session.select(first_sel.clone(), false);
+        let switch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut first_resized = false;
+        while std::time::Instant::now() < switch_deadline {
+            if session.ui().selected.as_ref() == Some(&first_sel)
+                && let Some(screen) = session.screen_snapshot(&first_sel.pane_id)
+            {
+                let (rows, cols) = screen.size();
+                if (rows.get(), cols.get()) == (30, 100) {
+                    first_resized = true;
+                    break;
+                }
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            first_resized,
+            "expected switching back to tab 1 to resize it to (30, 100)"
+        );
+    }
+
+    #[test]
+    fn direct_workspace_inherits_terminal_colors_in_new_tabs() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let grid = Grid::new(24, 80);
+        let mut workspace = DirectWorkspace::new(
+            Destination::DirectLocal,
+            &AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Colors".into()),
+                directory: None,
+            },
+            grid,
+            tx,
+        )
+        .unwrap();
+
+        let colors = corvid_protocol::wire::TerminalColors {
+            foreground_rgb: Some(0x0011_2233),
+            background_rgb: Some(0x0044_5566),
+            ..Default::default()
+        };
+        workspace.terminal_colors = Some(colors.clone());
+        for pane in workspace.panes.values_mut() {
+            pane.screen.set_colors(&colors).unwrap();
+        }
+
+        workspace.create(Target::TabLabel("Second".into())).unwrap();
+        let reply = workspace
+            .active_pane_mut()
+            .unwrap()
+            .screen
+            .process(b"\x1b]10;?\x07")
+            .unwrap();
+        assert_eq!(reply, b"\x1b]10;rgb:1111/2222/3333\x07");
     }
 }
