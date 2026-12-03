@@ -164,6 +164,14 @@ pub(super) struct Response {
     dnd_accept_mimes: Vec<String>,
     #[prost(message, repeated, tag = "36")]
     pub(super) dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
+    #[prost(message, repeated, tag = "37")]
+    pub(super) program_status_transitions: Vec<ProgramStatusTransition>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct ProgramStatusTransition {
+    #[prost(message, optional, tag = "1")]
+    pub(super) status: Option<corvid_protocol::wire::ProgramStatus>,
 }
 
 impl Response {
@@ -787,7 +795,18 @@ impl Host {
                     .screen
                     .configure_clipboard(request.clipboard_enabled, request.clipboard_reset);
                 response.clipboard = self.session.screen.take_clipboard();
-                response.notifications = self.session.screen.take_notifications();
+                for event in self.session.screen.take_vt_events() {
+                    match event {
+                        corvid_vt::VtEvent::ProgramStatusChanged(status) => {
+                            response
+                                .program_status_transitions
+                                .push(ProgramStatusTransition { status });
+                        }
+                        corvid_vt::VtEvent::Notification(notification) => {
+                            response.notifications.push(notification);
+                        }
+                    }
+                }
                 response.dnd_requests = self.session.screen.take_dnd_requests();
                 response.program_status = self.session.screen.program_status();
                 response.reported_directory = self.session.screen.reported_directory();
@@ -943,5 +962,39 @@ mod tests {
             .unwrap();
         let decoded: Request = native::read_message(&mut bytes.as_slice()).await.unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[compio::test]
+    async fn round_trips_program_status_transitions_including_clear() {
+        use corvid_protocol::wire::{ProgramPhase, ProgramStatus};
+
+        let mut bytes = [0; 512];
+        let mut writer = bytes.as_mut_slice();
+        let response = Response {
+            program_status_transitions: vec![
+                ProgramStatusTransition {
+                    status: Some(ProgramStatus {
+                        phase: ProgramPhase::Working as i32,
+                        app: "claude".to_owned(),
+                        osc_7501: true,
+                        ..Default::default()
+                    }),
+                },
+                ProgramStatusTransition {
+                    status: Some(ProgramStatus {
+                        phase: ProgramPhase::Done as i32,
+                        app: "claude".to_owned(),
+                        osc_7501: true,
+                        ..Default::default()
+                    }),
+                },
+                ProgramStatusTransition { status: None },
+            ],
+            ..Default::default()
+        };
+        let expected = response.program_status_transitions.clone();
+        native::write_message(&mut writer, response).await.unwrap();
+        let decoded: Response = native::read_message(&mut bytes.as_slice()).await.unwrap();
+        assert_eq!(decoded.program_status_transitions, expected);
     }
 }

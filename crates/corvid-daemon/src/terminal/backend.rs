@@ -20,6 +20,7 @@ pub(super) enum Backend {
 pub(super) struct Tick {
     pub(super) title: String,
     pub(super) program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    pub(super) program_status_transitions: Vec<Option<corvid_protocol::wire::ProgramStatus>>,
     pub(super) reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     pub(super) execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     pub(super) user_vars: Vec<corvid_protocol::wire::UserVar>,
@@ -73,9 +74,22 @@ impl Backend {
                 } else {
                     session.flush_input().err()
                 };
+                let mut program_status_transitions = Vec::new();
+                let mut notifications = Vec::new();
+                for event in session.screen.take_vt_events() {
+                    match event {
+                        corvid_vt::VtEvent::ProgramStatusChanged(status) => {
+                            program_status_transitions.push(status);
+                        }
+                        corvid_vt::VtEvent::Notification(notification) => {
+                            notifications.push(notification);
+                        }
+                    }
+                }
                 Ok(Tick {
                     title: session.screen.title().to_owned(),
                     program_status: session.screen.program_status(),
+                    program_status_transitions,
                     reported_directory: session.screen.reported_directory(),
                     execution_context: session.screen.execution_context(),
                     user_vars: session.screen.user_vars(),
@@ -83,7 +97,7 @@ impl Backend {
                     exit,
                     failure,
                     clipboard: session.screen.take_clipboard(),
-                    notifications: session.screen.take_notifications(),
+                    notifications,
                     dnd_requests: session.screen.take_dnd_requests(),
                 })
             }
@@ -92,9 +106,15 @@ impl Backend {
                 ensure!(!response.rejected, "terminal host poll failed");
                 let exit = response.status();
                 let failure = response.write_failure();
+                let program_status_transitions = response
+                    .program_status_transitions
+                    .into_iter()
+                    .map(|transition| transition.status)
+                    .collect();
                 Ok(Tick {
                     title: response.title.clone(),
                     program_status: response.program_status,
+                    program_status_transitions,
                     reported_directory: response.reported_directory,
                     execution_context: response.execution_context,
                     user_vars: response.user_vars,

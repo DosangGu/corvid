@@ -679,4 +679,79 @@ mod tests {
         assert_eq!(osc.focus_terminal(term), None);
         assert_eq!(osc.runs[&term].run.badge(), Badge::Ended);
     }
+
+    #[test]
+    fn rapid_transition_sequence_preserves_done_and_repeat_blocked_attention() {
+        let mut osc = OscAgents::default();
+        let term = Uuid::new_v4();
+        let location = loc();
+
+        // Idle -> Working -> Done in one batch emits Response attention.
+        for item in [
+            status(
+                ProgramPhase::Idle,
+                ProgramWaitKind::Unspecified,
+                "claude",
+                true,
+            ),
+            status(
+                ProgramPhase::Working,
+                ProgramWaitKind::Unspecified,
+                "claude",
+                true,
+            ),
+            status(
+                ProgramPhase::Done,
+                ProgramWaitKind::Unspecified,
+                "claude",
+                true,
+            ),
+        ] {
+            osc.record_program_status(term, location, Some(&item));
+        }
+        assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
+        assert_eq!(
+            osc.runs[&term]
+                .run
+                .attention
+                .values()
+                .filter(|item| item.cause == AttentionCause::Response)
+                .count(),
+            1
+        );
+
+        // Blocked -> Working -> Blocked in one batch emits two Input attention records.
+        for item in [
+            status(
+                ProgramPhase::Blocked,
+                ProgramWaitKind::Permission,
+                "claude",
+                true,
+            ),
+            status(
+                ProgramPhase::Working,
+                ProgramWaitKind::Unspecified,
+                "claude",
+                true,
+            ),
+            status(
+                ProgramPhase::Blocked,
+                ProgramWaitKind::Permission,
+                "claude",
+                true,
+            ),
+        ] {
+            osc.record_program_status(term, location, Some(&item));
+        }
+        assert_eq!(osc.runs[&term].run.badge(), Badge::NeedsInput(1));
+        assert_eq!(
+            osc.runs[&term]
+                .run
+                .attention
+                .values()
+                .filter(|item| item.cause == AttentionCause::Input)
+                .count(),
+            2
+        );
+    }
 }

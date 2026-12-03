@@ -1206,6 +1206,17 @@ impl Registry {
         id: Uuid,
         status: Option<corvid_protocol::wire::ProgramStatus>,
     ) {
+        self.record_program_status_transitions(id, vec![status]);
+    }
+
+    pub(crate) fn record_program_status_transitions(
+        &mut self,
+        id: Uuid,
+        transitions: Vec<Option<corvid_protocol::wire::ProgramStatus>>,
+    ) {
+        if transitions.is_empty() {
+            return;
+        }
         let Some(&location) = self.terminals.get(&id) else {
             return;
         };
@@ -1217,12 +1228,20 @@ impl Registry {
             .get(&location.pane)
             .cloned()
             .unwrap_or_default();
+        for status in &transitions {
+            self.agents
+                .record_program_status(id, location, status.as_ref());
+        }
+        let final_status = transitions.into_iter().last().flatten();
         self.metadata
-            .publish_program_status(location.pane, status.clone());
-        self.agents
-            .record_program_status(id, location, status.as_ref());
+            .publish_program_status(location.pane, final_status.clone());
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context, user_vars,
+            id,
+            location,
+            final_status,
+            directory,
+            context,
+            user_vars,
         )]);
     }
 

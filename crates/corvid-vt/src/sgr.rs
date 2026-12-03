@@ -118,6 +118,12 @@ impl Normalizer {
         self.programs.summary()
     }
 
+    pub(super) fn take_program_status_transitions(
+        &mut self,
+    ) -> Vec<Option<corvid_protocol::wire::ProgramStatus>> {
+        self.programs.take_transitions()
+    }
+
     pub(super) fn expire_program_status(&mut self) {
         self.programs.expire_active();
     }

@@ -1640,7 +1640,14 @@ impl Running {
             self.registry
                 .request(move |registry| registry.record_title(id, title));
         }
-        if tick.program_status != self.reported_program_status {
+        if !tick.program_status_transitions.is_empty() {
+            self.reported_program_status = tick.program_status;
+            let id = self.id;
+            let transitions = tick.program_status_transitions;
+            self.registry.request(move |registry| {
+                registry.record_program_status_transitions(id, transitions)
+            });
+        } else if tick.program_status != self.reported_program_status {
             self.reported_program_status = tick.program_status;
             let id = self.id;
             let status = self.reported_program_status.clone();
