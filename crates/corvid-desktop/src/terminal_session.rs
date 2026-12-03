@@ -304,35 +304,6 @@ impl Inventory {
             .as_ref()
     }
 
-    pub fn reported_directory(
-        &self,
-        selection: &ViewSelection,
-    ) -> Option<&corvid_protocol::wire::ReportedDirectory> {
-        self.terminals
-            .iter()
-            .find(|terminal| terminal.location.as_ref() == Some(selection))?
-            .reported_directory
-            .as_ref()
-    }
-
-    pub fn execution_context(
-        &self,
-        selection: &ViewSelection,
-    ) -> Option<&corvid_protocol::wire::ExecutionContext> {
-        self.terminals
-            .iter()
-            .find(|terminal| terminal.location.as_ref() == Some(selection))?
-            .execution_context
-            .as_ref()
-    }
-
-    pub fn user_vars(&self, selection: &ViewSelection) -> &[corvid_protocol::wire::UserVar] {
-        self.terminals
-            .iter()
-            .find(|terminal| terminal.location.as_ref() == Some(selection))
-            .map_or(&[], |terminal| terminal.user_vars.as_slice())
-    }
-
     pub fn pending_input_at(&self, selection: &ViewSelection) -> bool {
         self.agents.iter().any(|agent| {
             agent.terminal_available
