@@ -17,6 +17,8 @@ mod endpoint;
 pub mod endpoint_time;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod keys;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod kitty_graphics;
 mod restore;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod runtime;

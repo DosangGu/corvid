@@ -128,7 +128,8 @@ where
 }
 
 async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u32> {
-    let viewport = Tty::check()?;
+    Tty::check()?;
+    let (viewport, mut cell_width_px, mut cell_height_px) = Tty::viewport_with_cell_size()?;
     let mut required = vec!["attach.v1".into(), "render.v1".into(), "paste.v1".into()];
     if options.workspace_directory.is_some() {
         required.push(corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY.into());
@@ -226,11 +227,21 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         initial.pane = Some(view.pane_id.clone());
         preferred = Some(view);
     }
+    let probe = crate::tty_colors::probe_tty().await;
+    if (cell_width_px == 0 || cell_height_px == 0)
+        && let Some((w, h)) = probe.cell_size_px
+    {
+        cell_width_px = w;
+        cell_height_px = h;
+    }
+    let cell_size = (cell_width_px, cell_height_px);
     let mut attached = timeout(
         COMMAND_TIMEOUT,
         request_attach(
             connection,
             viewport,
+            cell_size,
+            &probe,
             initial,
             pane_writer,
             offer_recovery,
@@ -252,6 +263,8 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                     request_attach(
                         connection,
                         viewport,
+                        cell_size,
+                        &probe,
                         options.clone(),
                         pane_writer,
                         false,
@@ -297,7 +310,16 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             check_recovery_scope(&scope, &connection.session)?;
             let attached = timeout(
                 COMMAND_TIMEOUT,
-                request_attach(connection, viewport, options, pane_writer, false, false),
+                request_attach(
+                    connection,
+                    viewport,
+                    cell_size,
+                    &probe,
+                    options,
+                    pane_writer,
+                    false,
+                    false,
+                ),
             )
             .await??;
             ensure!(
@@ -311,6 +333,10 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         }
     };
     let notification = ResponseNotification::negotiate(&connection.session);
+    let initial_pane = selection
+        .as_ref()
+        .map(|s| s.pane_id.clone())
+        .unwrap_or_default();
     if let (Some(recorder), Some(selection)) = (&recorder, selection) {
         recorder.record(
             saved_target.clone(),
@@ -318,6 +344,12 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             &selection,
         );
     }
+    let kitty_graphics_enabled = probe.kitty_graphics
+        && connection
+            .session
+            .capabilities
+            .iter()
+            .any(|name| name == corvid_protocol::KITTY_GRAPHICS_CAPABILITY);
     let shutdown = attach_shutdown()?;
     corvid_async::select! {
         // Register signals before entering raw mode. A signal can interrupt a
@@ -327,8 +359,20 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         result = async {
             let mouse = workspace_ui(&connection, pane_writer);
             let tty = Tty::enter(mouse)?;
+            if kitty_graphics_enabled {
+                tty.enable_kitty_graphics();
+            }
             timeout(COMMAND_TIMEOUT, tty.write_all(b"\x1b[?1049h\x1b[?2004h")).await??;
-            let mut client = Interactive::new(connection, viewport, route, escape_delay, notification);
+            let mut client = Interactive::new(
+                connection,
+                viewport,
+                route,
+                escape_delay,
+                notification,
+                kitty_graphics_enabled,
+                initial_pane,
+                cell_size,
+            );
             client.saved_view = recorder.map(|recorder| (recorder, saved_target));
             client.configure_layout(&tty, claims, move_tab).await?;
             client.run(&tty).await
@@ -456,9 +500,12 @@ async fn restore_pane(
     Ok(pane)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_attach(
     mut connection: Connection,
     viewport: Viewport,
+    cell_size: (u32, u32),
+    probe: &crate::tty_colors::TtyProbe,
     options: AttachOptions,
     pane_writer: bool,
     offer_recovery: bool,
@@ -527,6 +574,15 @@ async fn request_attach(
         .any(|name| name == CREATE_VIEW_CAPABILITY)
     {
         terminal_capabilities.push(CREATE_VIEW_CAPABILITY.into());
+    }
+    if probe.kitty_graphics
+        && connection
+            .session
+            .capabilities
+            .iter()
+            .any(|name| name == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
+    {
+        terminal_capabilities.push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
     }
     let launch_if_empty = options.launch_if_empty
         && connection
@@ -598,7 +654,7 @@ async fn request_attach(
     } else {
         None
     };
-    let terminal_colors = crate::tty_colors::probe_colors().await;
+    let terminal_colors = probe.colors.clone();
     let mut attach = Attach {
         writer_resume_token: None,
         agent_run_id: None,
@@ -611,7 +667,7 @@ async fn request_attach(
         create_tab: options.new_tab,
         take_over,
         expected_terminal_id: None,
-        viewport: Some(wire_viewport(viewport)),
+        viewport: Some(wire_viewport(viewport, cell_size.0, cell_size.1)),
         terminal_capabilities,
         requested_role: AttachRole::Writer as i32,
         launch,
@@ -706,6 +762,9 @@ struct Interactive {
     notification: Option<ResponseNotification>,
     clipboard_write: bool,
     command_history: bool,
+    kitty_graphics: Option<crate::kitty_graphics::TuiKittyGraphics>,
+    current_pane: String,
+    fallback_cell_size: (u32, u32),
 }
 
 fn clipboard_write_enabled(session: &Session) -> bool {
@@ -800,12 +859,16 @@ struct PairingDisplay {
 }
 
 impl Interactive {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         connection: Connection,
         viewport: Viewport,
         route: RouteToken,
         escape_delay: Duration,
         notification: Option<ResponseNotification>,
+        kitty_graphics: bool,
+        current_pane: String,
+        fallback_cell_size: (u32, u32),
     ) -> Self {
         let clipboard_write = clipboard_write_enabled(&connection.session);
         let command_history = connection
@@ -830,6 +893,9 @@ impl Interactive {
             notification,
             clipboard_write,
             command_history,
+            kitty_graphics: kitty_graphics.then(crate::kitty_graphics::TuiKittyGraphics::default),
+            current_pane,
+            fallback_cell_size,
         }
     }
 
@@ -1027,7 +1093,10 @@ impl Interactive {
         match envelope.body {
             Some(Body::ViewChanged(view)) => {
                 let paste_discarded = view.paste_discarded || self.keys.capturing_paste();
-                self.view_changed(tty, view)?;
+                let clear = self.view_changed(tty, view)?;
+                if !clear.is_empty() {
+                    timeout(COMMAND_TIMEOUT, tty.write_all(clear)).await??;
+                }
                 if self.pairing.is_some() {
                     self.paint_pairing(tty).await?;
                 }
@@ -1075,6 +1144,15 @@ impl Interactive {
                             }
                         }
                     }
+                }
+            }
+            Some(Body::TerminalImage(image)) => {
+                if let Some(kg) = &mut self.kitty_graphics
+                    && let Some(bytes) = kg.ingest_image(image)
+                    && self.pairing.is_none()
+                    && !self.restoring
+                {
+                    timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
                 }
             }
             Some(Body::Error(error)) if error.code == "InputBusy" => {
@@ -1136,7 +1214,16 @@ impl Interactive {
         }
 
         if self.pairing.is_none() && (!self.restoring || header.base_frame_id.is_none()) {
-            let framed = wrap_synchronized_frame(&render.ansi);
+            let framed = if let Some(kg) = &mut self.kitty_graphics {
+                kg.render_frame(
+                    &render.ansi,
+                    &self.current_pane,
+                    &header.image_placements,
+                    header.base_frame_id.is_none(),
+                )
+            } else {
+                wrap_synchronized_frame(&render.ansi)
+            };
             timeout(COMMAND_TIMEOUT, tty.write_all(&framed)).await??;
             self.restoring = false;
         }
@@ -1147,14 +1234,14 @@ impl Interactive {
         })
     }
 
-    fn view_changed(&mut self, tty: &Tty, view: ViewChanged) -> Result<()> {
+    fn view_changed(&mut self, tty: &Tty, view: ViewChanged) -> Result<&'static [u8]> {
         let route = view.route_token.context("view update has no input route")?;
         ensure!(
             route.view_revision == view.view_revision,
             "inconsistent view revision"
         );
         if route == self.route {
-            return Ok(());
+            return Ok(b"");
         }
         ensure!(
             route.client_id == self.route.client_id
@@ -1172,12 +1259,19 @@ impl Interactive {
             None => pending.context("view update has no viewport")?.viewport,
         };
         self.drain_retired_input(tty)?;
+        if let Some(selection) = &view.selection {
+            self.current_pane.clone_from(&selection.pane_id);
+        }
+        let clear = self
+            .kitty_graphics
+            .as_mut()
+            .map_or(&[][..], crate::kitty_graphics::TuiKittyGraphics::clear_all);
         if let (Some((recorder, target)), Some(selection)) = (&self.saved_view, &view.selection) {
             recorder.record(target.clone(), &self.session.host_id, selection);
         }
         self.route = route;
         self.applied = None;
-        Ok(())
+        Ok(clear)
     }
 
     fn drain_retired_input(&mut self, tty: &Tty) -> Result<()> {
@@ -1317,9 +1411,14 @@ impl Interactive {
             );
             return Ok(());
         }
-        let Ok(viewport) = Tty::viewport() else {
+        let Ok((viewport, mut cell_width_px, mut cell_height_px)) = Tty::viewport_with_cell_size()
+        else {
             return Ok(());
         };
+        if cell_width_px == 0 || cell_height_px == 0 {
+            cell_width_px = self.fallback_cell_size.0;
+            cell_height_px = self.fallback_cell_size.1;
+        }
         if viewport == self.viewport || self.keys.capturing_paste() {
             return Ok(());
         }
@@ -1329,7 +1428,7 @@ impl Interactive {
             .send(Body::ResizeViewport(ResizeViewport {
                 client_id: self.route.client_id.clone(),
                 connection_generation: self.route.connection_generation,
-                viewport: Some(wire_viewport(viewport)),
+                viewport: Some(wire_viewport(viewport, cell_width_px, cell_height_px)),
             }))
             .await?;
         self.pending_resize = Some(PendingResize {
@@ -1404,12 +1503,12 @@ fn check_viewport_support(session: &Session, viewport: Viewport) -> Result<()> {
     Ok(())
 }
 
-fn wire_viewport(viewport: Viewport) -> WireViewport {
+fn wire_viewport(viewport: Viewport, cell_width_px: u32, cell_height_px: u32) -> WireViewport {
     WireViewport {
         cols: viewport.cols.get().into(),
         rows: viewport.rows.get().into(),
-        cell_width_px: None,
-        cell_height_px: None,
+        cell_width_px: (cell_width_px > 0).then_some(cell_width_px),
+        cell_height_px: (cell_height_px > 0).then_some(cell_height_px),
     }
 }
 
@@ -1496,6 +1595,9 @@ mod restore_tests {
                 route,
                 Duration::ZERO,
                 None,
+                false,
+                String::new(),
+                (0, 0),
             );
             let result = client
                 .acknowledge_frame(FrameApplied {
@@ -1581,6 +1683,9 @@ mod restore_tests {
                 route,
                 Duration::ZERO,
                 None,
+                false,
+                String::new(),
+                (0, 0),
             );
             if expected.is_some() {
                 // Wait until the reader has queued the status before closing the server handle.
