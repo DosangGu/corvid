@@ -14,12 +14,16 @@ publish = ["crates-io"]
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
+compio.workspace = true
+corvid-async.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 serde.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 corvid-protocol = { workspace = true, features = ["compio"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

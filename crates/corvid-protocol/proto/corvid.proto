@@ -115,6 +115,19 @@ message Envelope {
     UpdateTerminalColors update_terminal_colors = 147;
     TerminalImage terminal_image = 148;
     TerminalDndRequest terminal_dnd_request = 149;
+
+    // Hub service (tags 200..=229)
+    SubscribeHubEvents subscribe_hub_events = 200;
+    HubEventBatch hub_event_batch = 201;
+    ListHubHosts list_hub_hosts = 202;
+    HubHostList hub_host_list = 203;
+    ListHubAgents list_hub_agents = 204;
+    HubAgentList hub_agent_list = 205;
+    ListHubAttention list_hub_attention = 206;
+    HubAttentionList hub_attention_list = 207;
+    HubFocusAgent hub_focus_agent = 208;
+    HubAcknowledgeAttention hub_acknowledge_attention = 209;
+    HubActionResult hub_action_result = 210;
   }
 }
 
@@ -1562,4 +1575,123 @@ enum MouseTrackingMode {
 message PanePreviewFrame {
   string pane_id = 1;
   Viewport viewport = 2;
+}
+
+enum HubConnectionState {
+  HUB_CONNECTION_STATE_UNSPECIFIED = 0;
+  HUB_CONNECTION_STATE_CONNECTING = 1;
+  HUB_CONNECTION_STATE_READY = 2;
+  HUB_CONNECTION_STATE_OFFLINE = 3;
+  HUB_CONNECTION_STATE_INCOMPATIBLE = 4;
+}
+
+enum HubTopic {
+  HUB_TOPIC_UNSPECIFIED = 0;
+  HUB_TOPIC_HOSTS = 1;
+  HUB_TOPIC_AGENTS = 2;
+  HUB_TOPIC_ATTENTION = 3;
+}
+
+message SubscribeHubEvents {
+  repeated HubTopic topics = 1;
+  bool replay_initial = 2;
+}
+
+message HubHostRecord {
+  string host_id = 1;
+  string label = 2;
+  optional string epoch = 3;
+  uint64 sequence = 4;
+  HubConnectionState connection = 5;
+}
+
+message HubAgentKey {
+  string host_id = 1;
+  string epoch = 2;
+  string agent_run_id = 3;
+}
+
+message HubAgentRecord {
+  HubAgentKey key = 1;
+  string terminal_id = 2;
+  string workspace_id = 3;
+  string tab_id = 4;
+  string pane_id = 5;
+  AgentProvider provider = 6;
+  optional string provider_id = 7;
+  AgentBadge badge = 8;
+  uint32 pending_requests = 9;
+  uint32 unverified_requests = 10;
+  bool terminal_available = 11;
+  optional string session_title = 12;
+  ProgramStatus program_status = 13;
+  optional uint64 last_observed_unix_ms = 14;
+  optional uint64 response_observed_unix_ms = 15;
+}
+
+message HubAttentionKey {
+  string host_id = 1;
+  string epoch = 2;
+  string agent_run_id = 3;
+  string attention_id = 4;
+}
+
+message HubAttentionRecord {
+  HubAttentionKey key = 1;
+  AttentionReason reason = 2;
+  uint64 created_unix_ms = 3;
+  AgentProvider provider = 4;
+  optional string provider_id = 5;
+  optional string session_title = 6;
+  bool acknowledged = 7;
+}
+
+message HubEventItem {
+  oneof event {
+    HubHostRecord host_state_changed = 1;
+    HubAgentRecord agent_upserted = 2;
+    HubAgentKey agent_removed = 3;
+    HubAttentionRecord attention_added = 4;
+    HubAttentionKey attention_removed = 5;
+  }
+}
+
+message HubEventBatch {
+  repeated HubEventItem events = 1;
+}
+
+message ListHubHosts {}
+
+message HubHostList {
+  repeated HubHostRecord hosts = 1;
+}
+
+message ListHubAgents {
+  optional string host_id = 1;
+}
+
+message HubAgentList {
+  repeated HubAgentRecord agents = 1;
+}
+
+message ListHubAttention {
+  optional string host_id = 1;
+}
+
+message HubAttentionList {
+  repeated HubAttentionRecord attention = 1;
+}
+
+message HubFocusAgent {
+  HubAgentKey key = 1;
+}
+
+message HubAcknowledgeAttention {
+  HubAttentionKey key = 1;
+}
+
+message HubActionResult {
+  bool ok = 1;
+  optional string error_code = 2;
+  optional string error_message = 3;
 }

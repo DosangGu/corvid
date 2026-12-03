@@ -33,6 +33,7 @@ pub enum PeerRole {
     Collector,
     Presentation,
     Upgrade,
+    Hub,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +287,19 @@ impl Session {
                     ))
                 }
             }
-            (PeerRole::Tui | PeerRole::Control | PeerRole::Presentation, Body::Ping(_))
+            (
+                PeerRole::Tui | PeerRole::Control | PeerRole::Presentation | PeerRole::Hub,
+                Body::Ping(_),
+            )
+            | (
+                PeerRole::Hub,
+                Body::SubscribeHubEvents(_)
+                | Body::ListHubHosts(_)
+                | Body::ListHubAgents(_)
+                | Body::ListHubAttention(_)
+                | Body::HubFocusAgent(_)
+                | Body::HubAcknowledgeAttention(_),
+            )
             | (PeerRole::Upgrade, Body::UpgradeDaemon(_))
             | (
                 PeerRole::Presentation,

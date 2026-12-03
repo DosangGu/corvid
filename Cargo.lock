@@ -1423,8 +1423,12 @@ name = "corvid-hub"
 version = "0.12.5"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "compio",
+ "corvid-async",
  "corvid-protocol",
  "serde",
+ "tempfile",
  "uuid",
 ]
 
