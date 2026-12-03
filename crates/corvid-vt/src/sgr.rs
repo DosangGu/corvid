@@ -30,8 +30,13 @@ pub(super) struct Normalizer {
     dnd: DndState,
 }
 
+pub(super) enum Output<'a> {
+    Chunk(&'a [u8]),
+    Reply(&'a [u8]),
+}
+
 impl Normalizer {
-    pub(super) fn process(&mut self, mut bytes: &[u8], mut process: impl FnMut(&[u8])) {
+    pub(super) fn process(&mut self, mut bytes: &[u8], mut emit: impl FnMut(Output<'_>)) {
         let mut sgr = Sgr {
             capture_clipboard: self.clipboard.is_some(),
             ..Default::default()
@@ -42,7 +47,11 @@ impl Normalizer {
             if let Some(clipboard) = &mut self.clipboard {
                 clipboard.advance(chunk, std::mem::take(&mut sgr.clipboard_dispatched));
             }
-            self.programs.advance(chunk, sgr.program_event.take());
+            let (prefix_reply, suffix_reply) =
+                self.programs.advance(chunk, sgr.program_event.take());
+            if let Some(reply) = prefix_reply {
+                emit(Output::Reply(reply));
+            }
             self.notifications
                 .advance(chunk, sgr.notification_event.take());
             self.context.advance(chunk, sgr.context_event.take());
@@ -53,10 +62,13 @@ impl Normalizer {
             if let Some(replacement) = sgr.replacement.take() {
                 // Feed the prefix without the final 'm'. The replacement's ESC
                 // cancels the pending CSI, even when it began in an earlier chunk.
-                process(&chunk[..chunk.len() - 1]);
-                process(replacement.as_bytes());
+                emit(Output::Chunk(&chunk[..chunk.len() - 1]));
+                emit(Output::Chunk(replacement.as_bytes()));
             } else {
-                process(chunk);
+                emit(Output::Chunk(chunk));
+            }
+            if let Some(reply) = suffix_reply {
+                emit(Output::Reply(reply));
             }
             bytes = rest;
         }
@@ -80,10 +92,6 @@ impl Normalizer {
 
     pub(super) fn expire_program_status(&mut self) {
         self.programs.expire_active();
-    }
-
-    pub(super) fn take_program_replies(&mut self) -> Vec<u8> {
-        self.programs.take_replies()
     }
 
     pub(super) fn push_desktop_notification(&mut self, title: String, body: String) {

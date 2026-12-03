@@ -21,7 +21,6 @@ pub(super) struct Programs {
     awaiting_st: Option<Command>,
     records: Vec<(String, Report)>,
     received_status: bool,
-    replies: Vec<u8>,
 }
 
 enum Command {
@@ -59,14 +58,20 @@ struct Report {
 }
 
 impl Programs {
-    pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
+    pub(super) fn advance(
+        &mut self,
+        bytes: &[u8],
+        event: Option<Event>,
+    ) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
         if bytes.is_empty() {
-            return;
+            return (None, None);
         }
+        let mut prefix_reply = None;
+        let mut suffix_reply = None;
         if let Some(command) = self.awaiting_st.take()
             && bytes.first() == Some(&b'\\')
         {
-            self.apply(command);
+            prefix_reply = self.apply(command);
         }
 
         let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
@@ -76,10 +81,10 @@ impl Programs {
         match event {
             Some(Event::Osc) => {
                 let Some((command, complete)) = self.decode() else {
-                    return;
+                    return (prefix_reply, None);
                 };
                 if complete {
-                    self.apply(command);
+                    suffix_reply = self.apply(command);
                 } else {
                     self.awaiting_st = Some(command);
                 }
@@ -91,6 +96,7 @@ impl Programs {
             }
             None => {}
         }
+        (prefix_reply, suffix_reply)
     }
 
     fn decode(&mut self) -> Option<(Command, bool)> {
@@ -113,13 +119,9 @@ impl Programs {
         Some((command, complete))
     }
 
-    fn apply(&mut self, command: Command) {
+    fn apply(&mut self, command: Command) -> Option<&'static [u8]> {
         match command {
-            Command::Query => {
-                if self.replies.len() + QUERY_REPLY.len() <= super::super::MAX_REPLY_BYTES {
-                    self.replies.extend_from_slice(QUERY_REPLY);
-                }
-            }
+            Command::Query => return Some(QUERY_REPLY),
             Command::Clear(id) => {
                 self.use_7501();
                 self.records.retain(|(existing, _)| {
@@ -143,6 +145,7 @@ impl Programs {
             }
             Command::Progress(_) => {}
         }
+        None
     }
 
     fn use_7501(&mut self) {
@@ -163,10 +166,6 @@ impl Programs {
     pub(super) fn expire_active(&mut self) {
         self.records
             .retain(|(_, report)| !matches!(report.phase, Phase::Working | Phase::Blocked));
-    }
-
-    pub(super) fn take_replies(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.replies)
     }
 
     pub(super) fn summary(&self) -> Option<ProgramStatus> {

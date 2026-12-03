@@ -65,6 +65,39 @@ fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries()
 }
 
 #[test]
+fn program_status_query_replies_in_fifo_order_before_da1() {
+    let expected = format!(
+        "\x1bP>|corvid {}\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let mut st_terminal = terminal(80, 24);
+    let st_reply = st_terminal
+        .process(b"\x1b[>0q\x1b[?u\x1b]7501;?\x1b\\\x1b[c")
+        .unwrap();
+    assert_eq!(st_reply, expected.as_bytes());
+
+    let mut bel_terminal = terminal(80, 24);
+    let bel_reply = bel_terminal
+        .process(b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c")
+        .unwrap();
+    assert_eq!(bel_reply, expected.as_bytes());
+
+    let mut split_terminal = terminal(80, 24);
+    assert!(
+        split_terminal
+            .process(b"\x1b]7501;?\x1b")
+            .unwrap()
+            .is_empty()
+    );
+    let split_reply = split_terminal.process(b"\\\x1b[c").unwrap();
+    assert_eq!(
+        split_reply,
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c"
+    );
+}
+
+#[test]
 fn copies_complete_unicode_clipboard_text_across_chunks() {
     let mut terminal = TerminalScreen::new(Viewport::new(40, 5).unwrap()).unwrap();
     terminal.configure_clipboard(true, false);

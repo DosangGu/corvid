@@ -52,21 +52,27 @@ impl TerminalScreen {
     pub fn process(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut replies = Vec::new();
         let mut result = Ok(());
-        self.sgr.process(bytes, |chunk| {
-            if result.is_ok() {
-                result = self.engine.process(chunk, &mut replies);
+        self.sgr.process(bytes, |output| {
+            if result.is_err() {
+                return;
+            }
+            match output {
+                sgr::Output::Chunk(chunk) => {
+                    result = self.engine.process(chunk, &mut replies);
+                }
+                sgr::Output::Reply(reply) => {
+                    if replies.len() + reply.len() > MAX_REPLY_BYTES {
+                        result = Err(anyhow::anyhow!("terminal query reply limit exceeded"));
+                    } else {
+                        replies.extend_from_slice(reply);
+                    }
+                }
             }
         });
         result?;
         for (title, body) in self.engine.take_desktop_notifications() {
             self.sgr.push_desktop_notification(title, body);
         }
-        let program_replies = self.sgr.take_program_replies();
-        anyhow::ensure!(
-            replies.len() + program_replies.len() <= MAX_REPLY_BYTES,
-            "terminal query reply limit exceeded"
-        );
-        replies.extend(program_replies);
         Ok(replies)
     }
 
