@@ -545,4 +545,10 @@ impl AgentRun {
         attention.acknowledged_unix_ms = Some(unix_ms);
         true
     }
+
+    pub fn clear_osc_notification(&mut self, attention_id: Uuid, unix_ms: u64) -> bool {
+        let acked = self.acknowledge(attention_id, unix_ms);
+        let cleared_response = std::mem::replace(&mut self.correlation.response_for_prompt, false);
+        acked || cleared_response
+    }
 }

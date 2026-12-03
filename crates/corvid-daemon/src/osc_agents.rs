@@ -213,9 +213,9 @@ impl OscAgents {
                         state.active_notification_id = None;
                         let now = unix_ms();
                         if let Some(run) = run_ref.as_deref_mut() {
-                            changed |= run.acknowledge(att_id, now);
+                            changed |= run.clear_osc_notification(att_id, now);
                         } else if let Some(run) = self.runs.get_mut(&terminal_id) {
-                            changed |= run.run.acknowledge(att_id, now);
+                            changed |= run.run.clear_osc_notification(att_id, now);
                             self.dirty.insert(terminal_id);
                         }
                     }
@@ -283,14 +283,14 @@ impl OscAgents {
         state.active_notification_id = None;
         let now = unix_ms();
         if let Some(run) = existing_run {
-            return run.acknowledge(att_id, now);
+            return run.clear_osc_notification(att_id, now);
         }
         if let Some(run) = self.runs.get_mut(&terminal_id) {
-            let acked = run.run.acknowledge(att_id, now);
-            if acked {
+            let cleared = run.run.clear_osc_notification(att_id, now);
+            if cleared {
                 self.dirty.insert(terminal_id);
             }
-            return acked;
+            return cleared;
         }
         false
     }
@@ -578,6 +578,7 @@ mod tests {
             false
         ));
         assert_eq!(osc.runs[&term].run.identity.provider, Provider::Terminal);
+        assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
         assert_eq!(osc.runs[&term].run.attention.len(), 1);
         assert!(
             osc.runs[&term]
@@ -590,8 +591,9 @@ mod tests {
                 .is_none()
         );
 
-        // Input clears transient notification when OSC 7501 is inactive.
+        // Input clears transient notification and stale response badge when OSC 7501 is inactive.
         assert!(osc.record_terminal_input(term, None));
+        assert_eq!(osc.runs[&term].run.badge(), Badge::Ready);
         assert!(
             osc.runs[&term]
                 .run
@@ -605,6 +607,7 @@ mod tests {
 
         // Show again and close via OSC 99 Close.
         assert!(osc.record_terminal_notifications(term, location, &[show], None, false));
+        assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
         let close = TerminalNotification {
             route_token: None,
             terminal_id: term.to_string(),
@@ -614,6 +617,7 @@ mod tests {
             action: TerminalNotificationAction::Close as i32,
         };
         assert!(osc.record_terminal_notifications(term, location, &[close], None, false));
+        assert_eq!(osc.runs[&term].run.badge(), Badge::Ready);
         assert!(
             osc.runs[&term]
                 .run
