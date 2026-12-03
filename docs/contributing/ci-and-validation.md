@@ -206,8 +206,8 @@ fail, the PR workflow records a skipped lifecycle in the summary. Explicit
 qualification runs fail. On a WSL 2 Windows host, the same check can reuse
 a trusted Linux rootfs archive and matching built artifacts.
 
-For a stacked branch, dispatch `checks-release.yml` with `scope=wsl` to run
-only WSL qualification. That invocation requires a bootable WSL 2 runner.
+For a stacked branch, dispatch `checks-wsl.yml` directly to run WSL
+qualification. Manual dispatches require a bootable WSL 2 runner.
 
 ```powershell
 python deploy/test_wsl.py --rootfs rootfs.tar.gz --desktop-test corvid_desktop_test.exe --daemon corvidd
