@@ -59,6 +59,12 @@ pub struct EncodedTerminalImage {
     pub png_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VtEvent {
+    ProgramStatusChanged(Option<corvid_protocol::wire::ProgramStatus>),
+    Notification(corvid_protocol::wire::TerminalNotification),
+}
+
 pub struct TerminalScreen {
     engine: ghostty::Ghostty,
     sgr: sgr::Normalizer,
@@ -148,6 +154,20 @@ impl TerminalScreen {
 
     pub fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
         self.sgr.program_status()
+    }
+
+    pub fn take_vt_events(&mut self) -> Vec<VtEvent> {
+        let transitions = self
+            .sgr
+            .take_program_status_transitions()
+            .into_iter()
+            .map(VtEvent::ProgramStatusChanged);
+        let notifications = self
+            .sgr
+            .take_notifications()
+            .into_iter()
+            .map(VtEvent::Notification);
+        transitions.chain(notifications).collect()
     }
 
     pub fn expire_program_status(&mut self) {

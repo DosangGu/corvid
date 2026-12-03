@@ -1362,3 +1362,104 @@ fn single_pass_parser_preserves_split_st_markers_and_osc633_cwd() {
         b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c"
     );
 }
+
+#[test]
+fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
+    use corvid_protocol::wire::{ProgramPhase, ProgramWaitKind};
+
+    let mut screen = terminal(80, 24);
+    screen
+        .process(
+            b"\x1b]7501;state=idle:app=claude\x07\
+              \x1b]7501;state=working:app=claude\x07\
+              \x1b]7501;state=done:app=claude\x07",
+        )
+        .unwrap();
+    let phases: Vec<_> = screen
+        .take_vt_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::VtEvent::ProgramStatusChanged(status) => {
+                Some(status.map(|item| (item.phase, item.wait_kind)))
+            }
+            crate::VtEvent::Notification(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            Some((
+                ProgramPhase::Idle as i32,
+                ProgramWaitKind::Unspecified as i32
+            )),
+            Some((
+                ProgramPhase::Working as i32,
+                ProgramWaitKind::Unspecified as i32
+            )),
+            Some((
+                ProgramPhase::Done as i32,
+                ProgramWaitKind::Unspecified as i32
+            )),
+        ]
+    );
+    assert!(screen.take_vt_events().is_empty());
+
+    // Blocked -> Working -> Blocked -> clear within a single process() call.
+    screen
+        .process(
+            b"\x1b]7501;state=blocked:kind=permission:app=claude\x07\
+              \x1b]7501;state=working:app=claude\x07\
+              \x1b]7501;state=blocked:kind=question:app=claude\x07\
+              \x1b]7501;state=clear\x07",
+        )
+        .unwrap();
+    let phases: Vec<_> = screen
+        .take_vt_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::VtEvent::ProgramStatusChanged(status) => {
+                Some(status.map(|item| (item.phase, item.wait_kind)))
+            }
+            crate::VtEvent::Notification(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            Some((
+                ProgramPhase::Blocked as i32,
+                ProgramWaitKind::Permission as i32
+            )),
+            Some((
+                ProgramPhase::Working as i32,
+                ProgramWaitKind::Unspecified as i32
+            )),
+            Some((
+                ProgramPhase::Blocked as i32,
+                ProgramWaitKind::Question as i32
+            )),
+            None,
+        ]
+    );
+
+    // Burst >64 transitions preserves critical Blocked/Done transitions by evicting intermediate Working progress.
+    let mut burst = b"\x1b]7501;state=blocked:kind=permission:app=claude\x07".to_vec();
+    for pct in 1..=80 {
+        burst.extend_from_slice(
+            format!("\x1b]7501;state=working:progress={pct}:app=claude\x07").as_bytes(),
+        );
+    }
+    burst.extend_from_slice(b"\x1b]7501;state=done:app=claude\x07");
+    screen.process(&burst).unwrap();
+    let events: Vec<_> = screen
+        .take_vt_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::VtEvent::ProgramStatusChanged(status) => status.map(|item| item.phase),
+            crate::VtEvent::Notification(_) => None,
+        })
+        .collect();
+    assert!(events.len() <= 64);
+    assert_eq!(events.first().copied(), Some(ProgramPhase::Blocked as i32));
+    assert_eq!(events.last().copied(), Some(ProgramPhase::Done as i32));
+}
