@@ -703,12 +703,89 @@ impl Shared {
     ) {
         // Decode on the connection worker before editing the published state.
         let screen = Arc::new(decode());
+        self.publish_active_screen(pane_id, screen, meta);
+    }
+
+    pub(super) fn publish_active_screen(
+        &self,
+        pane_id: String,
+        screen: Arc<Screen>,
+        meta: corvid_protocol::TerminalFrameMeta,
+    ) {
         self.edit(move |state| {
             state.meta = meta;
             state.active_screen_ready = true;
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
         });
+    }
+
+    pub(super) fn publish_pane_preview(&self, pane_id: String, screen: Arc<Screen>) {
+        self.edit(move |state| {
+            cache_pane_screen(state, pane_id, screen);
+            Changed::Ui
+        });
+    }
+
+    pub(super) fn update_inventory(&self, inventory: Arc<Inventory>, removed_panes: Vec<String>) {
+        self.edit(move |state| {
+            Arc::make_mut(&mut state.ui).inventory = Some(inventory);
+            if !removed_panes.is_empty() {
+                let screens = Arc::make_mut(&mut state.pane_screens);
+                for pane_id in &removed_panes {
+                    screens.remove(pane_id);
+                }
+                state.pane_order.retain(|id| !removed_panes.contains(id));
+            }
+            Changed::Ui
+        });
+    }
+
+    pub(super) fn publish_view(&self, edit: impl FnOnce(&mut Snapshot) + Send + 'static) {
+        self.clipboard.send_replace(None);
+        self.edit(move |state| {
+            edit(state);
+            state.view_epoch = state.view_epoch.wrapping_add(1);
+            Changed::View
+        });
+    }
+
+    pub(super) fn publish_clipboard(&self, text: String) {
+        let snapshot = self.snapshot();
+        if snapshot.ui.can_write()
+            && !snapshot.ui.changing
+            && corvid_protocol::valid_clipboard_text(&text)
+        {
+            self.clipboard.send_replace(Some(ClipboardWrite {
+                view_epoch: snapshot.view_epoch,
+                text,
+            }));
+        }
+    }
+
+    pub(super) fn publish_notification(
+        &self,
+        notification: corvid_protocol::wire::TerminalNotification,
+    ) {
+        let snapshot = self.snapshot();
+        if snapshot.ui.can_write()
+            && !snapshot.ui.changing
+            && corvid_protocol::valid_terminal_notification(&notification)
+        {
+            self.notifications
+                .send_replace(Some(TerminalNotificationEvent {
+                    view_epoch: snapshot.view_epoch,
+                    notification,
+                }));
+        }
+    }
+
+    pub(super) fn publish_dnd_request(&self, request: corvid_protocol::wire::TerminalDndRequest) {
+        let snapshot = self.snapshot();
+        if snapshot.ui.can_write() && !snapshot.ui.changing {
+            self.dnd_requests
+                .send_replace(Some((snapshot.view_epoch, request)));
+        }
     }
 }
 
@@ -2956,13 +3033,12 @@ impl Client<'_> {
     }
 
     fn publish_view(&self) {
-        self.shared.clipboard.send_replace(None);
         self.record_view();
         let selected = self.selected.clone();
         let terminal_id = self.route.terminal_id.clone();
         let changing = self.pending.is_some();
         let revision = self.route.view_revision;
-        self.shared.edit(move |state| {
+        self.shared.publish_view(move |state| {
             let ui = Arc::make_mut(&mut state.ui);
             if !ui.connected {
                 Arc::make_mut(&mut state.pane_screens).clear();
@@ -2975,9 +3051,7 @@ impl Client<'_> {
             ui.changing = changing;
             ui.message = "Attached to Corvid daemon".into();
             state.revision = revision;
-            state.view_epoch = state.view_epoch.wrapping_add(1);
             state.active_screen_ready = false;
-            Changed::View
         });
     }
 
@@ -3451,44 +3525,22 @@ impl Client<'_> {
         }
         match body {
             Body::ClipboardWrite(clipboard) => {
-                let snapshot = self.shared.snapshot();
-                if clipboard.route_token.as_ref() == Some(&self.route)
-                    && self.pending.is_none()
-                    && snapshot.ui.can_write()
-                    && !snapshot.ui.changing
-                    && corvid_protocol::valid_clipboard_text(&clipboard.text)
-                {
-                    self.shared.clipboard.send_replace(Some(ClipboardWrite {
-                        view_epoch: snapshot.view_epoch,
-                        text: clipboard.text,
-                    }));
+                if clipboard.route_token.as_ref() == Some(&self.route) && self.pending.is_none() {
+                    self.shared.publish_clipboard(clipboard.text);
                 }
             }
             Body::TerminalNotification(notification) => {
-                let snapshot = self.shared.snapshot();
-                if notification.route_token.as_ref() == Some(&self.route)
-                    && self.pending.is_none()
-                    && snapshot.ui.can_write()
-                    && !snapshot.ui.changing
-                    && corvid_protocol::valid_terminal_notification(&notification)
+                if notification.route_token.as_ref() == Some(&self.route) && self.pending.is_none()
                 {
-                    self.shared
-                        .notifications
-                        .send_replace(Some(TerminalNotificationEvent {
-                            view_epoch: snapshot.view_epoch,
-                            notification,
-                        }));
+                    self.shared.publish_notification(notification);
                 }
             }
             Body::TerminalImage(image) => {
                 self.shared.ingest_terminal_image(image);
             }
             Body::TerminalDndRequest(request) => {
-                let snapshot = self.shared.snapshot();
-                if self.pending.is_none() && snapshot.ui.can_write() && !snapshot.ui.changing {
-                    self.shared
-                        .dnd_requests
-                        .send_replace(Some((snapshot.view_epoch, request)));
+                if self.pending.is_none() {
+                    self.shared.publish_dnd_request(request);
                 }
             }
             Body::ViewRenamed(_) => {
@@ -3667,10 +3719,7 @@ impl Client<'_> {
                 parser.process(&frame.ansi);
                 let screen = Arc::new(parser.screen().clone());
                 let pane_id = preview.pane_id;
-                self.shared.edit(move |state| {
-                    cache_pane_screen(state, pane_id, screen);
-                    Changed::Ui
-                });
+                self.shared.publish_pane_preview(pane_id, screen);
             }
             return Ok(());
         }
