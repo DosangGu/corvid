@@ -7,6 +7,7 @@ mod dnd;
 mod notifications;
 mod pointer;
 mod program_status;
+mod shell_markers;
 mod user_vars;
 use clipboard::Clipboard;
 use colors::{DynamicColors, Event as ColorEvent};
@@ -15,6 +16,7 @@ use dnd::{DndState, Event as DndEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use pointer::{Event as PointerEvent, PointerStack};
 use program_status::{Event, Programs};
+pub(super) use shell_markers::ShellMarker;
 use user_vars::{Event as UserVarEvent, UserVars};
 
 #[derive(Default)]
@@ -28,11 +30,14 @@ pub(super) struct Normalizer {
     pointer: PointerStack,
     user_vars: UserVars,
     dnd: DndState,
+    pending_st_marker: Option<ShellMarker>,
 }
 
 pub(super) enum Output<'a> {
     Chunk(&'a [u8]),
     Reply(&'a [u8]),
+    Directory(corvid_protocol::wire::ReportedDirectory),
+    ShellMarker(ShellMarker),
 }
 
 impl Normalizer {
@@ -42,35 +47,58 @@ impl Normalizer {
             ..Default::default()
         };
         while !bytes.is_empty() {
+            if let Some(marker) = self.pending_st_marker.take() {
+                let (first, rest) = bytes.split_at(1);
+                self.parser.advance(&mut sgr, first);
+                self.advance_sidecars(first, &mut sgr, &mut emit);
+                if first == b"\\" {
+                    emit(Output::ShellMarker(marker));
+                }
+                bytes = rest;
+                continue;
+            }
             let consumed = self.parser.advance_until_terminated(&mut sgr, bytes);
             let (chunk, rest) = bytes.split_at(consumed);
-            if let Some(clipboard) = &mut self.clipboard {
-                clipboard.advance(chunk, std::mem::take(&mut sgr.clipboard_dispatched));
+            self.advance_sidecars(chunk, &mut sgr, &mut emit);
+            if let Some(dir) = sgr.reported_directory.take() {
+                emit(Output::Directory(dir));
             }
-            let (prefix_reply, suffix_reply) =
-                self.programs.advance(chunk, sgr.program_event.take());
-            if let Some(reply) = prefix_reply {
-                emit(Output::Reply(reply));
-            }
-            self.notifications
-                .advance(chunk, sgr.notification_event.take());
-            self.context.advance(chunk, sgr.context_event.take());
-            self.colors.advance(chunk, sgr.color_event.take());
-            self.pointer.advance(chunk, sgr.pointer_event.take());
-            self.user_vars.advance(chunk, sgr.user_var_event.take());
-            self.dnd.advance(chunk, sgr.dnd_event.take());
-            if let Some(replacement) = sgr.replacement.take() {
-                // Feed the prefix without the final 'm'. The replacement's ESC
-                // cancels the pending CSI, even when it began in an earlier chunk.
-                emit(Output::Chunk(&chunk[..chunk.len() - 1]));
-                emit(Output::Chunk(replacement.as_bytes()));
-            } else {
-                emit(Output::Chunk(chunk));
-            }
-            if let Some(reply) = suffix_reply {
-                emit(Output::Reply(reply));
+            if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
+                if awaiting_st {
+                    self.pending_st_marker = Some(marker);
+                } else {
+                    emit(Output::ShellMarker(marker));
+                }
             }
             bytes = rest;
+        }
+    }
+
+    fn advance_sidecars(&mut self, chunk: &[u8], sgr: &mut Sgr, emit: &mut impl FnMut(Output<'_>)) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.advance(chunk, std::mem::take(&mut sgr.clipboard_dispatched));
+        }
+        let (prefix_reply, suffix_reply) = self.programs.advance(chunk, sgr.program_event.take());
+        if let Some(reply) = prefix_reply {
+            emit(Output::Reply(reply));
+        }
+        self.notifications
+            .advance(chunk, sgr.notification_event.take());
+        self.context.advance(chunk, sgr.context_event.take());
+        self.colors.advance(chunk, sgr.color_event.take());
+        self.pointer.advance(chunk, sgr.pointer_event.take());
+        self.user_vars.advance(chunk, sgr.user_var_event.take());
+        self.dnd.advance(chunk, sgr.dnd_event.take());
+        if let Some(replacement) = sgr.replacement.take() {
+            // Feed the prefix without the final 'm'. The replacement's ESC
+            // cancels the pending CSI, even when it began in an earlier chunk.
+            emit(Output::Chunk(&chunk[..chunk.len() - 1]));
+            emit(Output::Chunk(replacement.as_bytes()));
+        } else {
+            emit(Output::Chunk(chunk));
+        }
+        if let Some(reply) = suffix_reply {
+            emit(Output::Reply(reply));
         }
     }
 
@@ -146,6 +174,8 @@ struct Sgr {
     pointer_event: Option<PointerEvent>,
     user_var_event: Option<UserVarEvent>,
     dnd_event: Option<DndEvent>,
+    shell_marker: Option<(ShellMarker, bool)>,
+    reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
 }
 
 impl vte::Perform for Sgr {
@@ -180,7 +210,7 @@ impl vte::Perform for Sgr {
         self.replacement = Some(sgr);
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.clipboard_dispatched =
             self.capture_clipboard && params.first() == Some(&b"52".as_slice());
         self.program_event = match params {
@@ -200,6 +230,11 @@ impl vte::Perform for Sgr {
             matches!(params, [b"1337", rest, ..] if rest.starts_with(b"SetUserVar="))
                 .then_some(UserVarEvent::Osc);
         self.dnd_event = matches!(params, [b"72", ..]).then_some(DndEvent::Osc);
+        if let Some(dir) = shell_markers::cwd_from_osc(params) {
+            self.reported_directory = Some(dir);
+        } else if let Some(marker) = ShellMarker::from_osc(params) {
+            self.shell_marker = Some((marker, !bell_terminated));
+        }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
@@ -211,6 +246,7 @@ impl vte::Perform for Sgr {
             self.pointer_event = Some(PointerEvent::Reset);
             self.user_var_event = Some(UserVarEvent::Reset);
             self.dnd_event = Some(DndEvent::Reset);
+            self.shell_marker = Some((ShellMarker::Reset, false));
         }
     }
 
@@ -224,6 +260,8 @@ impl vte::Perform for Sgr {
             || self.pointer_event.is_some()
             || self.user_var_event.is_some()
             || self.dnd_event.is_some()
+            || self.shell_marker.is_some()
+            || self.reported_directory.is_some()
     }
 }
 

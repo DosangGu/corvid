@@ -98,6 +98,12 @@ impl TerminalScreen {
                         replies.extend_from_slice(reply);
                     }
                 }
+                sgr::Output::Directory(dir) => {
+                    self.engine.set_reported_directory(dir);
+                }
+                sgr::Output::ShellMarker(marker) => {
+                    self.engine.record_marker(marker);
+                }
             }
         });
         result?;

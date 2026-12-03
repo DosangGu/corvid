@@ -34,12 +34,12 @@ use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResu
 
 use super::history::{ColumnOffsets, HistoryBuilder, HistoryLine};
 use super::reply_filter::profile_reply;
+use super::sgr::ShellMarker;
 use super::{MAX_REPLY_BYTES, is_bidi_control};
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
-const MAX_ANNOTATION_BYTES: usize = 128;
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
@@ -56,9 +56,7 @@ pub(super) struct Ghostty {
     projection: RefCell<Option<Projection>>,
     #[cfg(target_os = "linux")]
     compression: Option<IdleCompression>,
-    prompt_parser: vte::Parser,
-    prompt: Prompt,
-    pending_st_marker: Option<ShellMarker>,
+    prompt_phase: Option<bool>,
     render_hold_since: Option<Instant>,
     pending_bell: bool,
     last_bell: Option<Instant>,
@@ -81,16 +79,6 @@ struct TrackedCommand {
     output_start: Option<TrackedAnchor>,
     output_end: Option<TrackedAnchor>,
     finished: bool,
-}
-
-#[derive(Clone)]
-enum ShellMarker {
-    PromptStart { continuation: bool },
-    PromptEnd,
-    CommandStart,
-    CommandEnd,
-    Mark { label: Option<String> },
-    Reset,
 }
 
 struct TrackedMark {
@@ -139,9 +127,7 @@ impl Ghostty {
             projection: RefCell::new(None),
             #[cfg(target_os = "linux")]
             compression: Some(IdleCompression::new(Instant::now())),
-            prompt_parser: vte::Parser::new(),
-            prompt: Prompt::default(),
-            pending_st_marker: None,
+            prompt_phase: None,
             render_hold_since: None,
             pending_bell: false,
             last_bell: None,
@@ -175,39 +161,12 @@ impl Ghostty {
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
-        let mut remaining = bytes;
-        while !remaining.is_empty() {
-            if let Some(marker) = self.pending_st_marker.take() {
-                let (first, rest) = remaining.split_at(1);
-                self.prompt_parser.advance(&mut self.prompt, first);
-                self.terminal.vt_write(first);
-                self.drain_events(replies)?;
-                if first == b"\\" {
-                    self.record_marker(marker);
-                }
-                remaining = rest;
-                continue;
-            }
-            let consumed = self
-                .prompt_parser
-                .advance_until_terminated(&mut self.prompt, remaining);
-            let (chunk, rest) = remaining.split_at(consumed);
-            self.terminal.vt_write(chunk);
-            self.drain_events(replies)?;
-            if let Some(dir) = self.prompt.pending_directory.take() {
-                self.reported_directory = Some(dir);
-            }
-            if let Some(marker) = self.prompt.terminated.take() {
-                if self.prompt.awaiting_st {
-                    self.prompt.awaiting_st = false;
-                    self.pending_st_marker = Some(marker);
-                } else {
-                    self.record_marker(marker);
-                }
-            }
-            remaining = rest;
-        }
-        Ok(())
+        self.terminal.vt_write(bytes);
+        self.drain_events(replies)
+    }
+
+    pub(super) fn set_reported_directory(&mut self, dir: ReportedDirectory) {
+        self.reported_directory = Some(dir);
     }
 
     fn drain_events(&mut self, replies: &mut Vec<u8>) -> Result<()> {
@@ -254,16 +213,16 @@ impl Ghostty {
         Ok(())
     }
 
-    fn record_marker(&mut self, marker: ShellMarker) {
+    pub(super) fn record_marker(&mut self, marker: ShellMarker) {
         match marker {
             ShellMarker::PromptStart { .. } | ShellMarker::PromptEnd => {
-                self.prompt.phase = Some(true);
+                self.prompt_phase = Some(true);
             }
             ShellMarker::CommandStart => {
-                self.prompt.phase = Some(false);
+                self.prompt_phase = Some(false);
             }
             ShellMarker::CommandEnd | ShellMarker::Reset => {
-                self.prompt.phase = None;
+                self.prompt_phase = None;
             }
             ShellMarker::Mark { .. } => {}
         }
@@ -552,7 +511,7 @@ impl Ghostty {
     }
 
     pub(super) fn shell_prompt(&self) -> Option<bool> {
-        self.prompt.phase
+        self.prompt_phase
     }
 
     pub(super) fn wheel_encoding(&self) -> WheelEncoding {
@@ -1292,78 +1251,6 @@ fn resolve_offset(offsets: Option<&ColumnOffsets>, x: u16, inclusive: bool) -> u
         .get(usize::from(x))
         .copied()
         .unwrap_or_else(|| slice.last().copied().unwrap_or(0)) as u32
-}
-
-#[derive(Default)]
-struct Prompt {
-    phase: Option<bool>,
-    terminated: Option<ShellMarker>,
-    awaiting_st: bool,
-    pending_directory: Option<ReportedDirectory>,
-}
-
-impl vte::Perform for Prompt {
-    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
-        if let [b"633", b"P", prop, ..] = params
-            && let Some(raw) = prop.strip_prefix(b"Cwd=")
-        {
-            if let Ok(value) = std::str::from_utf8(raw) {
-                self.pending_directory =
-                    corvid_protocol::reported_directory::parse_osc7_or_pwd(value);
-            }
-            return;
-        }
-        let marker = match params {
-            [b"133" | b"633", b"A", rest @ ..] => ShellMarker::PromptStart {
-                continuation: is_continuation_prompt(rest),
-            },
-            [b"133" | b"633", b"B", ..] => ShellMarker::PromptEnd,
-            [b"133" | b"633", b"C", ..] => ShellMarker::CommandStart,
-            [b"133" | b"633", b"D", ..] => ShellMarker::CommandEnd,
-            [b"1337", b"SetMark", ..] => ShellMarker::Mark { label: None },
-            [b"1337", param, ..] if param.starts_with(b"AddAnnotation=") => {
-                let raw = param.strip_prefix(b"AddAnnotation=").unwrap_or_default();
-                ShellMarker::Mark {
-                    label: sanitize_annotation(raw),
-                }
-            }
-            _ => return,
-        };
-        self.terminated = Some(marker);
-        self.awaiting_st = !bell_terminated;
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.terminated = Some(ShellMarker::Reset);
-            self.awaiting_st = false;
-        }
-    }
-
-    fn terminated(&self) -> bool {
-        self.terminated.is_some()
-    }
-}
-
-fn is_continuation_prompt(rest: &[&[u8]]) -> bool {
-    rest.iter().any(|param| {
-        param
-            .split(|&byte| byte == b':')
-            .any(|part| matches!(part, b"k=c" | b"k=s"))
-    })
-}
-
-fn sanitize_annotation(raw: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(raw).ok()?.trim();
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return None;
-    }
-    let mut end = text.len().min(MAX_ANNOTATION_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let clipped = text[..end].trim();
-    (!clipped.is_empty()).then(|| clipped.to_owned())
 }
 
 fn encode_png_buffer(
