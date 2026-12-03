@@ -1518,18 +1518,10 @@ impl WorkspaceView {
                             .text_size(ui_px(12.))
                             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                             .when(ui.connected && ui.inventory_ready, |header| {
-                                header
-                                    .children(reported_directory_badge(
-                                        inventory.execution_context(&target),
-                                        inventory.reported_directory(&target),
-                                        ui.remote_host.as_deref(),
-                                        inventory.user_vars(&target),
-                                        &title,
-                                    ))
-                                    .children(program_status_line(
-                                        inventory.program_status(&target),
-                                        inventory.pending_input_at(&target),
-                                    ))
+                                header.children(program_status_line(
+                                    inventory.program_status(&target),
+                                    inventory.pending_input_at(&target),
+                                ))
                             })
                             .when(
                                 !preview_only && ui.connected && ui.close_supported,
@@ -1696,16 +1688,6 @@ impl WorkspaceView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(ui.inventory_ready, |body| {
-                    body.children(single_pane_status_bar(
-                        inventory.execution_context(selected),
-                        inventory.reported_directory(selected),
-                        ui.remote_host.as_deref(),
-                        inventory.user_vars(selected),
-                        inventory.program_status(selected),
-                        inventory.pending_input_at(selected),
-                    ))
-                })
                 .children(self.terminal.iter().cloned());
         }
         let workspace = inventory
@@ -1731,16 +1713,6 @@ impl WorkspaceView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .when(ui.connected && ui.inventory_ready, |body| {
-                        body.children(single_pane_status_bar(
-                            inventory.execution_context(&target),
-                            inventory.reported_directory(&target),
-                            ui.remote_host.as_deref(),
-                            inventory.user_vars(&target),
-                            inventory.program_status(&target),
-                            inventory.pending_input_at(&target),
-                        ))
-                    })
                     .child(self.read_only_pane(pane, ui, inventory.live(&target)));
             }
             return self.panes(tab, 0, ui, inventory, &mut 0, cx);
@@ -1764,16 +1736,6 @@ impl WorkspaceView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(ui.inventory_ready, |body| {
-                    body.children(single_pane_status_bar(
-                        inventory.execution_context(selected),
-                        inventory.reported_directory(selected),
-                        ui.remote_host.as_deref(),
-                        inventory.user_vars(selected),
-                        inventory.program_status(selected),
-                        inventory.pending_input_at(selected),
-                    ))
-                })
                 .children(self.terminal.iter().cloned());
         }
         let body = match tab {
@@ -1788,83 +1750,6 @@ impl WorkspaceView {
             .min_h_0()
             .child(div().flex().flex_1().min_h_0().child(body))
     }
-}
-
-fn reported_directory_badge(
-    context: Option<&corvid_protocol::wire::ExecutionContext>,
-    dir: Option<&corvid_protocol::wire::ReportedDirectory>,
-    local_host: Option<&str>,
-    user_vars: &[corvid_protocol::wire::UserVar],
-    title: &str,
-) -> Option<Div> {
-    let formatted_dir =
-        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 36)
-            .filter(|formatted| !title.contains(formatted));
-    let formatted_vars = corvid_protocol::user_vars::format_user_vars(user_vars);
-    let text = match (formatted_dir, formatted_vars) {
-        (Some(dir), Some(vars)) => format!("{dir} · {vars}"),
-        (Some(dir), None) => dir,
-        (None, Some(vars)) => vars,
-        (None, None) => return None,
-    };
-    Some(
-        div()
-            .flex_initial()
-            .min_w_0()
-            .truncate()
-            .pl(ui_px(8.))
-            .text_color(rgb(MUTED))
-            .text_size(ui_px(11.))
-            .child(text),
-    )
-}
-
-fn single_pane_status_bar(
-    context: Option<&corvid_protocol::wire::ExecutionContext>,
-    dir: Option<&corvid_protocol::wire::ReportedDirectory>,
-    local_host: Option<&str>,
-    user_vars: &[corvid_protocol::wire::UserVar],
-    status: Option<&corvid_protocol::wire::ProgramStatus>,
-    pending_input: bool,
-) -> Option<Div> {
-    let dir_text =
-        corvid_protocol::execution_context::format_execution_context(context, dir, local_host, 48);
-    let vars_text = corvid_protocol::user_vars::format_user_vars(user_vars);
-    let context_text = match (dir_text, vars_text) {
-        (Some(dir), Some(vars)) => Some(format!("{dir} · {vars}")),
-        (Some(dir), None) => Some(dir),
-        (None, Some(vars)) => Some(vars),
-        (None, None) => None,
-    };
-    let status_text = status.map(|status| {
-        let detail = status.detail();
-        if pending_input {
-            format!("Needs input · {detail}")
-        } else {
-            detail
-        }
-    });
-    if context_text.is_none() && status_text.is_none() {
-        return None;
-    }
-    Some(
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(ui_px(8.))
-            .min_w_0()
-            .px(ui_px(8.))
-            .py(ui_px(3.))
-            .text_color(rgb(MUTED))
-            .text_size(ui_px(12.))
-            .when_some(context_text, |row, text| {
-                row.child(div().flex_1().min_w_0().truncate().child(text))
-            })
-            .when_some(status_text, |row, text| {
-                row.child(div().flex_none().min_w_0().truncate().child(text))
-            }),
-    )
 }
 
 fn program_status_line(
