@@ -19,8 +19,8 @@ use prost::{Enumeration, Message};
 use std::time::Instant;
 use uuid::Uuid;
 
-use super::input::{Kind, WriteFailure};
 use super::session::{ReadState, TerminalSession};
+use corvid_vt::input::{Kind, WriteFailure};
 
 mod native;
 use native::{read_message as receive_host_message, write_message as send_host_message};

@@ -1,11 +1,56 @@
+use std::path::Path;
+
+use corvid_core::Viewport;
+use portable_pty::{CommandBuilder, PtySize};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::{OsStr, OsString};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::OnceLock;
 
-use portable_pty::CommandBuilder;
+pub fn pty_size(viewport: Viewport, cell_width_px: u32, cell_height_px: u32) -> PtySize {
+    let pixel_width = u16::try_from(u32::from(viewport.cols.get()).saturating_mul(cell_width_px))
+        .unwrap_or(u16::MAX);
+    let pixel_height = u16::try_from(u32::from(viewport.rows.get()).saturating_mul(cell_height_px))
+        .unwrap_or(u16::MAX);
+    PtySize {
+        rows: viewport.rows.get(),
+        cols: viewport.cols.get(),
+        pixel_width,
+        pixel_height,
+    }
+}
 
+/// Build the default interactive local shell command with UTF-8 locale and terminal env.
+pub fn default_shell_command(directory: Option<&Path>) -> CommandBuilder {
+    #[cfg(windows)]
+    let mut command = {
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+        CommandBuilder::new(shell)
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut cmd = CommandBuilder::new_default_prog();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        configure_shell(&mut cmd);
+        cmd
+    };
+    if let Some(dir) = directory
+        && dir.is_dir()
+    {
+        command.cwd(dir);
+    }
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const UTF8_LOCALES: &[&str] = &["C.UTF-8", "C.utf8", "en_US.UTF-8", "UTF-8"];
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum ShellLocale {
     Inherited,
     UseCharacterLocale,
@@ -13,14 +58,16 @@ enum ShellLocale {
 }
 
 /// Align the default interactive shell's character encoding with the UTF-8 PTY.
-pub(super) fn configure_shell(command: &mut CommandBuilder) {
-    // Default shells inherit the same locale settings from the daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn configure_shell(command: &mut CommandBuilder) {
+    // Default shells inherit the same locale settings from the host process.
     static SHELL_LOCALE: OnceLock<ShellLocale> = OnceLock::new();
     SHELL_LOCALE
         .get_or_init(|| ShellLocale::detect(command))
         .apply(command);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ShellLocale {
     fn detect(command: &CommandBuilder) -> Self {
         let all = nonempty_env(command, "LC_ALL");
@@ -58,12 +105,14 @@ impl ShellLocale {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn nonempty_env<'a>(command: &'a CommandBuilder, name: &str) -> Option<&'a OsStr> {
     command.get_env(name).filter(|value| !value.is_empty())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_utf8(locale: &OsStr) -> bool {
-    // A static Linux daemon can use a different libc from the host shell.
+    // A static Linux binary can use a different libc from the host shell.
     Command::new("locale")
         .arg("charmap")
         .env_remove("LC_ALL")
@@ -77,7 +126,7 @@ fn is_utf8(locale: &OsStr) -> bool {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
@@ -135,5 +184,13 @@ mod tests {
             assert!(command.get_env("LC_CTYPE").is_some_and(is_utf8));
             assert_eq!(command.get_env("LC_TIME"), Some(OsStr::new("C")));
         }
+    }
+
+    #[test]
+    fn default_shell_command_uses_login_shell_and_term_env() {
+        let cmd = default_shell_command(None);
+        assert!(cmd.is_default_prog());
+        assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(cmd.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
     }
 }

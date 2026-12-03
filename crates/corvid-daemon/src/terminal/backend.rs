@@ -9,8 +9,8 @@ use portable_pty::{CommandBuilder, ExitStatus};
 use uuid::Uuid;
 
 use super::host::{Client, HostConfig, Operation};
-use super::input::WriteFailure;
 use super::session::{ReadState, TerminalSession};
+use corvid_vt::input::WriteFailure;
 
 pub(super) enum Backend {
     Local(Box<TerminalSession>),
