@@ -1,6 +1,4 @@
-- Support Kitty Graphics image rendering, temp-file transfer, PTY cell pixel size, and multi-pane sync across TUI, daemon, and Desktop. [#661](https://github.com/DosangGu/corvid/pull/661) [#662](https://github.com/DosangGu/corvid/pull/662)
-- Improve Direct mode in Desktop with unified shared-state publishing, pane resize/pixel-size/color sync, bracketed paste, synchronized output flush, split targets, rename reset, and `DirectSsh` `remote_host` support. [#660](https://github.com/DosangGu/corvid/pull/660) [#663](https://github.com/DosangGu/corvid/pull/663) [#665](https://github.com/DosangGu/corvid/pull/665) [#666](https://github.com/DosangGu/corvid/pull/666)
-- Preserve FIFO reply order for OSC 7501 probes, clear stale notification badges, and use the latest unlinked input alert timestamp for companion pending state. [#659](https://github.com/DosangGu/corvid/pull/659) [#667](https://github.com/DosangGu/corvid/pull/667)
-- Bound daemon shutdown stages to prevent hangs during teardown and restore. [#657](https://github.com/DosangGu/corvid/pull/657)
+- Share the terminal shell locale, login-shell launch, PTY sizing, and paste queue runtime in `corvid-vt` across daemon and Desktop Direct mode, fixing duplicated redraws (`cdcd `) in macOS `zsh` + `starship`. [#678](https://github.com/DosangGu/corvid/pull/678)
+- Remove the host and working directory status bar above terminal panes in Desktop for cleaner chrome. [#677](https://github.com/DosangGu/corvid/pull/677)
 
-[Distribution guide](https://github.com/DosangGu/corvid/blob/v0.12.4/docs/guides/release-and-install.md) · [Full changelog](https://github.com/DosangGu/corvid/compare/v0.12.3...v0.12.4)
+[Distribution guide](https://github.com/DosangGu/corvid/blob/v0.12.5/docs/guides/release-and-install.md) · [Full changelog](https://github.com/DosangGu/corvid/compare/v0.12.4...v0.12.5)
