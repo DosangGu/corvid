@@ -167,10 +167,13 @@ impl Backend {
         }
     }
 
-    pub(super) fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
+    pub(super) fn set_kitty_graphics_policy(
+        &mut self,
+        policy: corvid_vt::KittyGraphicsPolicy,
+    ) -> Result<()> {
         match self {
-            Self::Local(session) => session.screen.set_kitty_graphics_enabled(enabled),
-            Self::Hosted(client) => client.set_kitty_graphics_enabled(enabled),
+            Self::Local(session) => session.screen.set_kitty_graphics_policy(policy),
+            Self::Hosted(client) => client.set_kitty_graphics_policy(policy),
         }
     }
 

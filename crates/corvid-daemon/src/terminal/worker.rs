@@ -1487,6 +1487,7 @@ struct Running {
     session: Backend,
     shell: bool,
     dirty: bool,
+    kitty_graphics_enabled: bool,
     reported_title: String,
     reported_program_status: Option<corvid_protocol::wire::ProgramStatus>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
@@ -1543,6 +1544,7 @@ impl Running {
             session,
             shell,
             dirty: true,
+            kitty_graphics_enabled: false,
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
@@ -1609,6 +1611,7 @@ impl Running {
             session,
             shell: saved.shell,
             dirty: true,
+            kitty_graphics_enabled: false,
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
@@ -1846,7 +1849,6 @@ struct Lease {
     viewport: TuiViewport,
     location: Location,
     status: Option<Status>,
-    kitty_graphics_synced: bool,
     sent_images: HashMap<(Uuid, u32), u64>,
     anim_epoch: Instant,
     next_animation_due: Option<Instant>,
@@ -1910,7 +1912,6 @@ impl Lease {
             viewport,
             location,
             status: None,
-            kitty_graphics_synced: false,
             sent_images: HashMap::new(),
             anim_epoch: Instant::now(),
             next_animation_due: None,
@@ -2315,9 +2316,13 @@ impl Lease {
             return Ok(());
         }
         if self.keymap.kitty_graphics {
-            if !self.kitty_graphics_synced {
-                let _ = terminal.session.set_kitty_graphics_enabled(true);
-                self.kitty_graphics_synced = true;
+            if !terminal.kitty_graphics_enabled
+                && terminal
+                    .session
+                    .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy::local())
+                    .is_ok()
+            {
+                terminal.kitty_graphics_enabled = true;
             }
             if self.next_animation_due.is_some_and(|due| now >= due) {
                 let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
@@ -2348,6 +2353,20 @@ impl Lease {
         if self.keymap.kitty_graphics
             && matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
         {
+            if matches!(painted, LastFrame::Composition) {
+                if self.overlay.is_some()
+                    || self.naming.is_some()
+                    || self.leader.is_some()
+                    || self.notice.is_some()
+                    || self.history.is_some()
+                {
+                    meta.image_placements.clear();
+                } else if let Some(body) = self.composition.as_ref().and_then(|c| c.active_body) {
+                    translate_and_clip_placements(&mut meta.image_placements, body);
+                } else {
+                    meta.image_placements.clear();
+                }
+            }
             let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
             self.next_animation_due = terminal
                 .session
@@ -2592,6 +2611,17 @@ impl Lease {
         }
         cache.layout = Some(display);
         cache.pending_layout = Some(view);
+        cache.active_body = if preview.is_some() {
+            None
+        } else {
+            cache.pending_layout.as_ref().and_then(|layout| {
+                layout
+                    .panes
+                    .iter()
+                    .find(|(pane, _)| *pane == self.location.pane)
+                    .map(|(_, rect)| layout.body(*rect))
+            })
+        };
         self.navigation_dirty = false;
         Ok(Some((ansi, LastFrame::Composition)))
     }
@@ -2721,6 +2751,7 @@ struct CompositionCache {
     layout: Option<crate::metadata::DisplayLayout>,
     visible: Option<Composition>,
     pending_layout: Option<Composition>,
+    active_body: Option<corvid_core::navigation::Rect>,
     size: Option<Viewport>,
     active: Option<Arc<ScreenSnapshot>>,
     screens: HashMap<Uuid, Arc<ScreenSnapshot>>,
@@ -2736,6 +2767,7 @@ impl CompositionCache {
             layout: None,
             visible: None,
             pending_layout: None,
+            active_body: None,
             size: None,
             active: None,
             screens: HashMap::new(),
@@ -2853,6 +2885,40 @@ impl CompositionCache {
     }
 }
 
+fn translate_and_clip_placements(
+    placements: &mut Vec<corvid_protocol::wire::TerminalImagePlacement>,
+    body: corvid_core::navigation::Rect,
+) {
+    let body_x = i32::from(body.x);
+    let body_y = i32::from(body.y);
+    let body_right = body_x + i32::from(body.width);
+    let body_bottom = body_y + i32::from(body.height);
+    placements.retain_mut(|placement| {
+        if placement.viewport_col < 0 || placement.viewport_row < 0 {
+            return false;
+        }
+        let col = placement.viewport_col.saturating_add(body_x);
+        let row = placement.viewport_row.saturating_add(body_y);
+        if col >= body_right || row >= body_bottom {
+            return false;
+        }
+        placement.viewport_col = col;
+        placement.viewport_row = row;
+        let max_cols = u32::try_from(body_right - col).unwrap_or(0);
+        let max_rows = u32::try_from(body_bottom - row).unwrap_or(0);
+        if max_cols == 0 || max_rows == 0 {
+            return false;
+        }
+        if placement.grid_cols > max_cols {
+            placement.grid_cols = max_cols;
+        }
+        if placement.grid_rows > max_rows {
+            placement.grid_rows = max_rows;
+        }
+        true
+    });
+}
+
 fn bump_version(screen_version: &watch::Sender<u64>) {
     screen_version.send_modify(|version| {
         *version = version.wrapping_add(1);
@@ -2889,5 +2955,55 @@ fn spawn_error_message(provider: Option<Provider>, error: &anyhow::Error) -> Str
         (Some(provider), true) => format!("could not start {}", provider.label()),
         (None, false) => format!("unable to start the requested terminal: {detail}"),
         (None, true) => "unable to start the requested terminal".into(),
+    }
+}
+
+#[cfg(test)]
+mod kitty_placement_tests {
+    use super::*;
+    use corvid_core::navigation::Rect;
+    use corvid_protocol::wire::TerminalImagePlacement;
+
+    #[test]
+    fn composition_translation_offsets_and_clips_placements() {
+        let mut placements = vec![
+            TerminalImagePlacement {
+                image_id: 1,
+                viewport_col: 2,
+                viewport_row: 3,
+                grid_cols: 10,
+                grid_rows: 8,
+                ..Default::default()
+            },
+            TerminalImagePlacement {
+                image_id: 2,
+                viewport_col: 20,
+                viewport_row: 1,
+                grid_cols: 4,
+                grid_rows: 4,
+                ..Default::default()
+            },
+            TerminalImagePlacement {
+                image_id: 3,
+                viewport_col: -1,
+                viewport_row: 1,
+                grid_cols: 4,
+                grid_rows: 4,
+                ..Default::default()
+            },
+        ];
+        let body = Rect {
+            x: 10,
+            y: 2,
+            width: 8,
+            height: 6,
+        };
+        translate_and_clip_placements(&mut placements, body);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].image_id, 1);
+        assert_eq!(placements[0].viewport_col, 12);
+        assert_eq!(placements[0].viewport_row, 5);
+        assert_eq!(placements[0].grid_cols, 6);
+        assert_eq!(placements[0].grid_rows, 3);
     }
 }

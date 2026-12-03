@@ -55,7 +55,7 @@ impl TerminalSession {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        self.pty.resize(viewport)?;
+        self.pty.resize(viewport, cell_width_px, cell_height_px)?;
         let replies = self
             .screen
             .resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;

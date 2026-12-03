@@ -14,7 +14,7 @@ use corvid_protocol::wire::{
     LayoutNodeState, SplitAxis, SplitState, TabState, TabStep, TerminalHistory, TerminalState,
     ViewSelection, WorkspaceState,
 };
-use corvid_vt::TerminalScreen;
+use corvid_vt::{KittyGraphicsPolicy, TerminalScreen};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use uuid::Uuid;
 
@@ -243,12 +243,7 @@ impl DirectWorkspace {
 
     fn spawn_pane(&self, pane_id: &str, grid: Grid) -> Result<DirectPane> {
         let pty = native_pty_system();
-        let pair = pty.openpty(PtySize {
-            rows: grid.rows.get(),
-            cols: grid.cols.get(),
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        let pair = pty.openpty(pty_size(grid))?;
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let id = pane_id.to_owned();
@@ -287,7 +282,17 @@ impl DirectWorkspace {
         };
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         let mut screen = TerminalScreen::new(viewport)?;
-        screen.set_kitty_graphics_enabled(true)?;
+        if grid.cell_width_px > 0 && grid.cell_height_px > 0 {
+            let _ =
+                screen.resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
+        }
+        screen.set_kitty_graphics_policy(KittyGraphicsPolicy {
+            enabled: true,
+            allow_file_transfer: matches!(
+                self.destination,
+                Destination::Local | Destination::DirectLocal
+            ),
+        })?;
         screen.configure_clipboard(true, true);
         Ok(DirectPane {
             pane_id: pane_id.to_owned(),
@@ -317,12 +322,7 @@ impl DirectWorkspace {
         if pane.grid == grid {
             return Ok(());
         }
-        pane.master.resize(PtySize {
-            rows: grid.rows.get(),
-            cols: grid.cols.get(),
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        pane.master.resize(pty_size(grid))?;
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         let replies =
             pane.screen
@@ -632,6 +632,20 @@ impl DirectWorkspace {
 impl Drop for DirectWorkspace {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn pty_size(grid: Grid) -> PtySize {
+    let pixel_width = u16::try_from(u32::from(grid.cols.get()).saturating_mul(grid.cell_width_px))
+        .unwrap_or(u16::MAX);
+    let pixel_height =
+        u16::try_from(u32::from(grid.rows.get()).saturating_mul(grid.cell_height_px))
+            .unwrap_or(u16::MAX);
+    PtySize {
+        rows: grid.rows.get(),
+        cols: grid.cols.get(),
+        pixel_width,
+        pixel_height,
     }
 }
 
