@@ -146,6 +146,10 @@ impl TerminalScreen {
         self.sgr.expire_program_status();
     }
 
+    pub fn render_hold_deadline(&self) -> Option<std::time::Instant> {
+        self.engine.render_hold_deadline()
+    }
+
     pub fn is_render_held(&mut self, now: std::time::Instant) -> bool {
         self.engine.is_render_held(now)
     }

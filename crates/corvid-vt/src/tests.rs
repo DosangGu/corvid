@@ -961,6 +961,7 @@ fn tracks_synchronized_output_render_hold_with_timeout_and_decrqm_replies() {
 
     // Enable Mode 2026 -> render is held, and DECRQM reports set (status 1).
     terminal.process(b"\x1b[?2026hframe-1").unwrap();
+    assert!(terminal.render_hold_deadline().is_some());
     assert!(terminal.is_render_held(std::time::Instant::now()));
     assert_eq!(
         terminal.process(b"\x1b[?2026$p").unwrap(),
@@ -969,12 +970,15 @@ fn tracks_synchronized_output_render_hold_with_timeout_and_decrqm_replies() {
 
     // Disable Mode 2026 -> render hold releases.
     terminal.process(b"\x1b[?2026l").unwrap();
+    assert!(terminal.render_hold_deadline().is_none());
     assert!(!terminal.is_render_held(std::time::Instant::now()));
 
     // Safety timeout releases a stalled Mode 2026 hold after 1 second.
     terminal.process(b"\x1b[?2026h").unwrap();
+    assert!(terminal.render_hold_deadline().is_some());
     let future = std::time::Instant::now() + std::time::Duration::from_secs(2);
     assert!(!terminal.is_render_held(future));
+    assert!(terminal.render_hold_deadline().is_none());
     assert_eq!(
         terminal.process(b"\x1b[?2026$p").unwrap(),
         b"\x1b[?2026;2$y"

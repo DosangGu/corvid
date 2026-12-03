@@ -488,6 +488,11 @@ impl Ghostty {
         std::mem::take(&mut self.pending_notifications)
     }
 
+    pub(super) fn render_hold_deadline(&self) -> Option<Instant> {
+        self.render_hold_since
+            .map(|since| since + RENDER_HOLD_TIMEOUT)
+    }
+
     pub(super) fn is_render_held(&mut self, now: Instant) -> bool {
         let Some(since) = self.render_hold_since else {
             return false;
