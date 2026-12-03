@@ -9,8 +9,9 @@ use corvid_core::Viewport;
 use corvid_protocol::ansi_screen::Screen;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
+use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{
-    LayoutNodeState, SplitAxis, SplitState, TabState, TerminalHistory, TerminalState,
+    LayoutNodeState, SplitAxis, SplitState, TabState, TabStep, TerminalHistory, TerminalState,
     ViewSelection, WorkspaceState,
 };
 use corvid_vt::TerminalScreen;
@@ -287,6 +288,7 @@ impl DirectWorkspace {
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         let mut screen = TerminalScreen::new(viewport)?;
         screen.set_kitty_graphics_enabled(true)?;
+        screen.configure_clipboard(true, true);
         Ok(DirectPane {
             pane_id: pane_id.to_owned(),
             terminal_id: Uuid::new_v4().to_string(),
@@ -383,9 +385,11 @@ impl DirectWorkspace {
         Ok(())
     }
 
-    fn close_pane(&mut self, pane_id: &str) -> bool {
+    fn close_pane(&mut self, pane_id: &str) -> (bool, Vec<String>) {
+        let mut removed = Vec::new();
         if let Some(mut pane) = self.panes.remove(pane_id) {
             let _ = pane.child.kill();
+            removed.push(pane_id.to_owned());
         }
         let mut tab_index = 0;
         while tab_index < self.tabs.len() {
@@ -399,7 +403,7 @@ impl DirectWorkspace {
             tab_index += 1;
         }
         if self.tabs.is_empty() {
-            return true;
+            return (true, removed);
         }
         if self.selected.pane_id == pane_id
             || !self.tabs.iter().any(|tab| {
@@ -415,12 +419,12 @@ impl DirectWorkspace {
                 };
             }
         }
-        false
+        (false, removed)
     }
 
-    fn close_tab(&mut self, tab_id: &str) -> bool {
+    fn close_tab(&mut self, tab_id: &str) -> (bool, Vec<String>) {
         let Some(pos) = self.tabs.iter().position(|tab| tab.tab_id == tab_id) else {
-            return self.tabs.is_empty();
+            return (self.tabs.is_empty(), Vec::new());
         };
         let tab = self.tabs.remove(pos);
         let doomed: Vec<String> = self
@@ -429,13 +433,13 @@ impl DirectWorkspace {
             .filter(|id| tab.layout.contains(id))
             .cloned()
             .collect();
-        for id in doomed {
-            if let Some(mut pane) = self.panes.remove(&id) {
+        for id in &doomed {
+            if let Some(mut pane) = self.panes.remove(id) {
                 let _ = pane.child.kill();
             }
         }
         if self.tabs.is_empty() {
-            return true;
+            return (true, doomed);
         }
         if self.selected.tab_id == tab_id {
             let next_idx = pos.min(self.tabs.len() - 1);
@@ -448,7 +452,48 @@ impl DirectWorkspace {
                 };
             }
         }
-        false
+        (false, doomed)
+    }
+
+    fn reorder_tab(&mut self, tab_id: &str, placement: Option<Placement>) -> bool {
+        let Some(from) = self.tabs.iter().position(|tab| tab.tab_id == tab_id) else {
+            return false;
+        };
+        let len = self.tabs.len();
+        let target = match placement {
+            Some(Placement::Step(raw_step)) => match TabStep::try_from(raw_step) {
+                Ok(TabStep::Left) => from.saturating_sub(1),
+                Ok(TabStep::Right) => (from + 1).min(len - 1),
+                _ => return false,
+            },
+            Some(Placement::BeforeTabId(anchor_id)) => {
+                let Some(anchor) = self.tabs.iter().position(|tab| tab.tab_id == anchor_id) else {
+                    return false;
+                };
+                if from < anchor {
+                    anchor.saturating_sub(1)
+                } else {
+                    anchor
+                }
+            }
+            Some(Placement::AfterTabId(anchor_id)) => {
+                let Some(anchor) = self.tabs.iter().position(|tab| tab.tab_id == anchor_id) else {
+                    return false;
+                };
+                if from > anchor {
+                    (anchor + 1).min(len - 1)
+                } else {
+                    anchor
+                }
+            }
+            None => return false,
+        };
+        if target == from {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(target, tab);
+        true
     }
 
     fn shutdown(&mut self) {
@@ -501,7 +546,43 @@ impl DirectWorkspace {
         })
     }
 
-    fn publish(&self, shared: &Arc<Shared>, active_screen_ready: bool) {
+    fn cache_active_images(&self, shared: &Arc<Shared>, meta: &corvid_protocol::TerminalFrameMeta) {
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        for placement in &meta.image_placements {
+            if !shared.has_cached_image(
+                &self.selected.pane_id,
+                placement.image_id,
+                placement.image_generation,
+            ) && let Ok(Some(encoded)) = pane.screen.encode_image_png(placement.image_id)
+            {
+                shared.cache_png_image(
+                    &self.selected.pane_id,
+                    placement.image_id,
+                    encoded.generation,
+                    &encoded.png_bytes,
+                );
+            }
+        }
+    }
+
+    fn publish_active_screen(&self, shared: &Arc<Shared>) {
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let meta = pane.screen.frame_meta();
+        self.cache_active_images(shared, &meta);
+        if let Ok(snap) = pane.screen.snapshot() {
+            shared.publish_active_screen(
+                self.selected.pane_id.clone(),
+                Arc::new(snap.into_screen()),
+                meta,
+            );
+        }
+    }
+
+    fn publish_view(&self, shared: &Arc<Shared>, active_screen_ready: bool) {
         let inventory = self.inventory();
         let selected = self.selected.clone();
         let active = self.active_pane();
@@ -509,23 +590,7 @@ impl DirectWorkspace {
         let meta = active.map_or_else(corvid_protocol::TerminalFrameMeta::default, |pane| {
             pane.screen.frame_meta()
         });
-        if let Some(pane) = active {
-            for placement in &meta.image_placements {
-                if !shared.has_cached_image(
-                    &selected.pane_id,
-                    placement.image_id,
-                    placement.image_generation,
-                ) && let Ok(Some(encoded)) = pane.screen.encode_image_png(placement.image_id)
-                {
-                    shared.cache_png_image(
-                        &selected.pane_id,
-                        placement.image_id,
-                        encoded.generation,
-                        &encoded.png_bytes,
-                    );
-                }
-            }
-        }
+        self.cache_active_images(shared, &meta);
         let pane_screens: HashMap<String, Arc<Screen>> = self
             .panes
             .iter()
@@ -538,7 +603,7 @@ impl DirectWorkspace {
             .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
 
-        shared.edit(move |state: &mut Snapshot| {
+        shared.publish_view(move |state: &mut Snapshot| {
             let ui = Arc::make_mut(&mut state.ui);
             ui.direct_mode = true;
             ui.connected = true;
@@ -549,6 +614,7 @@ impl DirectWorkspace {
             ui.terminal_id = terminal_id;
             ui.close_supported = true;
             ui.naming_supported = true;
+            ui.reorder_supported = true;
             ui.split_target_supported = true;
             ui.restore_supported = false;
             ui.session_clients_supported = false;
@@ -559,8 +625,6 @@ impl DirectWorkspace {
             state.pane_order = pane_order;
             state.active_screen_ready = active_screen_ready;
             state.meta = meta;
-            state.view_epoch = state.view_epoch.wrapping_add(1);
-            super::Changed::View
         });
     }
 }
@@ -629,7 +693,7 @@ pub(super) async fn run(
     let (_, _, initial_grid) = *sizes.borrow();
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let mut workspace = DirectWorkspace::new(destination, &target, initial_grid, events_tx)?;
-    workspace.publish(shared, true);
+    workspace.publish_view(shared, true);
     let anim_epoch = std::time::Instant::now();
     let mut animations_active = false;
 
@@ -663,48 +727,98 @@ pub(super) async fn run(
                     let now_ms = anim_epoch.elapsed().as_millis() as u64;
                     let _ = pane.screen.tick_kitty_animations(now_ms);
                     if !pane.screen.is_render_held(std::time::Instant::now()) {
-                        workspace.publish(shared, true);
+                        workspace.publish_active_screen(shared);
                     }
                 }
             },
             event = events_rx.recv() => match event {
                 Some(PtyEvent::Output(pane_id, bytes)) => {
+                    let is_active = pane_id == workspace.selected.pane_id;
+                    let mut metadata_changed = false;
+                    let mut screen_update = None;
+                    let mut clipboard = None;
+                    let mut notifications = Vec::new();
+                    let mut dnd_requests = Vec::new();
                     if let Some(pane) = workspace.panes.get_mut(&pane_id) {
+                        let prev_title = pane.title.clone();
+                        let prev_status = pane.screen.program_status();
+                        let prev_dir = pane.screen.reported_directory();
+                        let prev_ctx = pane.screen.execution_context();
+                        let prev_vars = pane.screen.user_vars();
+
                         let replies = pane.screen.process(&bytes)?;
                         if !replies.is_empty() {
                             let _ = pane.writer.write_all(&replies);
                             let _ = pane.writer.flush();
                         }
-                        let dnd_requests = pane.screen.take_dnd_requests();
-                        if !dnd_requests.is_empty() {
-                            let view_epoch = shared.snapshot().view_epoch;
-                            for mut req in dnd_requests {
-                                req.pane_id = pane_id.clone();
-                                shared.dnd_requests.send_replace(Some((view_epoch, req)));
-                            }
-                        }
+                        clipboard = pane.screen.take_clipboard();
+                        notifications = pane.screen.take_notifications();
+                        dnd_requests = pane.screen.take_dnd_requests();
                         let title = pane.screen.title().trim();
                         if !title.is_empty() {
                             pane.title = title.to_owned();
                         }
-                        if pane
-                            .screen
-                            .image_placements()
-                            .is_ok_and(|placements| !placements.is_empty())
+                        metadata_changed = pane.title != prev_title
+                            || pane.screen.program_status() != prev_status
+                            || pane.screen.reported_directory() != prev_dir
+                            || pane.screen.execution_context() != prev_ctx
+                            || pane.screen.user_vars() != prev_vars;
+                        if is_active
+                            && pane
+                                .screen
+                                .image_placements()
+                                .is_ok_and(|placements| !placements.is_empty())
                         {
                             animations_active = true;
                         }
-                        if !pane.screen.is_render_held(std::time::Instant::now()) {
-                            workspace.publish(shared, true);
+                        if !is_active
+                            && !pane.screen.is_render_held(std::time::Instant::now())
+                            && let Ok(snap) = pane.screen.snapshot()
+                        {
+                            screen_update = Some(Arc::new(snap.into_screen()));
+                        }
+                    }
+                    if is_active {
+                        if let Some(text) = clipboard {
+                            shared.publish_clipboard(text);
+                        }
+                        for notification in notifications {
+                            shared.publish_notification(notification);
+                        }
+                        for mut req in dnd_requests {
+                            req.pane_id = pane_id.clone();
+                            shared.publish_dnd_request(req);
+                        }
+                        if metadata_changed {
+                            shared.update_inventory(workspace.inventory(), Vec::new());
+                        }
+                        if workspace
+                            .active_pane_mut()
+                            .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+                        {
+                            workspace.publish_active_screen(shared);
+                        }
+                    } else {
+                        if metadata_changed {
+                            shared.update_inventory(workspace.inventory(), Vec::new());
+                        }
+                        if let Some(screen) = screen_update {
+                            shared.publish_pane_preview(pane_id, screen);
                         }
                     }
                 }
                 Some(PtyEvent::Exited(pane_id)) => {
-                    if workspace.close_pane(&pane_id) {
+                    let prev_selected = workspace.selected.clone();
+                    let (done, removed) = workspace.close_pane(&pane_id);
+                    if done {
                         workspace.shutdown();
                         return Ok("Direct terminal closed.".into());
                     }
-                    workspace.publish(shared, true);
+                    if workspace.selected != prev_selected {
+                        workspace.publish_view(shared, true);
+                    } else if !removed.is_empty() {
+                        shared.update_inventory(workspace.inventory(), removed);
+                    }
                 }
                 None => {
                     workspace.shutdown();
@@ -726,7 +840,7 @@ pub(super) async fn run(
                         }
                         Action::Create(target, _) => {
                             workspace.create(target)?;
-                            workspace.publish(shared, true);
+                            workspace.publish_view(shared, true);
                         }
                         Action::Select(selection, _) => {
                             if let Some(tab) = workspace.tabs.iter().find(|tab| tab.tab_id == selection.tab_id) {
@@ -735,12 +849,15 @@ pub(super) async fn run(
                                 } else {
                                     tab.layout.first_pane().unwrap_or(&workspace.selected.pane_id).to_owned()
                                 };
-                                workspace.selected = ViewSelection {
+                                let next_selected = ViewSelection {
                                     workspace_id: workspace.workspace_id.clone(),
                                     tab_id: selection.tab_id,
                                     pane_id,
                                 };
-                                workspace.publish(shared, true);
+                                if next_selected != workspace.selected {
+                                    workspace.selected = next_selected;
+                                    workspace.publish_view(shared, true);
+                                }
                             }
                         }
                         Action::Rename(rename) => {
@@ -751,22 +868,38 @@ pub(super) async fn run(
                             {
                                 tab.label = rename.name.clone();
                                 tab.manual_name = Some(rename.name);
-                                workspace.publish(shared, true);
+                                shared.update_inventory(workspace.inventory(), Vec::new());
+                            }
+                        }
+                        Action::ReorderTab {
+                            view_epoch,
+                            command,
+                        } => {
+                            if view_epoch == shared.snapshot().view_epoch
+                                && command.workspace_id == workspace.workspace_id
+                                && workspace.reorder_tab(&command.tab_id, command.placement)
+                            {
+                                shared.update_inventory(workspace.inventory(), Vec::new());
                             }
                         }
                         Action::Close(close) => {
-                            let done = if let Some(pane_id) = close.pane_id.as_deref() {
+                            let prev_selected = workspace.selected.clone();
+                            let (done, removed) = if let Some(pane_id) = close.pane_id.as_deref() {
                                 workspace.close_pane(pane_id)
                             } else if let Some(tab_id) = close.tab_id.as_deref() {
                                 workspace.close_tab(tab_id)
                             } else {
-                                true
+                                (true, Vec::new())
                             };
                             if done {
                                 workspace.shutdown();
                                 return Ok("Direct terminal closed.".into());
                             }
-                            workspace.publish(shared, true);
+                            if workspace.selected != prev_selected {
+                                workspace.publish_view(shared, true);
+                            } else if !removed.is_empty() {
+                                shared.update_inventory(workspace.inventory(), removed);
+                            }
                         }
                         Action::ReadHistory(read) => {
                             let pane_id = workspace.selected.pane_id.clone();
@@ -797,10 +930,9 @@ pub(super) async fn run(
                             for pane in workspace.panes.values_mut() {
                                 let _ = pane.screen.set_colors(&colors);
                             }
-                            workspace.publish(shared, true);
+                            workspace.publish_active_screen(shared);
                         }
                         Action::Change { .. }
-                        | Action::ReorderTab { .. }
                         | Action::DisconnectOthers(_)
                         | Action::OpenAgentDeck(_)
                         | Action::CommitNavigation
@@ -815,7 +947,7 @@ pub(super) async fn run(
             Ok(()) = sizes.changed() => {
                 let (_, _, grid) = *sizes.borrow_and_update();
                 workspace.resize_active(grid)?;
-                workspace.publish(shared, true);
+                workspace.publish_active_screen(shared);
             }
         }
     }
@@ -1051,5 +1183,246 @@ mod tests {
         let ui = session.ui();
         assert!(!ui.connected);
         assert!(ui.closed_view);
+    }
+
+    #[cfg(not(windows))]
+    #[compio::test]
+    async fn direct_output_preserves_view_epoch_and_mouse_drag_route() {
+        use super::super::{MouseAction, MouseButtonCode, MouseEventReport, WheelTarget};
+        use corvid_protocol::wire::MouseTrackingMode;
+
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Mouse".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(session.ui().connected);
+        let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert!(session.send(
+            &active_pane,
+            b"printf '\\033[?1002h\\033[?1006h'\n".to_vec(),
+            false,
+        ));
+        let tracking_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut route = None;
+        while std::time::Instant::now() < tracking_deadline {
+            if let Some((epoch, MouseTrackingMode::Button)) = session.mouse_tracking(&active_pane)
+                && let Some(target @ (target_epoch, WheelTarget::Mouse(_))) =
+                    session.wheel_target(&active_pane)
+                && target_epoch == epoch
+            {
+                route = Some(target);
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let route = route.expect("expected button mouse tracking route");
+
+        assert!(session.send(
+            &active_pane,
+            b"printf 'DRAG-KEEP-EPOCH\\n'\n".to_vec(),
+            false,
+        ));
+        let output_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_marker = false;
+        while std::time::Instant::now() < output_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && screen.contents().contains("DRAG-KEEP-EPOCH")
+            {
+                saw_marker = true;
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_marker, "expected PTY output after enabling mouse mode");
+
+        assert_eq!(
+            session.wheel_target(&active_pane).map(|(epoch, _)| epoch),
+            Some(route.0),
+            "PTY output must not bump view_epoch"
+        );
+        assert!(session.send_mouse(
+            &active_pane,
+            route,
+            MouseEventReport {
+                button: MouseButtonCode::Left,
+                action: MouseAction::Drag,
+                cell: (1, 1),
+                modifiers: 0,
+            },
+        ));
+
+        session.create(Target::TabLabel("Second".into()));
+        let tab_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .selected
+            .as_ref()
+            .is_none_or(|selected| selected.pane_id == active_pane)
+            && std::time::Instant::now() < tab_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let new_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+        assert_ne!(new_pane, active_pane);
+        let new_epoch = session
+            .wheel_target(&new_pane)
+            .expect("expected wheel target on new tab")
+            .0;
+        assert!(
+            new_epoch > route.0,
+            "switching to a newly created tab must increment view_epoch"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[compio::test]
+    async fn direct_session_forwards_clipboard_and_notifications() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Sideband".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
+
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Some(screen) = session.screen_snapshot(&active_pane)
+                && !screen.contents().trim().is_empty()
+            {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert!(session.send(
+            &active_pane,
+            b"printf '\\033]52;c;aGVsbG8=\\007\\033]9;direct notify\\007'\n".to_vec(),
+            false,
+        ));
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut clipboard = None;
+        let mut notification = None;
+        while std::time::Instant::now() < wait_deadline {
+            if clipboard.is_none() {
+                clipboard = session.take_clipboard(&active_pane);
+            }
+            if notification.is_none() {
+                notification = session.take_notification(&active_pane);
+            }
+            if clipboard.is_some() && notification.is_some() {
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(clipboard.as_deref(), Some("hello"));
+        assert_eq!(
+            notification.map(|n| n.title),
+            Some("direct notify".to_owned())
+        );
+    }
+
+    #[compio::test]
+    async fn direct_session_reorders_tabs_without_bumping_view_epoch() {
+        let (session, _job, _prompts, _activations) = super::super::Session::start(
+            Destination::DirectLocal,
+            std::env::temp_dir(),
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Reorder".into()),
+                directory: None,
+            },
+            true,
+            super::super::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        session.create(Target::TabLabel("Second".into()));
+        let tab_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .is_none_or(|inv| inv.workspaces[0].tabs.len() < 2)
+            && std::time::Instant::now() < tab_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let inv = session.ui().inventory.as_ref().unwrap().clone();
+        let workspace_id = inv.workspaces[0].workspace_id.clone();
+        let first_tab_id = inv.workspaces[0].tabs[0].tab_id.clone();
+        let second_tab_id = inv.workspaces[0].tabs[1].tab_id.clone();
+        let reorder_view = session
+            .tab_reorder_view()
+            .expect("direct mode should support tab reordering");
+        let epoch_before = reorder_view.view_epoch;
+
+        session.reorder_tab(
+            &reorder_view,
+            workspace_id,
+            second_tab_id.clone(),
+            Placement::Step(TabStep::Left as i32),
+        );
+        let reorder_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut reordered = false;
+        while std::time::Instant::now() < reorder_deadline {
+            if let Some(inv) = session.ui().inventory.as_ref()
+                && inv.workspaces[0].tabs[0].tab_id == second_tab_id
+                && inv.workspaces[0].tabs[1].tab_id == first_tab_id
+            {
+                reordered = true;
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(reordered, "expected second tab to move before first tab");
+        assert_eq!(
+            session.tab_reorder_view().unwrap().view_epoch,
+            epoch_before,
+            "reordering tabs must not bump view_epoch"
+        );
     }
 }
