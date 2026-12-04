@@ -67,7 +67,7 @@ fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries()
 #[test]
 fn program_status_query_replies_in_fifo_order_before_da1() {
     let expected = format!(
-        "\x1bP>|corvid {}\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c",
+        "\x1bP>|ghostty 1.0.1 (corvid {})\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -1191,10 +1191,39 @@ fn handles_rate_limited_bell_da2_and_xtversion_queries() {
 
     assert_eq!(terminal.process(b"\x1b[c").unwrap(), b"\x1b[?6c");
     assert_eq!(terminal.process(b"\x1b[>c").unwrap(), b"\x1b[>1;10;0c");
-    let expected_xtversion = format!("\x1bP>|corvid {}\x1b\\", env!("CARGO_PKG_VERSION"));
+    let expected_xtversion = format!(
+        "\x1bP>|ghostty 1.0.1 (corvid {})\x1b\\",
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(
         terminal.process(b"\x1b[>0q").unwrap(),
         expected_xtversion.as_bytes()
+    );
+}
+
+#[test]
+fn suppresses_kitty_unicode_placeholder_glyphs() {
+    let mut terminal = terminal(20, 4);
+    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .resize_with_cell_size(Viewport::new(20, 4).unwrap(), 8, 16)
+        .unwrap();
+    terminal
+        .process(b"\x1b_Gi=3,a=T,f=32,s=1,v=1,c=2,r=1,U=1;/wAA/w==\x1b\\")
+        .unwrap();
+    terminal
+        .process("\x1b[38;5;3m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\x1b[0m".as_bytes())
+        .unwrap();
+
+    let placements = terminal.image_placements().unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, 3);
+
+    let snapshot = terminal.snapshot().unwrap();
+    let contents = snapshot.contents();
+    assert!(
+        !contents.contains('\u{10EEEE}'),
+        "placeholder glyph leaked into screen text: {contents:?}"
     );
 }
 

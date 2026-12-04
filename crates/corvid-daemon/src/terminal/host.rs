@@ -540,6 +540,7 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
         [
             "TERM",
             "COLORTERM",
+            "TERM_PROGRAM",
             "PATH",
             "CORVID_SHELL_COMMANDS",
             "CORVID_ORIGINAL_ZDOTDIR",

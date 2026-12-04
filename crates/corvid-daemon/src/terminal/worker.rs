@@ -1783,6 +1783,7 @@ impl Launch {
         // hosts without custom terminfo entries handle editing keys reliably.
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("TERM_PROGRAM", "ghostty");
         command
     }
 
@@ -1823,6 +1824,7 @@ impl Launch {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("TERM_PROGRAM", "ghostty");
         Ok(command)
     }
 }
