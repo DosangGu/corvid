@@ -21,6 +21,7 @@ pub use snapshot::ScreenSnapshot;
 
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
+pub const GHOSTTY_COMPAT_VERSION: &str = "1.0.1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KittyGraphicsPolicy {

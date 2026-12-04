@@ -708,6 +708,7 @@ fn build_command(destination: &Destination, directory: Option<&str>) -> Result<C
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "ghostty");
+    command.env("TERM_PROGRAM_VERSION", corvid_vt::GHOSTTY_COMPAT_VERSION);
     Ok(command)
 }
 
