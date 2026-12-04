@@ -44,6 +44,7 @@ pub fn default_shell_command(directory: Option<&Path>) -> CommandBuilder {
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "ghostty");
     command
 }
 
@@ -192,5 +193,6 @@ mod tests {
         assert!(cmd.is_default_prog());
         assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("xterm-256color")));
         assert_eq!(cmd.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(cmd.get_env("TERM_PROGRAM"), Some(OsStr::new("ghostty")));
     }
 }

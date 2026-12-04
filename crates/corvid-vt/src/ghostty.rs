@@ -113,7 +113,10 @@ impl Ghostty {
         }
         terminal.set_terminfo_name(Some("xterm-256color"))?;
         terminal.set_device_attributes(Some(DeviceAttributes::default()));
-        terminal.set_xtversion(Some(format!("corvid {}", env!("CARGO_PKG_VERSION"))));
+        terminal.set_xtversion(Some(format!(
+            "ghostty 1.0.1 (corvid {})",
+            env!("CARGO_PKG_VERSION")
+        )));
         terminal.set_color_scheme(Some(ColorScheme::Dark));
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
@@ -976,7 +979,7 @@ impl Projection {
                     (FrameStyle::default(), false)
                 };
                 text.clear();
-                if !invisible && codepoint != 0 {
+                if !invisible && codepoint != 0 && codepoint != 0x10EEEE {
                     if tag == CellContentTag::CodepointGrapheme
                         && cell.graphemes_len()? <= MAX_CELL_CODEPOINTS
                     {
