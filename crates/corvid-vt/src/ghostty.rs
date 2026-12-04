@@ -40,6 +40,7 @@ use super::{MAX_REPLY_BYTES, is_bidi_control};
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
+const MAX_RAW_IMAGE_PLACEMENTS: usize = 8192;
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
@@ -577,10 +578,11 @@ impl Ghostty {
         if projection.is_none() {
             *projection = Some(Projection::new(self.viewport)?);
         }
-        projection
-            .as_mut()
-            .unwrap()
-            .image_placements(&self.terminal)
+        projection.as_mut().unwrap().image_placements(
+            &self.terminal,
+            self.cell_width_px,
+            self.cell_height_px,
+        )
     }
 
     pub(super) fn encode_image_png(
@@ -860,7 +862,12 @@ impl Projection {
         })
     }
 
-    fn image_placements(&mut self, terminal: &Terminal) -> Result<Vec<TerminalImagePlacement>> {
+    fn image_placements(
+        &mut self,
+        terminal: &Terminal,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<Vec<TerminalImagePlacement>> {
         let snapshot = self.render.update(terminal)?;
         let generation = snapshot.image_placements_generation()?;
         if self.cached_image_generation == Some(generation) {
@@ -869,7 +876,7 @@ impl Projection {
         let mut iter = self.images.update(&snapshot)?;
         let mut placements = Vec::new();
         while let Some(item) = iter.next() {
-            if placements.len() >= TERMINAL_IMAGE_MAX_PLACEMENTS {
+            if placements.len() >= MAX_RAW_IMAGE_PLACEMENTS {
                 break;
             }
             let p = item?;
@@ -906,6 +913,7 @@ impl Projection {
                 placement_id: p.placement_id,
             });
         }
+        let placements = coalesce_image_placements(placements, cell_width_px, cell_height_px);
         self.cached_image_generation = Some(generation);
         self.cached_image_placements = placements.clone();
         Ok(placements)
@@ -1267,4 +1275,188 @@ fn encode_png_buffer(
     let encoder = image::codecs::png::PngEncoder::new(&mut out);
     encoder.write_image(data, width, height, color.into())?;
     Ok(out)
+}
+
+fn coalesce_image_placements(
+    mut placements: Vec<TerminalImagePlacement>,
+    cell_width_px: u32,
+    cell_height_px: u32,
+) -> Vec<TerminalImagePlacement> {
+    if placements.len() <= 1 {
+        return placements;
+    }
+
+    // Pass 1: merge horizontally adjacent tiles on the same row.
+    placements.sort_by_key(|p| {
+        (
+            p.layer,
+            p.z,
+            p.image_id,
+            p.image_generation,
+            p.viewport_row,
+            p.viewport_col,
+            p.placement_id,
+        )
+    });
+    let mut row_merged: Vec<TerminalImagePlacement> = Vec::with_capacity(placements.len());
+    for next in placements {
+        if let Some(prev) = row_merged.last_mut()
+            && try_merge_horizontal(prev, &next, cell_width_px)
+        {
+            continue;
+        }
+        row_merged.push(next);
+    }
+
+    // Pass 2: merge vertically adjacent strips with identical horizontal spans.
+    row_merged.sort_by_key(|p| {
+        (
+            p.layer,
+            p.z,
+            p.image_id,
+            p.image_generation,
+            p.viewport_col,
+            p.viewport_row,
+            p.placement_id,
+        )
+    });
+    let mut rect_merged: Vec<TerminalImagePlacement> = Vec::with_capacity(row_merged.len());
+    for next in row_merged {
+        if let Some(prev) = rect_merged.last_mut()
+            && try_merge_vertical(prev, &next, cell_height_px)
+        {
+            continue;
+        }
+        rect_merged.push(next);
+    }
+
+    rect_merged.sort_by_key(|p| {
+        (
+            p.layer,
+            p.z,
+            p.viewport_row,
+            p.viewport_col,
+            p.image_id,
+            p.placement_id,
+        )
+    });
+    rect_merged.truncate(TERMINAL_IMAGE_MAX_PLACEMENTS);
+    rect_merged
+}
+
+fn same_image_plane(a: &TerminalImagePlacement, b: &TerminalImagePlacement) -> bool {
+    a.image_id == b.image_id
+        && a.image_generation == b.image_generation
+        && a.layer == b.layer
+        && a.z == b.z
+        && a.cell_offset_x == 0
+        && a.cell_offset_y == 0
+        && b.cell_offset_x == 0
+        && b.cell_offset_y == 0
+        && a.source_width > 0
+        && a.source_height > 0
+        && b.source_width > 0
+        && b.source_height > 0
+}
+
+fn axis_pixels_match(
+    prev_px: u32,
+    next_px: u32,
+    prev_cells: u32,
+    cell_px: u32,
+    prev_src: u32,
+    next_src: u32,
+) -> bool {
+    if prev_px == 0 && next_px == 0 {
+        return true;
+    }
+    prev_px > 0
+        && next_px > 0
+        && (cell_px == 0 || prev_px == prev_cells.saturating_mul(cell_px))
+        && u64::from(prev_px).saturating_mul(u64::from(next_src))
+            == u64::from(next_px).saturating_mul(u64::from(prev_src))
+}
+
+fn try_merge_horizontal(
+    prev: &mut TerminalImagePlacement,
+    next: &TerminalImagePlacement,
+    cell_width_px: u32,
+) -> bool {
+    let Ok(prev_cols) = i32::try_from(prev.grid_cols) else {
+        return false;
+    };
+    if !same_image_plane(prev, next)
+        || prev.viewport_row != next.viewport_row
+        || prev.grid_rows != next.grid_rows
+        || prev.viewport_col.checked_add(prev_cols) != Some(next.viewport_col)
+        || prev.source_y != next.source_y
+        || prev.source_height != next.source_height
+        || prev.source_x.checked_add(prev.source_width) != Some(next.source_x)
+        || prev.pixel_height != next.pixel_height
+        || !axis_pixels_match(
+            prev.pixel_width,
+            next.pixel_width,
+            prev.grid_cols,
+            cell_width_px,
+            prev.source_width,
+            next.source_width,
+        )
+    {
+        return false;
+    }
+    let Some(grid_cols) = prev.grid_cols.checked_add(next.grid_cols) else {
+        return false;
+    };
+    let Some(pixel_width) = prev.pixel_width.checked_add(next.pixel_width) else {
+        return false;
+    };
+    let Some(source_width) = prev.source_width.checked_add(next.source_width) else {
+        return false;
+    };
+    prev.grid_cols = grid_cols;
+    prev.pixel_width = pixel_width;
+    prev.source_width = source_width;
+    true
+}
+
+fn try_merge_vertical(
+    prev: &mut TerminalImagePlacement,
+    next: &TerminalImagePlacement,
+    cell_height_px: u32,
+) -> bool {
+    let Ok(prev_rows) = i32::try_from(prev.grid_rows) else {
+        return false;
+    };
+    if !same_image_plane(prev, next)
+        || prev.viewport_col != next.viewport_col
+        || prev.grid_cols != next.grid_cols
+        || prev.pixel_width != next.pixel_width
+        || prev.source_x != next.source_x
+        || prev.source_width != next.source_width
+        || prev.viewport_row.checked_add(prev_rows) != Some(next.viewport_row)
+        || prev.source_y.checked_add(prev.source_height) != Some(next.source_y)
+        || !axis_pixels_match(
+            prev.pixel_height,
+            next.pixel_height,
+            prev.grid_rows,
+            cell_height_px,
+            prev.source_height,
+            next.source_height,
+        )
+    {
+        return false;
+    }
+    let Some(grid_rows) = prev.grid_rows.checked_add(next.grid_rows) else {
+        return false;
+    };
+    let Some(pixel_height) = prev.pixel_height.checked_add(next.pixel_height) else {
+        return false;
+    };
+    let Some(source_height) = prev.source_height.checked_add(next.source_height) else {
+        return false;
+    };
+    prev.grid_rows = grid_rows;
+    prev.pixel_height = pixel_height;
+    prev.source_height = source_height;
+    true
 }
