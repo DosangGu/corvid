@@ -54,6 +54,7 @@ pub struct TerminalView {
     selection_scrollback_unavailable: bool,
     mouse_capture: Option<MouseCapture>,
     last_hover_cell: Option<CellPosition>,
+    last_hover_pixel: Option<(u16, u16)>,
     history: Option<History>,
     history_request: Option<Task<()>>,
     copy_request: Option<Task<()>>,
@@ -498,6 +499,7 @@ struct MouseCapture {
     button: MouseButton,
     code: MouseButtonCode,
     cell: CellPosition,
+    pixel: (u16, u16),
 }
 
 fn link_modifier(modifiers: Modifiers) -> bool {
@@ -548,6 +550,13 @@ fn hit_cell(
         .cell(bounds.origin, row, col, 1)
         .contains(&position)
         .then_some((row, col))
+}
+
+fn hit_pixel(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (u16, u16) {
+    let relative = position - bounds.origin;
+    let x = (f32::from(relative.x).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
+    let y = (f32::from(relative.y).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
+    (x, y)
 }
 
 impl TerminalView {
@@ -692,6 +701,7 @@ impl TerminalView {
             selection_scrollback_unavailable: false,
             mouse_capture: None,
             last_hover_cell: None,
+            last_hover_pixel: None,
             history: None,
             history_request: None,
             copy_request: None,
@@ -898,6 +908,7 @@ impl TerminalView {
             self.session.wheel_target(&self.pane),
         ) {
             self.last_hover_cell = None;
+            let pixel = hit_pixel(bounds, event.position);
             self.session.send_mouse(
                 &self.pane,
                 route,
@@ -905,6 +916,7 @@ impl TerminalView {
                     button: code,
                     action: MouseAction::Press,
                     cell: anchor,
+                    pixel: Some(pixel),
                     modifiers: mouse_modifiers(event.modifiers),
                 },
             );
@@ -924,6 +936,7 @@ impl TerminalView {
                     button,
                     code,
                     cell: anchor,
+                    pixel,
                 })
             };
             cx.notify();
@@ -976,9 +989,16 @@ impl TerminalView {
         if let Some(capture) = self.mouse_capture {
             if event.pressed_button == Some(capture.button) {
                 let cell = metrics.position(bounds, event.position);
-                if cell != capture.cell {
+                let pixel = hit_pixel(bounds, event.position);
+                let moved = if self.session.sgr_pixels_mouse(&self.pane) {
+                    pixel != capture.pixel
+                } else {
+                    cell != capture.cell
+                };
+                if moved {
                     if let Some(active) = self.mouse_capture.as_mut() {
                         active.cell = cell;
+                        active.pixel = pixel;
                     }
                     let tracking = self
                         .session
@@ -998,6 +1018,7 @@ impl TerminalView {
                                 button: capture.code,
                                 action: MouseAction::Drag,
                                 cell,
+                                pixel: Some(pixel),
                                 modifiers: mouse_modifiers(event.modifiers),
                             },
                         );
@@ -1010,6 +1031,7 @@ impl TerminalView {
         }
         if self.is_dragging_selection() {
             self.last_hover_cell = None;
+            self.last_hover_pixel = None;
             let (row, col) = metrics.position(bounds, event.position);
             let inside = bounds.contains(&event.position);
             let history_top = self.history.as_ref().map(|h| h.top(self.visible_rows()));
@@ -1025,6 +1047,12 @@ impl TerminalView {
         } else if event.pressed_button.is_none()
             && let Some(cell) = hit_cell(bounds, metrics, event.position)
         {
+            let pixel = hit_pixel(bounds, event.position);
+            let hover_moved = if self.session.sgr_pixels_mouse(&self.pane) {
+                self.last_hover_pixel != Some(pixel)
+            } else {
+                self.last_hover_cell != Some(cell)
+            };
             if self.history.is_none()
                 && matches!(
                     self.session.mouse_tracking(&self.pane),
@@ -1032,9 +1060,10 @@ impl TerminalView {
                 )
                 && let Some(route @ (_, WheelTarget::Mouse(_))) =
                     self.session.wheel_target(&self.pane)
-                && self.last_hover_cell != Some(cell)
+                && hover_moved
             {
                 self.last_hover_cell = Some(cell);
+                self.last_hover_pixel = Some(pixel);
                 self.session.send_mouse(
                     &self.pane,
                     route,
@@ -1042,6 +1071,7 @@ impl TerminalView {
                         button: MouseButtonCode::Left,
                         action: MouseAction::Move,
                         cell,
+                        pixel: Some(pixel),
                         modifiers: mouse_modifiers(event.modifiers),
                     },
                 );
@@ -1060,6 +1090,7 @@ impl TerminalView {
             }
         } else {
             self.last_hover_cell = None;
+            self.last_hover_pixel = None;
             self.clear_link_hover(cx);
         }
     }
@@ -1118,12 +1149,15 @@ impl TerminalView {
             .is_some_and(|capture| capture.button == button)
         {
             let capture = self.mouse_capture.take().unwrap();
-            let cell = self
-                .surface
-                .get()
-                .map_or(capture.cell, |(bounds, metrics)| {
-                    metrics.position(bounds, event.position)
-                });
+            let (cell, pixel) =
+                self.surface
+                    .get()
+                    .map_or((capture.cell, capture.pixel), |(bounds, metrics)| {
+                        (
+                            metrics.position(bounds, event.position),
+                            hit_pixel(bounds, event.position),
+                        )
+                    });
             self.session.send_mouse(
                 &self.pane,
                 capture.route,
@@ -1131,6 +1165,7 @@ impl TerminalView {
                     button: capture.code,
                     action: MouseAction::Release,
                     cell,
+                    pixel: Some(pixel),
                     modifiers: mouse_modifiers(event.modifiers),
                 },
             );
@@ -1526,6 +1561,7 @@ impl TerminalView {
                 &self.pane,
                 (epoch, live),
                 metrics.position(bounds, event.position),
+                Some(hit_pixel(bounds, event.position)),
                 rows,
                 modifiers,
             );

@@ -1496,6 +1496,8 @@ message RenderHeader {
   repeated TerminalImagePlacement image_placements = 17;
   // Accepted DnD MIME types registered by OSC 72 (t=a).
   repeated string dnd_accept_mimes = 18;
+  // Whether DEC Mode 1016 SGR-Pixels mouse reporting is active.
+  optional bool sgr_pixels_mouse = 19;
 }
 
 message TerminalDndRequest {

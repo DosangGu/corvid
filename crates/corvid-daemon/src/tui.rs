@@ -947,6 +947,7 @@ impl TuiConnection<'_> {
             focus_events: Some(render.meta.focus_events),
             image_placements: render.meta.image_placements,
             dnd_accept_mimes: render.meta.dnd_accept_mimes,
+            sgr_pixels_mouse: Some(render.meta.sgr_pixels_mouse),
         };
         let frame = RenderFrame {
             header,
@@ -1013,6 +1014,7 @@ impl TuiConnection<'_> {
             focus_events: None,
             image_placements: Vec::new(),
             dnd_accept_mimes: Vec::new(),
+            sgr_pixels_mouse: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

@@ -250,6 +250,7 @@ impl TerminalScreen {
             pointer_shape: self.pointer_shape(),
             kitty_keyboard_flags: self.kitty_keyboard_flags(),
             focus_events: self.focus_events(),
+            sgr_pixels_mouse: self.sgr_pixels_mouse(),
             image_placements: self.image_placements().unwrap_or_default(),
             dnd_accept_mimes: self.dnd_accept_mimes(),
         }

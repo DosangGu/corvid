@@ -166,6 +166,8 @@ pub(super) struct Response {
     pub(super) dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
     #[prost(message, repeated, tag = "37")]
     pub(super) program_status_transitions: Vec<ProgramStatusTransition>,
+    #[prost(optional, bool, tag = "38")]
+    sgr_pixels_mouse: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -510,6 +512,7 @@ impl Client {
             pointer_shape,
             kitty_keyboard_flags: response.kitty_keyboard_flags.unwrap_or(0),
             focus_events: response.focus_events.unwrap_or(false),
+            sgr_pixels_mouse: response.sgr_pixels_mouse.unwrap_or(false),
             image_placements: response.image_placements,
             dnd_accept_mimes: response.dnd_accept_mimes,
         };
@@ -887,6 +890,7 @@ impl Host {
                 response.pointer_shape = self.session.screen.pointer_shape().map(Into::into);
                 response.kitty_keyboard_flags = Some(self.session.screen.kitty_keyboard_flags());
                 response.focus_events = Some(self.session.screen.focus_events());
+                response.sgr_pixels_mouse = Some(self.session.screen.sgr_pixels_mouse());
                 response.image_placements = self.session.screen.image_placements()?;
                 response.dnd_accept_mimes = self.session.screen.dnd_accept_mimes();
                 self.previous = Some(self.session.screen.snapshot()?);

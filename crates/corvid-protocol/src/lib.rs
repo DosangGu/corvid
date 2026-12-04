@@ -117,6 +117,7 @@ pub struct TerminalFrameMeta {
     pub pointer_shape: Option<wire::PointerShape>,
     pub kitty_keyboard_flags: u32,
     pub focus_events: bool,
+    pub sgr_pixels_mouse: bool,
     pub image_placements: Vec<wire::TerminalImagePlacement>,
     pub dnd_accept_mimes: Vec<String>,
 }
