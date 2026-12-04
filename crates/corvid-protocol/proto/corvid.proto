@@ -1501,6 +1501,7 @@ message TerminalDndRequest {
   uint32 mime_index = 2;
   uint32 uri_index = 3;
   optional uint32 finish_op = 4;
+  optional uint32 dir_handle = 5;
 }
 
 enum ImageLayer {

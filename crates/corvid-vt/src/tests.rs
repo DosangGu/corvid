@@ -1348,6 +1348,31 @@ fn tracks_osc72_dnd_registration_requests_and_resets() {
     terminal.process(b"\x1b]72;t=a:o=0;\x1b\\").unwrap();
     assert!(terminal.dnd_accept_mimes().is_empty());
 
+    // Empty t=a registers standard wildcard drops, t=a:x=1 sets remote machine ID without
+    // clobbering accept_mimes, and t=A explicitly unregisters.
+    terminal.process(b"\x1b]72;t=a;\x1b\\").unwrap();
+    assert_eq!(terminal.dnd_accept_mimes(), vec!["*/*".to_owned()]);
+    terminal
+        .process(b"\x1b]72;t=a:x=1;remote-machine-id\x1b\\")
+        .unwrap();
+    assert_eq!(terminal.dnd_accept_mimes(), vec!["*/*".to_owned()]);
+    terminal.process(b"\x1b]72;t=A;\x1b\\").unwrap();
+    assert!(terminal.dnd_accept_mimes().is_empty());
+
+    // Chunked OSC 72 (m=1 / m=0) reassembles MIME lists and parses directory handle Y=.
+    terminal
+        .process(b"\x1b]72;t=a:m=1;text/uri-list \x1b\\\x1b]72;t=a:m=0;image/png\x1b\\")
+        .unwrap();
+    assert_eq!(
+        terminal.dnd_accept_mimes(),
+        vec!["text/uri-list".to_owned(), "image/png".to_owned()]
+    );
+    terminal.process(b"\x1b]72;t=r:Y=7:x=2;\x1b\\").unwrap();
+    let dir_reqs = terminal.take_dnd_requests();
+    assert_eq!(dir_reqs.len(), 1);
+    assert_eq!(dir_reqs[0].dir_handle, Some(7));
+    assert_eq!(dir_reqs[0].mime_index, 2);
+
     terminal
         .process(b"\x1b]72;t=a;text/plain\x07\x1bc")
         .unwrap();
