@@ -163,6 +163,7 @@ pub const DEFAULT_ANSI_PALETTE_16: [u32; 16] = [
 pub fn valid_terminal_colors(colors: &wire::TerminalColors) -> bool {
     colors.foreground_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && colors.background_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
+        && colors.cursor_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && (colors.ansi_palette.is_empty()
             || (colors.ansi_palette.len() == 16
                 && colors.ansi_palette.iter().all(|&rgb| rgb <= 0x00ff_ffff)))
@@ -232,8 +233,13 @@ mod tests {
             background_rgb: Some(DEFAULT_TERMINAL_BACKGROUND_RGB),
             ansi_palette: DEFAULT_ANSI_PALETTE_16.to_vec(),
             dark_mode: Some(true),
+            cursor_rgb: Some(0xff8800),
         };
         assert!(valid_terminal_colors(&valid));
+        assert!(!valid_terminal_colors(&wire::TerminalColors {
+            cursor_rgb: Some(0x0100_0000),
+            ..Default::default()
+        }));
         assert_eq!(terminal_colors_is_dark(&valid), Some(true));
         assert_eq!(
             terminal_colors_is_dark(&wire::TerminalColors {

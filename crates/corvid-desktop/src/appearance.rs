@@ -135,6 +135,7 @@ impl ThemePalette {
             dark_mode: Some(corvid_protocol::terminal_colors_is_dark_rgb(
                 self.terminal_bg,
             )),
+            cursor_rgb: None,
         }
     }
 }

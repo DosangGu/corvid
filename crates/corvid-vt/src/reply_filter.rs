@@ -8,6 +8,7 @@ pub(super) fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         if let Some(rgb) = body
             .strip_prefix(b"10;rgb:")
             .or_else(|| body.strip_prefix(b"11;rgb:"))
+            .or_else(|| body.strip_prefix(b"12;rgb:"))
         {
             return osc_rgb_triplet(rgb).then_some(bytes);
         }
