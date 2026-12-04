@@ -5,6 +5,7 @@ use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ProgramWaitKind};
 
 const FRAME_LIMIT: usize = 4096;
 const RECORD_LIMIT: usize = 64;
+const MAX_TRANSITIONS: usize = 64;
 const QUERY_REPLY: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
@@ -21,6 +22,8 @@ pub(super) struct Programs {
     awaiting_st: Option<Command>,
     records: Vec<(String, Report)>,
     received_status: bool,
+    last_summary: Option<ProgramStatus>,
+    transitions: VecDeque<Option<ProgramStatus>>,
 }
 
 enum Command {
@@ -93,10 +96,33 @@ impl Programs {
             Some(Event::Reset) => {
                 self.records.clear();
                 self.received_status = false;
+                self.record_transition();
             }
             None => {}
         }
         (prefix_reply, suffix_reply)
+    }
+
+    pub(super) fn take_transitions(&mut self) -> Vec<Option<ProgramStatus>> {
+        self.transitions.drain(..).collect()
+    }
+
+    fn record_transition(&mut self) {
+        let next = self.summary();
+        if next != self.last_summary {
+            if self.transitions.len() >= MAX_TRANSITIONS {
+                if let Some(index) = self.transitions.iter().position(|item| {
+                    item.as_ref()
+                        .is_some_and(|status| status.phase == ProgramPhase::Working as i32)
+                }) {
+                    self.transitions.remove(index);
+                } else {
+                    self.transitions.pop_front();
+                }
+            }
+            self.transitions.push_back(next.clone());
+            self.last_summary = next;
+        }
     }
 
     fn decode(&mut self) -> Option<(Command, bool)> {
@@ -145,6 +171,7 @@ impl Programs {
             }
             Command::Progress(_) => {}
         }
+        self.record_transition();
         None
     }
 
@@ -166,6 +193,7 @@ impl Programs {
     pub(super) fn expire_active(&mut self) {
         self.records
             .retain(|(_, report)| !matches!(report.phase, Phase::Working | Phase::Blocked));
+        self.record_transition();
     }
 
     pub(super) fn summary(&self) -> Option<ProgramStatus> {
