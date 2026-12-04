@@ -25,6 +25,7 @@ corvid-agent-deck.workspace = true
 corvid-agent-deck-core.workspace = true
 corvid-client.workspace = true
 corvid-companion.workspace = true
+corvid-hub.workspace = true
 corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
 corvid-update.workspace = true
@@ -50,6 +51,7 @@ cc.workspace = true
 embed-resource.workspace = true
 
 [dev-dependencies]
+async-channel.workspace = true
 tempfile.workspace = true
 resvg.workspace = true
 

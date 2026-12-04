@@ -149,6 +149,12 @@ completes and commits the view change. A blocked PTY cannot hold the global redu
 Renderer snapshots can lag PTY output, but never mix view revisions in one frame.
 Blocking PTY reads/writes and disk I/O stay off the coordinator.
 
+### 3.3 Extensible VT events, ProviderRegistry, and `corvid-hub`
+
+- **Single-pass VT/OSC events (`corvid-vt`)**: Terminal parsing runs in a single `vte::Parser` pass and emits bounded `VtEvent` queues (`ProgramStatusChanged`, `Notification`) so fast `OSC 7501` status transitions are not lost between poll ticks.
+- **Extensible provider identity (`corvid-core`, `corvid-protocol`, `corvid-daemon`)**: Built-in providers (`claude`, `codex`, `antigravity`) and declarative JSON manifests under `~/.config/corvid/providers/*.json` resolve through `ProviderRegistry` (`provider_registry.v1`). Unknown `OSC 7501 app=<name>` identifiers are preserved via `ProviderId` alongside `AgentProvider::Terminal`.
+- **Multi-host Hub boundary (`corvid-hub`, `corvid-agent-deck-core`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction, state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `corvid-agent-deck-core` and `plugins/agent-deck`.
+
 ## 4. Identity and execution location
 
 IDs are opaque, collision-resistant random values, never array indices or display names.

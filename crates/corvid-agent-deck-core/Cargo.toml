@@ -15,6 +15,7 @@ publish = ["crates-io"]
 [dependencies]
 anyhow.workspace = true
 corvid-companion.workspace = true
+corvid-hub.workspace = true
 corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
 serde.workspace = true

@@ -5,6 +5,8 @@ mod background;
 mod catalog;
 mod delivery;
 mod hosts;
+#[cfg(unix)]
+mod hub_client;
 mod parent;
 mod platform;
 mod shell;

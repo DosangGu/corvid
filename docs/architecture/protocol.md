@@ -372,6 +372,11 @@ validated messages locally, redacts sensitive fields, and prints text; it is not
 negotiated live wire protocol. Do not serialize generated wire structs directly as the
 storage schema.
 
+### 8.1 Extensible providers and `corvid-hub` Event Bus
+
+- **Provider registry (`provider_registry.v1`)**: `HelloResult`, `AgentInfo`, `HistoricalRun`, `PresentedRun`, and `PresentedAttention` carry additive optional `provider_id` / `ProviderDescriptor` fields while preserving `AgentProvider` wire compatibility.
+- **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags `200..=210` (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubAgents`, `ListHubAttention`, `HubFocusAgent`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping`. `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
+
 ## 9. Snapshot and watch consistency
 
 The daemon serves `GetSnapshot`, `SnapshotWatch`, and `ListClients` through the
