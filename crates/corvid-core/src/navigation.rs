@@ -8,6 +8,139 @@ pub enum Direction {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyHint {
+    pub keys: &'static str,
+    pub label: &'static str,
+}
+
+impl KeyHint {
+    pub const fn new(keys: &'static str, label: &'static str) -> Self {
+        Self { keys, label }
+    }
+}
+
+const LEADER_HINTS_WITH_AGENTS: &[KeyHint] = &[
+    KeyHint::new("w", "Workspaces"),
+    KeyHint::new("t", "Tabs"),
+    KeyHint::new("p", "Panes"),
+    KeyHint::new("a", "Agents"),
+    KeyHint::new("?", "Search"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const LEADER_HINTS_NO_AGENTS: &[KeyHint] = &[
+    KeyHint::new("w", "Workspaces"),
+    KeyHint::new("t", "Tabs"),
+    KeyHint::new("p", "Panes"),
+    KeyHint::new("?", "Search"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const TAB_HINTS_CLOSE_REORDER: &[KeyHint] = &[
+    KeyHint::new("[/]", "Move"),
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Exit"),
+];
+
+const TAB_HINTS_REORDER: &[KeyHint] = &[
+    KeyHint::new("[/]", "Move"),
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("Esc", "Exit"),
+];
+
+const TAB_HINTS_CLOSE: &[KeyHint] = &[
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const TAB_HINTS_BASIC: &[KeyHint] = &[
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const PANE_HINTS_CLOSE: &[KeyHint] = &[
+    KeyHint::new("←↓↑→ h/j/k/l", "Select"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("r", "Right"),
+    KeyHint::new("d", "Down"),
+    KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const PANE_HINTS_BASIC: &[KeyHint] = &[
+    KeyHint::new("←↓↑→ h/j/k/l", "Select"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("r", "Right"),
+    KeyHint::new("d", "Down"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const AGENT_HINTS_SPLIT: &[KeyHint] = &[
+    KeyHint::new("↑/↓", "Choose"),
+    KeyHint::new("Enter", "New tab"),
+    KeyHint::new("r", "Split right"),
+    KeyHint::new("d", "Split down"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const AGENT_HINTS_BASIC: &[KeyHint] = &[
+    KeyHint::new("↑/↓", "Choose"),
+    KeyHint::new("Enter", "New tab"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+pub const fn leader_summary_hints(can_launch_agent: bool) -> &'static [KeyHint] {
+    if can_launch_agent {
+        LEADER_HINTS_WITH_AGENTS
+    } else {
+        LEADER_HINTS_NO_AGENTS
+    }
+}
+
+pub const fn tab_mode_hints(can_close: bool, can_reorder: bool) -> &'static [KeyHint] {
+    match (can_close, can_reorder) {
+        (true, true) => TAB_HINTS_CLOSE_REORDER,
+        (false, true) => TAB_HINTS_REORDER,
+        (true, false) => TAB_HINTS_CLOSE,
+        (false, false) => TAB_HINTS_BASIC,
+    }
+}
+
+pub const fn pane_mode_hints(can_close: bool) -> &'static [KeyHint] {
+    if can_close {
+        PANE_HINTS_CLOSE
+    } else {
+        PANE_HINTS_BASIC
+    }
+}
+
+pub const fn agent_launcher_hints(can_split: bool) -> &'static [KeyHint] {
+    if can_split {
+        AGENT_HINTS_SPLIT
+    } else {
+        AGENT_HINTS_BASIC
+    }
+}
+
+pub fn format_hints(hints: &[KeyHint]) -> String {
+    hints
+        .iter()
+        .map(|hint| format!("{} {}", hint.keys, hint.label))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 pub const fn tab_mode_hint(can_close: bool, can_reorder: bool) -> &'static str {
     match (can_close, can_reorder) {
         (true, true) => {
@@ -192,5 +325,49 @@ mod tests {
         assert_eq!(Rect::neighbor(&panes, &"top", Direction::Down), Some(2));
         assert_eq!(Rect::neighbor(&panes, &"bottom", Direction::Left), Some(0));
         assert_eq!(Rect::neighbor(&panes, &"bottom", Direction::Down), None);
+    }
+
+    #[test]
+    fn structured_hints_format_consistently() {
+        assert_eq!(
+            format_hints(leader_summary_hints(true)),
+            "w Workspaces · t Tabs · p Panes · a Agents · ? Search · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(leader_summary_hints(false)),
+            "w Workspaces · t Tabs · p Panes · ? Search · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(true, true)),
+            "[/] Move · ←/→ h/l Preview · Enter Focus · n New · x Close · Esc Exit"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(false, true)),
+            "[/] Move · ←/→ h/l Preview · Enter Focus · n New · Esc Exit"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(true, false)),
+            "←/→ h/l Preview · Enter Focus · n New · x Close · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(false, false)),
+            "←/→ h/l Preview · Enter Focus · n New · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(pane_mode_hints(true)),
+            "←↓↑→ h/j/k/l Select · Enter Focus · r Right · d Down · x Close · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(pane_mode_hints(false)),
+            "←↓↑→ h/j/k/l Select · Enter Focus · r Right · d Down · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(agent_launcher_hints(true)),
+            "↑/↓ Choose · Enter New tab · r Split right · d Split down · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(agent_launcher_hints(false)),
+            "↑/↓ Choose · Enter New tab · Esc Cancel"
+        );
     }
 }

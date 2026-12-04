@@ -2608,7 +2608,9 @@ impl Lease {
         } else if self.leader.is_some() {
             ansi.push_str(&navigation::paint_lines(
                 self.viewport.outer,
-                &["w Workspaces · t Tabs · p Panes · ? Search · Esc Cancel".into()],
+                &[corvid_core::navigation::format_hints(
+                    corvid_core::navigation::leader_summary_hints(self.keymap.tabs),
+                )],
             ));
         } else if let Some(notice) = &self.notice {
             ansi.push_str(&navigation::paint_lines(

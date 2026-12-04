@@ -1,9 +1,9 @@
+mod popover;
+
 use super::*;
 use corvid_core::agent::Provider;
 use corvid_core::layout::Axis;
-use corvid_core::navigation::{
-    Direction, Rect, WorkspaceCommand, agent_launcher_hint, pane_mode_hint, tab_mode_hint,
-};
+use corvid_core::navigation::{Direction, Rect, WorkspaceCommand};
 use corvid_core::shortcuts::dubeolsik_key;
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{AgentProvider, SplitPane, TabStep};
@@ -36,7 +36,7 @@ impl Overlay {
 }
 
 #[derive(Clone, Copy)]
-enum Command {
+pub(super) enum Command {
     Workspace(WorkspaceCommand),
     NewWorkspace,
     NewWindow,
@@ -53,7 +53,7 @@ enum Command {
 }
 
 impl Command {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Workspace(action) => action.label(),
             Self::NewWorkspace => "New workspace",
@@ -71,6 +71,19 @@ impl Command {
             Self::Zoom => "Expand or restore active pane",
         }
     }
+
+    pub(super) fn shortcut(self) -> Option<String> {
+        match self {
+            Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct PaneEntry {
+    pub(super) ordinal: usize,
+    pub(super) pane_id: String,
+    pub(super) title: String,
 }
 
 impl WorkspaceView {
@@ -90,13 +103,51 @@ impl WorkspaceView {
         self.run_command(Command::Workspace(WorkspaceCommand::Commands), window, cx);
     }
 
+    pub(super) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leader || self.navigation.is_some() {
+            self.dismiss_overlay(window, cx);
+        } else {
+            self.show_commands(window, cx);
+        }
+    }
+
     fn show_navigation(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
         self.navigation = Some(overlay);
         window.focus(&self.setup_focus, cx);
         cx.notify();
     }
 
-    fn commands(&self, query: &str) -> Vec<Command> {
+    pub(super) fn leader_commands(&self) -> Vec<WorkspaceCommand> {
+        let mut items = vec![WorkspaceCommand::Workspaces];
+        if self.navigation_target().is_some() {
+            items.extend([WorkspaceCommand::Tabs, WorkspaceCommand::Panes]);
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.ui().create_view_agent_supported)
+            {
+                items.push(WorkspaceCommand::LaunchAgent);
+            }
+            if self.session.as_ref().is_some_and(|session| {
+                session.ui().naming_supported && session.ui().inventory_ready
+            }) {
+                items.push(WorkspaceCommand::RenameTab);
+            }
+            items.extend([WorkspaceCommand::PreviousTab, WorkspaceCommand::NextTab]);
+        }
+        items.push(WorkspaceCommand::Commands);
+        if self.terminal.is_some()
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|session| !session.ui().direct_mode)
+        {
+            items.push(WorkspaceCommand::Detach);
+        }
+        items
+    }
+
+    pub(super) fn commands(&self, query: &str) -> Vec<Command> {
         use Command::*;
         let mut items = vec![
             Workspace(WorkspaceCommand::Workspaces),
@@ -154,7 +205,7 @@ impl WorkspaceView {
         );
     }
 
-    fn launch_agent(
+    pub(super) fn launch_agent(
         &mut self,
         provider: Provider,
         target: Target,
@@ -169,7 +220,12 @@ impl WorkspaceView {
         self.create_agent(target, wire);
     }
 
-    fn run_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use Command::*;
         self.dismiss_overlay(window, cx);
         match command {
@@ -495,6 +551,99 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn focus_pane_target(
+        &mut self,
+        target: ViewSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        self.select(target, false, window, cx);
+    }
+
+    pub(super) fn split_pane_target(
+        &mut self,
+        target: ViewSelection,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        let axis = axis as i32;
+        if self.selected.as_ref() == Some(&target) {
+            self.create(Target::SplitAxis(axis));
+        } else if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.ui().split_target_supported)
+        {
+            self.create(Target::SplitPane(SplitPane {
+                pane_id: target.pane_id,
+                axis,
+            }));
+        } else {
+            self.error = Some("Focus that pane before splitting on this daemon version.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_tab(
+        &mut self,
+        workspace_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((selected, inventory)) = self.navigation_target() else {
+            self.dismiss_overlay(window, cx);
+            return;
+        };
+        let Some(workspace) = inventory.workspaces.iter().find(|workspace| {
+            workspace.workspace_id == workspace_id && workspace_id == selected.workspace_id
+        }) else {
+            self.dismiss_overlay(window, cx);
+            return;
+        };
+        if let Some((target, open)) = workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == tab_id)
+            .and_then(|tab| self.choose(workspace, tab, &inventory))
+        {
+            self.dismiss_overlay(window, cx);
+            self.open_pane(target, open, window, cx);
+        }
+    }
+
+    pub(super) fn new_tab_from_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlay(window, cx);
+        self.create(Target::TabLabel(String::new()));
+    }
+
+    pub(super) fn reorder_tab_step(
+        &mut self,
+        workspace_id: String,
+        tab_id: String,
+        step: TabStep,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = &self.session
+            && let Some(view) = session.tab_reorder_view()
+        {
+            session.reorder_tab(
+                &view,
+                workspace_id.clone(),
+                tab_id.clone(),
+                Placement::Step(step as i32),
+            );
+        }
+        self.navigation = Some(Overlay::Tabs {
+            workspace_id,
+            tab_id,
+        });
+        cx.notify();
+    }
+
     fn pane_mode_key(
         &mut self,
         name: &str,
@@ -504,33 +653,16 @@ impl WorkspaceView {
     ) {
         match name {
             "enter" => {
-                self.dismiss_overlay(window, cx);
-                self.select(target, false, window, cx);
+                self.focus_pane_target(target, window, cx);
                 return;
             }
             "r" | "d" => {
-                self.dismiss_overlay(window, cx);
                 let axis = if name == "r" {
                     SplitAxis::Horizontal
                 } else {
                     SplitAxis::Vertical
-                } as i32;
-                if self.selected.as_ref() == Some(&target) {
-                    self.create(Target::SplitAxis(axis));
-                } else if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.ui().split_target_supported)
-                {
-                    self.create(Target::SplitPane(SplitPane {
-                        pane_id: target.pane_id,
-                        axis,
-                    }));
-                } else {
-                    self.error =
-                        Some("Focus that pane before splitting on this daemon version.".into());
-                    cx.notify();
-                }
+                };
+                self.split_pane_target(target, axis, window, cx);
                 return;
             }
             "x" => {
@@ -580,18 +712,11 @@ impl WorkspaceView {
         let index = workspace.tabs.iter().position(|tab| tab.tab_id == tab_id);
         match key {
             "enter" => {
-                if let Some((target, open)) = index
-                    .and_then(|index| workspace.tabs.get(index))
-                    .and_then(|tab| self.choose(workspace, tab, &inventory))
-                {
-                    self.dismiss_overlay(window, cx);
-                    self.open_pane(target, open, window, cx);
-                    return;
-                }
+                self.focus_tab(&workspace_id, &tab_id, window, cx);
+                return;
             }
             "n" => {
-                self.dismiss_overlay(window, cx);
-                self.create(Target::TabLabel(String::new()));
+                self.new_tab_from_overlay(window, cx);
                 return;
             }
             "x" if index.is_some() => {
@@ -608,21 +733,13 @@ impl WorkspaceView {
                 }
             }
             "[" | "]" if index.is_some() => {
-                if let Some(session) = &self.session
-                    && let Some(view) = session.tab_reorder_view()
-                {
-                    let step = if key == "[" {
-                        TabStep::Left
-                    } else {
-                        TabStep::Right
-                    };
-                    session.reorder_tab(
-                        &view,
-                        workspace_id.clone(),
-                        tab_id.clone(),
-                        Placement::Step(step as i32),
-                    );
-                }
+                let step = if key == "[" {
+                    TabStep::Left
+                } else {
+                    TabStep::Right
+                };
+                self.reorder_tab_step(workspace_id, tab_id, step, cx);
+                return;
             }
             "h" | "left" | "up" | "l" | "right" | "down" => {
                 if let Some(index) = index.or_else(|| {
@@ -647,7 +764,7 @@ impl WorkspaceView {
         });
     }
 
-    fn close_highlighted(
+    pub(super) fn close_highlighted(
         &mut self,
         mut target: CloseView,
         window: &mut Window,
@@ -687,186 +804,33 @@ impl WorkspaceView {
             ..view.clone()
         })
     }
+}
 
-    pub(super) fn navigation_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let ui = self.session.as_ref().map(Session::ui);
-        let can_close = ui.as_ref().is_some_and(Ui::can_close);
-        let can_reorder = ui.as_ref().is_some_and(Ui::can_reorder_tabs);
-        let mode_hint = match self.navigation.as_ref() {
-            Some(Overlay::Tabs { .. }) => Some(tab_mode_hint(can_close, can_reorder).to_owned()),
-            Some(Overlay::Panes(target)) => {
-                let label = self
-                    .pane_ordinal(target)
-                    .map_or_else(|| "Panes".into(), |ordinal| format!("Pane {ordinal}"));
-                Some(format!("{label} · {}", pane_mode_hint(can_close)))
-            }
-            _ => None,
+pub(super) fn collect_panes(tab: &TabState) -> Vec<PaneEntry> {
+    fn visit(tab: &TabState, index: usize, panes: &mut Vec<PaneEntry>) {
+        let Some(node) = tab.nodes.get(index) else {
+            return;
         };
-        if let Some(hint) = mode_hint {
-            return Some(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .px(ui_px(12.))
-                    .py(ui_px(5.))
-                    .bg(rgb(PANEL))
-                    .text_color(rgb(TEXT))
-                    .text_size(ui_px(12.))
-                    .child(hint),
-            );
-        }
-        let panel = div()
-            .absolute()
-            .top(ui_px(45.))
-            .right(ui_px(8.))
-            .w(ui_px(330.))
-            .max_w_full()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .p(ui_px(10.))
-            .text_color(rgb(TEXT))
-            .text_size(ui_px(13.));
-        if self.leader {
-            return Some(
-                panel.child("w Workspaces · t Tabs · p Panes · a Agents · ? Search · Esc Cancel"),
-            );
-        }
-        match &self.navigation {
-            Some(Overlay::Commands { query, index }) => {
-                let index = *index;
-                let items = self.commands(query);
-                let start = index.saturating_sub(5).min(items.len().saturating_sub(10));
-                Some(
-                    panel.child(format!("Commands · {query}")).children(
-                        items
-                            .into_iter()
-                            .enumerate()
-                            .skip(start)
-                            .take(10)
-                            .map(|(row, command)| {
-                                div()
-                                    .px(ui_px(5.))
-                                    .when(row == index, |row| row.bg(rgb(ACTIVE_FILL)))
-                                    .child(command.label())
-                            }),
-                    ),
-                )
+        match &node.body {
+            Some(Node::PaneId(pane_id)) => {
+                let ordinal = panes.len() + 1;
+                panes.push(PaneEntry {
+                    ordinal,
+                    pane_id: pane_id.clone(),
+                    title: node.title.clone(),
+                });
             }
-            Some(Overlay::Agents { index }) => {
-                let index = *index;
-                Some(
-                    panel
-                        .child("Launch agent")
-                        .child(
-                            div()
-                                .text_size(ui_px(11.))
-                                .text_color(rgb(MUTED))
-                                .pb(ui_px(4.))
-                                .child(agent_launcher_hint(true)),
-                        )
-                        .children(Provider::LAUNCHABLE.iter().enumerate().map(
-                            |(row, &provider)| {
-                                div()
-                                    .id(("launch-agent-row", row))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(ui_px(6.))
-                                    .px(ui_px(5.))
-                                    .py(ui_px(2.))
-                                    .when(row == index, |row| row.bg(rgb(ACTIVE_FILL)))
-                                    .hover(|style| style.bg(rgb(ACTIVE_FILL)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.launch_agent(
-                                            provider,
-                                            Target::TabLabel(String::new()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(provider.label())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(ui_px(4.))
-                                            .child(
-                                                div()
-                                                    .id(("launch-agent-split-r", row))
-                                                    .px(ui_px(5.))
-                                                    .py(ui_px(1.))
-                                                    .text_size(ui_px(11.))
-                                                    .text_color(rgb(MUTED))
-                                                    .hover(|style| style.text_color(rgb(TEXT)))
-                                                    .child("Split →")
-                                                    .on_click(cx.listener(
-                                                        move |view, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            view.launch_agent(
-                                                                provider,
-                                                                Target::SplitAxis(
-                                                                    SplitAxis::Horizontal as i32,
-                                                                ),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("launch-agent-split-d", row))
-                                                    .px(ui_px(5.))
-                                                    .py(ui_px(1.))
-                                                    .text_size(ui_px(11.))
-                                                    .text_color(rgb(MUTED))
-                                                    .hover(|style| style.text_color(rgb(TEXT)))
-                                                    .child("Split ↓")
-                                                    .on_click(cx.listener(
-                                                        move |view, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            view.launch_agent(
-                                                                provider,
-                                                                Target::SplitAxis(
-                                                                    SplitAxis::Vertical as i32,
-                                                                ),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                            },
-                        )),
-                )
+            Some(Node::Split(split)) => {
+                for &child in &split.children {
+                    visit(tab, child as usize, panes);
+                }
             }
-            _ => None,
+            None => {}
         }
     }
-
-    fn pane_ordinal(&self, target: &ViewSelection) -> Option<usize> {
-        let (_, inventory) = self.navigation_target()?;
-        let tab = inventory
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.workspace_id == target.workspace_id)?
-            .tabs
-            .iter()
-            .find(|tab| tab.tab_id == target.tab_id)?;
-        tab.nodes
-            .iter()
-            .filter_map(|node| match &node.body {
-                Some(Node::PaneId(id)) => Some(id),
-                _ => None,
-            })
-            .position(|id| id == &target.pane_id)
-            .map(|index| index + 1)
-    }
+    let mut panes = Vec::new();
+    visit(tab, 0, &mut panes);
+    panes
 }
 
 fn matching<'a, T: 'a>(
@@ -1039,5 +1003,72 @@ mod tests {
             );
         }
         assert_eq!(query, "ㅅ한글");
+    }
+
+    #[test]
+    fn collect_panes_preserves_split_tree_order_and_titles() {
+        use corvid_protocol::wire::{LayoutNodeState, SplitState};
+
+        let tab = TabState {
+            tab_id: "tab-1".into(),
+            label: "Main".into(),
+            nodes: vec![
+                LayoutNodeState {
+                    body: Some(Node::Split(SplitState {
+                        axis: SplitAxis::Horizontal as i32,
+                        children: vec![1, 2],
+                    })),
+                    ..Default::default()
+                },
+                LayoutNodeState {
+                    title: "zsh".into(),
+                    body: Some(Node::PaneId("p1".into())),
+                    ..Default::default()
+                },
+                LayoutNodeState {
+                    body: Some(Node::Split(SplitState {
+                        axis: SplitAxis::Vertical as i32,
+                        children: vec![3, 4],
+                    })),
+                    ..Default::default()
+                },
+                LayoutNodeState {
+                    title: String::new(),
+                    body: Some(Node::PaneId("p2".into())),
+                    ..Default::default()
+                },
+                LayoutNodeState {
+                    title: "codex".into(),
+                    body: Some(Node::PaneId("p3".into())),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let entries = collect_panes(&tab);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].ordinal, 1);
+        assert_eq!(entries[0].pane_id, "p1");
+        assert_eq!(entries[0].title, "zsh");
+        assert_eq!(entries[1].ordinal, 2);
+        assert_eq!(entries[1].pane_id, "p2");
+        assert_eq!(entries[1].title, "");
+        assert_eq!(entries[2].ordinal, 3);
+        assert_eq!(entries[2].pane_id, "p3");
+        assert_eq!(entries[2].title, "codex");
+    }
+
+    #[test]
+    fn command_shortcut_formats_workspace_commands_only() {
+        assert_eq!(
+            Command::Workspace(WorkspaceCommand::Tabs).shortcut(),
+            Some("Ctrl+] t".into())
+        );
+        assert_eq!(
+            Command::Workspace(WorkspaceCommand::LaunchAgent).shortcut(),
+            Some("Ctrl+] a".into())
+        );
+        assert_eq!(Command::NewWorkspace.shortcut(), None);
+        assert_eq!(Command::Zoom.shortcut(), None);
     }
 }
