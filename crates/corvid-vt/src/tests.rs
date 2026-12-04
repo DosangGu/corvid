@@ -1492,3 +1492,181 @@ fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
     assert_eq!(events.first().copied(), Some(ProgramPhase::Blocked as i32));
     assert_eq!(events.last().copied(), Some(ProgramPhase::Done as i32));
 }
+
+#[test]
+fn coalesces_yazi_kgp_old_tiled_placements() {
+    use base64::Engine as _;
+
+    let mut terminal = terminal(60, 30);
+    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .resize_with_cell_size(Viewport::new(60, 30).unwrap(), 8, 16)
+        .unwrap();
+
+    // Transmit 256x256 RGBA image using Yazi KgpOld chunked a=t,t=d.
+    let raw = vec![0x80u8; 256 * 256 * 4];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+    let last = chunks.len() - 1;
+    let mut seq = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let m = u8::from(idx < last);
+        if idx == 0 {
+            seq.extend_from_slice(
+                format!("\x1b_Gq=2,a=t,i=1545937,f=32,s=256,v=256,m={m};").as_bytes(),
+            );
+        } else {
+            seq.extend_from_slice(format!("\x1b_Gm={m};").as_bytes());
+        }
+        seq.extend_from_slice(chunk);
+        seq.extend_from_slice(b"\x1b\\");
+    }
+    terminal.process(&seq).unwrap();
+
+    // Emit 512 1x1-cell placements covering 32x16 cells.
+    let mut place_seq = Vec::new();
+    for row in 0..16u32 {
+        for col in 0..32u32 {
+            let p = row * 32 + col + 1;
+            let sx = col * 8;
+            let sy = row * 16;
+            place_seq.extend_from_slice(
+                format!(
+                    "\x1b[{};{}H\x1b_Gq=2,a=p,i=1545937,p={p},x={sx},y={sy},w=8,h=16,c=1,r=1,z=-1,C=1\x1b\\",
+                    row + 1,
+                    col + 1
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    terminal.process(&place_seq).unwrap();
+
+    let placements = terminal.image_placements().unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, 1545937);
+    assert_eq!(placements[0].viewport_col, 0);
+    assert_eq!(placements[0].viewport_row, 0);
+    assert_eq!(placements[0].grid_cols, 32);
+    assert_eq!(placements[0].grid_rows, 16);
+    assert_eq!(placements[0].pixel_width, 256);
+    assert_eq!(placements[0].pixel_height, 256);
+    assert_eq!(placements[0].source_x, 0);
+    assert_eq!(placements[0].source_y, 0);
+    assert_eq!(placements[0].source_width, 256);
+    assert_eq!(placements[0].source_height, 256);
+}
+
+#[test]
+fn coalesces_partial_edge_tiles_and_preserves_gaps() {
+    use base64::Engine as _;
+
+    let mut terminal = terminal(20, 10);
+    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .resize_with_cell_size(Viewport::new(20, 10).unwrap(), 8, 16)
+        .unwrap();
+
+    let raw = vec![0xffu8; 20 * 24 * 4];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    terminal
+        .process(format!("\x1b_Gq=2,a=t,i=9,f=32,s=20,v=24;{b64}\x1b\\").as_bytes())
+        .unwrap();
+
+    // 20x24 image across 3x2 cells (8x16 cells) with partial right (4px) and bottom (8px) tiles,
+    // plus a gapped tile at col 5.
+    let seq = concat!(
+        "\x1b[1;1H\x1b_Gq=2,a=p,i=9,p=1,x=0,y=0,w=8,h=16,C=1\x1b\\",
+        "\x1b[1;2H\x1b_Gq=2,a=p,i=9,p=2,x=8,y=0,w=8,h=16,C=1\x1b\\",
+        "\x1b[1;3H\x1b_Gq=2,a=p,i=9,p=3,x=16,y=0,w=4,h=16,C=1\x1b\\",
+        "\x1b[2;1H\x1b_Gq=2,a=p,i=9,p=4,x=0,y=16,w=8,h=8,C=1\x1b\\",
+        "\x1b[2;2H\x1b_Gq=2,a=p,i=9,p=5,x=8,y=16,w=8,h=8,C=1\x1b\\",
+        "\x1b[2;3H\x1b_Gq=2,a=p,i=9,p=6,x=16,y=16,w=4,h=8,C=1\x1b\\",
+        "\x1b[1;6H\x1b_Gq=2,a=p,i=9,p=7,x=0,y=0,w=8,h=16,C=1\x1b\\"
+    );
+    terminal.process(seq.as_bytes()).unwrap();
+
+    let placements = terminal.image_placements().unwrap();
+    assert_eq!(placements.len(), 2);
+    assert_eq!(
+        (
+            placements[0].viewport_col,
+            placements[0].viewport_row,
+            placements[0].grid_cols,
+            placements[0].grid_rows,
+            placements[0].pixel_width,
+            placements[0].pixel_height,
+            placements[0].source_width,
+            placements[0].source_height
+        ),
+        (0, 0, 3, 2, 20, 24, 20, 24)
+    );
+    assert_eq!(
+        (placements[1].viewport_col, placements[1].viewport_row),
+        (5, 0)
+    );
+}
+
+#[test]
+fn coalesces_occluded_tiled_image_into_minimal_rects() {
+    use base64::Engine as _;
+
+    let mut terminal = terminal(20, 10);
+    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .resize_with_cell_size(Viewport::new(20, 10).unwrap(), 8, 16)
+        .unwrap();
+
+    let raw = vec![0x40u8; 24 * 48 * 4];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    terminal
+        .process(format!("\x1b_Gq=2,a=t,i=10,f=32,s=24,v=48;{b64}\x1b\\").as_bytes())
+        .unwrap();
+
+    // 3x3 grid omitting the center cell (col=1, row=1) -> 4 non-overlapping rectangles:
+    // top row (0,0 3x1), middle left (0,1 1x1), middle right (2,1 1x1), bottom row (0,2 3x1).
+    let mut seq = String::new();
+    let mut p = 1;
+    for row in 0..3u32 {
+        for col in 0..3u32 {
+            if row == 1 && col == 1 {
+                continue;
+            }
+            let sx = col * 8;
+            let sy = row * 16;
+            seq.push_str(&format!(
+                "\x1b[{};{}H\x1b_Gq=2,a=p,i=10,p={p},x={sx},y={sy},w=8,h=16,c=1,r=1,C=1\x1b\\",
+                row + 1,
+                col + 1
+            ));
+            p += 1;
+        }
+    }
+    terminal.process(seq.as_bytes()).unwrap();
+
+    let placements = terminal.image_placements().unwrap();
+    let rects: Vec<_> = placements
+        .iter()
+        .map(|pl| {
+            (
+                pl.viewport_col,
+                pl.viewport_row,
+                pl.grid_cols,
+                pl.grid_rows,
+                pl.source_x,
+                pl.source_y,
+                pl.source_width,
+                pl.source_height,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rects,
+        vec![
+            (0, 0, 3, 1, 0, 0, 24, 16),
+            (0, 1, 1, 1, 0, 16, 8, 16),
+            (2, 1, 1, 1, 16, 16, 8, 16),
+            (0, 2, 3, 1, 0, 32, 24, 16),
+        ]
+    );
+}
