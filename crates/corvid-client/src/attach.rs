@@ -350,6 +350,12 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             .capabilities
             .iter()
             .any(|name| name == corvid_protocol::KITTY_GRAPHICS_CAPABILITY);
+    let kitty_dnd_enabled = probe.kitty_graphics
+        && connection
+            .session
+            .capabilities
+            .iter()
+            .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY);
     let shutdown = attach_shutdown()?;
     corvid_async::select! {
         // Register signals before entering raw mode. A signal can interrupt a
@@ -362,6 +368,9 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             if kitty_graphics_enabled {
                 tty.enable_kitty_graphics();
             }
+            if kitty_dnd_enabled {
+                tty.enable_kitty_dnd();
+            }
             timeout(COMMAND_TIMEOUT, tty.write_all(b"\x1b[?1049h\x1b[?2004h")).await??;
             let mut client = Interactive::new(
                 connection,
@@ -370,6 +379,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                 escape_delay,
                 notification,
                 kitty_graphics_enabled,
+                kitty_dnd_enabled,
                 initial_pane,
                 cell_size,
             );
@@ -584,6 +594,15 @@ async fn request_attach(
     {
         terminal_capabilities.push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
     }
+    if probe.kitty_graphics
+        && connection
+            .session
+            .capabilities
+            .iter()
+            .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY)
+    {
+        terminal_capabilities.push(corvid_protocol::KITTY_DND_CAPABILITY.into());
+    }
     let launch_if_empty = options.launch_if_empty
         && connection
             .session
@@ -764,6 +783,7 @@ struct Interactive {
     clipboard_write: bool,
     command_history: bool,
     kitty_graphics: Option<crate::kitty_graphics::TuiKittyGraphics>,
+    kitty_dnd: Option<crate::kitty_dnd::TuiKittyDnd>,
     current_pane: String,
     fallback_cell_size: (u32, u32),
 }
@@ -868,6 +888,7 @@ impl Interactive {
         escape_delay: Duration,
         notification: Option<ResponseNotification>,
         kitty_graphics: bool,
+        kitty_dnd: bool,
         current_pane: String,
         fallback_cell_size: (u32, u32),
     ) -> Self {
@@ -895,6 +916,7 @@ impl Interactive {
             clipboard_write,
             command_history,
             kitty_graphics: kitty_graphics.then(crate::kitty_graphics::TuiKittyGraphics::default),
+            kitty_dnd: kitty_dnd.then(crate::kitty_dnd::TuiKittyDnd::default),
             current_pane,
             fallback_cell_size,
         }
@@ -1094,9 +1116,12 @@ impl Interactive {
         match envelope.body {
             Some(Body::ViewChanged(view)) => {
                 let paste_discarded = view.paste_discarded || self.keys.capturing_paste();
-                let clear = self.view_changed(tty, view)?;
+                let (clear, clear_dnd) = self.view_changed(tty, view)?;
                 if !clear.is_empty() {
                     timeout(COMMAND_TIMEOUT, tty.write_all(clear)).await??;
+                }
+                if !clear_dnd.is_empty() {
+                    timeout(COMMAND_TIMEOUT, tty.write_all(clear_dnd)).await??;
                 }
                 if self.pairing.is_some() {
                     self.paint_pairing(tty).await?;
@@ -1153,6 +1178,15 @@ impl Interactive {
                     && self.pairing.is_none()
                     && !self.restoring
                 {
+                    timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
+                }
+            }
+            Some(Body::TerminalDndRequest(request)) => {
+                if let Some(dnd) = &self.kitty_dnd
+                    && self.pairing.is_none()
+                    && !self.restoring
+                {
+                    let bytes = dnd.relay_request(&request);
                     timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
                 }
             }
@@ -1226,6 +1260,11 @@ impl Interactive {
                 wrap_synchronized_frame(&render.ansi)
             };
             timeout(COMMAND_TIMEOUT, tty.write_all(&framed)).await??;
+            if let Some(dnd) = &mut self.kitty_dnd
+                && let Some(bytes) = dnd.sync_accept_mimes(&header.dnd_accept_mimes)
+            {
+                timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
+            }
             self.restoring = false;
         }
         self.applied = Some((header.render_generation, header.frame_id));
@@ -1235,14 +1274,18 @@ impl Interactive {
         })
     }
 
-    fn view_changed(&mut self, tty: &Tty, view: ViewChanged) -> Result<&'static [u8]> {
+    fn view_changed(
+        &mut self,
+        tty: &Tty,
+        view: ViewChanged,
+    ) -> Result<(&'static [u8], &'static [u8])> {
         let route = view.route_token.context("view update has no input route")?;
         ensure!(
             route.view_revision == view.view_revision,
             "inconsistent view revision"
         );
         if route == self.route {
-            return Ok(b"");
+            return Ok((b"", b""));
         }
         ensure!(
             route.client_id == self.route.client_id
@@ -1267,12 +1310,16 @@ impl Interactive {
             .kitty_graphics
             .as_mut()
             .map_or(&[][..], crate::kitty_graphics::TuiKittyGraphics::clear_all);
+        let clear_dnd = self
+            .kitty_dnd
+            .as_mut()
+            .map_or(&[][..], crate::kitty_dnd::TuiKittyDnd::clear);
         if let (Some((recorder, target)), Some(selection)) = (&self.saved_view, &view.selection) {
             recorder.record(target.clone(), &self.session.host_id, selection);
         }
         self.route = route;
         self.applied = None;
-        Ok(clear)
+        Ok((clear, clear_dnd))
     }
 
     fn drain_retired_input(&mut self, tty: &Tty) -> Result<()> {
@@ -1597,6 +1644,7 @@ mod restore_tests {
                 Duration::ZERO,
                 None,
                 false,
+                false,
                 String::new(),
                 (0, 0),
             );
@@ -1684,6 +1732,7 @@ mod restore_tests {
                 route,
                 Duration::ZERO,
                 None,
+                false,
                 false,
                 String::new(),
                 (0, 0),

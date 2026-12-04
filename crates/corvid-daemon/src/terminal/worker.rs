@@ -1388,6 +1388,7 @@ impl Worker {
             && lease.armed
             && !lease.frozen
             && !lease.switch_pending
+            && lease.keymap.kitty_dnd
         {
             for mut request in dnd_requests {
                 request.pane_id = lease.location.pane.to_string();
@@ -2445,6 +2446,9 @@ impl Lease {
             }
         } else {
             meta.image_placements.clear();
+        }
+        if !self.keymap.kitty_dnd {
+            meta.dnd_accept_mimes.clear();
         }
 
         anyhow::ensure!(ansi.len() <= MAX_ANSI, "render payload exceeds frame limit");

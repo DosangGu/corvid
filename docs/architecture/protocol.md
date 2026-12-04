@@ -97,7 +97,10 @@ Use explicit presence wherever absent
 and zero/empty have different meanings; enforce required semantic fields after decoding.
 
 The [shared schema](../../crates/corvid-protocol/proto/corvid.proto) covers the handshake
-and terminal transport. The excerpt shows their fields and the FocusAgent request.
+and terminal transport (including additive capability-gated `kitty_graphics.v1`
+`TerminalImage` / `RenderHeader.image_placements` and `kitty_dnd.v1`
+`TerminalDndRequest` / `RenderHeader.dnd_accept_mimes`). The excerpt shows their
+fields and the FocusAgent request.
 
 ```proto
 syntax = "proto3";

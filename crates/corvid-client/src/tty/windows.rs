@@ -50,6 +50,8 @@ impl Tty {
 
     pub(crate) fn enable_kitty_graphics(&self) {}
 
+    pub(crate) fn enable_kitty_dnd(&self) {}
+
     pub(crate) fn enter(mouse: bool) -> Result<Self> {
         let input_handle = Arc::new(io::stdin().as_handle().try_clone_to_owned()?);
         let output = io::stdout().as_raw_handle();

@@ -594,6 +594,13 @@ Hover over a URL in the focused terminal pane to see a dotted underline.
 
 ![A dotted underline under a hovered terminal URL](../images/desktop-terminal-url-hover.png)
 
+Dragging files or folders onto a focused terminal pane pastes shell-escaped
+paths by default for shells and agents. When the active terminal application
+registers for Kitty Drag and Drop (`OSC 72`), Desktop sends hover coordinates
+(`t=m`), drop notifications (`t=M`), and streams `text/uri-list`, file bytes
+(up to 16 MiB), or remote directory entries over the PTY—including across
+Direct SSH and Daemon SSH connections.
+
 In the focused pane, an application that requests mouse reporting receives the
 wheel directly. On the alternate screen without mouse reporting, wheel steps
 send Up or Down in the application's cursor-key mode. In the primary screen,

@@ -2891,6 +2891,16 @@ async fn attach(
             .terminal_capabilities
             .push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::KITTY_DND_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::KITTY_DND_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
