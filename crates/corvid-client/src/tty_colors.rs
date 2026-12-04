@@ -10,6 +10,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 pub(crate) struct TtyProbe {
     pub(crate) colors: Option<TerminalColors>,
     pub(crate) kitty_graphics: bool,
+    pub(crate) kitty_keyboard: bool,
     pub(crate) cell_size_px: Option<(u32, u32)>,
 }
 
@@ -85,11 +86,11 @@ async fn probe_unix_tty() -> TtyProbe {
     let _guard = RawGuard;
 
     // Query foreground (OSC 10), background (OSC 11), Kitty Graphics support,
-    // cell pixel size (CSI 16t), and DA1 sentinel so terminals without support
-    // finish immediately instead of waiting.
+    // Kitty Keyboard support (CSI ? u), cell pixel size (CSI 16t), and DA1
+    // sentinel so terminals without support finish immediately instead of waiting.
     if output
         .write_all(
-            b"\x1b]10;?\x07\x1b]11;?\x07\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c",
+            b"\x1b]10;?\x07\x1b]11;?\x07\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?u\x1b[16t\x1b[c",
         )
         .is_err()
     {
@@ -132,6 +133,7 @@ async fn probe_unix_tty() -> TtyProbe {
             cursor_rgb: None,
         }),
         kitty_graphics: parsed.kitty_graphics,
+        kitty_keyboard: parsed.kitty_keyboard,
         cell_size_px: parsed.cell_size_px,
     }
 }
@@ -142,6 +144,7 @@ pub(crate) struct ParsedProbeReplies {
     pub(crate) fg: Option<u32>,
     pub(crate) bg: Option<u32>,
     pub(crate) kitty_graphics: bool,
+    pub(crate) kitty_keyboard: bool,
     pub(crate) cell_size_px: Option<(u32, u32)>,
     pub(crate) sentinel: bool,
 }
@@ -195,6 +198,12 @@ pub(crate) fn parse_probe_replies(bytes: &[u8]) -> ParsedProbeReplies {
                             .all(|&b| b.is_ascii_digit() || b == b';')
                     {
                         out.sentinel = true;
+                    } else if rest[end] == b'u'
+                        && rest[..end].starts_with(b"?")
+                        && rest.len() > 1
+                        && rest[1..end].iter().all(u8::is_ascii_digit)
+                    {
+                        out.kitty_keyboard = true;
                     } else if rest[end] == b't'
                         && let Some((w, h)) = parse_csi_16t_reply(&rest[..end])
                     {
@@ -276,13 +285,14 @@ mod tests {
 
     #[test]
     fn parses_osc_10_11_kitty_graphics_cell_size_and_da1_sentinel() {
-        let input = b"\x1b]10;rgb:cdcd/d3d3/dcdc\x07\x1b]11;rgb:2020/2424/2b2b\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[6;18;9t\x1b[?64;1;2c";
+        let input = b"\x1b]10;rgb:cdcd/d3d3/dcdc\x07\x1b]11;rgb:2020/2424/2b2b\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1b[6;18;9t\x1b[?64;1;2c";
         assert_eq!(
             parse_probe_replies(input),
             ParsedProbeReplies {
                 fg: Some(0xcd_d3_dc),
                 bg: Some(0x20_24_2b),
                 kitty_graphics: true,
+                kitty_keyboard: true,
                 cell_size_px: Some((9, 18)),
                 sentinel: true,
             }

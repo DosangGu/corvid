@@ -1,5 +1,5 @@
 use gpui::{Keystroke, Modifiers};
-use qwertty_term_input::key::{Key, KeyEvent};
+use qwertty_term_input::key::{Action, Key, KeyEvent};
 use qwertty_term_input::key_encode::{self, KittyFlags, Options};
 use qwertty_term_input::key_mods::{Mods, OptionAsAlt};
 
@@ -75,6 +75,62 @@ pub(super) fn encode(
             disambiguate: true,
             ..KittyFlags::default()
         }
+    };
+    let bytes = key_encode::encode(&event, &options);
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Encode a key release event when the child requested Kitty keyboard event reporting (flag 2).
+pub(super) fn encode_release(
+    stroke: &Keystroke,
+    cursor: bool,
+    keypad: bool,
+    kitty_flags: u32,
+) -> Option<Vec<u8>> {
+    if kitty_flags & 2 == 0 {
+        return None;
+    }
+    let modifiers = stroke.modifiers;
+    let name = stroke.key.as_str();
+    let character = match name {
+        "space" => Some(' '),
+        _ => single_character(name),
+    };
+    let key = if let Some(ch) = character {
+        u8::try_from(u32::from(ch))
+            .ok()
+            .and_then(Key::from_ascii)
+            .unwrap_or(Key::Unidentified)
+    } else {
+        named_key(name)?
+    };
+    let event = KeyEvent {
+        key,
+        action: Action::Release,
+        mods: Mods {
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.control,
+            super_: modifiers.platform,
+            ..Mods::default()
+        },
+        unshifted_codepoint: character.map_or(0, u32::from),
+        utf8: character.map(|ch| ch.to_string()).unwrap_or_default(),
+        ..KeyEvent::default()
+    };
+    let options = Options {
+        cursor_key_application: cursor,
+        keypad_key_application: keypad,
+        alt_esc_prefix: true,
+        macos_option_as_alt: OptionAsAlt::True,
+        kitty_flags: KittyFlags {
+            disambiguate: kitty_flags & 1 != 0,
+            report_events: true,
+            report_alternates: kitty_flags & 4 != 0,
+            report_all: kitty_flags & 8 != 0,
+            report_associated: kitty_flags & 16 != 0,
+        },
+        ..Options::default()
     };
     let bytes = key_encode::encode(&event, &options);
     (!bytes.is_empty()).then_some(bytes)
@@ -159,6 +215,18 @@ mod tests {
         assert_eq!(
             encode(&shift_enter, false, false, 1).unwrap(),
             b"\x1b[13;2u"
+        );
+
+        let key_a = Keystroke::parse("a").unwrap();
+        assert_eq!(encode_release(&key_a, false, false, 1), None);
+        assert_eq!(
+            encode_release(&key_a, false, false, 1 | 2 | 8).unwrap(),
+            b"\x1b[97;1:3u"
+        );
+        let ctrl_a = Keystroke::parse("ctrl-a").unwrap();
+        assert_eq!(
+            encode_release(&ctrl_a, false, false, 1 | 2).unwrap(),
+            b"\x1b[97;5:3u"
         );
     }
 

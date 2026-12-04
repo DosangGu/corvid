@@ -52,6 +52,12 @@ impl Tty {
 
     pub(crate) fn enable_kitty_dnd(&self) {}
 
+    pub(crate) fn set_kitty_keyboard_active(&self, _active: bool) {}
+
+    pub(crate) fn set_focus_events_active(&self, _active: bool) {}
+
+    pub(crate) fn set_pointer_shape_active(&self, _active: bool) {}
+
     pub(crate) fn enter(mouse: bool) -> Result<Self> {
         let input_handle = Arc::new(io::stdin().as_handle().try_clone_to_owned()?);
         let output = io::stdout().as_raw_handle();
