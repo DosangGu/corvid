@@ -53,6 +53,7 @@ impl LastKnown {
             new_result_unix_ms: None,
             session_title: None,
             program_status: None,
+            provider_id: None,
         }
     }
 

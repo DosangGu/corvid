@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::EntityKey;
 use super::cache::{Entries, resync};
 use crate::ProtocolFault;
-use crate::provider::valid_adapter;
+use crate::provider::{valid_adapter, valid_provider_id};
 use crate::session::valid_id;
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
@@ -76,6 +76,7 @@ pub(super) fn historical_run(record: &HistoricalRun, current_epoch: &str) -> Res
             && valid_id(&record.terminal_id)
             && record.last_location.as_ref().is_some_and(valid_location)
             && record.provider_session_id.as_deref().is_none_or(valid_id)
+            && record.provider_id.as_deref().is_none_or(valid_provider_id)
             && record
                 .parent_run_id
                 .as_deref()
@@ -288,6 +289,7 @@ fn agent_state(entries: &Entries, agent: &AgentState) -> Result<()> {
     )?;
     require(
         summary.provider_session_id.as_deref().is_none_or(valid_id)
+            && summary.provider_id.as_deref().is_none_or(valid_provider_id)
             && summary
                 .qualified_provider_version
                 .as_deref()

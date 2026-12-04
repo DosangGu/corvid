@@ -3385,6 +3385,7 @@ impl Client<'_> {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
                 agent_provider: provider.map(|provider| provider as i32),
+                agent_provider_id: None,
             }),
             Operation::View,
         )

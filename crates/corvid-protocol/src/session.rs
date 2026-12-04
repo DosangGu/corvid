@@ -5,7 +5,7 @@ use semver::Version;
 
 use crate::RESTORE_AGENTS_CAPABILITY;
 use crate::frame::CONTROL_LIMIT;
-use crate::provider::valid_profiles;
+use crate::provider::{valid_profiles, valid_provider_descriptors};
 use crate::wire::envelope::Body;
 use crate::wire::{AttachRole, Envelope, Hello, HelloResult, Limits, ProviderProfile, RpcError};
 
@@ -224,6 +224,7 @@ impl Session {
             provider_profiles: self.provider_profiles.clone(),
             daemon_version: self.daemon_version.clone(),
             min_compatible_client_version: self.min_compatible_client_version.clone(),
+            providers: Vec::new(),
         }
     }
 
@@ -589,6 +590,7 @@ pub fn check_hello_result(
     };
     if !valid_capabilities(&result.capabilities)
         || !valid_profiles(&result.provider_profiles)
+        || !valid_provider_descriptors(&result.providers)
         || result
             .daemon_version
             .as_deref()

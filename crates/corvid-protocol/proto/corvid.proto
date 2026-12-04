@@ -172,6 +172,8 @@ message HelloResult {
   optional string daemon_version = 5;
   // Minimum client version compatible with this daemon. Older daemons omit this field.
   optional string min_compatible_client_version = 6;
+  // Extensible provider registry entries advertised by this daemon.
+  repeated ProviderDescriptor providers = 7;
 }
 
 message Limits {
@@ -315,6 +317,7 @@ message PairingCode {
 
 message AgentResponded {
   AgentProvider provider = 1;
+  optional string provider_id = 2;
 }
 
 message RedrawView {
@@ -468,6 +471,7 @@ message PresentedAttention {
   optional InputRequestStatus request_status = 6;
   optional InputRequestKind request_kind = 7;
   optional string session_title = 8;
+  optional string provider_id = 9;
 }
 
 message PresentationAttention {
@@ -510,6 +514,7 @@ message PresentedRun {
   optional string session_title = 16;
   optional uint64 prompt_observed_unix_ms = 17;
   ProgramStatus program_status = 18;
+  optional string provider_id = 19;
 }
 
 message PresentedSlot {
@@ -672,6 +677,7 @@ message HistoricalRun {
   repeated HistoricalRequest requests = 13;
   repeated AttentionState attention = 14;
   optional uint32 last_exit_code = 15;
+  optional string provider_id = 16;
 }
 
 message HistoricalRequest {
@@ -990,6 +996,17 @@ message AgentInfo {
   bool child_coverage_gap = 23;
   PromptObservation prompt_observation = 24;
   optional uint64 prompt_observed_unix_ms = 25;
+  optional string provider_id = 26;
+}
+
+message ProviderDescriptor {
+  string id = 1;
+  string display_name = 2;
+  repeated string osc_app_names = 3;
+  repeated string command_names = 4;
+  bool launchable = 5;
+  optional string icon_hint = 6;
+  optional string accent_color = 7;
 }
 
 message ProviderProfile {
@@ -1174,6 +1191,7 @@ message LaunchCommand {
   repeated bytes argv = 1;
   optional bytes cwd = 2;
   optional AgentProvider agent_provider = 3;
+  optional string agent_provider_id = 4;
 }
 
 message ViewSelection {
@@ -1275,6 +1293,7 @@ message CreateView {
     SplitPane split_pane = 7;
   }
   optional AgentProvider agent_provider = 8;
+  optional string agent_provider_id = 9;
 }
 
 message SplitPane {

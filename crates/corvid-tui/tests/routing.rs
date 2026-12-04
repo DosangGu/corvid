@@ -1542,6 +1542,7 @@ async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane(
                 ],
                 cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
                 agent_provider: None,
+                agent_provider_id: None,
             }),
         )
         .await;
@@ -1557,6 +1558,7 @@ async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane(
                     ],
                     cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
                     agent_provider: None,
+                    agent_provider_id: None,
                 }),
                 ..Default::default()
             },
@@ -1599,6 +1601,7 @@ async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane(
                 expected_view_revision: Some(first.route.view_revision),
                 target: Some(Target::TabLabel("Other".into())),
                 agent_provider: None,
+                agent_provider_id: None,
             }))
             .await;
         let Body::ViewChanged(other_view) = first.next_body(&mut first_output).await else {
@@ -3441,6 +3444,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: None,
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -3506,6 +3510,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: None,
         }))
         .await;
         let Body::Error(fault) = tui.next_body(&mut output).await else {

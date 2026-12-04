@@ -85,6 +85,7 @@ impl OscRun {
             parent_run_id: None,
             actor_id: None,
             child_coverage_gap: false,
+            provider_id: None,
         }
     }
 }

@@ -440,3 +440,58 @@ fn events_from_another_epoch_leave_the_previous_cache_intact() {
     assert_eq!(cache.snapshot().sequence(), BASE);
     assert_eq!(cache.snapshot().entities().count(), 1);
 }
+
+#[test]
+fn validates_extensible_provider_id_on_terminal_agent_and_rejects_invalid_ids() {
+    let session = session();
+    let mut cache = ready(&session);
+    assert!(
+        cache
+            .apply(event(
+                &session,
+                BASE + 1,
+                Body::SnapshotDelta(SnapshotDelta {
+                    upsert: vec![terminal()],
+                    remove: Vec::new(),
+                }),
+            ))
+            .unwrap()
+    );
+
+    let mut valid = live_agent();
+    let valid_summary = valid.summary.as_mut().unwrap();
+    valid_summary.provider = AgentProvider::Terminal as i32;
+    valid_summary.provider_id = Some("aider".into());
+    assert!(
+        cache
+            .apply(event(
+                &session,
+                BASE + 2,
+                Body::SnapshotDelta(SnapshotDelta {
+                    upsert: vec![SnapshotEntity {
+                        body: Some(EntityBody::Agent(Box::new(valid))),
+                    }],
+                    remove: Vec::new(),
+                }),
+            ))
+            .unwrap()
+    );
+
+    let mut invalid = live_agent();
+    let invalid_summary = invalid.summary.as_mut().unwrap();
+    invalid_summary.provider = AgentProvider::Terminal as i32;
+    invalid_summary.provider_id = Some("Bad/Provider".into());
+    let fault = cache
+        .apply(event(
+            &session,
+            BASE + 3,
+            Body::SnapshotDelta(SnapshotDelta {
+                upsert: vec![SnapshotEntity {
+                    body: Some(EntityBody::Agent(Box::new(invalid))),
+                }],
+                remove: Vec::new(),
+            }),
+        ))
+        .unwrap_err();
+    assert_eq!(fault.code, "ResyncRequired");
+}
