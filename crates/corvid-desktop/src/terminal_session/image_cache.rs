@@ -3,8 +3,30 @@ use std::sync::Arc;
 
 struct PendingImageChunks {
     total_bytes: usize,
-    received_bytes: usize,
+    received: Vec<std::ops::Range<usize>>,
     data: Vec<u8>,
+}
+
+impl PendingImageChunks {
+    fn record_range(&mut self, start: usize, end: usize) {
+        self.received.push(start..end);
+        self.received.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(self.received.len());
+        for range in self.received.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        self.received = merged;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received.len() == 1 && self.received[0] == (0..self.total_bytes)
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +101,9 @@ impl TerminalImageCache {
             );
         }
         let key = (chunk.pane_id, chunk.image_id, chunk.image_generation);
+        if offset == 0 {
+            self.pending.remove(&key);
+        }
         if !self.pending.contains_key(&key)
             && self.pending.len() >= Self::MAX_PENDING
             && let Some(oldest) = self.pending.keys().next().cloned()
@@ -90,16 +115,17 @@ impl TerminalImageCache {
             .entry(key.clone())
             .or_insert_with(|| PendingImageChunks {
                 total_bytes: total,
-                received_bytes: 0,
+                received: Vec::new(),
                 data: vec![0; total],
             });
         if entry.total_bytes != total {
             self.pending.remove(&key);
             return false;
         }
-        entry.data[offset..offset + chunk.png_chunk.len()].copy_from_slice(&chunk.png_chunk);
-        entry.received_bytes = entry.received_bytes.saturating_add(chunk.png_chunk.len());
-        if entry.received_bytes >= entry.total_bytes {
+        let end = offset + chunk.png_chunk.len();
+        entry.data[offset..end].copy_from_slice(&chunk.png_chunk);
+        entry.record_range(offset, end);
+        if entry.is_complete() {
             let finished = self.pending.remove(&key).unwrap();
             return self.insert_png(&key.0, key.1, key.2, &finished.data);
         }
@@ -201,5 +227,48 @@ mod tests {
         }
         assert!(!cache.has("p1", 1, 1));
         assert!(!cache.has("p1", 2, 1));
+    }
+
+    #[test]
+    fn duplicate_and_retried_chunks_recover_without_corrupting_image() {
+        let png = test_png();
+        let split = png.len() / 2;
+        let mut cache = TerminalImageCache::default();
+
+        // Receive chunk 0, then duplicate chunk 0 (must not prematurely complete).
+        assert!(!cache.ingest_chunk(corvid_protocol::wire::TerminalImage {
+            pane_id: "p1".into(),
+            image_id: 9,
+            image_generation: 1,
+            width: 1,
+            height: 1,
+            total_bytes: png.len() as u32,
+            offset: 0,
+            png_chunk: png[..split].to_vec(),
+        }));
+        assert!(!cache.ingest_chunk(corvid_protocol::wire::TerminalImage {
+            pane_id: "p1".into(),
+            image_id: 9,
+            image_generation: 1,
+            width: 1,
+            height: 1,
+            total_bytes: png.len() as u32,
+            offset: 0,
+            png_chunk: png[..split].to_vec(),
+        }));
+        assert!(!cache.has("p1", 9, 1));
+
+        // Finish with chunk 1.
+        assert!(cache.ingest_chunk(corvid_protocol::wire::TerminalImage {
+            pane_id: "p1".into(),
+            image_id: 9,
+            image_generation: 1,
+            width: 1,
+            height: 1,
+            total_bytes: png.len() as u32,
+            offset: split as u32,
+            png_chunk: png[split..].to_vec(),
+        }));
+        assert!(cache.has("p1", 9, 1));
     }
 }

@@ -178,6 +178,8 @@ pub(crate) enum Event {
     ViewChanged {
         route: InputRoute,
         viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
     },
     Exited {
         terminal_id: Uuid,
@@ -1250,6 +1252,8 @@ impl Worker {
                     .try_send(Event::ViewChanged {
                         route: lease.route,
                         viewport,
+                        cell_width_px,
+                        cell_height_px,
                     })
                     .is_err()
                 {
@@ -2427,6 +2431,8 @@ impl Lease {
                     if sent_all {
                         self.sent_images
                             .insert((terminal.id, placement.image_id), encoded.generation);
+                    } else {
+                        terminal.dirty = true;
                     }
                 }
             }
