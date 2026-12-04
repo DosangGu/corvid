@@ -17,6 +17,7 @@ pub(crate) struct Keymap {
     pub(crate) terminal_notifications: bool,
     pub(crate) command_history: bool,
     pub(crate) kitty_graphics: bool,
+    pub(crate) kitty_dnd: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

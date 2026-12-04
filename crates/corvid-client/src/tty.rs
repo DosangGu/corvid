@@ -14,6 +14,7 @@ pub(crate) struct Tty {
     input: TtyFd<File>,
     output: TtyFd<File>,
     kitty_graphics: Cell<bool>,
+    kitty_dnd: Cell<bool>,
 }
 
 impl Tty {
@@ -61,6 +62,10 @@ impl Tty {
         self.kitty_graphics.set(true);
     }
 
+    pub(crate) fn enable_kitty_dnd(&self) {
+        self.kitty_dnd.set(true);
+    }
+
     pub(crate) fn enter(_mouse: bool) -> Result<Self> {
         // Reopen the devices so nonblocking mode does not affect the inherited descriptors.
         #[cfg(target_os = "linux")]
@@ -86,6 +91,7 @@ impl Tty {
             input,
             output,
             kitty_graphics: Cell::new(false),
+            kitty_dnd: Cell::new(false),
         };
         tty.discard_input()?;
         Ok(tty)
@@ -146,6 +152,9 @@ impl Drop for Tty {
         let mut output = self.output_file();
         if self.kitty_graphics.get() {
             let _ = output.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
+        if self.kitty_dnd.get() {
+            let _ = output.write_all(b"\x1b]72;t=A\x1b\\");
         }
         let _ = output.write_all(
             b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l",

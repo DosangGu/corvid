@@ -98,6 +98,7 @@ pub const RESPONSE_NOTIFICATION_CAPABILITY: &str = "response_notification.v1";
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
 pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
+pub const KITTY_DND_CAPABILITY: &str = "kitty_dnd.v1";
 pub const PROVIDER_REGISTRY_CAPABILITY: &str = "provider_registry.v1";
 pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";

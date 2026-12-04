@@ -77,6 +77,7 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
+    corvid_protocol::KITTY_DND_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
     LEGACY_DEFAULT_LAUNCH_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1445,6 +1446,10 @@ async fn attach_target(attach: &Attach) -> Result<AttachTarget, ProtocolFault> {
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == corvid_protocol::KITTY_GRAPHICS_CAPABILITY),
+            kitty_dnd: attach
+                .terminal_capabilities
+                .iter()
+                .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY),
             workspace_ui: pane_writer
                 && attach
                     .terminal_capabilities

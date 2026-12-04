@@ -47,6 +47,21 @@ Clipboard read and window-control requests remain disabled. Clients negotiating
 `OSC 9` (excluding `9;4` progress and `9;9` CWD), `OSC 777;notify`, and Kitty
 `OSC 99` notifications for their active writer route.
 
+When `kitty_graphics.v1` is negotiated, the VT engine reports a Ghostty-compatible
+`XTVERSION` (`ghostty 1.0.1 (corvid <version>)`) and `TERM_PROGRAM=ghostty`
+(while keeping `TERM=xterm-256color` for universal SSH terminfo compatibility),
+suppresses `U+10EEEE` Unicode placeholder glyphs, coalesces adjacent tiled
+placements in 2D up to 256 visible placements per frame, and delivers bounded
+PNG payloads (4 MiB / 4096×4096 max) over `TerminalImage` chunks.
+
+When `kitty_dnd.v1` is negotiated, `corvid-vt` tracks `OSC 72` drop-accept
+registrations (`t=a`, `t=A`, `t=a:o=0`, `t=a:x=1` machine ID) and emits
+`TerminalDndRequest` events (`t=r`, including `dir_handle` directory traversal);
+Desktop delivers `t=m` hover coordinates, `t=M` drops, chunked base64 payloads
+up to 16 MiB, and directory entries, while TUI clients relay `t=a`/`t=A`/`t=r`
+to an outer Kitty-compatible terminal. Applications without DnD registrations
+receive shell-escaped path-paste fallback on drop.
+
 ### 7.2 Rendering and recovery
 
 Each ClientId has its own renderer, viewport, previous frame, cursor/mode tracking,
