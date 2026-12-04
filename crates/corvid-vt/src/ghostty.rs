@@ -155,6 +155,10 @@ impl Ghostty {
         if let Some(bg) = colors.background_rgb {
             self.terminal.set_default_bg_color(Some(rgb_color(bg)))?;
         }
+        if let Some(cursor) = colors.cursor_rgb {
+            self.terminal
+                .set_default_cursor_color(Some(rgb_color(cursor)))?;
+        }
         if colors.ansi_palette.len() == 16 {
             self.terminal
                 .set_default_color_palette(Some(default_palette(Some(&colors.ansi_palette))))?;

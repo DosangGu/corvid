@@ -228,7 +228,10 @@ impl vte::Perform for Sgr {
         self.context_event = matches!(params, [b"3008", ..]).then_some(ContextEvent::Osc);
         self.color_event = matches!(
             params,
-            [b"10" | b"11" | b"4" | b"110" | b"111" | b"104", ..]
+            [
+                b"10" | b"11" | b"12" | b"4" | b"110" | b"111" | b"112" | b"104",
+                ..
+            ]
         )
         .then_some(ColorEvent::Osc);
         self.pointer_event = matches!(params, [b"22", ..]).then_some(PointerEvent::Osc);

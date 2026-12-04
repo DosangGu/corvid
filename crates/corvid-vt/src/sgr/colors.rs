@@ -18,15 +18,18 @@ pub(super) struct DynamicColors {
     base_colors: Option<TerminalColors>,
     foreground_rgb: Option<u32>,
     background_rgb: Option<u32>,
+    cursor_rgb: Option<u32>,
     palette_overrides: [Option<u32>; 16],
 }
 
 enum ColorCommand {
     SetForeground(u32),
     SetBackground(u32),
+    SetCursor(u32),
     SetPalette(usize, u32),
     ResetForeground,
     ResetBackground,
+    ResetCursor,
     ResetPalette(Option<usize>),
 }
 
@@ -65,6 +68,7 @@ impl DynamicColors {
                 self.awaiting_st = None;
                 self.foreground_rgb = None;
                 self.background_rgb = None;
+                self.cursor_rgb = None;
                 self.palette_overrides = [None; 16];
             }
             None => {}
@@ -73,7 +77,11 @@ impl DynamicColors {
 
     pub(super) fn effective_colors(&self) -> Option<TerminalColors> {
         let has_palette = self.palette_overrides.iter().any(Option::is_some);
-        if self.foreground_rgb.is_none() && self.background_rgb.is_none() && !has_palette {
+        if self.foreground_rgb.is_none()
+            && self.background_rgb.is_none()
+            && self.cursor_rgb.is_none()
+            && !has_palette
+        {
             return None;
         }
         let ansi_palette = if has_palette {
@@ -99,6 +107,9 @@ impl DynamicColors {
                 .or_else(|| self.base_colors.as_ref().and_then(|c| c.background_rgb)),
             ansi_palette,
             dark_mode: self.base_colors.as_ref().and_then(|c| c.dark_mode),
+            cursor_rgb: self
+                .cursor_rgb
+                .or_else(|| self.base_colors.as_ref().and_then(|c| c.cursor_rgb)),
         })
     }
 
@@ -123,6 +134,7 @@ impl DynamicColors {
         match command {
             ColorCommand::SetForeground(rgb) => self.foreground_rgb = Some(rgb),
             ColorCommand::SetBackground(rgb) => self.background_rgb = Some(rgb),
+            ColorCommand::SetCursor(rgb) => self.cursor_rgb = Some(rgb),
             ColorCommand::SetPalette(index, rgb) => {
                 if let Some(slot) = self.palette_overrides.get_mut(index) {
                     *slot = Some(rgb);
@@ -130,6 +142,7 @@ impl DynamicColors {
             }
             ColorCommand::ResetForeground => self.foreground_rgb = None,
             ColorCommand::ResetBackground => self.background_rgb = None,
+            ColorCommand::ResetCursor => self.cursor_rgb = None,
             ColorCommand::ResetPalette(Some(index)) => {
                 if let Some(slot) = self.palette_overrides.get_mut(index) {
                     *slot = None;
@@ -153,6 +166,12 @@ fn parse_color_command(raw: &str) -> Option<ColorCommand> {
             .flatten()
             .map(ColorCommand::SetBackground);
     }
+    if let Some(spec) = raw.strip_prefix("12;") {
+        return (spec != "?")
+            .then(|| parse_osc_rgb(spec))
+            .flatten()
+            .map(ColorCommand::SetCursor);
+    }
     if let Some(rest) = raw.strip_prefix("4;") {
         let (index, spec) = rest.split_once(';')?;
         let index: usize = index.parse().ok()?;
@@ -166,6 +185,9 @@ fn parse_color_command(raw: &str) -> Option<ColorCommand> {
     }
     if raw == "111" || raw.starts_with("111;") {
         return Some(ColorCommand::ResetBackground);
+    }
+    if raw == "112" || raw.starts_with("112;") {
+        return Some(ColorCommand::ResetCursor);
     }
     if raw == "104" {
         return Some(ColorCommand::ResetPalette(None));

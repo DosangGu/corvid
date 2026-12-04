@@ -24,6 +24,7 @@ pub struct PaintColors {
     pub background: u32,
     pub foreground: u32,
     pub dim_foreground: u32,
+    pub cursor: Option<u32>,
     pub palette: [u32; 16],
 }
 
@@ -33,6 +34,7 @@ impl Default for PaintColors {
             background: BACKGROUND,
             foreground: FOREGROUND,
             dim_foreground: DIM_FOREGROUND,
+            cursor: None,
             palette: DEFAULT_ANSI_PALETTE_16,
         }
     }
@@ -50,6 +52,7 @@ impl PaintColors {
         let foreground = override_colors
             .and_then(|c| c.foreground_rgb)
             .unwrap_or(base_fg);
+        let cursor = override_colors.and_then(|c| c.cursor_rgb);
         let mut palette = DEFAULT_ANSI_PALETTE_16;
         if let Some(override_palette) = override_colors
             .map(|c| c.ansi_palette.as_slice())
@@ -61,6 +64,7 @@ impl PaintColors {
             background,
             foreground,
             dim_foreground: dim_foreground(foreground, background),
+            cursor,
             palette,
         }
     }
@@ -291,9 +295,12 @@ impl Frame {
             }
         }
         let (row, col) = screen.cursor_position();
-        let cursor_color = screen.cursor.color.map_or(colors.foreground, |(r, g, b)| {
-            u32::from_be_bytes([0, r, g, b])
-        });
+        let cursor_color = screen
+            .cursor
+            .color
+            .map(|(r, g, b)| u32::from_be_bytes([0, r, g, b]))
+            .or(colors.cursor)
+            .unwrap_or(colors.foreground);
         let cursor_col = col.min(grid.cols.get() - 1);
         let cursor_width = screen
             .cell(row, cursor_col)
