@@ -694,6 +694,7 @@ fn answers_osc_10_11_and_4_color_queries_and_updates_with_client_colors() {
             foreground_rgb: Some(0x10_20_30),
             background_rgb: Some(0xf5_f6_f7),
             ansi_palette: palette,
+            dark_mode: None,
         })
         .unwrap();
 
@@ -861,6 +862,7 @@ fn tracks_dynamic_osc_10_11_4_writes_and_resets() {
             foreground_rgb: Some(0x102030),
             background_rgb: Some(0x405060),
             ansi_palette: vec![0x010203; 16],
+            dark_mode: None,
         })
         .unwrap();
     assert_eq!(terminal.effective_colors(), None);
@@ -1152,8 +1154,21 @@ fn tracks_color_scheme_2031_in_band_resize_2048_and_mouse_modes() {
     terminal.process(b"\x1b[?2031h").unwrap();
     assert!(terminal.color_scheme_report());
     assert_eq!(terminal.process(b"\x1b[?996n").unwrap(), b"\x1b[?997;1n");
-    terminal.set_color_scheme(false);
+    assert_eq!(
+        terminal.set_color_scheme(false),
+        Some(b"\x1b[?997;2n".as_slice())
+    );
+    assert_eq!(terminal.set_color_scheme(false), None);
     assert_eq!(terminal.process(b"\x1b[?996n").unwrap(), b"\x1b[?997;2n");
+    assert_eq!(
+        terminal
+            .set_colors(&corvid_protocol::wire::TerminalColors {
+                background_rgb: Some(0x111111),
+                ..Default::default()
+            })
+            .unwrap(),
+        b"\x1b[?997;1n"
+    );
 
     terminal.process(b"\x1b[?2048h").unwrap();
     let resize_reply = terminal.resize(Viewport::new(40, 12).unwrap()).unwrap();

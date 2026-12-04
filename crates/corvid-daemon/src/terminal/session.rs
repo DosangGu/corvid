@@ -49,6 +49,15 @@ impl TerminalSession {
         Ok(history)
     }
 
+    pub(super) fn set_colors(
+        &mut self,
+        colors: &corvid_protocol::wire::TerminalColors,
+    ) -> Result<()> {
+        let replies = self.screen.set_colors(colors)?;
+        self.input.reply(replies)?;
+        Ok(())
+    }
+
     pub(super) fn resize_with_cell_size(
         &mut self,
         viewport: Viewport,

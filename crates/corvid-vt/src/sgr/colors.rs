@@ -98,6 +98,7 @@ impl DynamicColors {
                 .background_rgb
                 .or_else(|| self.base_colors.as_ref().and_then(|c| c.background_rgb)),
             ansi_palette,
+            dark_mode: self.base_colors.as_ref().and_then(|c| c.dark_mode),
         })
     }
 

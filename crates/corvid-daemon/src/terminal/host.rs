@@ -927,7 +927,8 @@ impl Host {
                     .as_ref()
                     .filter(|colors| corvid_protocol::valid_terminal_colors(colors))
                     .context("invalid terminal colors")?;
-                self.session.screen.set_colors(colors)?;
+                let replies = self.session.screen.set_colors(colors)?;
+                self.session.input.reply(replies)?;
             }
         }
         Ok(())

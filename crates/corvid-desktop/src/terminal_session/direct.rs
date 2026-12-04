@@ -997,7 +997,12 @@ pub(super) async fn run(
                         Action::UpdateTerminalColors(colors) => {
                             workspace.terminal_colors = Some(colors.clone());
                             for pane in workspace.panes.values_mut() {
-                                let _ = pane.screen.set_colors(&colors);
+                                if let Ok(replies) = pane.screen.set_colors(&colors)
+                                    && !replies.is_empty()
+                                {
+                                    let _ = pane.writer.write_all(&replies);
+                                    let _ = pane.writer.flush();
+                                }
                             }
                             workspace.publish_active_screen(shared);
                         }

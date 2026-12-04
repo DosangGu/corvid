@@ -124,9 +124,12 @@ impl TerminalScreen {
         self.sgr.configure_clipboard(enabled, reset);
     }
 
-    pub fn set_colors(&mut self, colors: &corvid_protocol::wire::TerminalColors) -> Result<()> {
+    pub fn set_colors(
+        &mut self,
+        colors: &corvid_protocol::wire::TerminalColors,
+    ) -> Result<Vec<u8>> {
         self.sgr.set_base_colors(colors);
-        self.engine.set_colors(colors)
+        Ok(self.engine.set_colors(colors)?.unwrap_or_default().to_vec())
     }
 
     pub fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
@@ -192,8 +195,8 @@ impl TerminalScreen {
         self.engine.compress_idle(now);
     }
 
-    pub fn set_color_scheme(&mut self, dark: bool) {
-        self.engine.set_color_scheme(dark);
+    pub fn set_color_scheme(&mut self, dark: bool) -> Option<&'static [u8]> {
+        self.engine.set_color_scheme(dark)
     }
 
     pub fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {

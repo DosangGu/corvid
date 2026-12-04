@@ -1166,6 +1166,7 @@ message TerminalColors {
   optional uint32 background_rgb = 2;
   // Optional 16-entry ANSI palette (indices 0..15), each 0x00RRGGBB.
   repeated uint32 ansi_palette = 3;
+  optional bool dark_mode = 4;
 }
 
 // Runtime client terminal color update for OSC 10/11/4 synchronization.

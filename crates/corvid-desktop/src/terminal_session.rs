@@ -2953,6 +2953,9 @@ async fn attach(
             foreground_rgb: Some(corvid_protocol::DEFAULT_TERMINAL_FOREGROUND_RGB),
             background_rgb: Some(corvid_protocol::DEFAULT_TERMINAL_BACKGROUND_RGB),
             ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+            dark_mode: Some(corvid_protocol::terminal_colors_is_dark_rgb(
+                corvid_protocol::DEFAULT_TERMINAL_BACKGROUND_RGB,
+            )),
         });
     let id = link.send(Body::Attach(request.clone())).await?;
     let reply = timeout(COMMAND_TIMEOUT, link.receive()).await??;
