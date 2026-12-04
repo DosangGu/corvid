@@ -69,6 +69,8 @@ impl WorkspaceView {
             tab.manual_name.as_deref(),
             revision,
         ));
+        self.navigation = None;
+        self.set_leader(false, cx);
         self.menu_open = false;
         self.switcher_open = false;
         window.focus(&self.setup_focus, cx);

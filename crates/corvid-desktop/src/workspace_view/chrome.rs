@@ -343,8 +343,34 @@ impl WorkspaceView {
                 },
             )
             .child(
-                button("commands", "Ctrl+] Commands", self.leader)
-                    .on_click(cx.listener(|view, _, window, cx| view.show_commands(window, cx))),
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        button(
+                            "commands",
+                            "Ctrl+] Commands",
+                            self.leader || self.navigation.is_some(),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_commands(window, cx);
+                        })),
+                    )
+                    .when_some(self.navigation_panel(window, cx), |trigger, panel| {
+                        trigger.child(
+                            div()
+                                .absolute()
+                                .top_full()
+                                .right_0()
+                                .mt(ui_px(4.))
+                                .child(deferred(
+                                    anchored()
+                                        .anchor(Anchor::TopRight)
+                                        .snap_to_window()
+                                        .child(panel),
+                                )),
+                        )
+                    }),
             )
             .child(
                 button("workspace-menu", "⋯", self.menu_open && !self.menu_create).on_click(
@@ -720,11 +746,11 @@ impl Render for WorkspaceView {
                         }),
                 )
             })
-            .when(self.switcher_open, |root| {
-                root.child(self.overlay_backdrop(cx))
-            })
+            .when(
+                self.switcher_open || self.leader || self.navigation.is_some(),
+                |root| root.child(self.overlay_backdrop(cx)),
+            )
             .when(self.menu_open, |root| root.child(self.action_menu(cx)))
-            .when_some(self.navigation_panel(cx), |root, panel| root.child(panel))
             .when(self.naming.is_some(), |root| {
                 root.child(self.naming_panel(cx))
             })

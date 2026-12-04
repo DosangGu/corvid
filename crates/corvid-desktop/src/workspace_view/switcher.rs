@@ -77,6 +77,8 @@ impl WorkspaceView {
 
     pub(super) fn show_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_direct_sessions();
+        self.navigation = None;
+        self.set_leader(false, cx);
         self.menu_open = false;
         self.switcher_open = true;
         self.switcher = Picker::default();
