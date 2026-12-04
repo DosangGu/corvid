@@ -5,6 +5,7 @@ use corvid_protocol::wire::{AgentList, ProgramStatus, TerminalNotification};
 use uuid::Uuid;
 
 use crate::osc_agents::OscAgents;
+use crate::provider_registry::ProviderRegistry;
 use crate::publication::Projection;
 
 #[derive(Default)]
@@ -13,6 +14,12 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn with_providers(providers: ProviderRegistry) -> Self {
+        Self {
+            osc: OscAgents::with_providers(providers),
+        }
+    }
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
         self.osc.pending_input_panes().collect()
     }

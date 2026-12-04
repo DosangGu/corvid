@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_core::agent::{
     AgentRun, Badge, Collection, Confidence, Evidence, Lifecycle, OscPhase, ProcessLiveness,
-    Provider, RunIdentity, Source,
+    Provider, ProviderId, RunIdentity, Source,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{
@@ -13,12 +13,14 @@ use corvid_protocol::wire::{
 use uuid::Uuid;
 
 use crate::projection;
+use crate::provider_registry::ProviderRegistry;
 use crate::publication::{Group, Projection};
 
 const RETAINED_OSC_RUNS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct OscAgents {
+    providers: ProviderRegistry,
     states: BTreeMap<Uuid, OscTerminalState>,
     runs: BTreeMap<Uuid, OscRun>,
     retired: VecDeque<Uuid>,
@@ -36,6 +38,7 @@ struct OscTerminalState {
 
 struct OscRun {
     run: AgentRun,
+    provider_id: Option<ProviderId>,
     location: Location,
     terminal_available: bool,
 }
@@ -85,12 +88,30 @@ impl OscRun {
             parent_run_id: None,
             actor_id: None,
             child_coverage_gap: false,
-            provider_id: None,
+            provider_id: self
+                .provider_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .or_else(|| {
+                    (self.run.identity.provider != Provider::Terminal).then(|| {
+                        ProviderId::from_provider(self.run.identity.provider)
+                            .as_str()
+                            .to_owned()
+                    })
+                }),
         }
     }
 }
 
 impl OscAgents {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn with_providers(providers: ProviderRegistry) -> Self {
+        Self {
+            providers,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record_program_status(
         &mut self,
         terminal_id: Uuid,
@@ -108,31 +129,33 @@ impl OscAgents {
         let state = self.states.entry(terminal_id).or_default();
         state.uses_osc_7501 |= status.osc_7501;
 
-        let run = self.runs.entry(terminal_id).or_insert_with(|| {
-            let provider = provider_from_app(&status.app);
-            OscRun {
-                run: AgentRun::new_osc(
-                    RunIdentity {
-                        id: terminal_id,
-                        terminal_id,
-                        launch_association: terminal_id,
-                        provider,
-                        provider_session: None,
-                        parent_run_id: None,
-                        actor: None,
-                    },
-                    evidence.clone(),
-                ),
-                location,
-                terminal_available: true,
-            }
+        let (detected_provider, detected_provider_id) = self.providers.resolve_osc_app(&status.app);
+        let run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
+            run: AgentRun::new_osc(
+                RunIdentity {
+                    id: terminal_id,
+                    terminal_id,
+                    launch_association: terminal_id,
+                    provider: detected_provider,
+                    provider_session: None,
+                    parent_run_id: None,
+                    actor: None,
+                },
+                evidence.clone(),
+            ),
+            provider_id: detected_provider_id.clone(),
+            location,
+            terminal_available: true,
         });
         run.location = location;
         run.terminal_available = true;
-        if !status.app.trim().is_empty() {
-            let detected = provider_from_app(&status.app);
-            if detected != Provider::Terminal || run.run.identity.provider == Provider::Terminal {
-                run.run.identity.provider = detected;
+        if !status.app.trim().is_empty()
+            && (detected_provider != Provider::Terminal
+                || run.run.identity.provider == Provider::Terminal)
+        {
+            run.run.identity.provider = detected_provider;
+            if detected_provider_id.is_some() {
+                run.provider_id = detected_provider_id;
             }
         }
         Self::apply_phase_to_run(state, &mut run.run, phase, status, evidence);
@@ -247,6 +270,7 @@ impl OscAgents {
                                 },
                                 evidence.clone(),
                             ),
+                            provider_id: None,
                             location,
                             terminal_available: true,
                         });
@@ -373,19 +397,6 @@ impl OscAgents {
             record.location = location;
             self.dirty.insert(terminal_id);
         }
-    }
-}
-
-fn provider_from_app(app: &str) -> Provider {
-    let lower = app.trim().to_ascii_lowercase();
-    if lower.starts_with("claude") {
-        Provider::Claude
-    } else if lower.starts_with("codex") {
-        Provider::Codex
-    } else if lower == "agy" || lower.starts_with("antigravity") {
-        Provider::Antigravity
-    } else {
-        Provider::Terminal
     }
 }
 
@@ -754,5 +765,50 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn osc_7501_preserves_custom_and_builtin_provider_ids() {
+        let mut osc = OscAgents::default();
+        let location = Location {
+            workspace: Uuid::new_v4(),
+            tab: Uuid::new_v4(),
+            pane: Uuid::new_v4(),
+        };
+        let custom_term = Uuid::new_v4();
+        osc.record_program_status(
+            custom_term,
+            location,
+            Some(&status(
+                ProgramPhase::Working,
+                ProgramWaitKind::Unspecified,
+                "aider",
+                true,
+            )),
+        );
+        let custom_info = osc.runs[&custom_term].info();
+        assert_eq!(
+            custom_info.provider,
+            corvid_protocol::wire::AgentProvider::Terminal as i32
+        );
+        assert_eq!(custom_info.provider_id.as_deref(), Some("aider"));
+
+        let claude_term = Uuid::new_v4();
+        osc.record_program_status(
+            claude_term,
+            location,
+            Some(&status(
+                ProgramPhase::Working,
+                ProgramWaitKind::Unspecified,
+                "claude",
+                true,
+            )),
+        );
+        let claude_info = osc.runs[&claude_term].info();
+        assert_eq!(
+            claude_info.provider,
+            corvid_protocol::wire::AgentProvider::Claude as i32
+        );
+        assert_eq!(claude_info.provider_id.as_deref(), Some("claude"));
     }
 }

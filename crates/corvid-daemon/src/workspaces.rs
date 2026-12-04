@@ -32,6 +32,7 @@ use crate::metadata::MetadataUpdates;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{self, ProbeBudget};
 use crate::projection;
+use crate::provider_registry::ProviderRegistry;
 use crate::publication::{Capture, Group, Projection, Publication};
 use crate::terminal::{
     AttachSpec, Event, HostConfig, InputMode, Keymap, Launch, LaunchScope, RetainedTerminal,
@@ -234,7 +235,7 @@ impl Workspaces {
         let publication = Publication::seed(projection::layout(&metadata.layout()));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::default(),
+                agents: Agents::with_providers(ProviderRegistry::load_default()),
                 metadata: metadata.clone(),
                 publication,
                 titles: Arc::default(),
