@@ -812,6 +812,21 @@ fn parses_osc9_777_99_notifications_with_rate_limit_and_non_interference() {
     assert_eq!(notes[0].id, "job1");
     assert_eq!(notes[0].action(), TerminalNotificationAction::Close);
 
+    // Kitty OSC 99 capability query (p=?) replies without emitting a notification.
+    assert_eq!(
+        terminal.process(b"\x1b]99;i=q_1:p=?;\x1b\\").unwrap(),
+        b"\x1b]99;i=q_1:p=?;p=title,body,close,?:e=0,1\x1b\\"
+    );
+    assert_eq!(
+        terminal.process(b"\x1b]99;p=?;\x07").unwrap(),
+        b"\x1b]99;p=?;p=title,body,close,?:e=0,1\x1b\\"
+    );
+    assert_eq!(
+        terminal.process(b"\x1b]99;i=q$1:p=?;\x07").unwrap(),
+        b"\x1b]99;i=q1:p=?;p=title,body,close,?:e=0,1\x1b\\"
+    );
+    assert!(terminal.take_notifications().is_empty());
+
     // Rate limit caps burst shows at 5 within 10s; ESC c clears pending state.
     for index in 0..8 {
         let seq = format!("\x1b]9;msg-{index}\x07");

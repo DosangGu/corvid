@@ -82,8 +82,12 @@ impl Normalizer {
         if let Some(reply) = prefix_reply {
             emit(Output::Reply(reply));
         }
-        self.notifications
+        let (notif_prefix_reply, notif_suffix_reply) = self
+            .notifications
             .advance(chunk, sgr.notification_event.take());
+        if let Some(reply) = notif_prefix_reply {
+            emit(Output::Reply(&reply));
+        }
         self.context.advance(chunk, sgr.context_event.take());
         self.colors.advance(chunk, sgr.color_event.take());
         self.pointer.advance(chunk, sgr.pointer_event.take());
@@ -99,6 +103,9 @@ impl Normalizer {
         }
         if let Some(reply) = suffix_reply {
             emit(Output::Reply(reply));
+        }
+        if let Some(reply) = notif_suffix_reply {
+            emit(Output::Reply(&reply));
         }
     }
 

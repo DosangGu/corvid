@@ -582,8 +582,9 @@ impl TerminalView {
         let mut notifications = session.notification_changes();
         let notifications_task = cx.spawn_in(window, async move |view, cx| {
             while notifications.changed().await.is_ok() {
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     if let Some(view) = view.upgrade() {
+                        let window_active = window.is_window_active();
                         view.update(cx, |view, cx| {
                             let Some(notification) = view.session.take_notification(&view.pane)
                             else {
@@ -591,24 +592,25 @@ impl TerminalView {
                             };
                             match notification.action() {
                                 corvid_protocol::wire::TerminalNotificationAction::Show => {
-                                    let text = match (
-                                        notification.title.trim().is_empty(),
-                                        notification.body.trim().is_empty(),
-                                    ) {
-                                        (false, false) => format!(
-                                            "{} — {}",
-                                            notification.title.trim(),
-                                            notification.body.trim().replace('\n', " ")
-                                        ),
-                                        (false, true) => notification.title.trim().to_string(),
-                                        (true, false) => {
-                                            notification.body.trim().replace('\n', " ")
-                                        }
+                                    let title = notification.title.trim().to_string();
+                                    let body = notification.body.trim().replace('\n', " ");
+                                    let text = match (title.is_empty(), body.is_empty()) {
+                                        (false, false) => format!("{title} — {body}"),
+                                        (false, true) => title.clone(),
+                                        (true, false) => body.clone(),
                                         (true, true) => return,
                                     };
                                     view.notice_id =
                                         (!notification.id.is_empty()).then_some(notification.id);
                                     view.set_notice(text, cx);
+                                    if !window_active {
+                                        cx.background_spawn(
+                                            crate::os_notifications::send_os_notification(
+                                                title, body,
+                                            ),
+                                        )
+                                        .detach();
+                                    }
                                 }
                                 corvid_protocol::wire::TerminalNotificationAction::Close => {
                                     if !notification.id.is_empty()
