@@ -671,9 +671,16 @@ impl TuiConnection<'_> {
                 self.render(*render).await?
             }
             Event::Render(_) => {}
-            Event::ViewChanged { route, viewport } => {
+            Event::ViewChanged {
+                route,
+                viewport,
+                cell_width_px,
+                cell_height_px,
+            } => {
                 self.active.route = route;
                 self.active.viewport.outer = viewport;
+                self.active.viewport.cell_width_px = cell_width_px;
+                self.active.viewport.cell_height_px = cell_height_px;
                 self.workspaces.resize_hidden(&self.active).await;
                 self.view_changed(None, false).await?;
             }

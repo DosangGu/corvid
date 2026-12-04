@@ -178,6 +178,8 @@ pub(crate) enum Event {
     ViewChanged {
         route: InputRoute,
         viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
     },
     Exited {
         terminal_id: Uuid,
@@ -1250,6 +1252,8 @@ impl Worker {
                     .try_send(Event::ViewChanged {
                         route: lease.route,
                         viewport,
+                        cell_width_px,
+                        cell_height_px,
                     })
                     .is_err()
                 {
@@ -2362,6 +2366,7 @@ impl Lease {
             }
         };
 
+        let mut pending_images = false;
         if self.keymap.kitty_graphics
             && matches!(painted, LastFrame::Terminal(_) | LastFrame::Composition)
         {
@@ -2388,6 +2393,9 @@ impl Lease {
                 .map(|delay_ms| now + Duration::from_millis(delay_ms.max(33)));
             let pane_id = self.location.pane.to_string();
             for placement in &meta.image_placements {
+                if pending_images {
+                    break;
+                }
                 if self.sent_images.get(&(terminal.id, placement.image_id))
                     == Some(&placement.image_generation)
                 {
@@ -2414,13 +2422,18 @@ impl Lease {
                         };
                         if self
                             .events
-                            .try_send(Event::TerminalImage {
-                                route: self.route,
-                                image,
-                            })
-                            .is_err()
+                            .capacity()
+                            .is_some_and(|cap| self.events.len() + 1 >= cap)
+                            || self
+                                .events
+                                .try_send(Event::TerminalImage {
+                                    route: self.route,
+                                    image,
+                                })
+                                .is_err()
                         {
                             sent_all = false;
+                            pending_images = true;
                             break;
                         }
                     }
@@ -2447,10 +2460,12 @@ impl Lease {
         self.events
             .try_send(Event::Render(Box::new(render)))
             .map_err(|_| overloaded())?;
-        if matches!(
-            painted,
-            LastFrame::Terminal(_) | LastFrame::Commands(_) | LastFrame::Composition
-        ) {
+        if !pending_images
+            && matches!(
+                painted,
+                LastFrame::Terminal(_) | LastFrame::Commands(_) | LastFrame::Composition
+            )
+        {
             terminal.dirty = false;
         }
         self.previous = Some(painted);

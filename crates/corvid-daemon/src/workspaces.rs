@@ -47,7 +47,7 @@ use controllers::Controllers;
 pub(crate) use focus::{FocusDispatch, FocusRecovery};
 
 pub(crate) const MAX_PTY_WORKERS: usize = 32;
-const EVENT_CAPACITY: usize = 4;
+const EVENT_CAPACITY: usize = 32;
 const WORKSPACE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Reply<T> = Result<T, ProtocolFault>;

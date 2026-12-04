@@ -274,10 +274,10 @@ impl Grid {
         Ok(grid)
     }
 
-    fn matches_viewport(self, other: Self) -> bool {
+    fn matches_viewport(self, other: Self, check_cell_size: bool) -> bool {
         self.rows == other.rows
             && self.cols == other.cols
-            && (self.cell_width_px == 0
+            && (!check_cell_size
                 || other.cell_width_px == 0
                 || (self.cell_width_px == other.cell_width_px
                     && self.cell_height_px == other.cell_height_px))
@@ -1721,6 +1721,7 @@ struct Client<'a> {
     selected: ViewSelection,
     route: RouteToken,
     grid: Grid,
+    cell_size_supported: bool,
     parser: Decoder,
     applied: Option<(u64, u64)>,
     sequence: u64,
@@ -1760,7 +1761,7 @@ enum Operation {
     ClaimClose(CloseView),
     View,
     Close,
-    Resize,
+    Resize { requested_cell_size: bool },
     DisconnectOthers,
 }
 
@@ -2570,6 +2571,7 @@ async fn run(
         selected,
         route,
         grid,
+        cell_size_supported: true,
         parser: Decoder::new(grid.rows, grid.cols),
         applied: None,
         sequence: 0,
@@ -3065,7 +3067,9 @@ impl Client<'_> {
         }
         if let Some(pending) = &self.pending {
             ensure!(now < pending.deadline, "daemon view change timed out");
-        } else if self.matches_view(view_epoch, revision) && !self.grid.matches_viewport(grid) {
+        } else if self.matches_view(view_epoch, revision)
+            && !self.grid.matches_viewport(grid, self.cell_size_supported)
+        {
             self.resize(grid).await?;
         }
         Ok(())
@@ -3403,7 +3407,13 @@ impl Client<'_> {
         };
         self.view_change = Some(reservation);
         self.shared.ui_changed.send_replace(());
-        self.request(body, Operation::Resize).await
+        self.request(
+            body,
+            Operation::Resize {
+                requested_cell_size: grid.cell_width_px > 0 && grid.cell_height_px > 0,
+            },
+        )
+        .await
     }
 
     async fn request(&mut self, body: Body, kind: Operation) -> Result<()> {
@@ -3549,15 +3559,29 @@ impl Client<'_> {
                                 == Some(route.view_revision)),
                     "invalid daemon view update"
                 );
+                let pending_resize_cell_size = self.pending.as_ref().and_then(|pending| {
+                    (id.as_deref() == Some(&pending.id)
+                        || (id.is_none() && matches!(pending.kind, Operation::Resize { .. })))
+                    .then_some(match pending.kind {
+                        Operation::Resize {
+                            requested_cell_size,
+                        } => Some(requested_cell_size),
+                        _ => None,
+                    })
+                    .flatten()
+                });
                 let pending = self.pending.as_ref().is_some_and(|pending| {
                     id.as_deref() == Some(&pending.id)
-                        || (id.is_none() && matches!(pending.kind, Operation::Resize))
+                        || (id.is_none() && matches!(pending.kind, Operation::Resize { .. }))
                 });
                 if pending {
                     self.pending = None;
                 }
                 if route != self.route {
                     let grid = Grid::read(view.viewport.context("view update has no viewport")?)?;
+                    if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
+                        self.cell_size_supported = false;
+                    }
                     self.grid = grid;
                     self.parser = Decoder::new(grid.rows, grid.cols);
                     self.route = route;
@@ -3839,4 +3863,20 @@ fn wheel_report(
 
 fn validate_history(history: &TerminalHistory) -> Result<()> {
     corvid_protocol::history::validate_history(history).map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::Grid;
+
+    #[test]
+    fn matches_viewport_propagates_initial_cell_size_and_respects_legacy_daemons() {
+        let initial = Grid::new(26, 112);
+        let measured = Grid::with_cell_size(26, 112, 8, 16);
+
+        assert!(!initial.matches_viewport(measured, true));
+        assert!(measured.matches_viewport(measured, true));
+        assert!(initial.matches_viewport(measured, false));
+        assert!(measured.matches_viewport(Grid::new(26, 112), true));
+    }
 }

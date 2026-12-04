@@ -495,9 +495,15 @@ fn paint_image_layer(
             } else {
                 metrics.row * (placement.grid_rows.max(1) as f32)
             };
+            let dest = Bounds::new(point(x, y), size(w, h));
+            let Some((clip, image_bounds)) =
+                image_paint_bounds(bounds, dest, image.size(0), placement)
+            else {
+                continue;
+            };
             let _ = window.paint_image(
-                bounds,
-                Bounds::new(point(x, y), size(w, h)),
+                clip,
+                image_bounds,
                 gpui::Corners::default(),
                 image.clone(),
                 0,
@@ -505,6 +511,54 @@ fn paint_image_layer(
             );
         }
     });
+}
+
+fn image_paint_bounds(
+    pane_bounds: Bounds<Pixels>,
+    dest: Bounds<Pixels>,
+    image_size: gpui::Size<gpui::DevicePixels>,
+    placement: &corvid_protocol::wire::TerminalImagePlacement,
+) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    let clip = pane_bounds.intersect(&dest);
+    if clip.size.width <= px(0.)
+        || clip.size.height <= px(0.)
+        || dest.size.width <= px(0.)
+        || dest.size.height <= px(0.)
+    {
+        return None;
+    }
+    let img_w = image_size.width.0 as f32;
+    let img_h = image_size.height.0 as f32;
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return None;
+    }
+    if placement.source_width > 0
+        && placement.source_height > 0
+        && (placement.source_x > 0
+            || placement.source_y > 0
+            || placement.source_width as f32 != img_w
+            || placement.source_height as f32 != img_h)
+    {
+        let src_x = (placement.source_x as f32).min(img_w);
+        let src_y = (placement.source_y as f32).min(img_h);
+        let src_w = (placement.source_width as f32).min((img_w - src_x).max(0.0));
+        let src_h = (placement.source_height as f32).min((img_h - src_y).max(0.0));
+        if src_w <= 0.0 || src_h <= 0.0 {
+            return None;
+        }
+        let scale_x = f32::from(dest.size.width) / src_w;
+        let scale_y = f32::from(dest.size.height) / src_h;
+        let image_bounds = Bounds::new(
+            point(
+                dest.origin.x - px(src_x * scale_x),
+                dest.origin.y - px(src_y * scale_y),
+            ),
+            size(px(img_w * scale_x), px(img_h * scale_y)),
+        );
+        Some((clip, image_bounds))
+    } else {
+        Some((clip, dest))
+    }
 }
 
 pub fn link_underline(
@@ -695,5 +749,70 @@ mod tests {
                 ("D", 0x204060, 0xf0c8a0),
             ]
         );
+    }
+
+    fn test_placement(
+        source_x: u32,
+        source_y: u32,
+        source_width: u32,
+        source_height: u32,
+    ) -> corvid_protocol::wire::TerminalImagePlacement {
+        corvid_protocol::wire::TerminalImagePlacement {
+            image_id: 1,
+            image_generation: 1,
+            layer: corvid_protocol::wire::ImageLayer::BelowText.into(),
+            z: -1,
+            viewport_col: 0,
+            viewport_row: 0,
+            grid_cols: 1,
+            grid_rows: 1,
+            cell_offset_x: 0,
+            cell_offset_y: 0,
+            pixel_width: 8,
+            pixel_height: 16,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            placement_id: 1,
+        }
+    }
+
+    #[test]
+    fn image_paint_bounds_computes_source_crop_and_pane_clip() {
+        let pane = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+        let img = gpui::size(gpui::DevicePixels(256), gpui::DevicePixels(256));
+
+        // Full image placement uses dest directly.
+        let dest = Bounds::new(point(px(10.), px(20.)), size(px(64.), px(64.)));
+        let (clip, image_bounds) =
+            image_paint_bounds(pane, dest, img, &test_placement(0, 0, 256, 256)).unwrap();
+        assert_eq!(clip, dest);
+        assert_eq!(image_bounds, dest);
+
+        // Cropped tile (source 16,32 8x16 -> dest 8x16 at (18, 52)):
+        // virtual full image must sit at (18 - 16, 52 - 32) with size 256x256.
+        let tile_dest = Bounds::new(point(px(18.), px(52.)), size(px(8.), px(16.)));
+        let (clip, image_bounds) =
+            image_paint_bounds(pane, tile_dest, img, &test_placement(16, 32, 8, 16)).unwrap();
+        assert_eq!(clip, tile_dest);
+        assert_eq!(
+            image_bounds,
+            Bounds::new(point(px(2.), px(20.)), size(px(256.), px(256.)))
+        );
+
+        // Partial edge tile (source 250,0 6x16 -> dest 6x16):
+        let partial_dest = Bounds::new(point(px(90.), px(20.)), size(px(6.), px(16.)));
+        let (clip, image_bounds) =
+            image_paint_bounds(pane, partial_dest, img, &test_placement(250, 0, 6, 16)).unwrap();
+        assert_eq!(clip, partial_dest);
+        assert_eq!(
+            image_bounds,
+            Bounds::new(point(px(-160.), px(20.)), size(px(256.), px(256.)))
+        );
+
+        // Placement outside pane returns None.
+        let outside = Bounds::new(point(px(200.), px(200.)), size(px(8.), px(16.)));
+        assert!(image_paint_bounds(pane, outside, img, &test_placement(0, 0, 8, 16)).is_none());
     }
 }
