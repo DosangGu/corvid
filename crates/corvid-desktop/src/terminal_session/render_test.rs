@@ -216,7 +216,7 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
         );
         assert!(session.wheel_target("other").is_none());
         let route = session.wheel_target("pane").unwrap();
-        session.send_wheel("pane", route, (3, 4), -1, 0);
+        session.send_wheel("pane", route, (3, 4), None, -1, 0);
         assert!(matches!(incoming.try_recv().unwrap(),
             Action::Input { revision: 7, bytes, paste: false, .. } if bytes == b"\x1b[<64;5;4M"
         ));
@@ -266,7 +266,7 @@ fn large_ansi_update_keeps_previous_screen_and_input_available() {
             session.wheel_target("pane").unwrap().1,
             WheelTarget::Scrollback
         );
-        session.send_wheel("pane", route, (3, 4), -1, 0);
+        session.send_wheel("pane", route, (3, 4), None, -1, 0);
         assert!(incoming.try_recv().is_err());
         assert_eq!(
             session.screen("pane", Screen::contents).as_deref(),
@@ -332,6 +332,7 @@ fn mouse_reports_encode_press_drag_and_release_across_protocols() {
         button,
         action,
         cell,
+        pixel: None,
         modifiers,
     };
 
@@ -488,6 +489,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Press,
             cell: (1, 2),
+            pixel: None,
             modifiers: 0,
         },
     ));
@@ -498,6 +500,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Drag,
             cell: (2, 4),
+            pixel: None,
             modifiers: 0,
         },
     ));
@@ -508,6 +511,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Move,
             cell: (3, 5),
+            pixel: None,
             modifiers: 0,
         },
     ));
@@ -518,6 +522,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Release,
             cell: (2, 4),
+            pixel: None,
             modifiers: 0,
         },
     ));
@@ -541,6 +546,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Press,
             cell: (0, 0),
+            pixel: None,
             modifiers: 0,
         },
     ));
@@ -551,6 +557,7 @@ fn send_mouse_requires_matching_epoch_and_mouse_target() {
             button: MouseButtonCode::Left,
             action: MouseAction::Press,
             cell: (0, 0),
+            pixel: None,
             modifiers: 0,
         },
     ));

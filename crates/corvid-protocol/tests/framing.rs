@@ -40,6 +40,7 @@ fn render() -> RenderFrame {
             focus_events: None,
             image_placements: Vec::new(),
             dnd_accept_mimes: Vec::new(),
+            sgr_pixels_mouse: None,
         },
         ansi,
     }

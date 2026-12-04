@@ -1059,6 +1059,7 @@ pub struct MouseEventReport {
     pub button: MouseButtonCode,
     pub action: MouseAction,
     pub cell: (u16, u16),
+    pub pixel: Option<(u16, u16)>,
     pub modifiers: u8,
 }
 
@@ -1367,6 +1368,11 @@ impl Session {
         in_pane(&snapshot.ui, pane) && snapshot.meta.focus_events
     }
 
+    pub fn sgr_pixels_mouse(&self, pane: &str) -> bool {
+        let snapshot = self.shared.snapshot();
+        in_pane(&snapshot.ui, pane) && snapshot.meta.sgr_pixels_mouse
+    }
+
     pub fn dnd_accept_mimes(&self, pane: &str) -> Vec<String> {
         let snapshot = self.shared.snapshot();
         if in_pane(&snapshot.ui, pane) {
@@ -1490,6 +1496,7 @@ impl Session {
         pane: &str,
         route: (u64, WheelTarget),
         cell: (u16, u16),
+        pixel: Option<(u16, u16)>,
         rows: isize,
         modifiers: u8,
     ) {
@@ -1498,7 +1505,14 @@ impl Session {
             return;
         }
         let bytes = match route.1 {
-            WheelTarget::Mouse(encoding) => wheel_report(encoding, cell, rows, modifiers),
+            WheelTarget::Mouse(encoding) => wheel_report_with_pixels(
+                encoding,
+                snapshot.meta.sgr_pixels_mouse,
+                cell,
+                pixel,
+                rows,
+                modifiers,
+            ),
             WheelTarget::Cursor { application } => {
                 let prefix = if application { b'O' } else { b'[' };
                 let key = if rows < 0 { b'A' } else { b'B' };
@@ -1524,7 +1538,9 @@ impl Session {
         let WheelTarget::Mouse(encoding) = route.1 else {
             return false;
         };
-        let Some(bytes) = mouse_report(encoding, report) else {
+        let Some(bytes) =
+            mouse_report_with_pixels(encoding, snapshot.meta.sgr_pixels_mouse, report)
+        else {
             return false;
         };
         self.queue_input(&snapshot, pane, bytes, false)
@@ -1535,23 +1551,27 @@ impl Session {
         let Some(WheelTarget::Mouse(encoding)) = snapshot.wheel_target(pane) else {
             return false;
         };
-        let Some(mut click) = mouse_report(
+        let Some(mut click) = mouse_report_with_pixels(
             encoding,
+            snapshot.meta.sgr_pixels_mouse,
             MouseEventReport {
                 button: MouseButtonCode::Left,
                 action: MouseAction::Press,
                 cell,
+                pixel: None,
                 modifiers: 0,
             },
         ) else {
             return false;
         };
-        let Some(release) = mouse_report(
+        let Some(release) = mouse_report_with_pixels(
             encoding,
+            snapshot.meta.sgr_pixels_mouse,
             MouseEventReport {
                 button: MouseButtonCode::Left,
                 action: MouseAction::Release,
                 cell,
+                pixel: None,
                 modifiers: 0,
             },
         ) else {
@@ -3780,6 +3800,7 @@ impl Client<'_> {
         let pointer_shape = header.pointer_shape.map(|_| header.pointer_shape());
         let kitty_keyboard_flags = header.kitty_keyboard_flags.unwrap_or(0);
         let focus_events = header.focus_events.unwrap_or(false);
+        let sgr_pixels_mouse = header.sgr_pixels_mouse.unwrap_or(false);
         self.shared.apply_ansi(
             self.selected.pane_id.clone(),
             &mut self.parser,
@@ -3792,6 +3813,7 @@ impl Client<'_> {
                 pointer_shape,
                 kitty_keyboard_flags,
                 focus_events,
+                sgr_pixels_mouse,
                 image_placements: header.image_placements,
                 dnd_accept_mimes: header.dnd_accept_mimes,
             },
@@ -3807,9 +3829,25 @@ impl Client<'_> {
     }
 }
 
+#[cfg(test)]
 fn mouse_report(encoding: WheelEncoding, report: MouseEventReport) -> Option<Vec<u8>> {
-    let x = u32::from(report.cell.1) + 1;
-    let y = u32::from(report.cell.0) + 1;
+    mouse_report_with_pixels(encoding, false, report)
+}
+
+fn mouse_report_with_pixels(
+    encoding: WheelEncoding,
+    sgr_pixels: bool,
+    report: MouseEventReport,
+) -> Option<Vec<u8>> {
+    let (x, y) = if encoding == WheelEncoding::Sgr && sgr_pixels {
+        if let Some((px_x, px_y)) = report.pixel {
+            (u32::from(px_x.max(1)), u32::from(px_y.max(1)))
+        } else {
+            (u32::from(report.cell.1) + 1, u32::from(report.cell.0) + 1)
+        }
+    } else {
+        (u32::from(report.cell.1) + 1, u32::from(report.cell.0) + 1)
+    };
     let mods = report.modifiers & (4 | 8 | 16);
     match encoding {
         WheelEncoding::Disabled => None,
@@ -3859,15 +3897,34 @@ fn mouse_report(encoding: WheelEncoding, report: MouseEventReport) -> Option<Vec
     }
 }
 
+#[cfg(test)]
 fn wheel_report(
     encoding: WheelEncoding,
+    cell: (u16, u16),
+    rows: isize,
+    modifiers: u8,
+) -> Option<Vec<u8>> {
+    wheel_report_with_pixels(encoding, false, cell, None, rows, modifiers)
+}
+
+fn wheel_report_with_pixels(
+    encoding: WheelEncoding,
+    sgr_pixels: bool,
     (row, col): (u16, u16),
+    pixel: Option<(u16, u16)>,
     rows: isize,
     modifiers: u8,
 ) -> Option<Vec<u8>> {
     let button = (if rows < 0 { 64 } else { 65 }) | modifiers;
-    let x = u32::from(col) + 1;
-    let y = u32::from(row) + 1;
+    let (x, y) = if encoding == WheelEncoding::Sgr && sgr_pixels {
+        if let Some((px_x, px_y)) = pixel {
+            (u32::from(px_x.max(1)), u32::from(px_y.max(1)))
+        } else {
+            (u32::from(col) + 1, u32::from(row) + 1)
+        }
+    } else {
+        (u32::from(col) + 1, u32::from(row) + 1)
+    };
     let report = match encoding {
         WheelEncoding::Disabled => return None,
         WheelEncoding::Sgr => format!("\x1b[<{button};{x};{y}M").into_bytes(),
@@ -3964,5 +4021,61 @@ mod grid_tests {
         assert_eq!(session.take_dnd_request("p1"), Some(req2));
         assert_eq!(session.take_dnd_request("p1"), Some(req3));
         assert_eq!(session.take_dnd_request("p1"), None);
+    }
+
+    #[test]
+    fn sgr_pixels_mouse_encodes_pixel_coordinates_for_mouse_and_wheel() {
+        let press = super::mouse_report_with_pixels(
+            corvid_protocol::wire::WheelEncoding::Sgr,
+            true,
+            super::MouseEventReport {
+                button: super::MouseButtonCode::Left,
+                action: super::MouseAction::Press,
+                cell: (2, 4),
+                pixel: Some((145, 72)),
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(press, b"\x1b[<0;145;72M");
+
+        let release = super::mouse_report_with_pixels(
+            corvid_protocol::wire::WheelEncoding::Sgr,
+            true,
+            super::MouseEventReport {
+                button: super::MouseButtonCode::Left,
+                action: super::MouseAction::Release,
+                cell: (2, 4),
+                pixel: Some((145, 72)),
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(release, b"\x1b[<0;145;72m");
+
+        let cell_fallback = super::mouse_report_with_pixels(
+            corvid_protocol::wire::WheelEncoding::Sgr,
+            false,
+            super::MouseEventReport {
+                button: super::MouseButtonCode::Left,
+                action: super::MouseAction::Press,
+                cell: (2, 4),
+                pixel: Some((145, 72)),
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(cell_fallback, b"\x1b[<0;5;3M");
+
+        let wheel = super::wheel_report_with_pixels(
+            corvid_protocol::wire::WheelEncoding::Sgr,
+            true,
+            (2, 4),
+            Some((145, 72)),
+            -1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(wheel, b"\x1b[<64;145;72M");
     }
 }

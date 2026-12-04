@@ -1349,6 +1349,7 @@ mod tests {
                 button: MouseButtonCode::Left,
                 action: MouseAction::Drag,
                 cell: (1, 1),
+                pixel: None,
                 modifiers: 0,
             },
         ));
