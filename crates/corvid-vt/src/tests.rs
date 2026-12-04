@@ -1324,3 +1324,41 @@ fn tracks_osc72_dnd_registration_requests_and_resets() {
         .unwrap();
     assert!(terminal.dnd_accept_mimes().is_empty());
 }
+
+#[test]
+fn single_pass_parser_preserves_split_st_markers_and_osc633_cwd() {
+    let mut screen = terminal(80, 24);
+    assert_eq!(screen.shell_prompt(), None);
+
+    // Split ESC \ across two process() calls for OSC 133;A, OSC 133;C, OSC 1337;SetMark, OSC 133;D.
+    screen.process(b"\x1b]133;A\x1b").unwrap();
+    screen.process(b"\\$ ls\x1b]133;C\x1b").unwrap();
+    assert_eq!(screen.shell_prompt(), Some(true));
+    screen.process(b"\\\r\nout\r\n").unwrap();
+    assert_eq!(screen.shell_prompt(), Some(false));
+
+    screen.process(b"\x1b]1337;SetMark\x1b").unwrap();
+    screen.process(b"\\\x1b]133;D;0\x1b").unwrap();
+    screen.process(b"\\").unwrap();
+    assert_eq!(screen.shell_prompt(), None);
+
+    let history = screen.history().unwrap();
+    assert_eq!(history.commands.len(), 1);
+    assert!(history.commands[0].finished);
+    assert_eq!(history.marks.len(), 1);
+    assert_eq!(history.marks[0].row, 2);
+
+    // Combined OSC 633;P;Cwd=... + OSC 7501;? + DA1 in one chunk preserves both directory and FIFO reply order.
+    let mut combined = terminal(80, 24);
+    let reply = combined
+        .process(b"\x1b]633;P;Cwd=/tmp/corvid-work\x07\x1b]7501;?\x1b\\\x1b[c")
+        .unwrap();
+    assert_eq!(
+        combined.reported_directory().map(|dir| dir.path),
+        Some("/tmp/corvid-work".to_owned())
+    );
+    assert_eq!(
+        reply,
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c"
+    );
+}
