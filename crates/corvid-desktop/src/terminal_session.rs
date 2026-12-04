@@ -499,6 +499,8 @@ pub(super) struct TerminalNotificationEvent {
     notification: corvid_protocol::wire::TerminalNotification,
 }
 
+const MAX_PENDING_DND_REQUESTS: usize = 64;
+
 struct Shared {
     edits: mpsc::Sender<(StateEdit, blocking::SyncSender<()>)>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
@@ -507,7 +509,8 @@ struct Shared {
     preview_tab: watch::Sender<Option<String>>,
     clipboard: watch::Sender<Option<ClipboardWrite>>,
     notifications: watch::Sender<Option<TerminalNotificationEvent>>,
-    dnd_requests: watch::Sender<Option<(u64, corvid_protocol::wire::TerminalDndRequest)>>,
+    dnd_requests: std::sync::Mutex<VecDeque<(u64, corvid_protocol::wire::TerminalDndRequest)>>,
+    dnd_changed: watch::Sender<u64>,
     ui_changed: watch::Sender<()>,
     ssh_control_reconnect: watch::Sender<()>,
     view_change: Arc<AtomicBool>,
@@ -598,7 +601,8 @@ impl Shared {
             preview_tab: watch::channel(None).0,
             clipboard: watch::channel(None).0,
             notifications: watch::channel(None).0,
-            dnd_requests: watch::channel(None).0,
+            dnd_requests: std::sync::Mutex::new(VecDeque::new()),
+            dnd_changed: watch::channel(0).0,
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
@@ -764,9 +768,17 @@ impl Shared {
 
     pub(super) fn publish_dnd_request(&self, request: corvid_protocol::wire::TerminalDndRequest) {
         let snapshot = self.snapshot();
-        if snapshot.ui.can_write() && !snapshot.ui.changing {
-            self.dnd_requests
-                .send_replace(Some((snapshot.view_epoch, request)));
+        if snapshot.ui.can_write()
+            && !snapshot.ui.changing
+            && let Ok(mut queue) = self.dnd_requests.lock()
+        {
+            while queue.len() >= MAX_PENDING_DND_REQUESTS {
+                queue.pop_front();
+            }
+            queue.push_back((snapshot.view_epoch, request));
+            self.dnd_changed.send_modify(|seq| {
+                *seq = seq.wrapping_add(1);
+            });
         }
     }
 }
@@ -1364,10 +1376,8 @@ impl Session {
         }
     }
 
-    pub(super) fn dnd_request_changes(
-        &self,
-    ) -> watch::Receiver<Option<(u64, corvid_protocol::wire::TerminalDndRequest)>> {
-        self.shared.dnd_requests.subscribe()
+    pub(super) fn dnd_request_changes(&self) -> watch::Receiver<u64> {
+        self.shared.dnd_changed.subscribe()
     }
 
     pub(super) fn take_dnd_request(
@@ -1378,16 +1388,19 @@ impl Session {
         if !in_pane(&snapshot.ui, pane) {
             return None;
         }
-        let mut req = None;
-        self.shared.dnd_requests.send_if_modified(|pending| {
-            req = pending.take();
-            false
-        });
-        let (view_epoch, request) = req?;
-        let snapshot = self.shared.snapshot();
-        (view_epoch == snapshot.view_epoch
-            && (request.pane_id.is_empty() || request.pane_id == pane))
-            .then_some(request)
+        let mut queue = self.shared.dnd_requests.lock().ok()?;
+        while let Some((view_epoch, _)) = queue.front() {
+            if *view_epoch != snapshot.view_epoch {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        let pos = queue.iter().position(|(view_epoch, request)| {
+            *view_epoch == snapshot.view_epoch
+                && (request.pane_id.is_empty() || request.pane_id == pane)
+        })?;
+        queue.remove(pos).map(|(_, request)| request)
     }
 
     pub fn set_preview_tab(&self, tab: Option<&str>) {
@@ -3867,6 +3880,10 @@ fn validate_history(history: &TerminalHistory) -> Result<()> {
 
 #[cfg(test)]
 mod grid_tests {
+    use std::sync::Arc;
+
+    use corvid_async::{mpsc, watch};
+
     use super::Grid;
 
     #[test]
@@ -3878,5 +3895,60 @@ mod grid_tests {
         assert!(measured.matches_viewport(measured, true));
         assert!(initial.matches_viewport(measured, false));
         assert!(measured.matches_viewport(Grid::new(26, 112), true));
+    }
+
+    #[test]
+    fn dnd_request_queue_preserves_consecutive_requests_in_fifo_order() {
+        let runtime = corvid_async::task::SharedWorker::new("dnd-queue-test").unwrap();
+        let shared = Arc::new(super::Shared::new(
+            &super::Destination::DirectLocal,
+            &runtime,
+        ));
+        shared.publish_view(|state| {
+            let ui = Arc::make_mut(&mut state.ui);
+            ui.connected = true;
+            ui.direct_mode = true;
+            ui.changing = false;
+            ui.selected = Some(corvid_protocol::wire::ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                pane_id: "p1".into(),
+            });
+        });
+
+        let req1 = corvid_protocol::wire::TerminalDndRequest {
+            pane_id: "p1".into(),
+            mime_index: 1,
+            uri_index: 0,
+            finish_op: None,
+            dir_handle: None,
+        };
+        let req2 = corvid_protocol::wire::TerminalDndRequest {
+            pane_id: "p1".into(),
+            mime_index: 2,
+            uri_index: 1,
+            finish_op: None,
+            dir_handle: None,
+        };
+        let req3 = corvid_protocol::wire::TerminalDndRequest {
+            pane_id: "p1".into(),
+            mime_index: 0,
+            uri_index: 0,
+            finish_op: Some(1),
+            dir_handle: None,
+        };
+        shared.publish_dnd_request(req1.clone());
+        shared.publish_dnd_request(req2.clone());
+        shared.publish_dnd_request(req3.clone());
+
+        let session = super::Session {
+            shared,
+            actions: mpsc::channel(1).0,
+            size: watch::channel((0, 0, Grid::new(2, 2))).0,
+        };
+        assert_eq!(session.take_dnd_request("p1"), Some(req1));
+        assert_eq!(session.take_dnd_request("p1"), Some(req2));
+        assert_eq!(session.take_dnd_request("p1"), Some(req3));
+        assert_eq!(session.take_dnd_request("p1"), None);
     }
 }

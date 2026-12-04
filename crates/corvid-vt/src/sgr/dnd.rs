@@ -5,6 +5,7 @@ use corvid_protocol::wire::TerminalDndRequest;
 
 const FRAME_LIMIT: usize = 4096;
 const MAX_PENDING_REQUESTS: usize = 16;
+const MAX_CHUNK_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Event {
@@ -15,14 +16,26 @@ pub(super) enum Event {
 #[derive(Default)]
 pub(super) struct DndState {
     tail: VecDeque<u8>,
-    awaiting_st: Option<DndCommand>,
+    awaiting_st: Option<Osc72Frame>,
+    chunk_meta: Option<String>,
+    chunk_payload: String,
     accept_mimes: Vec<String>,
+    machine_id: Option<String>,
+    last_offer_op: Option<u32>,
     pending_requests: Vec<TerminalDndRequest>,
+}
+
+struct Osc72Frame {
+    meta: String,
+    payload: String,
+    more: bool,
 }
 
 enum DndCommand {
     Register(Vec<String>),
     Unregister,
+    SetMachineId(String),
+    Offer(u32),
     Request(TerminalDndRequest),
 }
 
@@ -31,10 +44,10 @@ impl DndState {
         if bytes.is_empty() {
             return;
         }
-        if let Some(command) = self.awaiting_st.take()
+        if let Some(frame) = self.awaiting_st.take()
             && bytes.first() == Some(&b'\\')
         {
-            self.apply(command);
+            self.apply_frame(frame);
         }
 
         let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
@@ -44,18 +57,22 @@ impl DndState {
 
         match event {
             Some(Event::Osc) => {
-                let Some((command, complete)) = self.decode() else {
+                let Some((frame, complete)) = self.decode() else {
                     return;
                 };
                 if complete {
-                    self.apply(command);
+                    self.apply_frame(frame);
                 } else {
-                    self.awaiting_st = Some(command);
+                    self.awaiting_st = Some(frame);
                 }
             }
             Some(Event::Reset) => {
                 self.awaiting_st = None;
+                self.chunk_meta = None;
+                self.chunk_payload.clear();
                 self.accept_mimes.clear();
+                self.machine_id = None;
+                self.last_offer_op = None;
                 self.pending_requests.clear();
             }
             None => {}
@@ -70,7 +87,7 @@ impl DndState {
         std::mem::take(&mut self.pending_requests)
     }
 
-    fn decode(&mut self) -> Option<(DndCommand, bool)> {
+    fn decode(&mut self) -> Option<(Osc72Frame, bool)> {
         let (terminator, body) = self.tail.make_contiguous().split_last()?;
         let complete = match terminator {
             b'\x07' => true,
@@ -83,14 +100,62 @@ impl DndState {
             return None;
         }
         let raw = std::str::from_utf8(body).ok()?;
-        let command = parse_osc72(raw)?;
-        Some((command, complete))
+        let rest = raw.strip_prefix("72;")?;
+        let (meta, payload) = rest.split_once(';').unwrap_or((rest, ""));
+        let more = meta.split(':').any(|pair| pair == "m=1");
+        Some((
+            Osc72Frame {
+                meta: meta.to_owned(),
+                payload: payload.to_owned(),
+                more,
+            },
+            complete,
+        ))
+    }
+
+    fn apply_frame(&mut self, frame: Osc72Frame) {
+        if frame.more {
+            if self.chunk_meta.is_none() {
+                self.chunk_meta = Some(frame.meta);
+            }
+            if self.chunk_payload.len() + frame.payload.len() > MAX_CHUNK_BUFFER_BYTES {
+                self.chunk_meta = None;
+                self.chunk_payload.clear();
+                return;
+            }
+            self.chunk_payload.push_str(&frame.payload);
+            return;
+        }
+        let (meta, payload_owned);
+        let payload = if let Some(first_meta) = self.chunk_meta.take() {
+            if self.chunk_payload.len() + frame.payload.len() > MAX_CHUNK_BUFFER_BYTES {
+                self.chunk_payload.clear();
+                return;
+            }
+            self.chunk_payload.push_str(&frame.payload);
+            meta = first_meta;
+            payload_owned = std::mem::take(&mut self.chunk_payload);
+            payload_owned.as_str()
+        } else {
+            meta = frame.meta;
+            frame.payload.as_str()
+        };
+        if let Some(command) = parse_osc72(&meta, payload) {
+            self.apply(command);
+        }
     }
 
     fn apply(&mut self, command: DndCommand) {
         match command {
             DndCommand::Register(mimes) => self.accept_mimes = mimes,
-            DndCommand::Unregister => self.accept_mimes.clear(),
+            DndCommand::Unregister => {
+                self.accept_mimes.clear();
+                self.last_offer_op = None;
+            }
+            DndCommand::SetMachineId(id) => {
+                self.machine_id = (!id.is_empty()).then_some(id);
+            }
+            DndCommand::Offer(op) => self.last_offer_op = Some(op),
             DndCommand::Request(request) => {
                 if self.pending_requests.len() >= MAX_PENDING_REQUESTS {
                     self.pending_requests.remove(0);
@@ -101,12 +166,11 @@ impl DndState {
     }
 }
 
-fn parse_osc72(raw: &str) -> Option<DndCommand> {
-    let rest = raw.strip_prefix("72;")?;
-    let (meta, payload) = rest.split_once(';').unwrap_or((rest, ""));
+fn parse_osc72(meta: &str, payload: &str) -> Option<DndCommand> {
     let mut kind: Option<&str> = None;
     let mut x: Option<u32> = None;
     let mut y: Option<u32> = None;
+    let mut dir_handle: Option<u32> = None;
     let mut o: Option<u32> = None;
     for pair in meta.split(':') {
         let Some((k, v)) = pair.split_once('=') else {
@@ -116,14 +180,22 @@ fn parse_osc72(raw: &str) -> Option<DndCommand> {
             "t" => kind = Some(v),
             "x" => x = v.parse::<u32>().ok(),
             "y" => y = v.parse::<u32>().ok(),
+            "Y" => dir_handle = v.parse::<u32>().ok(),
             "o" => o = v.parse::<u32>().ok(),
             _ => {}
         }
     }
     match kind? {
+        "A" => Some(DndCommand::Unregister),
         "a" => {
-            if o == Some(0) || payload.trim().is_empty() {
+            if x == Some(1) {
+                return Some(DndCommand::SetMachineId(payload.trim().to_owned()));
+            }
+            if o == Some(0) {
                 return Some(DndCommand::Unregister);
+            }
+            if payload.trim().is_empty() {
+                return Some(DndCommand::Register(vec!["*/*".to_owned()]));
             }
             let mimes: Vec<String> = payload
                 .split_ascii_whitespace()
@@ -136,16 +208,18 @@ fn parse_osc72(raw: &str) -> Option<DndCommand> {
                 .map(str::to_owned)
                 .collect();
             if mimes.is_empty() {
-                Some(DndCommand::Unregister)
+                None
             } else {
                 Some(DndCommand::Register(mimes))
             }
         }
+        "o" => Some(DndCommand::Offer(o.unwrap_or(0))),
         "r" => Some(DndCommand::Request(TerminalDndRequest {
             pane_id: String::new(),
             mime_index: x.unwrap_or(0),
             uri_index: y.unwrap_or(0),
             finish_op: o,
+            dir_handle,
         })),
         _ => None,
     }

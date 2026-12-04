@@ -66,6 +66,7 @@ pub struct TerminalView {
     last_focus_active: Option<bool>,
     gesture: WheelGesture,
     active_drop: Option<ActiveDrop>,
+    drag_hover: Option<(u16, u16)>,
     _updates: Task<()>,
     _clipboard: Task<()>,
     _notifications: Task<()>,
@@ -75,6 +76,118 @@ pub struct TerminalView {
 struct ActiveDrop {
     paths: Vec<std::path::PathBuf>,
     offered_mimes: Vec<String>,
+    dir_handles: std::collections::HashMap<u32, Vec<(bool, String)>>,
+}
+
+impl ActiveDrop {
+    fn resolve_request(
+        &mut self,
+        request: &corvid_protocol::wire::TerminalDndRequest,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if let Some(handle) = request.dir_handle {
+            if request.mime_index == 0 {
+                self.dir_handles.remove(&handle);
+                return Ok(None);
+            }
+            if !self.dir_handles.contains_key(&handle) {
+                let target_dir = if request.uri_index > 0 {
+                    self.paths.get((request.uri_index - 1) as usize)
+                } else {
+                    self.paths.iter().find(|p| p.is_dir())
+                };
+                let Some(dir) = target_dir.filter(|p| p.is_dir()) else {
+                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    )));
+                };
+                let Ok(read_dir) = std::fs::read_dir(dir) else {
+                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    )));
+                };
+                let mut entries: Vec<(bool, String)> = read_dir
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_str()?.to_owned();
+                        let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
+                        Some((is_dir, name))
+                    })
+                    .take(corvid_protocol::dnd::MAX_DND_DIR_ENTRIES)
+                    .collect();
+                entries.sort_by(|a, b| a.1.cmp(&b.1));
+                self.dir_handles.insert(handle, entries);
+            }
+            let Some(entries) = self.dir_handles.get(&handle) else {
+                return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                    handle,
+                    request.mime_index,
+                    "ENOENT",
+                )));
+            };
+            let Some((is_dir, name)) = request
+                .mime_index
+                .checked_sub(1)
+                .and_then(|idx| entries.get(idx as usize))
+            else {
+                return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                    handle,
+                    request.mime_index,
+                    "ENOENT",
+                )));
+            };
+            return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_entry(
+                handle,
+                request.mime_index,
+                *is_dir,
+                name,
+            )));
+        }
+
+        let Some(mime) = request
+            .mime_index
+            .checked_sub(1)
+            .and_then(|idx| self.offered_mimes.get(idx as usize))
+        else {
+            return Err("ENOENT");
+        };
+        if mime == "text/uri-list" {
+            let payload = corvid_protocol::dnd::encode_uri_list(&self.paths).into_bytes();
+            return Ok(Some(corvid_protocol::dnd::encode_dnd_data_chunks(
+                request.mime_index,
+                &payload,
+            )));
+        }
+        let path = if request.uri_index > 0 {
+            self.paths.get((request.uri_index - 1) as usize)
+        } else {
+            self.paths
+                .iter()
+                .find(|p| corvid_protocol::dnd::infer_mime_type(p) == mime)
+                .or_else(|| self.paths.first())
+        };
+        let Some(path) = path else {
+            return Err("ENOENT");
+        };
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES as u64
+        {
+            return Err("EFBIG");
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return Err("ENOENT");
+        };
+        if bytes.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES {
+            return Err("EFBIG");
+        }
+        Ok(Some(corvid_protocol::dnd::encode_dnd_data_chunks(
+            request.mime_index,
+            &bytes,
+        )))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -591,6 +704,7 @@ impl TerminalView {
             last_focus_active: None,
             gesture: WheelGesture::default(),
             active_drop: None,
+            drag_hover: None,
             _updates: updates,
             _clipboard: clipboard_task,
             _notifications: notifications_task,
@@ -1638,29 +1752,67 @@ impl TerminalView {
         Some((displayed, None))
     }
 
+    fn drop_coordinates(&self, pos: Point<Pixels>) -> (u16, u16, u32, u32) {
+        if let Some((bounds, metrics)) = self.surface.get() {
+            let (r, c) = metrics.position(bounds, pos);
+            let rel_x = (pos.x - bounds.origin.x).as_f32().max(0.0) as u32;
+            let rel_y = (pos.y - bounds.origin.y).as_f32().max(0.0) as u32;
+            (c + 1, r + 1, rel_x, rel_y)
+        } else {
+            (1, 1, 0, 0)
+        }
+    }
+
+    fn handle_external_drag_move(
+        &mut self,
+        event: &gpui::DragMoveEvent<gpui::ExternalPaths>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if !event.bounds.contains(&event.event.position) {
+            if self.drag_hover.take().is_some() {
+                self.session
+                    .send(&self.pane, corvid_protocol::dnd::encode_dnd_leave(), false);
+            }
+            return;
+        }
+        let paths = event.drag(_cx).paths();
+        if paths.is_empty() {
+            return;
+        }
+        let accept_mimes = self.session.dnd_accept_mimes(&self.pane);
+        let offered_mimes = offered_mimes_for_paths(&accept_mimes, paths);
+        if offered_mimes.is_empty() {
+            return;
+        }
+        let (col, row, x_px, y_px) = self.drop_coordinates(event.event.position);
+        if self.drag_hover == Some((col, row)) {
+            return;
+        }
+        self.drag_hover = Some((col, row));
+        let bytes = corvid_protocol::dnd::encode_dnd_move(
+            i32::from(col),
+            i32::from(row),
+            x_px,
+            y_px,
+            &offered_mimes,
+        );
+        self.session.send(&self.pane, bytes, false);
+    }
+
     fn handle_external_drop(
         &mut self,
         external: &gpui::ExternalPaths,
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        self.drag_hover = None;
         let paths = external.paths();
         if paths.is_empty() {
             return;
         }
         let accept_mimes = self.session.dnd_accept_mimes(&self.pane);
-        let mut offered_mimes = Vec::new();
-        if !accept_mimes.is_empty() {
-            if mime_accepted(&accept_mimes, "text/uri-list") {
-                offered_mimes.push("text/uri-list".to_owned());
-            }
-            for path in paths {
-                let mime = corvid_protocol::dnd::infer_mime_type(path);
-                if mime_accepted(&accept_mimes, mime) && !offered_mimes.iter().any(|m| m == mime) {
-                    offered_mimes.push(mime.to_owned());
-                }
-            }
-        }
+        let offered_mimes = offered_mimes_for_paths(&accept_mimes, paths);
         if offered_mimes.is_empty() {
             let escaped = corvid_protocol::dnd::shell_escape_paths(paths);
             if !escaped.is_empty() {
@@ -1668,18 +1820,11 @@ impl TerminalView {
             }
             return;
         }
-        let pos = window.mouse_position();
-        let (col, row, x_px, y_px) = if let Some((bounds, metrics)) = self.surface.get() {
-            let (r, c) = metrics.position(bounds, pos);
-            let rel_x = (pos.x - bounds.origin.x).as_f32().max(0.0) as u32;
-            let rel_y = (pos.y - bounds.origin.y).as_f32().max(0.0) as u32;
-            (c, r, rel_x, rel_y)
-        } else {
-            (1, 1, 0, 0)
-        };
+        let (col, row, x_px, y_px) = self.drop_coordinates(window.mouse_position());
         self.active_drop = Some(ActiveDrop {
             paths: paths.to_vec(),
             offered_mimes: offered_mimes.clone(),
+            dir_handles: std::collections::HashMap::new(),
         });
         let bytes = corvid_protocol::dnd::encode_dnd_drop(col, row, x_px, y_px, &offered_mimes);
         self.session.send(&self.pane, bytes, false);
@@ -1690,59 +1835,43 @@ impl TerminalView {
             self.active_drop = None;
             return;
         }
-        let Some(drop) = &self.active_drop else {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
+        let Some(drop) = &mut self.active_drop else {
+            let err = if let Some(handle) = request.dir_handle {
+                corvid_protocol::dnd::encode_dnd_dir_error(handle, request.mime_index, "ENOENT")
+            } else {
+                corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT")
+            };
             self.session.send(&self.pane, err, false);
             return;
         };
-        let Some(mime) = request
-            .mime_index
-            .checked_sub(1)
-            .and_then(|idx| drop.offered_mimes.get(idx as usize))
-        else {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
-            self.session.send(&self.pane, err, false);
-            return;
-        };
-        if mime == "text/uri-list" {
-            let payload = corvid_protocol::dnd::encode_uri_list(&drop.paths).into_bytes();
-            let chunks = corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &payload);
-            self.session.send(&self.pane, chunks, false);
-            return;
+        match drop.resolve_request(&request) {
+            Ok(Some(bytes)) => {
+                self.session.send(&self.pane, bytes, false);
+            }
+            Ok(None) => {}
+            Err(code) => {
+                let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, code);
+                self.session.send(&self.pane, err, false);
+            }
         }
-        let path = if request.uri_index > 0 {
-            drop.paths.get((request.uri_index - 1) as usize)
-        } else {
-            drop.paths
-                .iter()
-                .find(|p| corvid_protocol::dnd::infer_mime_type(p) == mime)
-                .or_else(|| drop.paths.first())
-        };
-        let Some(path) = path else {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
-            self.session.send(&self.pane, err, false);
-            return;
-        };
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES as u64
-        {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "EFBIG");
-            self.session.send(&self.pane, err, false);
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "ENOENT");
-            self.session.send(&self.pane, err, false);
-            return;
-        };
-        if bytes.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES {
-            let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, "EFBIG");
-            self.session.send(&self.pane, err, false);
-            return;
-        }
-        let chunks = corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &bytes);
-        self.session.send(&self.pane, chunks, false);
     }
+}
+
+fn offered_mimes_for_paths(accept_mimes: &[String], paths: &[std::path::PathBuf]) -> Vec<String> {
+    let mut offered_mimes = Vec::new();
+    if accept_mimes.is_empty() {
+        return offered_mimes;
+    }
+    if mime_accepted(accept_mimes, "text/uri-list") {
+        offered_mimes.push("text/uri-list".to_owned());
+    }
+    for path in paths {
+        let mime = corvid_protocol::dnd::infer_mime_type(path);
+        if mime_accepted(accept_mimes, mime) && !offered_mimes.iter().any(|m| m == mime) {
+            offered_mimes.push(mime.to_owned());
+        }
+    }
+    offered_mimes
 }
 
 fn mime_accepted(accept: &[String], mime: &str) -> bool {
@@ -1760,6 +1889,11 @@ fn mime_accepted(accept: &[String], mime: &str) -> bool {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.drag_hover.is_some() && !cx.has_active_drag() {
+            self.drag_hover = None;
+            self.session
+                .send(&self.pane, corvid_protocol::dnd::encode_dnd_leave(), false);
+        }
         let focused = self.focus.is_focused(window) && window.is_window_active();
         if self.last_focus_active != Some(focused) {
             self.last_focus_active = Some(focused);
@@ -1894,6 +2028,9 @@ impl Render for TerminalView {
             .id("daemon-terminal")
             .when_some(cursor_style, |this, style| this.cursor(style))
             .track_focus(&self.focus)
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(|view, event, window, cx| {
+                view.handle_external_drag_move(event, window, cx);
+            }))
             .on_drop::<gpui::ExternalPaths>(cx.listener(|view, paths, window, cx| {
                 view.handle_external_drop(paths, window, cx);
             }))
@@ -2607,5 +2744,110 @@ mod tests {
         assert!(!drag_scroll_allows_history(WheelTarget::Cursor {
             application: true
         }));
+    }
+
+    #[test]
+    fn active_drop_resolves_uri_list_files_errors_and_directory_handles() {
+        let root = std::env::temp_dir().join(format!("corvid-dnd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = root.join("hello.txt");
+        std::fs::write(&file, b"hello dnd").unwrap();
+
+        let mut drop = ActiveDrop {
+            paths: vec![file.clone(), root.clone()],
+            offered_mimes: vec!["text/uri-list".into(), "text/plain".into()],
+            dir_handles: std::collections::HashMap::new(),
+        };
+
+        // 1. text/uri-list
+        let uri_reply = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 1,
+                uri_index: 0,
+                finish_op: None,
+                dir_handle: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&uri_reply).starts_with("\x1b]72;t=r:x=1:m=0;"));
+
+        // 2. text/plain file payload
+        let file_reply = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 2,
+                uri_index: 1,
+                finish_op: None,
+                dir_handle: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(file_reply, b"\x1b]72;t=r:x=2:m=0;aGVsbG8gZG5k\x1b\\");
+
+        // 3. Invalid mime index -> Err("ENOENT")
+        assert_eq!(
+            drop.resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 99,
+                uri_index: 0,
+                finish_op: None,
+                dir_handle: None,
+            }),
+            Err("ENOENT")
+        );
+
+        // 4. Directory traversal handle: sorted entries ("hello.txt", "sub"), out-of-bounds, and close.
+        let entry1 = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 1,
+                uri_index: 2,
+                finish_op: None,
+                dir_handle: Some(7),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry1, b"\x1b]72;t=r:Y=7:x=1:o=1:m=0;aGVsbG8udHh0\x1b\\");
+
+        let entry2 = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 2,
+                uri_index: 2,
+                finish_op: None,
+                dir_handle: Some(7),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry2, b"\x1b]72;t=r:Y=7:x=2:o=2:m=0;c3Vi\x1b\\");
+
+        let oob = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 3,
+                uri_index: 2,
+                finish_op: None,
+                dir_handle: Some(7),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(oob, b"\x1b]72;t=R:Y=7:x=3;ENOENT\x1b\\");
+
+        let closed = drop
+            .resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 0,
+                uri_index: 0,
+                finish_op: None,
+                dir_handle: Some(7),
+            })
+            .unwrap();
+        assert_eq!(closed, None);
+        assert!(!drop.dir_handles.contains_key(&7));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
