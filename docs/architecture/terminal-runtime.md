@@ -48,8 +48,11 @@ Clipboard read and window-control requests remain disabled. Clients negotiating
 `OSC 99` notifications for their active writer route.
 
 When `kitty_graphics.v1` is negotiated, the VT engine reports a Ghostty-compatible
-`XTVERSION` (`ghostty 1.0.1 (corvid <version>)`) and `TERM_PROGRAM=ghostty`
-(while keeping `TERM=xterm-256color` for universal SSH terminfo compatibility),
+`XTVERSION` (`ghostty 1.0.1 (corvid <version>)`), `TERM_PROGRAM=ghostty`, and
+`TERM_PROGRAM_VERSION=1.0.1` (while keeping `TERM=xterm-256color` for universal
+SSH terminfo compatibility; `DirectSsh` intentionally does not inject `SendEnv`/
+`SetEnv` into `ssh` arguments so strict `sshd` `AcceptEnv` setups never reject
+connections, relying on `XTVERSION` for remote capability detection),
 suppresses `U+10EEEE` Unicode placeholder glyphs, coalesces adjacent tiled
 placements in 2D up to 256 visible placements per frame, and delivers bounded
 PNG payloads (4 MiB / 4096×4096 max) over `TerminalImage` chunks.

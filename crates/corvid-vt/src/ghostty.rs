@@ -115,7 +115,8 @@ impl Ghostty {
         terminal.set_terminfo_name(Some("xterm-256color"))?;
         terminal.set_device_attributes(Some(DeviceAttributes::default()));
         terminal.set_xtversion(Some(format!(
-            "ghostty 1.0.1 (corvid {})",
+            "ghostty {} (corvid {})",
+            crate::GHOSTTY_COMPAT_VERSION,
             env!("CARGO_PKG_VERSION")
         )));
         terminal.set_color_scheme(Some(ColorScheme::Dark));
