@@ -503,3 +503,65 @@ fn evaluate_compatibility_covers_all_four_outcomes() {
         }
     );
 }
+
+#[test]
+fn hub_role_accepts_hub_queries_and_rejects_tui_input_and_attach() {
+    let request = hello(
+        "hub-hello".into(),
+        Some("plugin-test".into()),
+        vec![
+            corvid_protocol::HUB_EVENTS_CAPABILITY.into(),
+            corvid_protocol::HUB_ACTIONS_CAPABILITY.into(),
+        ],
+    );
+    let (session, reply) = accept_hello(
+        &request,
+        PeerRole::Hub,
+        "hub-host",
+        "hub-epoch",
+        &[
+            corvid_protocol::HUB_EVENTS_CAPABILITY,
+            corvid_protocol::HUB_ACTIONS_CAPABILITY,
+        ],
+    )
+    .unwrap();
+    let client_session = check_hello_result(&request, &reply, PeerRole::Hub).unwrap();
+    assert_eq!(session.role, PeerRole::Hub);
+    assert_eq!(client_session.role, PeerRole::Hub);
+
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("q1".into()),
+                Body::ListHubHosts(corvid_protocol::wire::ListHubHosts {}),
+            ))
+            .is_ok()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("sub1".into()),
+                Body::SubscribeHubEvents(corvid_protocol::wire::SubscribeHubEvents {
+                    topics: vec![corvid_protocol::wire::HubTopic::Agents as i32],
+                    replay_initial: true,
+                }),
+            ))
+            .is_ok()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("bad-input".into()),
+                Body::InputChunk(corvid_protocol::wire::InputChunk::default()),
+            ))
+            .is_err()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("bad-attach".into()),
+                Body::Attach(corvid_protocol::wire::Attach::default()),
+            ))
+            .is_err()
+    );
+}

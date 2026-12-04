@@ -265,7 +265,7 @@ pub(crate) async fn handshake(
 ) -> Result<Option<Connection>> {
     let (read, write) = crate::platform::split(stream);
     let (input, output) = match role {
-        PeerRole::Control | PeerRole::Presentation | PeerRole::Upgrade => {
+        PeerRole::Control | PeerRole::Presentation | PeerRole::Upgrade | PeerRole::Hub => {
             (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
         }
         PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),

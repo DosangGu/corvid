@@ -62,7 +62,7 @@ impl<R: AsyncRead, W: AsyncWrite> Connection<R, W> {
         let (input, output) = match peer {
             PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
             PeerRole::Tui => (FrameRole::TuiOutput, FrameRole::StructuredOnly),
-            PeerRole::Control | PeerRole::Presentation | PeerRole::Upgrade => {
+            PeerRole::Control | PeerRole::Presentation | PeerRole::Upgrade | PeerRole::Hub => {
                 (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
             }
         };

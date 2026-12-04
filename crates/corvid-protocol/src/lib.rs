@@ -99,6 +99,8 @@ pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
 pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
 pub const PROVIDER_REGISTRY_CAPABILITY: &str = "provider_registry.v1";
+pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
+pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
 pub use provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;

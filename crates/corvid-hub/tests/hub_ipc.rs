@@ -1,0 +1,159 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+
+use corvid_hub::{
+    HostConnectionState, HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord,
+    HubAttentionKey, HubAttentionRecord, HubClient, HubEvent, HubServer,
+};
+use corvid_protocol::wire::HubTopic;
+use corvid_protocol::wire::envelope::Body;
+use uuid::Uuid;
+
+#[derive(Default)]
+struct RecordingActions {
+    focused: Mutex<Vec<HubAgentKey>>,
+    acked: Mutex<Vec<HubAttentionKey>>,
+}
+
+impl HubActionHandler for RecordingActions {
+    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+        self.focused.lock().unwrap().push(key);
+        Ok(())
+    }
+
+    fn acknowledge_attention(
+        &self,
+        key: HubAttentionKey,
+    ) -> std::result::Result<(), (String, String)> {
+        self.acked.lock().unwrap().push(key);
+        Ok(())
+    }
+}
+
+fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid, provider_id: &str) -> HubAgentRecord {
+    HubAgentRecord {
+        key: HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id: run_id,
+        },
+        terminal_id: Uuid::new_v4(),
+        workspace_id: Uuid::new_v4(),
+        tab_id: Uuid::new_v4(),
+        pane_id: Uuid::new_v4(),
+        provider: 4,
+        provider_id: Some(provider_id.to_owned()),
+        badge: 4,
+        pending_requests: 1,
+        unverified_requests: 0,
+        terminal_available: true,
+        session_title: Some("Aider Session".to_owned()),
+        program_status: None,
+        last_observed_unix_ms: Some(1234),
+        response_observed_unix_ms: None,
+    }
+}
+
+#[compio::test]
+async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let actions = Arc::new(RecordingActions::default());
+    let hub_id = Uuid::new_v4();
+    let hub_epoch = Uuid::new_v4();
+    let (server, handle) =
+        HubServer::new(&runtime, hub_id, hub_epoch, Arc::clone(&actions) as _).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_task =
+        compio::runtime::spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let host_a = Uuid::new_v4();
+    let epoch_a = Uuid::new_v4();
+    let run_a = Uuid::new_v4();
+    let agent_a = sample_agent(host_a, epoch_a, run_a, "aider");
+    let att_key = HubAttentionKey {
+        host_id: host_a,
+        epoch: epoch_a,
+        agent_run_id: run_a,
+        attention_id: "att-1".to_owned(),
+    };
+    let att_a = HubAttentionRecord {
+        key: att_key.clone(),
+        reason: 1,
+        created_unix_ms: 999,
+        provider: 4,
+        provider_id: Some("aider".to_owned()),
+        session_title: Some("Aider Session".to_owned()),
+        acknowledged: false,
+    };
+    handle.upsert_host_snapshot(
+        host_a,
+        "alpha".to_owned(),
+        HostSnapshot {
+            epoch: epoch_a,
+            sequence: 1,
+            agents: BTreeMap::from([(agent_a.key, agent_a.clone())]),
+            attention: BTreeMap::from([(att_a.key.clone(), att_a.clone())]),
+        },
+    );
+
+    let mut client = HubClient::connect(&runtime, "test-plugin").await.unwrap();
+    assert_eq!(client.list_hosts().await.unwrap().len(), 1);
+    assert_eq!(
+        client.list_agents(Some(host_a)).await.unwrap(),
+        vec![agent_a]
+    );
+    assert_eq!(client.list_attention(None).await.unwrap(), vec![att_a]);
+
+    // Safe actions succeed and reach HubActionHandler.
+    client
+        .focus_agent(HubAgentKey {
+            host_id: host_a,
+            epoch: epoch_a,
+            agent_run_id: run_a,
+        })
+        .await
+        .unwrap();
+    client.acknowledge_attention(att_key.clone()).await.unwrap();
+    assert_eq!(actions.focused.lock().unwrap().len(), 1);
+    assert_eq!(actions.acked.lock().unwrap().as_slice(), &[att_key]);
+
+    // PTY input must be rejected on PeerRole::Hub.
+    let err = client
+        .raw_call(Body::InputChunk(
+            corvid_protocol::wire::InputChunk::default(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("UnsupportedCapability"));
+
+    // Subscribe on a second client with initial replay + live second-host event.
+    let sub_client = HubClient::connect(&runtime, "sub-plugin").await.unwrap();
+    let (initial, mut stream) = sub_client
+        .subscribe_events(
+            vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 3);
+
+    let host_b = Uuid::new_v4();
+    handle.set_host_connection(host_b, "beta".to_owned(), HostConnectionState::Connecting);
+    let batch = stream.next_batch().await.unwrap().unwrap();
+    assert!(matches!(
+        batch.as_slice(),
+        [HubEvent::HostStateChanged(rec)] if rec.host_id == host_b && rec.connection == HostConnectionState::Connecting
+    ));
+
+    drop(stop_tx);
+    server_task.await.unwrap().unwrap();
+}
