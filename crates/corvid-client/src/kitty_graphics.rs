@@ -11,8 +11,30 @@ const BASE64_CHUNK_BYTES: usize = 4096;
 
 struct PendingImageChunks {
     total_bytes: usize,
-    received_bytes: usize,
+    received: Vec<std::ops::Range<usize>>,
     data: Vec<u8>,
+}
+
+impl PendingImageChunks {
+    fn record_range(&mut self, start: usize, end: usize) {
+        self.received.push(start..end);
+        self.received.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(self.received.len());
+        for range in self.received.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        self.received = merged;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received.len() == 1 && self.received[0] == (0..self.total_bytes)
+    }
 }
 
 struct CachedImage {
@@ -256,6 +278,9 @@ impl TuiKittyGraphics {
             );
         }
         let key = (chunk.pane_id, chunk.image_id, chunk.image_generation);
+        if offset == 0 {
+            self.pending.remove(&key);
+        }
         if !self.pending.contains_key(&key)
             && self.pending.len() >= MAX_PENDING
             && let Some(oldest) = self.pending.keys().next().cloned()
@@ -267,16 +292,17 @@ impl TuiKittyGraphics {
             .entry(key.clone())
             .or_insert_with(|| PendingImageChunks {
                 total_bytes: total,
-                received_bytes: 0,
+                received: Vec::new(),
                 data: vec![0; total],
             });
         if entry.total_bytes != total {
             self.pending.remove(&key);
             return false;
         }
-        entry.data[offset..offset + chunk.png_chunk.len()].copy_from_slice(&chunk.png_chunk);
-        entry.received_bytes = entry.received_bytes.saturating_add(chunk.png_chunk.len());
-        if entry.received_bytes >= entry.total_bytes {
+        let end = offset + chunk.png_chunk.len();
+        entry.data[offset..end].copy_from_slice(&chunk.png_chunk);
+        entry.record_range(offset, end);
+        if entry.is_complete() {
             let finished = self.pending.remove(&key).unwrap();
             return self.insert_png(&key.0, key.1, key.2, finished.data);
         }
@@ -453,5 +479,60 @@ mod tests {
         assert!(text.contains("\x1b7\x1b[1;1H\x1b_Ga=p,i=1,p=1,C=1,q=2,z=0,c=3,r=2\x1b\\\x1b8"));
         assert!(!kg.clear_all().is_empty());
         assert!(kg.clear_all().is_empty());
+    }
+
+    #[test]
+    fn deduplicates_overlapping_chunks_and_resets_on_retry_from_zero() {
+        let mut kg = TuiKittyGraphics::default();
+        let png = b"\x89PNG\r\n\x1a\nretry-dedup-payload".to_vec();
+        let split = png.len() / 2;
+
+        // First half arrives twice (duplicate/overlap must not prematurely finish).
+        for _ in 0..2 {
+            assert!(
+                kg.ingest_image(TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 11,
+                    image_generation: 1,
+                    width: 1,
+                    height: 1,
+                    total_bytes: png.len() as u32,
+                    offset: 0,
+                    png_chunk: png[..split].to_vec(),
+                })
+                .is_none()
+            );
+        }
+        assert!(kg.entries.is_empty());
+
+        // Retry from offset 0 resets pending state cleanly, then second half completes it.
+        assert!(
+            kg.ingest_image(TerminalImage {
+                pane_id: "p1".into(),
+                image_id: 11,
+                image_generation: 1,
+                width: 1,
+                height: 1,
+                total_bytes: png.len() as u32,
+                offset: 0,
+                png_chunk: png[..split].to_vec(),
+            })
+            .is_none()
+        );
+        assert!(
+            kg.ingest_image(TerminalImage {
+                pane_id: "p1".into(),
+                image_id: 11,
+                image_generation: 1,
+                width: 1,
+                height: 1,
+                total_bytes: png.len() as u32,
+                offset: split as u32,
+                png_chunk: png[split..].to_vec(),
+            })
+            .is_none()
+        );
+        assert_eq!(kg.entries.len(), 1);
+        assert_eq!(kg.entries[0].png_bytes, png);
     }
 }

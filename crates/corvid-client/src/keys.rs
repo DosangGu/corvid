@@ -6,6 +6,8 @@ use std::time::Instant;
 
 const ESC: u8 = 0x1b;
 const KEY_LIMIT: usize = 64;
+const OSC_LIMIT: usize = 16 * 1024;
+const OSC_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Input {
@@ -168,6 +170,7 @@ fn flush_plain(plain: &mut Vec<u8>, output: &mut Vec<Input>) {
 enum KeyKind {
     Escape,
     Legacy,
+    Osc { awaiting_st: bool },
     Utf8(u8),
 }
 
@@ -218,10 +221,37 @@ impl Key {
     }
 
     fn push(&mut self, byte: u8) -> Step {
+        if let KeyKind::Osc { awaiting_st } = &mut self.kind {
+            let step = if byte == b'\x07' {
+                Step::Complete
+            } else if *awaiting_st {
+                if byte == b'\\' {
+                    Step::Complete
+                } else {
+                    *awaiting_st = byte == ESC;
+                    Step::More
+                }
+            } else {
+                *awaiting_st = byte == ESC;
+                Step::More
+            };
+            self.bytes.push(byte);
+            if self.bytes.len() >= OSC_LIMIT {
+                return Step::Complete;
+            }
+            return step;
+        }
         if byte == ESC {
             return Step::Interrupted;
         }
         let step = match self.kind {
+            KeyKind::Escape if byte == b']' => {
+                self.kind = KeyKind::Osc { awaiting_st: false };
+                if !self.discard {
+                    self.deadline = Instant::now() + OSC_TIMEOUT;
+                }
+                Step::More
+            }
             KeyKind::Escape if matches!(byte, b'[' | b'O') => {
                 self.kind = KeyKind::Legacy;
                 Step::More
@@ -235,6 +265,7 @@ impl Key {
             },
             KeyKind::Legacy if (0x20..=0x3f).contains(&byte) => Step::More,
             KeyKind::Legacy => Step::Complete,
+            KeyKind::Osc { .. } => unreachable!(),
             KeyKind::Utf8(_) if !(0x80..=0xbf).contains(&byte) => return Step::Interrupted,
             KeyKind::Utf8(1) => Step::Complete,
             KeyKind::Utf8(remaining) => {
@@ -392,5 +423,25 @@ mod tests {
             vec![Input::OversizedPaste, Input::Keys(b"ok".to_vec())]
         );
         assert!(!decoder.capturing_paste());
+    }
+
+    #[test]
+    fn frames_fragmented_osc_sequences_with_st_or_bel_and_retires_cleanly() {
+        let mut decoder = decoder();
+        let long_payload = format!("\x1b]72;t=r:x=0;{}\x1b\\", "A".repeat(120));
+        let (first, second) = long_payload.as_bytes().split_at(35);
+        assert!(decoder.feed(first, true).unwrap().is_empty());
+        let out = decoder.feed(second, true).unwrap();
+        assert_eq!(out, vec![Input::Keys(long_payload.into_bytes())]);
+
+        let bel_osc = b"\x1b]72;t=M:x=0;dGVzdA==\x07";
+        assert!(decoder.feed(&bel_osc[..10], true).unwrap().is_empty());
+        let out = decoder.feed(&bel_osc[10..], true).unwrap();
+        assert_eq!(out, vec![Input::Keys(bel_osc.to_vec())]);
+
+        assert!(decoder.feed(b"\x1b]72;t=M;half", true).unwrap().is_empty());
+        decoder.retire();
+        let out = decoder.feed(b"-rest\x1b\\next", true).unwrap();
+        assert_eq!(out, vec![Input::Keys(b"next".to_vec())]);
     }
 }
