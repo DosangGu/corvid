@@ -132,6 +132,9 @@ impl ThemePalette {
             foreground_rgb: Some(self.terminal_fg),
             background_rgb: Some(self.terminal_bg),
             ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+            dark_mode: Some(corvid_protocol::terminal_colors_is_dark_rgb(
+                self.terminal_bg,
+            )),
         }
     }
 }

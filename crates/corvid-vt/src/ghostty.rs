@@ -63,6 +63,7 @@ pub(super) struct Ghostty {
     last_bell: Option<Instant>,
     pending_notifications: Vec<(String, String)>,
     kitty_graphics_enabled: bool,
+    current_dark_mode: Option<bool>,
     cell_width_px: u32,
     cell_height_px: u32,
     pub(super) viewport: Viewport,
@@ -138,6 +139,7 @@ impl Ghostty {
             last_bell: None,
             pending_notifications: Vec::new(),
             kitty_graphics_enabled: false,
+            current_dark_mode: Some(true),
             cell_width_px: 0,
             cell_height_px: 0,
             viewport,
@@ -146,7 +148,7 @@ impl Ghostty {
         })
     }
 
-    pub(super) fn set_colors(&mut self, colors: &TerminalColors) -> Result<()> {
+    pub(super) fn set_colors(&mut self, colors: &TerminalColors) -> Result<Option<&'static [u8]>> {
         if let Some(fg) = colors.foreground_rgb {
             self.terminal.set_default_fg_color(Some(rgb_color(fg)))?;
         }
@@ -157,7 +159,8 @@ impl Ghostty {
             self.terminal
                 .set_default_color_palette(Some(default_palette(Some(&colors.ansi_palette))))?;
         }
-        Ok(())
+        Ok(corvid_protocol::terminal_colors_is_dark(colors)
+            .and_then(|dark| self.set_color_scheme(dark)))
     }
 
     pub(super) fn process(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> Result<()> {
@@ -388,12 +391,21 @@ impl Ghostty {
         Ok(())
     }
 
-    pub(super) fn set_color_scheme(&mut self, dark: bool) {
+    pub(super) fn set_color_scheme(&mut self, dark: bool) -> Option<&'static [u8]> {
+        if self.current_dark_mode == Some(dark) {
+            return None;
+        }
+        self.current_dark_mode = Some(dark);
         self.terminal.set_color_scheme(Some(if dark {
             ColorScheme::Dark
         } else {
             ColorScheme::Light
         }));
+        self.color_scheme_report().then_some(if dark {
+            b"\x1b[?997;1n"
+        } else {
+            b"\x1b[?997;2n"
+        })
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<Vec<u8>> {

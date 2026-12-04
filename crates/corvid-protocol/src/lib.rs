@@ -168,6 +168,19 @@ pub fn valid_terminal_colors(colors: &wire::TerminalColors) -> bool {
                 && colors.ansi_palette.iter().all(|&rgb| rgb <= 0x00ff_ffff)))
 }
 
+pub fn terminal_colors_is_dark_rgb(rgb: u32) -> bool {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    299 * r + 587 * g + 114 * b < 128_000
+}
+
+pub fn terminal_colors_is_dark(colors: &wire::TerminalColors) -> Option<bool> {
+    colors
+        .dark_mode
+        .or_else(|| colors.background_rgb.map(terminal_colors_is_dark_rgb))
+}
+
 pub const MAX_HYPERLINK_URI_BYTES: usize = 2048;
 pub const MAX_HYPERLINK_ID_BYTES: usize = 256;
 
@@ -218,8 +231,17 @@ mod tests {
             foreground_rgb: Some(DEFAULT_TERMINAL_FOREGROUND_RGB),
             background_rgb: Some(DEFAULT_TERMINAL_BACKGROUND_RGB),
             ansi_palette: DEFAULT_ANSI_PALETTE_16.to_vec(),
+            dark_mode: Some(true),
         };
         assert!(valid_terminal_colors(&valid));
+        assert_eq!(terminal_colors_is_dark(&valid), Some(true));
+        assert_eq!(
+            terminal_colors_is_dark(&wire::TerminalColors {
+                background_rgb: Some(0xf5f5f5),
+                ..Default::default()
+            }),
+            Some(false)
+        );
 
         let bad_rgb = wire::TerminalColors {
             foreground_rgb: Some(0x0100_0000),

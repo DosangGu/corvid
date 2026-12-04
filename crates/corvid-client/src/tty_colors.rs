@@ -128,6 +128,7 @@ async fn probe_unix_tty() -> TtyProbe {
             foreground_rgb: parsed.fg,
             background_rgb: parsed.bg,
             ansi_palette: Vec::new(),
+            dark_mode: parsed.bg.map(corvid_protocol::terminal_colors_is_dark_rgb),
         }),
         kitty_graphics: parsed.kitty_graphics,
         cell_size_px: parsed.cell_size_px,

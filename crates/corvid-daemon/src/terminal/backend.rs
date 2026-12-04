@@ -297,7 +297,7 @@ impl Backend {
         colors: corvid_protocol::wire::TerminalColors,
     ) -> Result<()> {
         match self {
-            Self::Local(session) => session.screen.set_colors(&colors),
+            Self::Local(session) => session.set_colors(&colors),
             Self::Hosted(client) => client.set_colors(colors),
         }
     }
