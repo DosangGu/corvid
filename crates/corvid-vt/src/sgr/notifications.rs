@@ -53,17 +53,24 @@ enum KittyPart {
     Title,
     Body,
     Close,
+    Query,
 }
 
 impl Notifications {
-    pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
+    pub(super) fn advance(
+        &mut self,
+        bytes: &[u8],
+        event: Option<Event>,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         if bytes.is_empty() {
-            return;
+            return (None, None);
         }
+        let mut prefix_reply = None;
+        let mut suffix_reply = None;
         if let Some(command) = self.awaiting_st.take()
             && bytes.first() == Some(&b'\\')
         {
-            self.apply(command, Instant::now());
+            prefix_reply = self.apply(command, Instant::now());
         }
 
         let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
@@ -74,10 +81,10 @@ impl Notifications {
         match event {
             Some(Event::Osc) => {
                 let Some((command, complete)) = self.decode() else {
-                    return;
+                    return (prefix_reply, None);
                 };
                 if complete {
-                    self.apply(command, Instant::now());
+                    suffix_reply = self.apply(command, Instant::now());
                 } else {
                     self.awaiting_st = Some(command);
                 }
@@ -90,6 +97,7 @@ impl Notifications {
             }
             None => {}
         }
+        (prefix_reply, suffix_reply)
     }
 
     pub(super) fn push_desktop_notification(&mut self, title: String, body: String, now: Instant) {
@@ -144,10 +152,11 @@ impl Notifications {
         Some((command, complete))
     }
 
-    fn apply(&mut self, command: Command, now: Instant) {
+    fn apply(&mut self, command: Command, now: Instant) -> Option<Vec<u8>> {
         match command {
             Command::Simple { title, body } => {
                 self.push_show(String::new(), title, body, now);
+                None
             }
             Command::Kitty {
                 id,
@@ -155,6 +164,7 @@ impl Notifications {
                 part,
                 payload,
             } => match part {
+                KittyPart::Query => Some(format_osc99_query_reply(&id)),
                 KittyPart::Close => {
                     self.builders.remove(&id);
                     self.builder_order.retain(|item| item != &id);
@@ -165,6 +175,7 @@ impl Notifications {
                             ..Default::default()
                         });
                     }
+                    None
                 }
                 KittyPart::Title | KittyPart::Body => {
                     if !self.builders.contains_key(&id) {
@@ -188,13 +199,14 @@ impl Notifications {
                             &sanitize_multiline(&payload),
                             TERMINAL_NOTIFICATION_MAX_BODY_BYTES,
                         ),
-                        KittyPart::Close => unreachable!(),
+                        KittyPart::Close | KittyPart::Query => unreachable!(),
                     }
                     if done {
                         let finished = self.builders.remove(&id).unwrap_or_default();
                         self.builder_order.retain(|item| item != &id);
                         self.push_show(id, finished.title, finished.body, now);
                     }
+                    None
                 }
             },
         }
@@ -294,6 +306,7 @@ fn parse_osc99(raw: &str) -> Option<Command> {
                 "title" => part = KittyPart::Title,
                 "body" => part = KittyPart::Body,
                 "close" => part = KittyPart::Close,
+                "?" => part = KittyPart::Query,
                 _ => return None,
             },
             "e" => match value {
@@ -318,6 +331,19 @@ fn parse_osc99(raw: &str) -> Option<Command> {
         part,
         payload,
     })
+}
+
+fn format_osc99_query_reply(id: &str) -> Vec<u8> {
+    let safe_id: String = id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .take(TERMINAL_NOTIFICATION_MAX_ID_BYTES)
+        .collect();
+    if safe_id.is_empty() {
+        b"\x1b]99;p=?;p=title,body,close,?:e=0,1\x1b\\".to_vec()
+    } else {
+        format!("\x1b]99;i={safe_id}:p=?;p=title,body,close,?:e=0,1\x1b\\").into_bytes()
+    }
 }
 
 fn sanitize_single_line(text: &str) -> String {

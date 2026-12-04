@@ -18,6 +18,7 @@ mod local_bootstrap;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod os_notifications;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod preferences;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
