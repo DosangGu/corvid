@@ -1761,6 +1761,29 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, _: &mut Context<Self>) {
+        if !window.is_window_active()
+            || !self.focus.is_focused(window)
+            || !self.marked.is_empty()
+            || self.history.is_some()
+            || self.leader_active
+        {
+            return;
+        }
+        let kitty_flags = self.session.kitty_keyboard_flags(&self.pane);
+        if kitty_flags & 2 == 0 {
+            return;
+        }
+        let (cursor, keypad) = self
+            .session
+            .screen(&self.pane, |s| (s.application_cursor, s.application_keypad))
+            .unwrap_or_default();
+        if let Some(bytes) = keyboard::encode_release(&event.keystroke, cursor, keypad, kitty_flags)
+        {
+            self.session.send(&self.pane, bytes, false);
+        }
+    }
+
     fn display(&self, grid: Grid) -> Option<(DisplayedScreen, Option<CellRange>)> {
         if let Some(selection) = &self.selection
             && let Some((displayed, range)) = selection.live_displayed()
@@ -2096,6 +2119,7 @@ impl Render for TerminalView {
                 }
             }))
             .on_scroll(cx.listener(Self::scroll_history))
+            .on_key_up(cx.listener(Self::key_up))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, event, _, cx| view.mouse_up(MouseButton::Left, event, true, cx)),

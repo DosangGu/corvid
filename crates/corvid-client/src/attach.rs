@@ -380,6 +380,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                 notification,
                 kitty_graphics_enabled,
                 kitty_dnd_enabled,
+                probe.kitty_keyboard,
                 initial_pane,
                 cell_size,
             );
@@ -784,8 +785,93 @@ struct Interactive {
     command_history: bool,
     kitty_graphics: Option<crate::kitty_graphics::TuiKittyGraphics>,
     kitty_dnd: Option<crate::kitty_dnd::TuiKittyDnd>,
+    terminal_modes: TuiTerminalModes,
     current_pane: String,
     fallback_cell_size: (u32, u32),
+}
+
+#[derive(Default)]
+struct TuiTerminalModes {
+    kitty_keyboard_supported: bool,
+    kitty_keyboard_flags: u32,
+    focus_events: bool,
+    pointer_shape: Option<corvid_protocol::wire::PointerShape>,
+}
+
+impl TuiTerminalModes {
+    fn new(kitty_keyboard_supported: bool) -> Self {
+        Self {
+            kitty_keyboard_supported,
+            ..Self::default()
+        }
+    }
+
+    fn sync(&mut self, header: &corvid_protocol::wire::RenderHeader) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.kitty_keyboard_supported {
+            let flags = header.kitty_keyboard_flags.unwrap_or(0);
+            if flags != self.kitty_keyboard_flags {
+                self.kitty_keyboard_flags = flags;
+                let _ = std::io::Write::write_fmt(&mut out, format_args!("\x1b[={flags};1u"));
+            }
+        }
+        let focus = header.focus_events.unwrap_or(false);
+        if focus != self.focus_events {
+            self.focus_events = focus;
+            out.extend_from_slice(if focus {
+                b"\x1b[?1004h"
+            } else {
+                b"\x1b[?1004l"
+            });
+        }
+        let shape = header
+            .pointer_shape
+            .map(|_| header.pointer_shape())
+            .filter(|s| *s != corvid_protocol::wire::PointerShape::Unspecified);
+        if shape != self.pointer_shape {
+            self.pointer_shape = shape;
+            if let Some(name) = shape.and_then(pointer_shape_css_name) {
+                let _ = std::io::Write::write_fmt(&mut out, format_args!("\x1b]22;{name}\x1b\\"));
+            } else {
+                out.extend_from_slice(b"\x1b]22;\x1b\\");
+            }
+        }
+        out
+    }
+
+    fn clear(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.kitty_keyboard_flags != 0 {
+            self.kitty_keyboard_flags = 0;
+            out.extend_from_slice(b"\x1b[=0;1u");
+        }
+        if self.focus_events {
+            self.focus_events = false;
+            out.extend_from_slice(b"\x1b[?1004l");
+        }
+        if self.pointer_shape.take().is_some() {
+            out.extend_from_slice(b"\x1b]22;\x1b\\");
+        }
+        out
+    }
+}
+
+fn pointer_shape_css_name(shape: corvid_protocol::wire::PointerShape) -> Option<&'static str> {
+    use corvid_protocol::wire::PointerShape;
+    match shape {
+        PointerShape::Unspecified => None,
+        PointerShape::Default => Some("default"),
+        PointerShape::Text => Some("text"),
+        PointerShape::Pointer => Some("pointer"),
+        PointerShape::Move => Some("move"),
+        PointerShape::Grab => Some("grab"),
+        PointerShape::Grabbing => Some("grabbing"),
+        PointerShape::EwResize => Some("ew-resize"),
+        PointerShape::NsResize => Some("ns-resize"),
+        PointerShape::NotAllowed => Some("not-allowed"),
+        PointerShape::Wait => Some("wait"),
+        PointerShape::Crosshair => Some("crosshair"),
+    }
 }
 
 fn clipboard_write_enabled(session: &Session) -> bool {
@@ -889,6 +975,7 @@ impl Interactive {
         notification: Option<ResponseNotification>,
         kitty_graphics: bool,
         kitty_dnd: bool,
+        kitty_keyboard: bool,
         current_pane: String,
         fallback_cell_size: (u32, u32),
     ) -> Self {
@@ -917,6 +1004,7 @@ impl Interactive {
             command_history,
             kitty_graphics: kitty_graphics.then(crate::kitty_graphics::TuiKittyGraphics::default),
             kitty_dnd: kitty_dnd.then(crate::kitty_dnd::TuiKittyDnd::default),
+            terminal_modes: TuiTerminalModes::new(kitty_keyboard),
             current_pane,
             fallback_cell_size,
         }
@@ -1116,12 +1204,9 @@ impl Interactive {
         match envelope.body {
             Some(Body::ViewChanged(view)) => {
                 let paste_discarded = view.paste_discarded || self.keys.capturing_paste();
-                let (clear, clear_dnd) = self.view_changed(tty, view)?;
+                let clear = self.view_changed(tty, view)?;
                 if !clear.is_empty() {
-                    timeout(COMMAND_TIMEOUT, tty.write_all(clear)).await??;
-                }
-                if !clear_dnd.is_empty() {
-                    timeout(COMMAND_TIMEOUT, tty.write_all(clear_dnd)).await??;
+                    timeout(COMMAND_TIMEOUT, tty.write_all(&clear)).await??;
                 }
                 if self.pairing.is_some() {
                     self.paint_pairing(tty).await?;
@@ -1265,6 +1350,13 @@ impl Interactive {
             {
                 timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
             }
+            let mode_bytes = self.terminal_modes.sync(&header);
+            tty.set_kitty_keyboard_active(self.terminal_modes.kitty_keyboard_flags != 0);
+            tty.set_focus_events_active(self.terminal_modes.focus_events);
+            tty.set_pointer_shape_active(self.terminal_modes.pointer_shape.is_some());
+            if !mode_bytes.is_empty() {
+                timeout(COMMAND_TIMEOUT, tty.write_all(&mode_bytes)).await??;
+            }
             self.restoring = false;
         }
         self.applied = Some((header.render_generation, header.frame_id));
@@ -1274,18 +1366,14 @@ impl Interactive {
         })
     }
 
-    fn view_changed(
-        &mut self,
-        tty: &Tty,
-        view: ViewChanged,
-    ) -> Result<(&'static [u8], &'static [u8])> {
+    fn view_changed(&mut self, tty: &Tty, view: ViewChanged) -> Result<Vec<u8>> {
         let route = view.route_token.context("view update has no input route")?;
         ensure!(
             route.view_revision == view.view_revision,
             "inconsistent view revision"
         );
         if route == self.route {
-            return Ok((b"", b""));
+            return Ok(Vec::new());
         }
         ensure!(
             route.client_id == self.route.client_id
@@ -1306,20 +1394,23 @@ impl Interactive {
         if let Some(selection) = &view.selection {
             self.current_pane.clone_from(&selection.pane_id);
         }
-        let clear = self
-            .kitty_graphics
-            .as_mut()
-            .map_or(&[][..], crate::kitty_graphics::TuiKittyGraphics::clear_all);
-        let clear_dnd = self
-            .kitty_dnd
-            .as_mut()
-            .map_or(&[][..], crate::kitty_dnd::TuiKittyDnd::clear);
+        let mut clear_bytes = Vec::new();
+        if let Some(kg) = &mut self.kitty_graphics {
+            clear_bytes.extend_from_slice(kg.clear_all());
+        }
+        if let Some(dnd) = &mut self.kitty_dnd {
+            clear_bytes.extend_from_slice(dnd.clear());
+        }
+        clear_bytes.extend_from_slice(&self.terminal_modes.clear());
+        tty.set_kitty_keyboard_active(false);
+        tty.set_focus_events_active(false);
+        tty.set_pointer_shape_active(false);
         if let (Some((recorder, target)), Some(selection)) = (&self.saved_view, &view.selection) {
             recorder.record(target.clone(), &self.session.host_id, selection);
         }
         self.route = route;
         self.applied = None;
-        Ok((clear, clear_dnd))
+        Ok(clear_bytes)
     }
 
     fn drain_retired_input(&mut self, tty: &Tty) -> Result<()> {
@@ -1645,6 +1736,7 @@ mod restore_tests {
                 None,
                 false,
                 false,
+                false,
                 String::new(),
                 (0, 0),
             );
@@ -1734,6 +1826,7 @@ mod restore_tests {
                 None,
                 false,
                 false,
+                false,
                 String::new(),
                 (0, 0),
             );
@@ -1810,5 +1903,26 @@ mod restore_tests {
         ] {
             assert!(!can_restore(&options));
         }
+    }
+
+    #[test]
+    fn tui_terminal_modes_sync_and_clear_idempotently() {
+        let mut modes = super::TuiTerminalModes::new(true);
+        let mut header = corvid_protocol::wire::RenderHeader {
+            kitty_keyboard_flags: Some(5),
+            focus_events: Some(true),
+            pointer_shape: Some(corvid_protocol::wire::PointerShape::Pointer.into()),
+            ..Default::default()
+        };
+        let sync1 = String::from_utf8(modes.sync(&header)).unwrap();
+        assert_eq!(sync1, "\x1b[=5;1u\x1b[?1004h\x1b]22;pointer\x1b\\");
+        assert!(modes.sync(&header).is_empty());
+
+        header.pointer_shape = Some(corvid_protocol::wire::PointerShape::Unspecified.into());
+        assert_eq!(modes.sync(&header), b"\x1b]22;\x1b\\");
+
+        let cleared = String::from_utf8(modes.clear()).unwrap();
+        assert_eq!(cleared, "\x1b[=0;1u\x1b[?1004l");
+        assert!(modes.clear().is_empty());
     }
 }

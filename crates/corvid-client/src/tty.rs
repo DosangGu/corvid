@@ -15,6 +15,9 @@ pub(crate) struct Tty {
     output: TtyFd<File>,
     kitty_graphics: Cell<bool>,
     kitty_dnd: Cell<bool>,
+    kitty_keyboard: Cell<bool>,
+    focus_events: Cell<bool>,
+    pointer_shape: Cell<bool>,
 }
 
 impl Tty {
@@ -66,6 +69,18 @@ impl Tty {
         self.kitty_dnd.set(true);
     }
 
+    pub(crate) fn set_kitty_keyboard_active(&self, active: bool) {
+        self.kitty_keyboard.set(active);
+    }
+
+    pub(crate) fn set_focus_events_active(&self, active: bool) {
+        self.focus_events.set(active);
+    }
+
+    pub(crate) fn set_pointer_shape_active(&self, active: bool) {
+        self.pointer_shape.set(active);
+    }
+
     pub(crate) fn enter(_mouse: bool) -> Result<Self> {
         // Reopen the devices so nonblocking mode does not affect the inherited descriptors.
         #[cfg(target_os = "linux")]
@@ -92,6 +107,9 @@ impl Tty {
             output,
             kitty_graphics: Cell::new(false),
             kitty_dnd: Cell::new(false),
+            kitty_keyboard: Cell::new(false),
+            focus_events: Cell::new(false),
+            pointer_shape: Cell::new(false),
         };
         tty.discard_input()?;
         Ok(tty)
@@ -155,6 +173,15 @@ impl Drop for Tty {
         }
         if self.kitty_dnd.get() {
             let _ = output.write_all(b"\x1b]72;t=A\x1b\\");
+        }
+        if self.kitty_keyboard.get() {
+            let _ = output.write_all(b"\x1b[=0;1u");
+        }
+        if self.focus_events.get() {
+            let _ = output.write_all(b"\x1b[?1004l");
+        }
+        if self.pointer_shape.get() {
+            let _ = output.write_all(b"\x1b]22;\x1b\\");
         }
         let _ = output.write_all(
             b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l",
