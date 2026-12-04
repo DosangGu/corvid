@@ -1764,6 +1764,9 @@ impl Launch {
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
             if self.provider.is_some() {
+                for (key, value) in provider::agent_environment() {
+                    command.env(key, value);
+                }
                 corvid_vt::shell::configure_shell(&mut command);
             }
             command.args(argv);

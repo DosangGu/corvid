@@ -1,8 +1,11 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::path::PathBuf;
+mod unix;
 
 use corvid_core::agent::Provider;
 use corvid_protocol::wire::AgentProvider;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::{agent_environment, installed_program};
 
 pub(crate) fn from_wire(raw: i32) -> Option<Provider> {
     match AgentProvider::try_from(raw).ok()? {
@@ -22,23 +25,4 @@ pub(crate) const fn program(provider: Provider) -> &'static str {
         #[allow(unreachable_patterns)]
         _ => "claude",
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn installed_program(provider: Provider) -> Option<PathBuf> {
-    let name = program(provider);
-    if name.is_empty() {
-        return None;
-    }
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }

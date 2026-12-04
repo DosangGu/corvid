@@ -3550,3 +3550,86 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
     .await
     .unwrap();
 }
+
+#[compio::test]
+async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let local_bin = fixture.path().join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+
+    let claude = local_bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\n\
+         printf 'ENV=%s\\n' \"$TEST_SHELL_ENV\"\n\
+         case \":$PATH:\" in\n\
+           *:/custom/shell/bin:*) printf 'SHELL_PATH=yes\\n' ;;\n\
+           *) printf 'SHELL_PATH=no\\n' ;;\n\
+         esac\n\
+         printf '\\033]7501;state=idle:app=claude\\007READY-home-claude\\n'\n\
+         IFS= read -r _\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock_shell = fixture.path().join("mock-shell.sh");
+    std::fs::write(
+        &mock_shell,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-lc\" ]; then\n\
+           printf '\\n__CORVID_ENV_START__\\n'\n\
+           printf 'PATH=/custom/shell/bin:/usr/bin\\n'\n\
+           printf 'TEST_SHELL_ENV=from-shell\\n'\n\
+           printf '__CORVID_ENV_END__\\n'\n\
+           exit 0\n\
+         fi\n\
+         exec /bin/sh \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut daemon_command = command(&runtime);
+    daemon_command
+        .env("HOME", fixture.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHELL", &mock_shell);
+    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand::default()),
+                terminal_capabilities: [
+                    PANE_WRITERS_CAPABILITY,
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let original = tui.selection.clone();
+        let mut output = Vec::new();
+        tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER])
+            .await;
+        tui.input(tui.route.clone(), 2, b"a").await;
+        tui.input(tui.route.clone(), 3, b"\x1b[B").await;
+        tui.input(tui.route.clone(), 4, b"\r").await;
+        let Body::ViewChanged(modal_view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged from TUI Ctrl+] a");
+        };
+        tui.selection = modal_view.selection.unwrap();
+        tui.route = modal_view.route_token.unwrap();
+        assert_ne!(tui.selection.tab_id, original.tab_id);
+        wait_for_text(&mut tui, &mut output, "ENV=from-shell").await;
+        wait_for_text(&mut tui, &mut output, "SHELL_PATH=yes").await;
+        wait_for_text(&mut tui, &mut output, "READY-home-claude").await;
+    })
+    .await
+    .unwrap();
+}
