@@ -19,6 +19,7 @@ compio.workspace = true
 futures-util.workspace = true
 anyhow.workspace = true
 corvid-client.workspace = true
+corvid-hub.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 semver.workspace = true
 serde.workspace = true

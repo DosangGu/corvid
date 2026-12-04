@@ -1320,6 +1320,7 @@ dependencies = [
  "compio",
  "corvid-async",
  "corvid-client",
+ "corvid-hub",
  "corvid-protocol",
  "futures-util",
  "nix 0.32.0",
@@ -1415,6 +1416,16 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "x11rb 0.14.0",
+]
+
+[[package]]
+name = "corvid-hub"
+version = "0.12.5"
+dependencies = [
+ "anyhow",
+ "corvid-protocol",
+ "serde",
+ "uuid",
 ]
 
 [[package]]
