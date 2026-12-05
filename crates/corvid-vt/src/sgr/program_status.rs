@@ -190,6 +190,45 @@ impl Programs {
         self.records.push((id, report));
     }
 
+    pub(super) fn from_summary(status: Option<ProgramStatus>) -> Self {
+        let mut programs = Self::default();
+        if let Some(status) = status {
+            let phase = match ProgramPhase::try_from(status.phase).unwrap_or(ProgramPhase::Idle) {
+                ProgramPhase::Idle => Phase::Idle,
+                ProgramPhase::Working => Phase::Working,
+                ProgramPhase::Blocked => Phase::Blocked,
+                ProgramPhase::Done => Phase::Done,
+                ProgramPhase::Error | ProgramPhase::Unspecified => Phase::Error,
+            };
+            let wait = match ProgramWaitKind::try_from(status.wait_kind)
+                .unwrap_or(ProgramWaitKind::Unspecified)
+            {
+                ProgramWaitKind::Unspecified => Wait::Unspecified,
+                ProgramWaitKind::Permission => Wait::Permission,
+                ProgramWaitKind::Question => Wait::Question,
+                ProgramWaitKind::Auth => Wait::Auth,
+            };
+            let progress = status
+                .progress
+                .and_then(|value| u8::try_from(value).ok())
+                .map(|value| value.min(100));
+            programs.received_status = status.osc_7501;
+            programs.records.push((
+                String::new(),
+                Report {
+                    phase,
+                    wait,
+                    progress,
+                    app: status.app.clone(),
+                    title: status.title.clone(),
+                    message: status.message.clone(),
+                },
+            ));
+            programs.last_summary = Some(status);
+        }
+        programs
+    }
+
     pub(super) fn expire_active(&mut self) {
         self.records
             .retain(|(_, report)| !matches!(report.phase, Phase::Working | Phase::Blocked));

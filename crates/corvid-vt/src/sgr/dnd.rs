@@ -79,6 +79,13 @@ impl DndState {
         }
     }
 
+    pub(super) fn from_accept_mimes(accept_mimes: Vec<String>) -> Self {
+        Self {
+            accept_mimes: accept_mimes.into_iter().take(MAX_DND_MIMES).collect(),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn accept_mimes(&self) -> Vec<String> {
         self.accept_mimes.clone()
     }

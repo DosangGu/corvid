@@ -38,6 +38,7 @@ use super::sgr::ShellMarker;
 use super::{MAX_REPLY_BYTES, is_bidi_control};
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const MAX_HISTORY_MARKS: usize = 256;
 const MAX_RAW_IMAGE_PLACEMENTS: usize = 8192;
@@ -47,6 +48,18 @@ const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const COMPRESSION_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhosttyHandoffMeta {
+    pub viewport: Viewport,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub kitty_graphics_policy: crate::KittyGraphicsPolicy,
+    pub current_dark_mode: Option<bool>,
+    pub title: String,
+    pub reported_directory: Option<ReportedDirectory>,
+    pub prompt_phase: Option<bool>,
+}
 
 pub(super) struct Ghostty {
     // TrackedGridRefs hold non-owning pointers to `terminal` and must drop first.
@@ -62,7 +75,7 @@ pub(super) struct Ghostty {
     pending_bell: bool,
     last_bell: Option<Instant>,
     pending_notifications: Vec<(String, String)>,
-    kitty_graphics_enabled: bool,
+    kitty_graphics_policy: crate::KittyGraphicsPolicy,
     current_dark_mode: Option<bool>,
     cell_width_px: u32,
     cell_height_px: u32,
@@ -92,34 +105,13 @@ static PNG_DECODER_INIT: std::sync::Once = std::sync::Once::new();
 
 impl Ghostty {
     pub(super) fn new(viewport: Viewport) -> Result<Self> {
-        PNG_DECODER_INIT.call_once(|| {
-            let _ = set_png_decoder(Some(Box::new(RustPngDecoder::new())));
-        });
         let mut terminal = Terminal::new(Options {
             cols: viewport.cols.get(),
             rows: viewport.rows.get(),
             max_scrollback: SCROLLBACK_BYTES,
         })?;
-        // Ghostty prunes whole pages. Keep enough rows to report when the
-        // smaller exported history limit truncates a snapshot.
-        terminal.set_scrollback_max_lines(Some(TERMINAL_HISTORY_MAX_ROWS * 2))?;
-        terminal.set_default_cursor_style(Some(ghostty_vt::terminal::CursorStyle::Bar))?;
-        // The text-only render protocol cannot present or acknowledge images.
-        terminal.set_kitty_image_storage_limit(0)?;
-        terminal.set_glyph_protocol_enabled(false)?;
-        terminal.set_apc_max_bytes(Some(4096))?;
-        terminal.set_clipboard_write_max_bytes(Some(0))?;
-        terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
-        if cfg!(windows) {
-            terminal.set_resize_pull_scrollback(false)?;
-        }
-        terminal.set_terminfo_name(Some("xterm-256color"))?;
-        terminal.set_device_attributes(Some(DeviceAttributes::default()));
-        terminal.set_xtversion(Some(format!(
-            "ghostty {} (corvid {})",
-            crate::GHOSTTY_COMPAT_VERSION,
-            env!("CARGO_PKG_VERSION")
-        )));
+        let kitty_graphics_policy = crate::KittyGraphicsPolicy::disabled();
+        configure_terminal_runtime(&mut terminal, kitty_graphics_policy)?;
         terminal.set_color_scheme(Some(ColorScheme::Dark));
         terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
         terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
@@ -138,13 +130,77 @@ impl Ghostty {
             pending_bell: false,
             last_bell: None,
             pending_notifications: Vec::new(),
-            kitty_graphics_enabled: false,
+            kitty_graphics_policy,
             current_dark_mode: Some(true),
             cell_width_px: 0,
             cell_height_px: 0,
             viewport,
             title: String::new(),
             reported_directory: None,
+        })
+    }
+
+    pub(super) fn export_snapshot(
+        &self,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<GhosttyHandoffMeta> {
+        ghostty_vt::snapshot::encode_to(&self.terminal, writer)?;
+        Ok(GhosttyHandoffMeta {
+            viewport: self.viewport,
+            cell_width_px: self.cell_width_px,
+            cell_height_px: self.cell_height_px,
+            kitty_graphics_policy: self.kitty_graphics_policy,
+            current_dark_mode: self.current_dark_mode,
+            title: self.title.clone(),
+            reported_directory: self.reported_directory.clone(),
+            prompt_phase: self.prompt_phase,
+        })
+    }
+
+    pub(super) fn from_snapshot(
+        reader: impl std::io::Read,
+        meta: GhosttyHandoffMeta,
+    ) -> Result<Self> {
+        let mut decoder = ghostty_vt::snapshot::Decoder::new(reader)?;
+        decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
+        decoder.set_retain_continuation(true)?;
+        let mut terminal = decoder.decode()?;
+        configure_terminal_runtime(&mut terminal, meta.kitty_graphics_policy)?;
+        if meta.cell_width_px > 0 && meta.cell_height_px > 0 {
+            terminal.resize(
+                meta.viewport.cols.get(),
+                meta.viewport.rows.get(),
+                meta.cell_width_px,
+                meta.cell_height_px,
+            )?;
+        }
+        if let Some(dark) = meta.current_dark_mode {
+            terminal.set_color_scheme(Some(if dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            }));
+        }
+        Ok(Self {
+            commands: VecDeque::new(),
+            marks: VecDeque::new(),
+            terminal,
+            surface: OnceCell::new(),
+            projection: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            compression: Some(IdleCompression::new(Instant::now())),
+            prompt_phase: meta.prompt_phase,
+            render_hold_since: None,
+            pending_bell: false,
+            last_bell: None,
+            pending_notifications: Vec::new(),
+            kitty_graphics_policy: meta.kitty_graphics_policy,
+            current_dark_mode: meta.current_dark_mode,
+            cell_width_px: meta.cell_width_px,
+            cell_height_px: meta.cell_height_px,
+            viewport: meta.viewport,
+            title: meta.title,
+            reported_directory: meta.reported_directory,
         })
     }
 
@@ -372,26 +428,8 @@ impl Ghostty {
         &mut self,
         policy: crate::KittyGraphicsPolicy,
     ) -> Result<()> {
-        if policy.enabled {
-            self.terminal
-                .set_kitty_image_storage_limit(32 * 1024 * 1024)?;
-            self.terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
-            self.terminal
-                .set_kitty_image_from_file_allowed(policy.allow_file_transfer)?;
-            self.terminal
-                .set_kitty_image_from_shared_mem_allowed(policy.allow_file_transfer)?;
-            let temp_dir = policy.allow_file_transfer.then(std::env::temp_dir);
-            self.terminal
-                .set_kitty_image_temp_file_dir(temp_dir.as_deref().and_then(|p| p.to_str()))?;
-        } else {
-            self.terminal.set_kitty_image_storage_limit(0)?;
-            self.terminal.set_apc_max_bytes_kitty(Some(4096))?;
-            self.terminal.set_kitty_image_from_file_allowed(false)?;
-            self.terminal
-                .set_kitty_image_from_shared_mem_allowed(false)?;
-            self.terminal.set_kitty_image_temp_file_dir(None)?;
-        }
-        self.kitty_graphics_enabled = policy.enabled;
+        apply_kitty_graphics_policy(&mut self.terminal, policy)?;
+        self.kitty_graphics_policy = policy;
         Ok(())
     }
 
@@ -443,7 +481,7 @@ impl Ghostty {
     }
 
     pub(super) fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
-        if !self.kitty_graphics_enabled {
+        if !self.kitty_graphics_policy.enabled {
             return Ok(None);
         }
         let next = self.terminal.tick_kitty_animations(now_ms)?;
@@ -588,7 +626,7 @@ impl Ghostty {
     }
 
     pub(super) fn image_placements(&self) -> Result<Vec<TerminalImagePlacement>> {
-        if !self.kitty_graphics_enabled {
+        if !self.kitty_graphics_policy.enabled {
             return Ok(Vec::new());
         }
         let mut projection = self.projection.borrow_mut();
@@ -606,7 +644,7 @@ impl Ghostty {
         &self,
         image_id: u32,
     ) -> Result<Option<crate::EncodedTerminalImage>> {
-        if !self.kitty_graphics_enabled {
+        if !self.kitty_graphics_policy.enabled {
             return Ok(None);
         }
         let graphics = self.terminal.kitty_graphics()?;
@@ -1521,4 +1559,54 @@ fn try_merge_vertical(
     prev.pixel_height = pixel_height;
     prev.source_height = source_height;
     true
+}
+
+fn configure_terminal_runtime(
+    terminal: &mut Terminal,
+    policy: crate::KittyGraphicsPolicy,
+) -> Result<()> {
+    PNG_DECODER_INIT.call_once(|| {
+        let _ = set_png_decoder(Some(Box::new(RustPngDecoder::new())));
+    });
+    // Ghostty prunes whole pages. Keep enough rows to report when the
+    // smaller exported history limit truncates a snapshot.
+    terminal.set_scrollback_max_lines(Some(TERMINAL_HISTORY_MAX_ROWS * 2))?;
+    terminal.set_default_cursor_style(Some(ghostty_vt::terminal::CursorStyle::Bar))?;
+    terminal.set_glyph_protocol_enabled(false)?;
+    terminal.set_apc_max_bytes(Some(4096))?;
+    terminal.set_clipboard_write_max_bytes(Some(0))?;
+    terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
+    if cfg!(windows) {
+        terminal.set_resize_pull_scrollback(false)?;
+    }
+    terminal.set_terminfo_name(Some("xterm-256color"))?;
+    terminal.set_device_attributes(Some(DeviceAttributes::default()));
+    terminal.set_xtversion(Some(format!(
+        "ghostty {} (corvid {})",
+        crate::GHOSTTY_COMPAT_VERSION,
+        env!("CARGO_PKG_VERSION")
+    )));
+    terminal.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)?;
+    apply_kitty_graphics_policy(terminal, policy)
+}
+
+fn apply_kitty_graphics_policy(
+    terminal: &mut Terminal,
+    policy: crate::KittyGraphicsPolicy,
+) -> Result<()> {
+    if policy.enabled {
+        terminal.set_kitty_image_storage_limit(32 * 1024 * 1024)?;
+        terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
+        terminal.set_kitty_image_from_file_allowed(policy.allow_file_transfer)?;
+        terminal.set_kitty_image_from_shared_mem_allowed(policy.allow_file_transfer)?;
+        let temp_dir = policy.allow_file_transfer.then(std::env::temp_dir);
+        terminal.set_kitty_image_temp_file_dir(temp_dir.as_deref().and_then(|p| p.to_str()))?;
+    } else {
+        terminal.set_kitty_image_storage_limit(0)?;
+        terminal.set_apc_max_bytes_kitty(Some(4096))?;
+        terminal.set_kitty_image_from_file_allowed(false)?;
+        terminal.set_kitty_image_from_shared_mem_allowed(false)?;
+        terminal.set_kitty_image_temp_file_dir(None)?;
+    }
+    Ok(())
 }

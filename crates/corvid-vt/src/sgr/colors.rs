@@ -34,6 +34,31 @@ enum ColorCommand {
 }
 
 impl DynamicColors {
+    pub(super) fn from_handoff(
+        base_colors: Option<TerminalColors>,
+        effective_colors: Option<TerminalColors>,
+    ) -> Self {
+        let mut colors = Self {
+            base_colors,
+            ..Default::default()
+        };
+        if let Some(effective) = effective_colors {
+            colors.foreground_rgb = effective.foreground_rgb;
+            colors.background_rgb = effective.background_rgb;
+            colors.cursor_rgb = effective.cursor_rgb;
+            if effective.ansi_palette.len() == 16 {
+                for (index, rgb) in effective.ansi_palette.into_iter().enumerate() {
+                    colors.palette_overrides[index] = Some(rgb);
+                }
+            }
+        }
+        colors
+    }
+
+    pub(super) fn base_colors(&self) -> Option<TerminalColors> {
+        self.base_colors.clone()
+    }
+
     pub(super) fn set_base_colors(&mut self, colors: &TerminalColors) {
         self.base_colors = Some(colors.clone());
     }

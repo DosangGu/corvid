@@ -1825,3 +1825,122 @@ fn coalesces_virtual_unicode_placeholder_strips_for_non_divisible_and_centered_i
         (0, 0, 67, 100, 10, 6)
     );
 }
+
+#[test]
+fn handoff_round_trips_screen_continuation_kitty_graphics_and_sidecars() {
+    use base64::Engine as _;
+
+    let viewport = Viewport::new(30, 5).unwrap();
+    let mut source = TerminalScreen::new(viewport).unwrap();
+    source
+        .set_kitty_graphics_policy(crate::KittyGraphicsPolicy::remote())
+        .unwrap();
+    source.resize_with_cell_size(viewport, 8, 16).unwrap();
+
+    // Populate scrollback + primary text + OSC sidecars + modes + Kitty image.
+    source
+        .process(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nactive")
+        .unwrap();
+    source.process(b"\x1b]2;handoff-title\x07").unwrap();
+    source.process(b"\x1b]7;file://host/srv/app\x07").unwrap();
+    source.process(b"\x1b]133;A\x07").unwrap();
+    let msg_b64 = base64::engine::general_purpose::STANDARD.encode("busy");
+    source
+        .process(format!("\x1b]7501;state=working:app=claude:msg={msg_b64}\x1b\\").as_bytes())
+        .unwrap();
+    source
+        .process(b"\x1b]3008;start=ssh-1;type=ssh;user=alice;host=box\x1b\\")
+        .unwrap();
+    let val_b64 = base64::engine::general_purpose::STANDARD.encode("v1");
+    source
+        .process(format!("\x1b]1337;SetUserVar=k={val_b64}\x07").as_bytes())
+        .unwrap();
+    source.process(b"\x1b]22;pointer\x07").unwrap();
+    source.process(b"\x1b]72;t=a;text/plain\x1b\\").unwrap();
+    source.process(b"\x1b[?2004h\x1b[=1u").unwrap();
+    source
+        .process(b"\x1b_Gi=7,a=T,f=32,s=1,v=1,c=2,r=1;/wAA/w==\x1b\\")
+        .unwrap();
+    // Leave VT parser mid-SGR sequence to verify continuation tracking.
+    source.process(b"\x1b[38;2;255;").unwrap();
+
+    let mut snap = Vec::new();
+    let handoff = source.export_handoff(&mut snap).unwrap();
+
+    let mut restored = TerminalScreen::from_handoff(snap.as_slice(), handoff).unwrap();
+    // Finish the in-flight SGR sequence after restore.
+    restored.process(b"0;0mR").unwrap();
+
+    let snapshot = restored.snapshot().unwrap();
+    let contents = snapshot.contents();
+    assert!(contents.contains("active"), "contents: {contents:?}");
+    assert!(contents.contains('R'), "contents: {contents:?}");
+    assert!(restored.bracketed_paste());
+    assert_eq!(restored.kitty_keyboard_flags(), 1);
+    assert_eq!(restored.title(), "handoff-title");
+    assert_eq!(
+        restored.reported_directory().map(|dir| dir.path),
+        Some("/srv/app".to_owned())
+    );
+    assert_eq!(restored.shell_prompt(), Some(true));
+    assert_eq!(
+        restored.program_status().map(|s| s.app),
+        Some("claude".to_owned())
+    );
+    assert!(restored.execution_context().is_some());
+    assert_eq!(
+        restored
+            .user_vars()
+            .into_iter()
+            .map(|v| (v.key, v.value))
+            .collect::<Vec<_>>(),
+        vec![("k".to_owned(), "v1".to_owned())]
+    );
+    assert_eq!(
+        restored.pointer_shape(),
+        Some(corvid_protocol::wire::PointerShape::Pointer)
+    );
+    assert_eq!(restored.dnd_accept_mimes(), vec!["text/plain".to_owned()]);
+
+    // Verify scrollback history survived.
+    let history = restored.history().unwrap();
+    assert!(
+        history.lines.iter().any(|line| line == "line1"),
+        "history: {:?}",
+        history.lines
+    );
+
+    // Verify Kitty image, placement, PNG encoding, and query reply all survived.
+    let placements = restored.image_placements().unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, 7);
+    assert!(restored.encode_image_png(7).unwrap().is_some());
+    assert_eq!(
+        restored
+            .process(b"\x1b_Gi=8,a=q,f=32,s=1,v=1;/wAA/w==\x1b\\")
+            .unwrap(),
+        b"\x1b_Gi=8;OK\x1b\\"
+    );
+    assert_eq!(restored.process(b"\x1b[16t").unwrap(), b"\x1b[6;16;8t");
+}
+
+#[test]
+fn handoff_preserves_alternate_screen_and_chains_continuation() {
+    let viewport = Viewport::new(20, 4).unwrap();
+    let mut first = TerminalScreen::new(viewport).unwrap();
+    first.process(b"primary\x1b[?1049hALT").unwrap();
+
+    let mut snap1 = Vec::new();
+    let handoff1 = first.export_handoff(&mut snap1).unwrap();
+    let mut second = TerminalScreen::from_handoff(snap1.as_slice(), handoff1).unwrap();
+    assert!(second.alternate_screen());
+    assert!(second.snapshot().unwrap().contents().contains("ALT"));
+
+    // Start another mid-sequence after the first restore to verify retain_continuation.
+    second.process(b"\x1b]2;re").unwrap();
+    let mut snap2 = Vec::new();
+    let handoff2 = second.export_handoff(&mut snap2).unwrap();
+    let mut third = TerminalScreen::from_handoff(snap2.as_slice(), handoff2).unwrap();
+    third.process(b"chained\x07").unwrap();
+    assert_eq!(third.title(), "rechained");
+}

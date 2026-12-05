@@ -53,6 +53,14 @@ impl UserVars {
         }
     }
 
+    pub(super) fn from_snapshot(vars: Vec<UserVar>) -> Self {
+        let mut state = Self::default();
+        for var in vars.into_iter().take(MAX_USER_VARS) {
+            state.vars.insert(var.key, var.value);
+        }
+        state
+    }
+
     pub(super) fn snapshot(&self) -> Vec<UserVar> {
         self.vars
             .iter()
