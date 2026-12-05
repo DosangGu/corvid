@@ -168,6 +168,10 @@ pub(super) struct Response {
     pub(super) program_status_transitions: Vec<ProgramStatusTransition>,
     #[prost(optional, bool, tag = "38")]
     sgr_pixels_mouse: Option<bool>,
+    #[prost(string, tag = "39")]
+    pub(super) host_version: String,
+    #[prost(string, repeated, tag = "40")]
+    pub(super) host_capabilities: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -206,6 +210,8 @@ pub(super) struct Client {
     pub(super) pid: Option<u32>,
     #[cfg(windows)]
     pub(super) process_key: Option<crate::native_process::ProcessKey>,
+    pub(super) host_version: Option<String>,
+    pub(super) host_capabilities: Vec<String>,
     pub(super) paste_pending: bool,
     pub(super) retained: bool,
     pub(super) rendered_meta: corvid_protocol::TerminalFrameMeta,
@@ -367,6 +373,8 @@ impl Client {
             pid: None,
             #[cfg(windows)]
             process_key: None,
+            host_version: None,
+            host_capabilities: Vec::new(),
             paste_pending: false,
             retained: false,
             rendered_meta: corvid_protocol::TerminalFrameMeta::default(),
@@ -386,7 +394,13 @@ impl Client {
         if let Some((pid, created)) = response.pid.zip(response.process_created) {
             client.process_key = Some(crate::native_process::ProcessKey { pid, created });
         }
+        client.host_version = (!response.host_version.is_empty()).then_some(response.host_version);
+        client.host_capabilities = response.host_capabilities;
         Ok(client)
+    }
+
+    pub(super) fn host_outdated(&self) -> bool {
+        self.host_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
     }
 
     pub(super) fn command(&mut self, operation: Operation, bytes: Vec<u8>) -> Result<Response> {
@@ -705,6 +719,8 @@ impl Host {
         self.retain = false;
         let mut response = self.response();
         response.version = VERSION;
+        response.host_version = env!("CARGO_PKG_VERSION").to_owned();
+        response.host_capabilities = host_capabilities();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             response.pid = self.session.pid();
@@ -939,6 +955,10 @@ impl Host {
     }
 }
 
+fn host_capabilities() -> Vec<String> {
+    vec![corvid_protocol::KITTY_GRAPHICS_CAPABILITY.to_owned()]
+}
+
 fn viewport(cols: u32, rows: u32) -> Result<Viewport> {
     Viewport::new(cols.try_into()?, rows.try_into()?).context("invalid terminal host viewport")
 }
@@ -1003,5 +1023,32 @@ mod tests {
         native::write_message(&mut writer, response).await.unwrap();
         let decoded: Response = native::read_message(&mut bytes.as_slice()).await.unwrap();
         assert_eq!(decoded.program_status_transitions, expected);
+    }
+
+    #[test]
+    fn hello_response_carries_host_version_and_capabilities() {
+        let mut response = Response {
+            version: VERSION,
+            host_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_capabilities: host_capabilities(),
+            ..Default::default()
+        };
+        let encoded = response.encode_to_vec();
+        let decoded = Response::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.host_version, env!("CARGO_PKG_VERSION"));
+        assert!(
+            decoded
+                .host_capabilities
+                .iter()
+                .any(|cap| cap == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
+        );
+
+        // Legacy pre-version hosts omit host_version (empty string).
+        response.host_version.clear();
+        let legacy_decoded = Response::decode(response.encode_to_vec().as_slice()).unwrap();
+        let legacy_version =
+            (!legacy_decoded.host_version.is_empty()).then_some(legacy_decoded.host_version);
+        assert!(legacy_version.is_none());
+        assert_ne!(legacy_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 }

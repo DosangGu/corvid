@@ -202,3 +202,26 @@ pub(crate) fn interactive_shell(pid: u32, marked_prompt: bool) -> bool {
         })
     })
 }
+
+pub(crate) fn birth_token(pid: u32) -> Option<u64> {
+    NativeInspector
+        .open(pid)
+        .ok()?
+        .stat()
+        .ok()
+        .filter(|stat| !stat.exited)
+        .map(|stat| stat.birth.wire_value())
+}
+
+pub(crate) fn is_same_live_process(pid: u32, expected_birth: Option<u64>) -> bool {
+    let Ok(process) = NativeInspector.open(pid) else {
+        return false;
+    };
+    let Ok(stat) = process.stat() else {
+        return false;
+    };
+    if stat.exited {
+        return false;
+    }
+    expected_birth.is_none_or(|birth| stat.birth.wire_value() == birth)
+}
