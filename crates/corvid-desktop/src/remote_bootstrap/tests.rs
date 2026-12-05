@@ -55,7 +55,7 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     let upgrade = |connected_host: RemoteHost, host_id: String, decision| async move {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let prompts = Prompts(sender);
-        let operation = super::upgrade_connected(&connected_host, &host_id, &prompts, |_| {});
+        let operation = super::upgrade_connected(&connected_host, &host_id, None, &prompts, |_| {});
         corvid_async::pin!(operation);
         let mut messages = Vec::new();
         loop {
@@ -102,7 +102,7 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     assert!(queried.exists());
     assert!(!upgraded.exists());
 
-    // PATH installations offer manual instructions on explicit upgrade without querying.
+    // Standalone corvidd on PATH offers manual instructions on explicit upgrade without querying.
     std::fs::write(root.join("path-installation"), "")?;
     std::fs::remove_file(&queried)?;
     let (result, messages) = connect(true, Some(host_id.clone()), true).await;
@@ -110,17 +110,31 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     assert!(messages.is_empty());
     drop(link);
     let (result, messages) = upgrade(path_host, host_id.clone(), true).await;
-    result?;
+    assert!(!result?);
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, None);
     assert!(!queried.exists());
     assert!(!upgraded.exists());
     std::fs::remove_file(root.join("path-installation"))?;
 
+    // CLI-only corvid on PATH connects as PathCli and can upgrade into daemon-bin.
+    std::fs::write(root.join("path-cli-installation"), "")?;
+    let (result, messages) = connect(true, Some(host_id.clone()), true).await;
+    let (path_cli_host, link) = result?;
+    assert!(messages.is_empty());
+    drop(link);
+    let (result, messages) = upgrade(path_cli_host, host_id.clone(), true).await;
+    assert!(result?);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, Some("Upgrade"));
+    std::fs::remove_file(&upgraded)?;
+    std::fs::remove_file(root.join("path-cli-installation"))?;
+    std::fs::write(&version, "0.1.2")?;
+
     for installed in [env!("CARGO_PKG_VERSION"), "999.0.0"] {
         std::fs::write(&version, installed)?;
         let (result, messages) = upgrade(managed_host.clone(), host_id.clone(), true).await;
-        result?;
+        assert!(!result?);
         assert!(messages.is_empty());
         assert!(!upgraded.exists());
     }
@@ -142,10 +156,11 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     std::fs::write(&bundle, original)?;
 
     let (result, messages) = upgrade(managed_host, host_id.clone(), true).await;
-    result?;
+    assert!(result?);
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, Some("Upgrade"));
     let dispatch: serde_json::Value = serde_json::from_slice(&std::fs::read(upgraded)?)?;
+    assert_eq!(dispatch["target_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(dispatch["previous_version"], "0.1.2");
     assert_eq!(dispatch["expected_host"], host_id);
     assert_eq!(dispatch["verified_payload"], true);

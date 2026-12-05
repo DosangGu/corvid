@@ -118,10 +118,13 @@ Tabs, split panes, Corvid Agent Deck, detach, and daemon-replacement reconnectio
 same session behavior as other connections.
 
 WSL setup reuses the Linux daemon bundle beside Desktop. It asks before installing
-at `~/.corvid/corvid` or upgrading an older managed installation. Daemon
-metadata stays in the distribution's Linux state directory. Existing PATH
-installations are reused. Installation requires the Linux x86_64 bundle described
-above. `--wsl-distribution` and `--ssh-alias` select mutually exclusive destinations.
+to the unified managed daemon store (`daemon-bin/<version>/<target>/corvidd` under
+the Linux daemon state directory) or upgrading an older managed installation. Daemon
+metadata stays in the distribution's Linux state directory. Existing standalone `corvidd`
+PATH installations are reused as externally managed daemons, while hosts with only the
+`corvid` CLI on PATH can still install and upgrade `corvidd` in the managed store.
+Installation requires the Linux x86_64 bundle described above. `--wsl-distribution` and
+`--ssh-alias` select mutually exclusive destinations.
 WSL connections honor an explicit `CORVID_RUNTIME_DIR` and otherwise use
 `$XDG_RUNTIME_DIR/corvid` when its directory and parents pass Corvid's checks.
 If WSLg supplies an unsafe runtime path, Corvid uses its private boot-scoped
@@ -147,15 +150,18 @@ a running daemon with terminal-host support preserves live shells and screen sta
 through the replacement. Clients detach and establish fresh input routes.
 An active paste or unfinished view operation must finish first.
 After a successful update, Desktop
-connects to the updated daemon. For a PATH installation, use its existing
-installation method and reconnect.
+connects to the updated daemon. For a standalone `corvidd` PATH installation, use its
+existing installation method and reconnect; hosts with only the `corvid` CLI on PATH
+can install and upgrade `corvidd` in the managed store directly from Desktop.
 Existing provider processes retain their old observer environment; restart those
 agents to enable updated notification collection after a daemon upgrade.
 
 Linux provisioning uses a POSIX shell and Linux core utilities. The binary
-is installed at `~/.corvid/corvid`. Windows provisioning uses Windows PowerShell
-5.1 and the system `tar.exe` through OpenSSH. It installs at
-`%LOCALAPPDATA%\Corvid-SSH\corvid.exe` with an ACL for the SSH user. The Windows
+is installed at `${XDG_STATE_HOME:-$HOME/.local/state}/corvid/daemon-bin/<version>/<target>/corvidd`
+(migrating legacy `~/.corvid/corvid` installations on upgrade). Windows provisioning uses
+Windows PowerShell 5.1 and the system `tar.exe` through OpenSSH. It installs at
+`%LOCALAPPDATA%\Corvid\daemon\daemon-bin\<version>\<target>\corvidd.exe` with an ACL for
+the SSH user (migrating legacy `%LOCALAPPDATA%\Corvid-SSH\corvid.exe` on upgrade). The Windows
 daemon runs outside the SSH session job and uses the same runtime and state
 paths as the local Windows TUI.
 

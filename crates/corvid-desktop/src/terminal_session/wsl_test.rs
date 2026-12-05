@@ -140,6 +140,7 @@ async fn verify_live_session(
         Duration::from_secs(60),
         remote.upgrade_managed_daemon(
             platform,
+            env!("CARGO_PKG_VERSION"),
             &binary,
             &digest,
             &installed,

@@ -2650,6 +2650,7 @@ async fn run(
                 Some(Action::UpgradeDaemon) => {
                     let upgrade_host = client.link.session().host_id.clone();
                     let upgrade_epoch = client.link.session().server_epoch.clone();
+                    let running_version = client.link.session().daemon_version.clone();
                     let progress = |msg: &str| {
                         let msg = msg.to_owned();
                         shared.update_ui(move |ui| ui.message = msg);
@@ -2663,11 +2664,13 @@ async fn run(
                                 progress,
                             )
                             .await
+                            .map(|()| true)
                         }
                         ControlEndpoint::Ssh(alias) => {
                             remote_bootstrap::upgrade_connected(
                                 &RemoteHost::Ssh(alias.clone()),
                                 &upgrade_host,
+                                running_version.as_deref(),
                                 prompts,
                                 progress,
                             )
@@ -2677,6 +2680,7 @@ async fn run(
                             remote_bootstrap::upgrade_connected(
                                 &RemoteHost::Wsl(distribution.clone()),
                                 &upgrade_host,
+                                running_version.as_deref(),
                                 prompts,
                                 progress,
                             )
@@ -2684,13 +2688,14 @@ async fn run(
                         }
                     };
                     match outcome {
-                        Ok(()) => {
+                        Ok(true) => {
                             return Err(ProtocolFault::new(
                                 "DaemonUnavailable",
                                 "Reconnecting after daemon upgrade…",
                             )
                             .into());
                         }
+                        Ok(false) => {}
                         Err(error) => {
                             let detail = format!("{error:#}");
                             shared.update_ui(move |ui| ui.message = detail);

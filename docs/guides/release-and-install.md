@@ -58,8 +58,9 @@ client reuses a compatible daemon if one is running. When neither a bundle
 nor an installed daemon is available, both clients ask before downloading
 the daemon for their exact release version. The release manifest verifies the
 download before the executable is installed in the private daemon state
-directory. Source builds can use a sibling `corvidd` or set
-`CORVID_DAEMON` to an absolute executable path.
+directory (`daemon-bin/<version>/<target>/corvidd` or `corvidd.exe`, shared with
+Desktop's SSH and WSL managed daemon provisioning). Source builds can use a sibling
+`corvidd` or set `CORVID_DAEMON` to an absolute executable path.
 
 Packaged and source-built `corvidd` use libghostty-vt for new terminals.
 Running terminal hosts keep their current emulator through daemon handoff.

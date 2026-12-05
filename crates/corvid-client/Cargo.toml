@@ -19,6 +19,8 @@ compio = { workspace = true, features = ["macros", "signal"] }
 anyhow.workspace = true
 base64.workspace = true
 corvid-core.workspace = true
+corvid-update.workspace = true
+semver.workspace = true
 tempfile.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 serde.workspace = true
@@ -31,7 +33,6 @@ crossterm.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "term"] }
 
 [target.'cfg(windows)'.dependencies]
-corvid-update.workspace = true
 crossterm = { workspace = true, features = ["events", "windows"] }
 windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading",

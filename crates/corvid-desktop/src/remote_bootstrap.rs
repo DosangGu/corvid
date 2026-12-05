@@ -59,12 +59,12 @@ pub async fn connect(
                 )
                 .into());
             }
-            let Some(platform) = managed_platform(&host) else {
+            let Some(platform) = upgradable_platform(&host) else {
                 prompts
                     .manual_upgrade(
                         host.name(),
                         &format!(
-                            "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}). Update the Corvid installation on PATH using its existing installation method, then reconnect."
+                            "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}). Update the corvidd installation on PATH using its existing installation method, then reconnect."
                         ),
                     )
                     .await;
@@ -74,7 +74,9 @@ pub async fn connect(
                 )
                 .into());
             };
-            let upgrade = match available_upgrade(&host, platform, &host_id).await {
+            let running_version = link.session().daemon_version.as_deref();
+            let upgrade = match available_upgrade(&host, platform, &host_id, running_version).await
+            {
                 Ok(Some(upgrade)) => upgrade,
                 Ok(None) => return Ok((host, link)),
                 Err(error) => {
@@ -89,6 +91,7 @@ pub async fn connect(
                 .await?;
             drop(link);
             apply_upgrade(&host, platform, &upgrade, &progress).await?;
+            let host = host.with_daemon(platform, DaemonInstallation::Managed);
             let link = host.interactive(capabilities).await?;
             verify_host(link.session().host_id.as_str(), Some(&host_id))?;
             Ok((host, link))
@@ -117,26 +120,28 @@ pub async fn connect(
 pub async fn upgrade_connected(
     host: &RemoteHost,
     host_id: &str,
+    running_version: Option<&str>,
     prompts: &Prompts,
     progress: impl Fn(&str),
-) -> Result<()> {
-    let Some(platform) = managed_platform(host) else {
+) -> Result<bool> {
+    let Some(platform) = upgradable_platform(host) else {
         prompts
             .manual_upgrade(
                 host.name(),
-                "Update the Corvid installation on PATH using its existing installation method, then reconnect.",
+                "Update the corvidd installation on PATH using its existing installation method, then reconnect.",
             )
             .await;
-        return Ok(());
+        return Ok(false);
     };
     progress("Checking the remote Corvid version…");
-    let Some(upgrade) = available_upgrade(host, platform, host_id).await? else {
-        return Ok(());
+    let Some(upgrade) = available_upgrade(host, platform, host_id, running_version).await? else {
+        return Ok(false);
     };
     prompts
         .confirm(Operation::Upgrade, host.name(), &upgrade_detail(&upgrade))
         .await?;
-    apply_upgrade(host, platform, &upgrade, &progress).await
+    apply_upgrade(host, platform, &upgrade, &progress).await?;
+    Ok(true)
 }
 
 async fn connect_daemon(
@@ -149,64 +154,41 @@ async fn connect_daemon(
 ) -> Result<(RemoteHost, InteractiveConnection)> {
     progress("Checking the execution host…");
     let platform = host.probe_platform().await?;
-    let mut host = host.with_daemon(platform, DaemonInstallation::Path);
-    let initial = match host.interactive(capabilities.clone()).await {
+    progress("Checking the remote Corvid installation…");
+    let Some(daemon) = host.probe_daemon(platform).await? else {
+        if !explicit {
+            return Err(ProtocolFault::new(
+                "RelayUnavailable",
+                "install corvid on the remote command PATH",
+            )
+            .into());
+        }
+        ensure!(
+            expected_host.is_none(),
+            "Corvid is missing on a previously configured host. Verify the connection before reinstalling"
+        );
+        return install_and_connect(host, platform, capabilities, prompts, &progress).await;
+    };
+
+    let mut host = host.with_daemon(platform, daemon);
+    let connection_error = match host.interactive(capabilities.clone()).await {
         Ok(link) => return Ok((host, link)),
         Err(error) => error,
     };
-    if client_too_old(&initial) {
+    if client_too_old(&connection_error) {
         if explicit {
             prompts
-                .client_upgrade_required(host.name(), &format!("{initial:#}"))
+                .client_upgrade_required(host.name(), &format!("{connection_error:#}"))
                 .await;
         }
-        return Err(initial);
-    }
-    if !needs_upgrade(&initial)
-        && !has_fault(&initial, "RelayUnavailable")
-        && !has_fault(&initial, "DaemonUnavailable")
-    {
-        return Err(initial);
-    }
-
-    progress("Checking the remote Corvid installation…");
-    let (daemon, connection_error) = match host.probe_daemon(platform).await? {
-        Some(DaemonInstallation::Managed) => {
-            host = host.with_daemon(platform, DaemonInstallation::Managed);
-            match host.interactive(capabilities.clone()).await {
-                Ok(link) => return Ok((host, link)),
-                Err(error) => (DaemonInstallation::Managed, error),
-            }
-        }
-        Some(DaemonInstallation::Path) => (DaemonInstallation::Path, initial),
-        None if explicit && has_fault(&initial, "RelayUnavailable") => {
-            ensure!(
-                expected_host.is_none(),
-                "Corvid is missing on a previously configured host. Verify the connection before reinstalling"
-            );
-            let (binary, sha256) = read_bundle(&host, platform).await?;
-            prompts
-                .confirm(
-                    Operation::Install,
-                    host.name(),
-                    "Install and start Corvid on this host.",
-                )
-                .await?;
-            progress("Installing Corvid on the execution host…");
-            host.install_daemon(platform, &binary, &sha256).await?;
-            host = host.with_daemon(platform, DaemonInstallation::Managed);
-            progress("Starting the Corvid daemon…");
-            host.ensure_daemon(platform, DaemonInstallation::Managed)
-                .await?;
-            let link = host.interactive(capabilities).await?;
-            return Ok((host, link));
-        }
-        _ => return Err(initial),
-    };
-
-    if !explicit {
         return Err(connection_error);
     }
+    if !explicit
+        || (!needs_upgrade(&connection_error) && !has_fault(&connection_error, "DaemonUnavailable"))
+    {
+        return Err(connection_error);
+    }
+
     let stopped = has_fault(&connection_error, "DaemonUnavailable");
     let offered_upgrade = if stopped && daemon == DaemonInstallation::Managed {
         prepare_upgrade(&host, platform, daemon, expected_host)
@@ -225,6 +207,19 @@ async fn connect_daemon(
                         Ok(link) => return Ok((host, link)),
                         Err(error) => error,
                     },
+                    Err(error)
+                        if daemon == DaemonInstallation::PathCli
+                            && has_fault(&error, "DaemonMissing") =>
+                    {
+                        return install_and_connect(
+                            host,
+                            platform,
+                            capabilities,
+                            prompts,
+                            &progress,
+                        )
+                        .await;
+                    }
                     Err(error) => error,
                 }
             } else {
@@ -254,6 +249,33 @@ async fn connect_daemon(
         .confirm(Operation::Upgrade, host.name(), &upgrade_detail(&upgrade))
         .await?;
     apply_upgrade(&host, platform, &upgrade, &progress).await?;
+    host = host.with_daemon(platform, DaemonInstallation::Managed);
+    let link = host.interactive(capabilities).await?;
+    Ok((host, link))
+}
+
+async fn install_and_connect(
+    host: RemoteHost,
+    platform: HostPlatform,
+    capabilities: Vec<String>,
+    prompts: &Prompts,
+    progress: impl Fn(&str),
+) -> Result<(RemoteHost, InteractiveConnection)> {
+    let (binary, sha256) = read_bundle(&host, platform).await?;
+    prompts
+        .confirm(
+            Operation::Install,
+            host.name(),
+            "Install and start Corvid on this host.",
+        )
+        .await?;
+    progress("Installing Corvid on the execution host…");
+    host.install_daemon(platform, env!("CARGO_PKG_VERSION"), &binary, &sha256)
+        .await?;
+    let host = host.with_daemon(platform, DaemonInstallation::Managed);
+    progress("Starting the Corvid daemon…");
+    host.ensure_daemon(platform, DaemonInstallation::Managed)
+        .await?;
     let link = host.interactive(capabilities).await?;
     Ok((host, link))
 }
@@ -267,6 +289,7 @@ async fn apply_upgrade(
     progress("Upgrading the Corvid daemon on the execution host…");
     host.upgrade_managed_daemon(
         platform,
+        env!("CARGO_PKG_VERSION"),
         &upgrade.binary,
         &upgrade.sha256,
         &upgrade.installed,
@@ -277,15 +300,23 @@ async fn apply_upgrade(
     Ok(())
 }
 
-fn managed_platform(host: &RemoteHost) -> Option<HostPlatform> {
+fn daemon_installation(host: &RemoteHost) -> Option<(HostPlatform, DaemonInstallation)> {
     match host {
-        RemoteHost::Ssh(alias) => alias.daemon().and_then(|(platform, daemon)| {
-            (daemon == DaemonInstallation::Managed).then_some(platform)
-        }),
-        RemoteHost::Wsl(distribution) => (distribution.daemon()
-            == Some(DaemonInstallation::Managed))
-        .then_some(HostPlatform::Linux),
+        RemoteHost::Ssh(alias) => alias.daemon(),
+        RemoteHost::Wsl(distribution) => distribution
+            .daemon()
+            .map(|daemon| (HostPlatform::Linux, daemon)),
     }
+}
+
+fn upgradable_platform(host: &RemoteHost) -> Option<HostPlatform> {
+    daemon_installation(host).and_then(|(platform, daemon)| {
+        matches!(
+            daemon,
+            DaemonInstallation::Managed | DaemonInstallation::PathCli
+        )
+        .then_some(platform)
+    })
 }
 
 fn verify_host(actual: &str, expected: Option<&str>) -> Result<()> {
@@ -318,13 +349,41 @@ async fn available_upgrade(
     host: &RemoteHost,
     platform: HostPlatform,
     host_id: &str,
+    running_version: Option<&str>,
 ) -> Result<Option<Upgrade>> {
-    let installed = host
-        .daemon_version(platform, DaemonInstallation::Managed)
-        .await?;
-    if !bundled_is_newer(&installed)? {
-        return Ok(None);
-    }
+    let daemon = daemon_installation(host)
+        .map(|(_, daemon)| daemon)
+        .unwrap_or(DaemonInstallation::Managed);
+    let installed = match daemon {
+        DaemonInstallation::Managed => {
+            let on_disk = host
+                .daemon_version(platform, DaemonInstallation::Managed)
+                .await?;
+            if bundled_is_newer(&on_disk)? {
+                on_disk
+            } else if let Some(running) =
+                running_version.filter(|r| bundled_is_newer(r).unwrap_or(false))
+            {
+                running.to_owned()
+            } else {
+                return Ok(None);
+            }
+        }
+        DaemonInstallation::PathCli => {
+            let installed = match running_version {
+                Some(running) => running.to_owned(),
+                None => {
+                    host.daemon_version(platform, DaemonInstallation::PathCli)
+                        .await?
+                }
+            };
+            if !bundled_is_newer(&installed)? {
+                return Ok(None);
+            }
+            installed
+        }
+        DaemonInstallation::Path => return Ok(None),
+    };
     load_upgrade(host, platform, installed, Some(host_id))
         .await
         .map(Some)
@@ -344,8 +403,11 @@ async fn prepare_upgrade(
     expected_host: Option<&str>,
 ) -> Result<Upgrade> {
     ensure!(
-        daemon == DaemonInstallation::Managed,
-        "Update the Corvid installation on PATH using its existing installation method, then reconnect."
+        matches!(
+            daemon,
+            DaemonInstallation::Managed | DaemonInstallation::PathCli
+        ),
+        "Update the corvidd installation on PATH using its existing installation method, then reconnect."
     );
     let installed = host.daemon_version(platform, daemon).await?;
     ensure!(

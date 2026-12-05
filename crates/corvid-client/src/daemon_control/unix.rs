@@ -89,30 +89,46 @@ pub async fn upgrade_managed(
     previous_version: &str,
     expected_host: Option<Uuid>,
 ) -> Result<()> {
+    let own_version = env!("CARGO_PKG_VERSION");
     let staged = env::current_exe()?;
-    let home = env::var_os("HOME").context("HOME is unavailable")?;
-    let root = PathBuf::from(home).join(".corvid");
+    let state = super::state_path(None)?;
+    let store = state.join("daemon-bin");
+    let install_dir = corvid_update::daemon::install_directory(&state, own_version)?;
     ensure!(
-        staged.parent() == Some(root.as_path())
+        staged.parent() == Some(install_dir.as_path())
             && staged
                 .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvid.")),
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvidd.")),
         "the managed upgrade must run from a staged Corvid binary"
     );
-    let installed = root.join("corvid");
+    let _store_dir = RuntimeDir::open(&store)?;
+    let _install_dir = RuntimeDir::open(&install_dir)?;
+    let installed = install_dir.join(corvid_update::daemon::EXECUTABLE);
     let runtime = RuntimeDir::create_all(path)?;
     let _startup = upgrade_lock(&runtime).await?;
-    super::verify_installed_version(&installed, previous_version).await?;
+    let legacy_binary = validated_legacy_binary();
+    super::verify_managed_upgrade(
+        runtime.path(),
+        &state,
+        own_version,
+        previous_version,
+        legacy_binary.as_deref(),
+    )
+    .await?;
 
-    let backup = tempfile::tempdir_in(&root)?;
-    let previous = backup.path().join("corvid");
-    fs::hard_link(&installed, &previous).context("saving the previous Corvid binary")?;
+    let previous_running = running_image(&runtime).await;
+    let backup = tempfile::tempdir_in(&install_dir)?;
+    let previous_same = backup.path().join(corvid_update::daemon::EXECUTABLE);
+    let had_same_version = installed.exists();
+    if had_same_version {
+        fs::hard_link(&installed, &previous_same).context("saving the previous Corvid binary")?;
+    }
     let target = stop_for_upgrade(&runtime, expected_host).await?;
     if target.is_none()
         && let Some(host) = expected_host
     {
         ensure!(
-            super::identity::stored_host_id(&super::state_path(None)?)? == Some(host),
+            super::identity::stored_host_id(&state)? == Some(host),
             ProtocolFault::new(
                 "HostMismatch",
                 "SSH alias points to a different Corvid host"
@@ -127,18 +143,39 @@ pub async fn upgrade_managed(
         fs::rename(&staged, &installed).context("publishing the updated Corvid binary")?;
     }
     let result = finish_upgrade(&runtime, target.as_ref(), &installed).await;
-    if result.is_err()
-        && let Some(_instance) = try_lock(runtime.lock_instance())?
-    {
-        fs::rename(previous, installed).context("restoring the previous Corvid binary")?;
-        drop(_instance);
-        if target.is_some() {
-            finish_upgrade(&runtime, target.as_ref(), &root.join("corvid"))
-                .await
-                .context("restarting the previous Corvid daemon after the update failed")?;
+    if result.is_err() {
+        if let Some(_instance) = try_lock(runtime.lock_instance())? {
+            if had_same_version {
+                fs::rename(&previous_same, &installed)
+                    .context("restoring the previous Corvid binary")?;
+            } else {
+                let _ = fs::remove_file(&installed);
+            }
+            drop(_instance);
+            if target.is_some()
+                && let Some(ref previous_exe) = previous_running
+                && previous_exe.is_file()
+            {
+                finish_upgrade(&runtime, target.as_ref(), previous_exe)
+                    .await
+                    .context("restarting the previous Corvid daemon after the update failed")?;
+            }
         }
+        return result;
+    }
+    if let Some(legacy) = legacy_binary {
+        let _ = fs::remove_file(&legacy);
     }
     result
+}
+
+fn validated_legacy_binary() -> Option<PathBuf> {
+    let home = env::var_os("HOME")?;
+    let legacy_root = PathBuf::from(home).join(".corvid");
+    let _dir = RuntimeDir::open(&legacy_root).ok()?;
+    let candidate = legacy_root.join("corvid");
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    (meta.is_file() && !meta.file_type().is_symlink()).then_some(candidate)
 }
 
 async fn upgrade_lock(runtime: &RuntimeDir) -> Result<Flock<File>> {
