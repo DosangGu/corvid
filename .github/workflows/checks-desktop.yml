@@ -97,13 +97,14 @@ jobs:
           cargo build --locked -p corvid-daemon -p corvid-tui -p corvid-desktop
           xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/ui/linux/test_desktop.py --build target/debug --standalone-daemon
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *desktop-check-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/debug
 
   native-fonts:
@@ -149,11 +150,12 @@ jobs:
         timeout-minutes: 10
         run: cargo test --locked -p corvid-tui --test windows_daemon
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *desktop-fonts-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/debug

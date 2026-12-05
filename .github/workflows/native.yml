@@ -125,13 +125,15 @@ jobs:
           path: target/dist/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *runtime-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.runtime }}/release
 
   linux-desktop:
@@ -198,13 +200,15 @@ jobs:
           path: target/desktop-binaries/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *desktop-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' || inputs.qualify }}
           profile-dirs: target/release target/${{ matrix.desktop }}/release
 
   linux-desktop-ui:
@@ -377,13 +381,15 @@ jobs:
           path: target/dist/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *runtime-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.runtime }}/release
 
   windows-desktop:
@@ -431,13 +437,15 @@ jobs:
           path: target/desktop-binaries/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *desktop-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.desktop }}/release
 
   macos-runtime:
@@ -502,13 +510,15 @@ jobs:
           path: target/dist/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *runtime-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.runtime }}/release
 
   macos-desktop:
@@ -551,11 +561,13 @@ jobs:
           path: target/desktop-binaries/
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *desktop-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.desktop }}/release

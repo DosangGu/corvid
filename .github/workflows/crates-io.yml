@@ -107,11 +107,13 @@ jobs:
           cargo install --locked --registry crates-io --root "$install_root" --version "$version" corvid-tui
           test "$("$install_root/bin/corvid" --version)" = "corvid $version"
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *source-packages-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: 'false'
           profile-dirs: target/crates-io/debug

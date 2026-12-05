@@ -108,13 +108,14 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release/corvidd
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *wsl-daemon-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/release target/x86_64-unknown-linux-musl/release
 
   lifecycle:
@@ -157,11 +158,12 @@ jobs:
           if ($artifacts.Length -ne 1) { throw 'Expected one Desktop test executable' }
           python deploy/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --daemon target/wsl/corvidd --desktop-test $artifacts[0].executable
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *wsl-lifecycle-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/release target/x86_64-pc-windows-msvc/release

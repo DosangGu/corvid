@@ -9,6 +9,16 @@ on:
       - '.github/workflows/checks-release.yml'
       - 'deploy/release-notes.md'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/actions/install-zig/**'
+      - '.github/actions/rust-cache/**'
+      - '.github/workflows/checks-release.yml'
+      - '.github/workflows/native.yml'
   schedule:
     # Run full cross-platform release qualification 4 times daily
     # (01:00, 07:00, 13:00, 19:00 UTC / 10:00, 16:00, 22:00, 04:00 KST).
@@ -28,6 +38,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
       deployments: read
       pull-requests: read
     outputs:
@@ -39,6 +50,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           CURRENT_SHA: ${{ github.sha }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -74,19 +86,24 @@ jobs:
             exit 0
           fi
 
-          if [[ "$EVENT_NAME" != "schedule" ]]; then
-            echo "Running release qualification for event '$EVENT_NAME'."
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            touches_release_notes=$(
+              gh api "repos/$GH_REPO/commits/$CURRENT_SHA" |
+                jq -r '[.files[]? | select(.filename == "deploy/release-notes.md")] | length'
+            )
+            if [[ "$touches_release_notes" != "0" ]]; then
+              echo "Skipping main push run: commit $CURRENT_SHA modifies deploy/release-notes.md (avoid overlapping with release tag push)."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Running release qualification for main push commit $CURRENT_SHA."
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          last_sha=$(
-            gh api "repos/$GH_REPO/deployments?environment=Release%20check&per_page=1" |
-              jq -r '.[0].sha // ""'
-          )
-          if [[ "$last_sha" == "$CURRENT_SHA" ]]; then
-            echo "Skipping scheduled run: Release check already ran for commit $CURRENT_SHA."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" != "schedule" ]]; then
+            echo "Running release qualification for event '$EVENT_NAME'."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -99,6 +116,23 @@ jobs:
             echo "Skipping scheduled run: another Checks / Release run is already active for commit $CURRENT_SHA."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          last_sha=$(
+            gh api "repos/$GH_REPO/deployments?environment=Release%20check&per_page=1" |
+              jq -r '.[0].sha // ""'
+          )
+          if [[ "$last_sha" == "$CURRENT_SHA" ]]; then
+            main_caches=$(gh api "repos/$GH_REPO/actions/caches?ref=refs/heads/main&per_page=100")
+            sources_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("cargo-sources-"))] | length' <<< "$main_caches")
+            source_pkg_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("source-packages-"))] | length' <<< "$main_caches")
+            desktop_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("desktop-"))] | length' <<< "$main_caches")
+            if (( sources_caches >= 3 && source_pkg_caches >= 3 && desktop_caches >= 5 )); then
+              echo "Skipping scheduled run: Release check already ran for commit $CURRENT_SHA and main caches are populated."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Release check ran for commit $CURRENT_SHA, but refs/heads/main caches are incomplete (sources=$sources_caches source-packages=$source_pkg_caches desktop=$desktop_caches). Running to repopulate."
           fi
 
           echo "Running scheduled release qualification for commit $CURRENT_SHA (last recorded: ${last_sha:-none})."
@@ -144,13 +178,15 @@ jobs:
           target-restore-keys: source-packages-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/crates_io.py') }}-
       - run: python deploy/crates_io.py verify
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *source-packages-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' || (runner.os == 'Linux' && github.event_name == 'push' && github.ref_type == 'tag') }}
           profile-dirs: target/crates-io/debug
 
   record-environment:

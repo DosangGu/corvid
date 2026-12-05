@@ -14,12 +14,18 @@ outputs:
   sources-cache-hit:
     description: Whether the shared Cargo sources cache was an exact hit
     value: ${{ steps.sources.outputs.cache-hit }}
+  sources-matched-key:
+    description: Matched cache key for the shared Cargo sources cache (empty on total miss)
+    value: ${{ steps.sources.outputs.cache-matched-key }}
   sources-primary-key:
     description: Primary cache key for the shared Cargo sources cache
     value: ${{ steps.sources.outputs.cache-primary-key }}
   target-cache-hit:
     description: Whether the per-target cache was an exact hit
     value: ${{ steps.target.outputs.cache-hit }}
+  target-matched-key:
+    description: Matched cache key for the per-target cache (empty on total miss)
+    value: ${{ steps.target.outputs.cache-matched-key }}
   target-primary-key:
     description: Primary cache key for the per-target cache
     value: ${{ steps.target.outputs.cache-primary-key }}
