@@ -628,6 +628,27 @@ impl DirectWorkspace {
                     .map(|snap| (id.clone(), Arc::new(snap.into_screen())))
             })
             .collect();
+        let pane_images: HashMap<String, Vec<corvid_protocol::wire::TerminalImagePlacement>> = self
+            .panes
+            .iter()
+            .map(|(id, pane)| {
+                (
+                    id.clone(),
+                    pane.screen.image_placements().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let pane_cell_sizes: HashMap<String, (u32, u32)> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+            .map(|(id, pane)| {
+                (
+                    id.clone(),
+                    (pane.grid.cell_width_px, pane.grid.cell_height_px),
+                )
+            })
+            .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
 
         shared.publish_view(move |state: &mut Snapshot| {
@@ -649,6 +670,8 @@ impl DirectWorkspace {
             ui.message.clear();
 
             state.pane_screens = Arc::new(pane_screens);
+            state.pane_images = Arc::new(pane_images);
+            state.pane_cell_sizes = Arc::new(pane_cell_sizes);
             state.pane_order = pane_order;
             state.active_screen_ready = active_screen_ready;
             state.meta = meta;

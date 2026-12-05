@@ -33,11 +33,16 @@ impl PendingImageChunks {
 pub(super) struct TerminalImageCache {
     entries: VecDeque<((String, u32, u64), Arc<gpui::RenderImage>)>,
     pending: HashMap<(String, u32, u64), PendingImageChunks>,
+    evicted: Vec<Arc<gpui::RenderImage>>,
 }
 
 impl TerminalImageCache {
     const MAX_IMAGES: usize = 64;
     const MAX_PENDING: usize = 16;
+
+    pub(super) fn drain_evicted(&mut self) -> Vec<Arc<gpui::RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
 
     pub(super) fn get(
         &mut self,
@@ -75,10 +80,19 @@ impl TerminalImageCache {
             return false;
         };
         let key = (pane_id.to_owned(), image_id, generation);
-        self.entries.retain(|(existing, _)| existing != &key);
+        self.entries.retain(|(existing, img)| {
+            if existing == &key {
+                self.evicted.push(img.clone());
+                false
+            } else {
+                true
+            }
+        });
         self.entries.push_back((key, image));
         while self.entries.len() > Self::MAX_IMAGES {
-            self.entries.pop_front();
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.evicted.push(evicted);
+            }
         }
         true
     }
@@ -227,6 +241,8 @@ mod tests {
         }
         assert!(!cache.has("p1", 1, 1));
         assert!(!cache.has("p1", 2, 1));
+        assert_eq!(cache.drain_evicted().len(), 2);
+        assert!(cache.drain_evicted().is_empty());
     }
 
     #[test]

@@ -402,6 +402,8 @@ pub enum WheelTarget {
 struct Snapshot {
     ui: Arc<Ui>,
     pane_screens: Arc<HashMap<String, Arc<Screen>>>,
+    pane_images: Arc<HashMap<String, Vec<corvid_protocol::wire::TerminalImagePlacement>>>,
+    pane_cell_sizes: Arc<HashMap<String, (u32, u32)>>,
     pane_order: VecDeque<String>,
     active_screen_ready: bool,
     meta: corvid_protocol::TerminalFrameMeta,
@@ -471,6 +473,8 @@ fn cache_pane_screen(state: &mut Snapshot, pane_id: String, screen: Arc<Screen>)
             continue;
         }
         screens.remove(&oldest);
+        Arc::make_mut(&mut state.pane_images).remove(&oldest);
+        Arc::make_mut(&mut state.pane_cell_sizes).remove(&oldest);
     }
 }
 
@@ -563,6 +567,8 @@ impl Shared {
                 direct_mode: destination.is_direct(),
             }),
             pane_screens: Arc::new(HashMap::new()),
+            pane_images: Arc::new(HashMap::new()),
+            pane_cell_sizes: Arc::new(HashMap::new()),
             pane_order: VecDeque::new(),
             active_screen_ready: false,
             meta: corvid_protocol::TerminalFrameMeta::default(),
@@ -608,6 +614,13 @@ impl Shared {
             view_change: Arc::new(AtomicBool::new(false)),
             images: Arc::new(std::sync::Mutex::new(TerminalImageCache::default())),
         }
+    }
+
+    pub(super) fn take_evicted_images(&self) -> Vec<Arc<gpui::RenderImage>> {
+        self.images
+            .lock()
+            .ok()
+            .map_or_else(Vec::new, |mut cache| cache.drain_evicted())
     }
 
     pub(super) fn ingest_terminal_image(&self, chunk: corvid_protocol::wire::TerminalImage) {
@@ -699,8 +712,10 @@ impl Shared {
         meta: corvid_protocol::TerminalFrameMeta,
     ) {
         self.edit(move |state| {
+            let images = meta.image_placements.clone();
             state.meta = meta;
             state.active_screen_ready = true;
+            Arc::make_mut(&mut state.pane_images).insert(pane_id.clone(), images);
             cache_pane_screen(state, pane_id, screen);
             Changed::Screen
         });
@@ -718,8 +733,12 @@ impl Shared {
             Arc::make_mut(&mut state.ui).inventory = Some(inventory);
             if !removed_panes.is_empty() {
                 let screens = Arc::make_mut(&mut state.pane_screens);
+                let images = Arc::make_mut(&mut state.pane_images);
+                let cell_sizes = Arc::make_mut(&mut state.pane_cell_sizes);
                 for pane_id in &removed_panes {
                     screens.remove(pane_id);
+                    images.remove(pane_id);
+                    cell_sizes.remove(pane_id);
                 }
                 state.pane_order.retain(|id| !removed_panes.contains(id));
             }
@@ -1303,6 +1322,14 @@ impl Session {
         self.shared.screen_changed.subscribe()
     }
 
+    pub fn take_evicted_images(&self) -> Vec<Arc<gpui::RenderImage>> {
+        self.shared.take_evicted_images()
+    }
+
+    pub fn pane_cell_size(&self, pane: &str) -> Option<(u32, u32)> {
+        self.shared.snapshot().pane_cell_sizes.get(pane).copied()
+    }
+
     pub fn resolved_image_placements(
         &self,
         pane: &str,
@@ -1311,15 +1338,19 @@ impl Session {
         Arc<gpui::RenderImage>,
     )> {
         let snapshot = self.shared.snapshot();
-        if !snapshot.active_screen_ready || !in_pane(&snapshot.ui, pane) {
+        let active = in_pane(&snapshot.ui, pane);
+        if (active && !snapshot.active_screen_ready)
+            || (!active && !snapshot.pane_screens.contains_key(pane))
+        {
             return Vec::new();
         }
+        let Some(placements) = snapshot.pane_images.get(pane) else {
+            return Vec::new();
+        };
         let Ok(mut cache) = self.shared.images.lock() else {
             return Vec::new();
         };
-        snapshot
-            .meta
-            .image_placements
+        placements
             .iter()
             .filter_map(|placement| {
                 cache
@@ -3069,11 +3100,19 @@ impl Client<'_> {
         let terminal_id = self.route.terminal_id.clone();
         let changing = self.pending.is_some();
         let revision = self.route.view_revision;
+        let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
+            .then_some((self.grid.cell_width_px, self.grid.cell_height_px));
+        let pane_id = selected.pane_id.clone();
         self.shared.publish_view(move |state| {
             let ui = Arc::make_mut(&mut state.ui);
             if !ui.connected {
                 Arc::make_mut(&mut state.pane_screens).clear();
+                Arc::make_mut(&mut state.pane_images).clear();
+                Arc::make_mut(&mut state.pane_cell_sizes).clear();
                 state.pane_order.clear();
+            }
+            if let Some(size) = cell_size {
+                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id, size);
             }
             ui.selected = Some(selected);
             ui.terminal_id = Some(terminal_id);
@@ -4077,5 +4116,85 @@ mod grid_tests {
         )
         .unwrap();
         assert_eq!(wheel, b"\x1b[<64;145;72M");
+    }
+
+    #[test]
+    fn split_pane_image_placements_persist_across_focus_switch_and_clear_on_removal() {
+        use corvid_protocol::ansi_screen::Screen;
+        use corvid_protocol::wire::ViewSelection;
+        use image::ImageEncoder;
+
+        let runtime = corvid_async::task::SharedWorker::new("split-images-test").unwrap();
+        let shared = Arc::new(super::Shared::new(&super::Destination::Local, &runtime));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        shared.cache_png_image("p1", 7, 1, &png);
+        shared.cache_png_image("p2", 8, 1, &png);
+
+        let p1_placement = corvid_protocol::wire::TerminalImagePlacement {
+            image_id: 7,
+            image_generation: 1,
+            grid_cols: 1,
+            grid_rows: 1,
+            ..Default::default()
+        };
+        let p2_placement = corvid_protocol::wire::TerminalImagePlacement {
+            image_id: 8,
+            image_generation: 1,
+            grid_cols: 1,
+            grid_rows: 1,
+            ..Default::default()
+        };
+
+        shared.publish_view(|state| {
+            let ui = Arc::make_mut(&mut state.ui);
+            ui.connected = true;
+            ui.selected = Some(ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                pane_id: "p1".into(),
+            });
+        });
+        shared.publish_active_screen(
+            "p1".into(),
+            Arc::new(Screen::new(Grid::new(4, 4).rows, Grid::new(4, 4).cols)),
+            corvid_protocol::TerminalFrameMeta {
+                image_placements: vec![p1_placement],
+                ..Default::default()
+            },
+        );
+
+        // Switch focus to p2; p1's image placement remains available for split rendering.
+        shared.publish_view(|state| {
+            let ui = Arc::make_mut(&mut state.ui);
+            ui.selected = Some(ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                pane_id: "p2".into(),
+            });
+        });
+        shared.publish_active_screen(
+            "p2".into(),
+            Arc::new(Screen::new(Grid::new(4, 4).rows, Grid::new(4, 4).cols)),
+            corvid_protocol::TerminalFrameMeta {
+                image_placements: vec![p2_placement],
+                ..Default::default()
+            },
+        );
+
+        let session = super::Session {
+            shared: Arc::clone(&shared),
+            actions: mpsc::channel(1).0,
+            size: watch::channel((0, 0, Grid::new(2, 2))).0,
+        };
+        assert_eq!(session.resolved_image_placements("p1").len(), 1);
+        assert_eq!(session.resolved_image_placements("p2").len(), 1);
+
+        // Removing p1 clears its cached image placements.
+        shared.update_inventory(Arc::new(super::Inventory::default()), vec!["p1".into()]);
+        assert!(session.resolved_image_placements("p1").is_empty());
+        assert_eq!(session.resolved_image_placements("p2").len(), 1);
     }
 }
