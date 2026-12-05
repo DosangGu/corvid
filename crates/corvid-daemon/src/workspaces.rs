@@ -160,6 +160,7 @@ pub(crate) struct Registry {
     publication: Publication,
     titles: Arc<HashMap<Uuid, String>>,
     terminals: HashMap<Uuid, Location>,
+    terminal_hosts: HashMap<Uuid, (Option<String>, bool)>,
     clients: HashMap<Uuid, Client>,
     controllers: Controllers,
     generation: u64,
@@ -240,6 +241,7 @@ impl Workspaces {
                 publication,
                 titles: Arc::default(),
                 terminals: HashMap::new(),
+                terminal_hosts: HashMap::new(),
                 clients: HashMap::new(),
                 controllers: Controllers::default(),
                 generation: 0,
@@ -798,10 +800,22 @@ impl Workspaces {
                     .get(&location.pane)
                     .cloned()
                     .unwrap_or_default();
+                let (host_version, host_outdated) = registry
+                    .terminal_hosts
+                    .get(&terminal)
+                    .cloned()
+                    .unwrap_or_default();
                 registry.publish_layout(
                     layout,
                     vec![terminal_projection(
-                        terminal, location, status, directory, context, user_vars,
+                        terminal,
+                        location,
+                        status,
+                        directory,
+                        context,
+                        user_vars,
+                        host_version,
+                        host_outdated,
                     )],
                 );
                 Ok(TabMoved {
@@ -810,6 +824,53 @@ impl Workspaces {
                 })
             })
             .await
+    }
+
+    pub(crate) async fn restart_terminal(
+        &self,
+        client_id: Uuid,
+        target: Location,
+    ) -> Reply<(Uuid, Option<InputRoute>)> {
+        let (handle, cwd) = self
+            .transaction(move |registry, _| {
+                let client = registry.clients.get(&client_id).ok_or_else(target_gone)?;
+                let pane_writer = client.keymap.pane_writer;
+                if pane_writer {
+                    registry.require_pane_writer(client_id, target)?;
+                } else {
+                    registry.require_writer(client_id, target.workspace)?;
+                }
+                let layout = registry.metadata.layout();
+                if !layout.contains(target) {
+                    return Err(target_gone());
+                }
+                registry.check_pane_available(client_id, target)?;
+                if registry
+                    .closing
+                    .iter()
+                    .any(|closing| closing.contains(target))
+                {
+                    return Err(input_busy());
+                }
+                let slot = registry.slots.get(&target.pane).ok_or_else(target_gone)?;
+                let cwd = saved_directory(&layout, target);
+                Ok((slot.terminal.clone(), cwd))
+            })
+            .await?;
+
+        let (new_id, new_route) = handle.restart(cwd).await?;
+        if let Some(route) = new_route {
+            self.transaction(move |registry, _| {
+                if let Some(client) = registry.clients.get_mut(&client_id)
+                    && let Some(view) = &mut client.view
+                    && view.location == target
+                {
+                    view.route = route;
+                }
+            })
+            .await;
+        }
+        Ok((new_id, new_route))
     }
 
     pub(crate) async fn reorder_tab(
@@ -1173,8 +1234,16 @@ impl Registry {
         self.publication.commit(projections);
     }
 
-    pub(crate) fn terminal_started(&mut self, id: Uuid, location: Location) {
+    pub(crate) fn terminal_started(
+        &mut self,
+        id: Uuid,
+        location: Location,
+        host_version: Option<String>,
+        host_outdated: bool,
+    ) {
         self.terminals.insert(id, location);
+        self.terminal_hosts
+            .insert(id, (host_version.clone(), host_outdated));
         self.publish(vec![terminal_projection(
             id,
             location,
@@ -1182,6 +1251,8 @@ impl Registry {
             None,
             None,
             Vec::new(),
+            host_version,
+            host_outdated,
         )]);
     }
 
@@ -1236,6 +1307,8 @@ impl Registry {
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
             .publish_program_status(location.pane, final_status.clone());
+        let (host_version, host_outdated) =
+            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
             id,
             location,
@@ -1243,6 +1316,8 @@ impl Registry {
             directory,
             context,
             user_vars,
+            host_version,
+            host_outdated,
         )]);
     }
 
@@ -1286,8 +1361,17 @@ impl Registry {
             .unwrap_or_default();
         self.metadata
             .publish_reported_directory(location.pane, directory.clone());
+        let (host_version, host_outdated) =
+            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context, user_vars,
+            id,
+            location,
+            status,
+            directory,
+            context,
+            user_vars,
+            host_version,
+            host_outdated,
         )]);
     }
 
@@ -1309,8 +1393,17 @@ impl Registry {
             .unwrap_or_default();
         self.metadata
             .publish_execution_context(location.pane, context.clone());
+        let (host_version, host_outdated) =
+            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context, user_vars,
+            id,
+            location,
+            status,
+            directory,
+            context,
+            user_vars,
+            host_version,
+            host_outdated,
         )]);
     }
 
@@ -1328,8 +1421,17 @@ impl Registry {
         let context = display.execution_contexts.get(&location.pane).cloned();
         self.metadata
             .publish_user_vars(location.pane, user_vars.clone());
+        let (host_version, host_outdated) =
+            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
-            id, location, status, directory, context, user_vars,
+            id,
+            location,
+            status,
+            directory,
+            context,
+            user_vars,
+            host_version,
+            host_outdated,
         )]);
     }
 
@@ -1365,6 +1467,7 @@ impl Registry {
 
     pub(crate) fn terminal_closed(&mut self, id: Uuid, _association: Option<Uuid>) {
         self.agents.retire_osc_terminal(id);
+        self.terminal_hosts.remove(&id);
         if let Some(location) = self.terminals.remove(&id) {
             self.metadata.publish_program_status(location.pane, None);
             self.metadata
@@ -1719,6 +1822,7 @@ impl Registry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn terminal_projection(
     id: Uuid,
     location: Location,
@@ -1726,6 +1830,8 @@ fn terminal_projection(
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     user_vars: Vec<corvid_protocol::wire::UserVar>,
+    host_version: Option<String>,
+    host_outdated: bool,
 ) -> Projection {
     let state = TerminalState {
         terminal_id: id.to_string(),
@@ -1734,6 +1840,8 @@ fn terminal_projection(
         reported_directory,
         execution_context,
         user_vars,
+        host_version,
+        host_outdated,
     };
     (
         Group::Terminal(id),
@@ -2367,6 +2475,7 @@ mod title_tests {
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_hosts: HashMap::new(),
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
@@ -2472,5 +2581,60 @@ mod shutdown_tests {
                 "unexpected error: {error:#}"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use corvid_core::layout::Layout;
+    use uuid::Uuid;
+
+    use super::{Agents, Controllers, MetadataUpdates, Publication, Registry, projection};
+
+    #[test]
+    fn registry_terminal_started_projects_host_version_and_outdated_flag() {
+        let layout = Layout::empty_terminal();
+        let initial = layout.primary().expect("initial pane");
+        let metadata = MetadataUpdates::in_memory(layout.clone());
+        let mut registry = Registry {
+            agents: Agents::default(),
+            metadata,
+            publication: Publication::seed(projection::layout(&layout)),
+            titles: Arc::default(),
+            terminals: HashMap::new(),
+            terminal_hosts: HashMap::new(),
+            clients: HashMap::new(),
+            controllers: Controllers::default(),
+            generation: 0,
+            claims: HashMap::new(),
+            pane_claims: HashMap::new(),
+            closing: Vec::new(),
+            slots: HashMap::new(),
+            retired: Vec::new(),
+            restores: HashMap::new(),
+        };
+        let old_id = Uuid::new_v4();
+        registry.terminal_started(old_id, initial, Some("0.8.2".into()), true);
+        assert_eq!(
+            registry.terminal_hosts.get(&old_id),
+            Some(&(Some("0.8.2".into()), true))
+        );
+        registry.terminal_closed(old_id, None);
+        assert!(!registry.terminal_hosts.contains_key(&old_id));
+
+        let new_id = Uuid::new_v4();
+        registry.terminal_started(
+            new_id,
+            initial,
+            Some(env!("CARGO_PKG_VERSION").into()),
+            false,
+        );
+        assert_eq!(
+            registry.terminal_hosts.get(&new_id),
+            Some(&(Some(env!("CARGO_PKG_VERSION").into()), false))
+        );
     }
 }

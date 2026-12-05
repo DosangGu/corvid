@@ -357,7 +357,6 @@ impl Backend {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn host_version(&self) -> Option<String> {
         match self {
             Self::Local(_) => Some(env!("CARGO_PKG_VERSION").to_owned()),
@@ -365,7 +364,6 @@ impl Backend {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn host_outdated(&self) -> bool {
         match self {
             Self::Local(_) => false,

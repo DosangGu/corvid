@@ -355,6 +355,7 @@ impl Session {
                 | Body::CreateView(_)
                 | Body::RenameView(_)
                 | Body::CloseView(_)
+                | Body::RestartTerminal(_)
                 | Body::FocusViewAgent(_)
                 | Body::SetPreviewTab(_)
                 | Body::ReadTerminalHistory(_)

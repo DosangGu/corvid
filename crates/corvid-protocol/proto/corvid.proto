@@ -115,6 +115,8 @@ message Envelope {
     UpdateTerminalColors update_terminal_colors = 147;
     TerminalImage terminal_image = 148;
     TerminalDndRequest terminal_dnd_request = 149;
+    RestartTerminal restart_terminal = 150;
+    TerminalRestarted terminal_restarted = 151;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -778,6 +780,10 @@ message TerminalState {
   ReportedDirectory reported_directory = 4;
   ExecutionContext execution_context = 5;
   repeated UserVar user_vars = 6;
+  // Backing terminal-host version when reported; absent for pre-version legacy hosts.
+  optional string host_version = 7;
+  // True when the backing terminal-host is older than the running daemon.
+  bool host_outdated = 8;
 }
 
 message UserVar {
@@ -1327,6 +1333,16 @@ message CloseView {
   string workspace_id = 2;
   optional string tab_id = 3;
   optional string pane_id = 4;
+}
+
+message RestartTerminal {
+  optional uint64 expected_view_revision = 1;
+  ViewSelection location = 2;
+}
+
+message TerminalRestarted {
+  string terminal_id = 1;
+  RouteToken route_token = 2;
 }
 
 message SetPreviewTab {
