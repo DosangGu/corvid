@@ -8,6 +8,7 @@ on:
       - '.github/workflows/checks-tui.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/install-zig/**'
+      - '.github/actions/save-rust-cache/**'
       - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -55,14 +56,15 @@ jobs:
           echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rust-cache
         with:
-          path: |
+          path: &tui-cache-paths |
             ~/.cargo/registry
             ~/.cargo/git
             target/debug
-          key: checks-tui-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-tui.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: checks-tui-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-tui.yml') }}-
+          key: checks-tui-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-tui.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: checks-tui-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-tui.yml') }}-
       - run: cargo clippy --locked -p corvid-tui -p corvid-client -p corvid-companion --all-targets -- -D warnings
       - run: cargo test --locked -p corvid-client -p corvid-companion
       - run: cargo test --locked -p corvid-tui --lib --bins
@@ -95,3 +97,10 @@ jobs:
       - name: Unix PTY qualification
         timeout-minutes: 10
         run: python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
+      - uses: ./.github/actions/save-rust-cache
+        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          path: *tui-cache-paths
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          profile-dirs: target/debug
