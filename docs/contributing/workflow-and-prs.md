@@ -31,8 +31,7 @@ and CI triggers apply predictably.
 2. Start each sub-task in a dedicated task branch and Git worktree based on
    `origin/feature/<name>`, then open a sub-PR targeting `feature/<name>`.
 3. Sub-PRs automatically run lightweight CI (**Checks / Basics**). Run relevant
-   local tests and lints before opening, and dispatch component workflows
-   manually on `feature/<name>` via `workflow_dispatch` if needed.
+   local tests and lints before opening.
 4. Merge sub-PRs into `feature/<name>` using **squash merge** so each sub-task
    lands as one focused commit on `feature/<name>`.
 5. When incorporating newer `main` changes into `feature/<name>`, use a

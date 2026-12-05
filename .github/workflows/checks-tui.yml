@@ -22,7 +22,6 @@ on:
       - 'crates/corvid-companion/**'
       - 'crates/corvid-agent-deck/**'
       - 'crates/corvid-tui/**'
-  workflow_dispatch:
 
 permissions:
   contents: read

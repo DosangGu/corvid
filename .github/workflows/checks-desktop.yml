@@ -39,7 +39,6 @@ on:
       - '!crates/corvid-tui/src/main.rs'
       - 'crates/corvid-tui/tests/control.rs'
       - 'crates/corvid-tui/tests/windows_daemon.rs'
-  workflow_dispatch:
 
 permissions:
   contents: read

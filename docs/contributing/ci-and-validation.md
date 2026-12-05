@@ -23,9 +23,8 @@ Workspace manifest, lockfile, and Rust toolchain changes run the component
 workflows. GitHub does not create component workflow runs for PRs outside their
 path filters or targeting `feature/**`. Basics runs on every PR to `main` and
 `feature/**` and has a stable job name (`PR basics`) required by branch rulesets.
-All component workflows—plus UI, WSL 2, Advisories, and Release—support
-`workflow_dispatch` and can be launched manually on `feature/*` or stacked
-branches once available on `main`.
+Workflows with `workflow_dispatch` can be launched manually after they are
+available on `main`, including on `feature/*` or stacked branches.
 
 GitHub's native stack feature evaluates workflow branch filters against the
 stack's trunk for every entry. To run CI only as each PR reaches `main`,
