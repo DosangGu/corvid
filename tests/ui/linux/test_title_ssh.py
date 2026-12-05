@@ -50,6 +50,7 @@ def verify(binary, root, cargo_options):
     script = Path(__file__).resolve().parents[3] / "crates/corvid-client/src/endpoint/bootstrap.sh"
     quoted = script.read_bytes().decode().replace("'", "'\\''")
     bootstrap = f"sh -c '{quoted}' corvid-ssh"
+    probe = f"{bootstrap} probe"
     commands = {
         "corvid terminal-relay": ["terminal-relay"],
         "corvid control --stdio": ["control", "--stdio"],
@@ -63,6 +64,7 @@ def verify(binary, root, cargo_options):
         f"runtime = {str(runtime)!r}\n"
         "command = os.environ['SSH_ORIGINAL_COMMAND']\n"
         "if command == 'uname -s': os.execv('/usr/bin/uname', ['uname', '-s'])\n"
+        f"if command == {probe!r}: print('path'); raise SystemExit(0)\n"
         "args = commands[command]\n"
         "if args == ['terminal-relay']:\n"
         f"    with open({str(root / 'relay-pid')!r}, 'w') as pid: pid.write(str(os.getpid()))\n"
