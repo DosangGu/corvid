@@ -6,8 +6,10 @@ Start each independent task in a dedicated branch and Git worktree based on the
 latest `origin/main`. Make and validate the task's changes in that worktree,
 preserving unrelated work in other worktrees.
 
-- Do not commit or push task changes directly to `main`.
-- Push the task branch and open one PR per coherent unit of work against `main`.
+- Do not commit or push task changes directly to `main` or directly to an
+  existing `feature/*` integration branch.
+- Push the task branch and open one PR per coherent unit of work against `main`
+  (or against `feature/<name>` for a multi-PR feature sub-task).
 - Follow the PR's CI checks through completion and fix failures before declaring
   it ready for review. Report any checks that remain pending or blocked explicitly.
 - Hand off the PR URL with validation results and any limitations, and leave the
@@ -15,6 +17,38 @@ preserving unrelated work in other worktrees.
 - After completing a task, remove its local build artifacts, temporary files, and
   dedicated worktree once any needed outputs and changes are safely preserved.
   Leave shared build caches and worktrees for other tasks intact.
+
+### Feature Integration Branches (`feature/<name>`)
+
+Use a `feature/<name>` integration branch (kebab-case) only for large features
+that span multiple reviewable PRs. Single-PR tasks continue targeting `main`
+directly (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `ci/<topic>`). Reserve
+the `feature/` prefix exclusively for integration branches so branch protection
+and CI triggers apply predictably.
+
+1. Create `feature/<name>` from the latest `origin/main` and push it to
+   `origin`.
+2. Start each sub-task in a dedicated task branch and Git worktree based on
+   `origin/feature/<name>`, then open a sub-PR targeting `feature/<name>`.
+3. Sub-PRs automatically run lightweight CI (**Checks / Basics**). Run relevant
+   local tests and lints before opening, and dispatch component workflows
+   manually on `feature/<name>` via `workflow_dispatch` if needed.
+4. Merge sub-PRs into `feature/<name>` using **squash merge** so each sub-task
+   lands as one focused commit on `feature/<name>`.
+5. When incorporating newer `main` changes into `feature/<name>`, use a
+   **merge commit** (`git merge origin/main`, GitHub's "Update branch", or a
+   sync PR). Never rebase or force-push `feature/<name>`.
+6. When the feature is complete, open a PR from `feature/<name>` to `main`,
+   follow all matching component CI checks (and any needed UI, WSL, or release
+   checks) to completion, and merge using a **merge commit** so the squashed
+   sub-PR commit history is preserved on `main`.
+7. Remove local task worktrees and artifacts once finished; GitHub deletes the
+   merged `feature/<name>` branch automatically via `delete_branch_on_merge`.
+
+`refs/heads/feature/**` is protected by the `feature-branches` repository
+ruleset, which blocks force-pushes, requires PRs with resolved review threads
+and a passing `PR basics` status check, allows `merge` and `squash` merges, and
+permits creating and deleting `feature/*` branches.
 
 ## Commit and Pull Request Conventions
 
@@ -36,7 +70,8 @@ task.
 The [TODO to Issue workflow](../../.github/workflows/todo-to-issue.yml) uses
 [alstr/todo-to-issue-action](https://github.com/alstr/todo-to-issue-action) to
 create GitHub issues from TODO comments added by pushes to `main` (including
-merged PRs):
+merged PRs; TODOs added across sub-PRs on a `feature/<name>` branch are synced
+when `feature/<name>` merges to `main`):
 
 - Use the file's comment syntax with `TODO: <unique, specific title>`.
 - Keep the complete title on the same physical line as `TODO:` (shorten a long

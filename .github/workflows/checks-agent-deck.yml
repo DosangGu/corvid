@@ -21,6 +21,7 @@ on:
       - 'plugins/agent-deck/**'
       - 'crates/corvid-agent-deck-core/**'
       - 'crates/corvid-presentation/**'
+  workflow_dispatch:
 
 permissions:
   contents: read

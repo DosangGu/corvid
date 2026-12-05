@@ -34,6 +34,7 @@ on:
       - 'tests/ui/macos/test_dock_update.py'
       - 'deploy/test_native.py'
       - 'deploy/windows/**'
+  workflow_dispatch:
 
 permissions:
   contents: read

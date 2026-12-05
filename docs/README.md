@@ -21,7 +21,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 
 - [Repository Guidelines (`AGENTS.md`)](../AGENTS.md) — Always-on core rules, workspace map, build/lint commands, and task router
 - [Coding and Testing Guidelines](contributing/coding-and-testing.md) — Rust style, Protobuf rules, test conventions, and the Acceptance Matrix
-- [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — Worktree workflow, commit/PR conventions, TODO-to-issue format, and release titles
+- [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — Worktree and feature-branch workflow, commit/PR conventions, TODO-to-issue format, and release titles
 - [Presentation UX](contributing/presentation-ux.md) — Desktop/TUI parity rules and shared TUI/GUI behavior contract
 - [Continuous Integration and Validation](contributing/ci-and-validation.md) — PR/release CI coverage, local UI/TTY/SSH reproduction, WSL 2 checks, and flaky CI tracking
 

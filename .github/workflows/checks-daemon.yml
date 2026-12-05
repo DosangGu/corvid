@@ -19,6 +19,7 @@ on:
       - 'crates/corvid-daemon/**'
       - 'crates/corvid-vt/**'
       - 'crates/corvid-update/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
