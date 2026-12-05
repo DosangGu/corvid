@@ -69,13 +69,7 @@ pub(super) fn at(
     }
     let cell = screen.cell(click.0, click.1)?;
     if let Some(hyperlink) = cell.hyperlink() {
-        let target = classify_explicit_uri(&hyperlink.uri, remote_host)?;
-        let spans = explicit_spans(&visible, hyperlink, click);
-        return Some(Link {
-            target,
-            spans,
-            explicit: true,
-        });
+        return explicit_link(&visible, hyperlink, remote_host, click);
     }
 
     let clicked = cell.contents();
@@ -118,6 +112,96 @@ pub(super) fn at(
         }
     }
     None
+}
+
+fn explicit_link(
+    visible: &LinkCells<'_>,
+    hyperlink: &Hyperlink,
+    remote_host: Option<&str>,
+    click: Position,
+) -> Option<Link> {
+    let spans = explicit_spans(visible, hyperlink, click);
+    let mut visible_text = String::new();
+    let mut pieces = Vec::new();
+    let mut clicked_byte = None;
+    for range in &spans {
+        let row = range.start.0;
+        let mut col = range.start.1;
+        while col < range.end.1 {
+            let Some(cell) = visible.screen.cell(row, col) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                col += 1;
+                continue;
+            }
+            let width = 1 + u16::from(cell.is_wide());
+            if (row, col) == click {
+                clicked_byte = Some(visible_text.len());
+            }
+            let contents = cell.contents();
+            visible_text.push_str(contents);
+            pieces.push(((row, col), width, contents));
+            col += width;
+        }
+    }
+
+    let is_http = visible_text
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || visible_text
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if is_http && is_auto_linkified(&visible_text, &hyperlink.uri) {
+        let before_boundary = visible_text
+            .char_indices()
+            .find_map(|(index, ch)| is_boundary_char(ch).then_some(&visible_text[..index]))
+            .unwrap_or(&visible_text);
+        let trimmed = trim_end(before_boundary);
+        if trimmed.len() < visible_text.len() {
+            let clicked_byte = clicked_byte?;
+            if clicked_byte >= trimmed.len() {
+                return None;
+            }
+            let target = classify_explicit_uri(trimmed, remote_host)?;
+            let mut trimmed_spans: Vec<Range<Position>> = Vec::new();
+            let mut offset = 0;
+            for (pos, width, contents) in pieces {
+                if offset >= trimmed.len() {
+                    break;
+                }
+                let end = (pos.0, pos.1 + width);
+                if let Some(last) = trimmed_spans.last_mut()
+                    && last.end == pos
+                {
+                    last.end = end;
+                } else {
+                    trimmed_spans.push(pos..end);
+                }
+                offset += contents.len();
+            }
+            return Some(Link {
+                target,
+                spans: trimmed_spans,
+                explicit: true,
+            });
+        }
+    }
+
+    let target = classify_explicit_uri(&hyperlink.uri, remote_host)?;
+    Some(Link {
+        target,
+        spans,
+        explicit: true,
+    })
+}
+
+fn is_auto_linkified(visible_text: &str, uri: &str) -> bool {
+    visible_text == uri
+        || Url::parse(visible_text)
+            .ok()
+            .zip(Url::parse(uri).ok())
+            .is_some_and(|(visible, explicit)| visible == explicit)
 }
 
 fn explicit_spans(
@@ -296,14 +380,41 @@ impl<'a> LinkCells<'a> {
 }
 
 fn is_boundary(contents: &str) -> bool {
-    contents.is_empty()
-        || contents.chars().next().is_some_and(|ch| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '<' | '>' | '"' | '\'' | '\u{0060}' | '“' | '”' | '‘' | '’'
-                )
-        })
+    contents.is_empty() || contents.chars().next().is_some_and(is_boundary_char)
+}
+
+fn is_boundary_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '\u{0060}'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '［'
+                | '］'
+                | '｛'
+                | '｝'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '〈'
+                | '〉'
+                | '〔'
+                | '〕'
+                | '\u{2500}'..='\u{257F}'
+        )
 }
 
 fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Option<LinkTarget> {
@@ -455,34 +566,74 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-fn parse(token: &str, clicked_byte: usize) -> Option<(String, Range<usize>)> {
-    let unwrapped = token
-        .strip_prefix('[')
-        .and_then(|markdown| markdown.split_once("]("))
-        .map_or_else(
-            || token.trim_start_matches(['(', '[', '{']),
-            |(_, link)| link,
-        );
-    let candidate = trim_end(unwrapped);
-    let start = token.len() - unwrapped.len();
-    let bytes = start..start + candidate.len();
-    if !bytes.contains(&clicked_byte) || has_unsafe_uri_chars(candidate) {
+fn is_scheme_prefix_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '_')
+}
+
+fn scheme_start_before(token: &str, colon: usize) -> Option<usize> {
+    let prefix = &token.as_bytes()[..colon];
+    let after = &token[colon + 1..];
+    let scheme_len = if after.starts_with("//") {
+        ["https", "http", "vscode"]
+            .into_iter()
+            .find(|scheme| {
+                prefix
+                    .len()
+                    .checked_sub(scheme.len())
+                    .is_some_and(|start| prefix[start..].eq_ignore_ascii_case(scheme.as_bytes()))
+            })?
+            .len()
+    } else if prefix
+        .len()
+        .checked_sub("mailto".len())
+        .is_some_and(|start| prefix[start..].eq_ignore_ascii_case(b"mailto"))
+    {
+        "mailto".len()
+    } else {
         return None;
-    }
-    let (_, target) = candidate.split_once(':')?;
-    let uri = Url::parse(candidate).ok()?;
-    match uri.scheme() {
-        "http" | "https" | "vscode"
-            if target
-                .strip_prefix("//")
-                .is_some_and(|host| !host.starts_with('/'))
-                && uri.host_str().is_some() =>
-        {
-            Some((uri.into(), bytes))
+    };
+    let start = colon - scheme_len;
+    token[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_scheme_prefix_char(ch))
+        .then_some(start)
+}
+
+fn parse(token: &str, clicked_byte: usize) -> Option<(String, Range<usize>)> {
+    for (colon, _) in token.match_indices(':') {
+        let Some(scheme_start) = scheme_start_before(token, colon) else {
+            continue;
+        };
+        if scheme_start > clicked_byte {
+            break;
         }
-        "mailto" if !uri.path().is_empty() && !target.starts_with('/') => Some((uri.into(), bytes)),
-        _ => None,
+        let candidate = trim_end(&token[scheme_start..]);
+        let bytes = scheme_start..scheme_start + candidate.len();
+        if !bytes.contains(&clicked_byte) || has_unsafe_uri_chars(candidate) {
+            continue;
+        }
+        let Some((_, target)) = candidate.split_once(':') else {
+            continue;
+        };
+        let Ok(uri) = Url::parse(candidate) else {
+            continue;
+        };
+        let valid = match uri.scheme() {
+            "http" | "https" | "vscode" => {
+                target
+                    .strip_prefix("//")
+                    .is_some_and(|host| !host.starts_with('/'))
+                    && uri.host_str().is_some()
+            }
+            "mailto" => !uri.path().is_empty() && !target.starts_with('/'),
+            _ => false,
+        };
+        if valid {
+            return Some((uri.into(), bytes));
+        }
     }
+    None
 }
 
 fn trim_end(text: &str) -> &str {
@@ -504,7 +655,9 @@ fn trim_end(text: &str) -> &str {
             break;
         }
     }
-    text[..end].trim_end_matches(['.', ',', ';', ':', '!', '?'])
+    text[..end].trim_end_matches([
+        '.', ',', ';', ':', '!', '?', '。', '、', '，', '；', '：', '！', '？',
+    ])
 }
 
 #[cfg(test)]
@@ -720,5 +873,175 @@ mod tests {
         );
         let local = at(&unicode, grid, false, None, (0, 1)).unwrap();
         assert_eq!(local.target.preview_label(), "/tmp/한글/café.txt");
+    }
+
+    #[test]
+    fn detects_urls_inside_prefixed_parenthesized_and_markdown_tokens() {
+        let grid = Grid::new(3, 100);
+        let display = screen(
+            grid,
+            "PR #1887(https://example.test/org/repo/pull/1887)의 C",
+        );
+        let link = at(&display, grid, false, None, (0, 12)).unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::External("https://example.test/org/repo/pull/1887".into())
+        );
+        assert_eq!(link.spans, vec![(0, 9)..(0, 48)]);
+        assert!(!link.explicit);
+        for col in [3, 8, 48, 49] {
+            assert_eq!(at(&display, grid, false, None, (0, col)), None);
+        }
+
+        let md_space = screen(grid, "[PR #1887](https://example.test/pull/1887)의");
+        assert_eq!(
+            url_at(&md_space, grid, false, (0, 15)).as_deref(),
+            Some("https://example.test/pull/1887")
+        );
+        assert_eq!(at(&md_space, grid, false, None, (0, 41)), None);
+
+        let wrapped_md = screen(grid, "([docs](https://example.test/a_(b)))");
+        assert_eq!(
+            url_at(&wrapped_md, grid, false, (0, 12)).as_deref(),
+            Some("https://example.test/a_(b)")
+        );
+        assert_eq!(at(&wrapped_md, grid, false, None, (0, 34)), None);
+    }
+
+    #[test]
+    fn handles_key_value_multiple_links_nested_urls_and_invalid_prefixes() {
+        let grid = Grid::new(3, 100);
+        let kv = screen(grid, "url=https://example.test/a");
+        assert_eq!(
+            url_at(&kv, grid, false, (0, 8)).as_deref(),
+            Some("https://example.test/a")
+        );
+        assert_eq!(at(&kv, grid, false, None, (0, 2)), None);
+
+        let colon = screen(grid, "참고:https://example.test/a");
+        assert_eq!(
+            url_at(&colon, grid, false, (0, 8)).as_deref(),
+            Some("https://example.test/a")
+        );
+        assert_eq!(at(&colon, grid, false, None, (0, 4)), None);
+
+        let multi = screen(grid, "[a](https://a.test),[b](https://b.test)");
+        assert_eq!(
+            url_at(&multi, grid, false, (0, 6)).as_deref(),
+            Some("https://a.test/")
+        );
+        assert_eq!(
+            url_at(&multi, grid, false, (0, 26)).as_deref(),
+            Some("https://b.test/")
+        );
+
+        let nested = screen(
+            grid,
+            "https://web.archive.org/web/2026/https://example.test/a",
+        );
+        assert_eq!(
+            url_at(&nested, grid, false, (0, 40)).as_deref(),
+            Some("https://web.archive.org/web/2026/https://example.test/a")
+        );
+
+        for invalid in [
+            "nothttps://example.test/a",
+            "x-https://example.test/a",
+            "my_http://example.test/a",
+            "foo.https://example.test/a",
+        ] {
+            assert_eq!(parse(invalid, invalid.len() - 1), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn stops_at_fullwidth_cjk_brackets_punctuation_and_box_drawing_borders() {
+        let grid = Grid::new(3, 100);
+        let fullwidth = screen(grid, "PR #1887（https://example.test/pull/1887）의");
+        assert_eq!(
+            url_at(&fullwidth, grid, false, (0, 15)).as_deref(),
+            Some("https://example.test/pull/1887")
+        );
+        for col in [8, 40] {
+            assert_eq!(at(&fullwidth, grid, false, None, (0, col)), None);
+        }
+
+        let boxed = screen(grid, "│(https://example.test/path)│");
+        assert_eq!(
+            url_at(&boxed, grid, false, (0, 10)).as_deref(),
+            Some("https://example.test/path")
+        );
+        for col in [0, 1, 27, 28] {
+            assert_eq!(at(&boxed, grid, false, None, (0, col)), None);
+        }
+
+        let cjk_punct = screen(grid, "https://example.test/path。");
+        assert_eq!(
+            url_at(&cjk_punct, grid, false, (0, 10)).as_deref(),
+            Some("https://example.test/path")
+        );
+        assert_eq!(at(&cjk_punct, grid, false, None, (0, 25)), None);
+    }
+
+    #[test]
+    fn trims_auto_linkified_osc8_hyperlinks_but_preserves_labeled_links() {
+        let grid = Grid::new(3, 100);
+        for uri in [
+            "https://example.test/pull/1887)의",
+            "https://example.test/pull/1887)%EC%9D%98",
+        ] {
+            let display = screen(
+                grid,
+                &format!(
+                    "PR #1887(\x1b]8;;{uri}\x1b\\https://example.test/pull/1887)의\x1b]8;;\x1b\\ C"
+                ),
+            );
+            let link = at(&display, grid, false, None, (0, 12)).unwrap();
+            assert!(link.explicit);
+            assert_eq!(
+                link.target,
+                LinkTarget::External("https://example.test/pull/1887".into())
+            );
+            assert_eq!(link.spans, vec![(0, 9)..(0, 39)]);
+            for col in [39, 40] {
+                assert_eq!(at(&display, grid, false, None, (0, col)), None);
+            }
+        }
+
+        let wrap_grid = Grid::new(4, 24);
+        let wrapped = screen(
+            wrap_grid,
+            "(\x1b]8;;https://example.test/pull/1887)의\x1b\\https://example.test/pull/1887)의\x1b]8;;\x1b\\",
+        );
+        assert!(wrapped.row_wrapped(0));
+        for click in [(0, 5), (1, 3)] {
+            let link = at(&wrapped, wrap_grid, false, None, click).unwrap();
+            assert_eq!(
+                link.target,
+                LinkTarget::External("https://example.test/pull/1887".into())
+            );
+            assert_eq!(link.spans, vec![(0, 1)..(0, 24), (1, 0)..(1, 7)]);
+        }
+        for click in [(1, 7), (1, 8)] {
+            assert_eq!(at(&wrapped, wrap_grid, false, None, click), None);
+        }
+
+        let balanced = screen(
+            grid,
+            "\x1b]8;;https://example.test/a_(b)\x1b\\https://example.test/a_(b)\x1b]8;;\x1b\\",
+        );
+        assert_eq!(
+            url_at(&balanced, grid, false, (0, 10)).as_deref(),
+            Some("https://example.test/a_(b)")
+        );
+
+        let labeled = screen(
+            grid,
+            "\x1b]8;;https://example.test/raw)ok\x1b\\open link\x1b]8;;\x1b\\",
+        );
+        assert_eq!(
+            url_at(&labeled, grid, false, (0, 2)).as_deref(),
+            Some("https://example.test/raw)ok")
+        );
     }
 }
