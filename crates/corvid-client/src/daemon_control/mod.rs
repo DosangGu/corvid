@@ -17,6 +17,59 @@ pub fn state_path(override_path: Option<PathBuf>) -> Result<PathBuf> {
     )
 }
 
+async fn running_daemon_matches(runtime: &Path, previous_version: &str) -> bool {
+    let endpoint = crate::ControlEndpoint::Local(runtime.to_path_buf());
+    let Ok(link) = endpoint.interactive(Vec::new()).await else {
+        return false;
+    };
+    link.session().daemon_version.as_deref() == Some(previous_version)
+}
+
+pub(super) async fn verify_managed_upgrade(
+    runtime: &Path,
+    state: &Path,
+    own_version: &str,
+    previous_version: &str,
+    legacy_binary: Option<&Path>,
+) -> Result<()> {
+    use corvid_protocol::ProtocolFault;
+
+    let own = semver::Version::parse(own_version)?;
+    let highest = corvid_update::daemon::highest_installed(state)?;
+    if let Some((ref installed_version, _)) = highest {
+        anyhow::ensure!(
+            installed_version.cmp_precedence(&own).is_le(),
+            ProtocolFault::new(
+                "InstallationChanged",
+                "the installed Corvid version changed; reconnect and retry",
+            )
+        );
+    }
+
+    let matches = if let Some((_, ref path)) = highest {
+        verify_installed_version(path, previous_version)
+            .await
+            .is_ok()
+            || running_daemon_matches(runtime, previous_version).await
+    } else if let Some(legacy) = legacy_binary {
+        verify_installed_version(legacy, previous_version)
+            .await
+            .is_ok()
+            || running_daemon_matches(runtime, previous_version).await
+    } else {
+        running_daemon_matches(runtime, previous_version).await
+    };
+
+    anyhow::ensure!(
+        matches,
+        ProtocolFault::new(
+            "InstallationChanged",
+            "the installed Corvid version changed; reconnect and retry",
+        )
+    );
+    Ok(())
+}
+
 async fn verify_installed_version(executable: &Path, previous_version: &str) -> Result<()> {
     use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 

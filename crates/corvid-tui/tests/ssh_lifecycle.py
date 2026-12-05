@@ -301,6 +301,39 @@ def check_managed_companion_ssh(companion, command, directory, epoch):
     finally:
         companion.close()
 
+    # Also verify unified daemon-bin/<version>/<target>/corvidd resolution.
+    import platform as py_platform
+    target = f"{py_platform.machine()}-unknown-linux-musl"
+    xdg_state = directory / "managed-state"
+    store_dir = xdg_state / "corvid" / "daemon-bin" / "0.1.0" / target
+    store_dir.mkdir(parents=True, mode=0o700)
+    for d in (xdg_state, xdg_state / "corvid", xdg_state / "corvid" / "daemon-bin",
+              xdg_state / "corvid" / "daemon-bin" / "0.1.0", store_dir):
+        d.chmod(0o700)
+    store_bin = store_dir / "corvidd"
+    shutil.copyfile(command[0], store_bin)
+    store_bin.chmod(0o700)
+    (path / "uname").symlink_to(shutil.which("uname"))
+    binary.unlink()
+    environment = shlex.join([
+        f"HOME={home}", f"XDG_STATE_HOME={xdg_state}", f"PATH={path}",
+        f"CORVID_RUNTIME_DIR={command[2]}",
+    ])
+    gate.write_text(
+        '#!/bin/sh\ncase "$SSH_ORIGINAL_COMMAND" in\n'
+        "  'corvid control --stdio') printf 'corvid: not found\\n' >&2; exit 127 ;;\n"
+        "  'uname -s') exec uname -s ;;\n"
+        f'  {shlex.quote(auto_relay)}) exec env {environment} /bin/sh -c "$SSH_ORIGINAL_COMMAND" ;;\n'
+        "  *) exit 1 ;;\nesac\n"
+    )
+    try:
+        ready = companion.start()["header"]
+        assert ready["host_id"] == companion.host
+        assert ready["controller_id"] == companion.controller
+        assert ready["remote_epoch"] == epoch
+    finally:
+        companion.close()
+
 
 def check_working_ssh(ssh, command, directory):
     state = directory / "monitor-state"

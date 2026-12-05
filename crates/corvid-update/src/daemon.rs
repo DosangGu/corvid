@@ -51,12 +51,24 @@ pub fn find_compatible(
     }
 
     let min_version = version(min_compatible_version)?;
-    let target = crate::target(Product::Tui)?;
     let exact_dir = install_directory(state, target_version)?;
     if let Ok(Some(binary)) = open_installed(&exact_dir) {
         return Ok(Some(binary));
     }
 
+    Ok(scan_installed(state, Some(&min_version))?.map(|(_, path)| path))
+}
+
+/// Return the highest SemVer-precedence managed daemon installed under `state/daemon-bin`.
+pub fn highest_installed(state: &Path) -> Result<Option<(semver::Version, PathBuf)>> {
+    scan_installed(state, None)
+}
+
+fn scan_installed(
+    state: &Path,
+    min_version: Option<&semver::Version>,
+) -> Result<Option<(semver::Version, PathBuf)>> {
+    let target = crate::target(Product::Tui)?;
     let root = state.join("daemon-bin");
     match fs::symlink_metadata(&root) {
         Ok(_) => {
@@ -75,7 +87,7 @@ pub fn find_compatible(
         let Ok(candidate_version) = version(&name) else {
             continue;
         };
-        if candidate_version.cmp_precedence(&min_version).is_lt() {
+        if min_version.is_some_and(|min| candidate_version.cmp_precedence(min).is_lt()) {
             continue;
         }
         let candidate_dir = entry.path().join(target);
@@ -90,7 +102,7 @@ pub fn find_compatible(
         }
     }
 
-    Ok(best.map(|(_, path)| path))
+    Ok(best)
 }
 
 fn open_installed(directory: &Path) -> Result<Option<PathBuf>> {
@@ -153,7 +165,7 @@ pub fn install(state: &Path, client_version: &str) -> Result<PathBuf> {
     }
 }
 
-fn install_directory(state: &Path, client_version: &str) -> Result<PathBuf> {
+pub fn install_directory(state: &Path, client_version: &str) -> Result<PathBuf> {
     Ok(state
         .join("daemon-bin")
         .join(version(client_version)?.to_string())

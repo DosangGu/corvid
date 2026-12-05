@@ -81,18 +81,24 @@ def verify(args, root, test_binary):
     (root / ".corvid").mkdir(mode=0o700)
     (root / "bin").mkdir()
     (root / "path-bin").mkdir()
+    (root / "path-cli-bin").mkdir()
     (root / "installed-version").write_text("0.1.2")
-    installed = root / ".corvid/corvid"
+    store_dir = root / "state/corvid/daemon-bin/0.1.2" / target
+    store_dir.mkdir(parents=True)
+    for d in (root / "state/corvid/daemon-bin", root / "state/corvid/daemon-bin/0.1.2", store_dir):
+        d.chmod(0o700)
+    installed = store_dir / "corvidd"
     installed.write_text(
         '#!/bin/sh\nif [ "$1" = --version ]; then\n'
         f'  touch {shlex.quote(str(root / "version-queried"))}\n'
-        f'  printf "corvid %s\\n" "$(cat {shlex.quote(str(root / "installed-version"))})"\n'
+        f'  printf "corvidd %s\\n" "$(cat {shlex.quote(str(root / "installed-version"))})"\n'
         'else\n'
         f'  exec {shlex.quote(str(root / "corvid"))} "$@"\n'
         'fi\n'
     )
     installed.chmod(0o700)
-    (root / "path-bin/corvid").symlink_to(installed)
+    (root / "path-bin/corvidd").symlink_to(installed)
+    (root / "path-cli-bin/corvid").symlink_to(installed)
     shim = root / "bin/ssh"
     shim.write_text(
         '#!/usr/bin/python3\n'
@@ -105,13 +111,16 @@ def verify(args, root, test_binary):
         '    payload = sys.stdin.buffer.read(int(size))\n'
         '    verified = len(payload) == int(size) and hashlib.sha256(payload).hexdigest() == digest.decode()\n'
         '    assert verified\n'
-        '    (root / "upgraded.json").write_text(json.dumps({"previous_version": args[5], '
-        '"expected_host": args[6], "verified_payload": verified}))\n'
+        '    (root / "upgraded.json").write_text(json.dumps({"target_version": args[5], '
+        '"previous_version": args[6], "expected_host": args[7], "verified_payload": verified}))\n'
         f'    (root / "installed-version").write_text({current!r})\n'
         '    sys.exit(0)\n'
         'os.environ["PATH"] = "/usr/bin:/bin"\n'
         'if (root / "path-installation").exists():\n'
         '    os.environ["PATH"] = str(root / "path-bin") + ":" + os.environ["PATH"]\n'
+        'elif (root / "path-cli-installation").exists():\n'
+        '    os.environ["PATH"] = str(root / "path-cli-bin") + ":" + os.environ["PATH"]\n'
+        '    os.environ["XDG_STATE_HOME"] = str(root / "empty-state")\n'
         'os.execv("/bin/sh", ["sh", "-c", command])\n'
     )
     shim.chmod(0o700)

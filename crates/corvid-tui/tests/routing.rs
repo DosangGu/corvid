@@ -555,13 +555,43 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     let home = fixture.path();
     let runtime = home.join("run");
     let state = home.join("state");
-    let managed = home.join(".corvid");
-    std::fs::create_dir(&managed).unwrap();
-    let installed = managed.join("corvid");
-    let staged = managed.join(".corvid.upgrade");
+    let xdg_state = home.join("xdg-state");
+    let target = if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-musl"
+    } else {
+        "x86_64-unknown-linux-musl"
+    };
+    let state_root = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Corvid/daemon")
+    } else {
+        xdg_state.join("corvid")
+    };
+    let install_dir = state_root
+        .join("daemon-bin")
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(target);
+    std::fs::create_dir_all(&install_dir).unwrap();
+    for dir in [
+        state_root.join("daemon-bin"),
+        state_root
+            .join("daemon-bin")
+            .join(env!("CARGO_PKG_VERSION")),
+        install_dir.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let legacy_dir = home.join(".corvid");
+    std::fs::create_dir(&legacy_dir).unwrap();
+    std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let legacy = legacy_dir.join("corvid");
     let previous = b"#!/bin/sh\nprintf 'corvid 0.0.1\\n'\n";
-    std::fs::write(&installed, previous).unwrap();
-    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&legacy, previous).unwrap();
+    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let installed = install_dir.join("corvidd");
+    let staged = install_dir.join(".corvidd.upgrade");
     let daemon = Path::new(env!("CARGO_BIN_EXE_corvid")).with_file_name("corvidd");
     std::fs::copy(daemon, &staged).unwrap();
 
@@ -585,6 +615,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         let mut command = async_process::Command::new(&staged);
         command
             .env("HOME", home)
+            .env("XDG_STATE_HOME", &xdg_state)
             .arg("--runtime-dir")
             .arg(&runtime)
             .args(["upgrade", "--managed-ssh-from", "0.0.1", "--expected-host"])
@@ -594,7 +625,8 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     };
     let output = upgrade(Uuid::new_v4().to_string()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("HostMismatch:"));
-    assert_eq!(std::fs::read(&installed).unwrap(), previous);
+    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert!(!installed.exists());
 
     let mut client = Tui::attach(&runtime, Some(vec![b"/bin/sh".to_vec()])).await;
     let terminal_id = client.route.terminal_id.clone();
@@ -645,10 +677,12 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     assert!(matches!(client.next_body(&mut output).await, Body::Pong(_)));
     let busy = upgrade(original.host_id.clone()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&busy.stderr).contains("InputBusy:"));
-    assert_eq!(std::fs::read(&installed).unwrap(), previous);
+    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert!(!installed.exists());
     end_paste(&mut client).await;
     client.send(Body::Ping(Ping {})).await;
     assert!(matches!(client.next_body(&mut output).await, Body::Pong(_)));
+    sleep(Duration::from_millis(100)).await;
 
     let updated = upgrade(original.host_id.clone()).output().await.unwrap();
     assert!(
@@ -656,6 +690,8 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         "{}",
         String::from_utf8_lossy(&updated.stderr)
     );
+    assert!(installed.is_file());
+    assert!(!legacy.exists());
     drop(client);
     let mut client = Tui::attach(&runtime, None).await;
     assert_eq!(client.route.terminal_id, terminal_id);

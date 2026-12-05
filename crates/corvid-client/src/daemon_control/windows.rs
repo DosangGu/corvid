@@ -184,29 +184,45 @@ pub async fn upgrade_managed(
     expected_host: Option<Uuid>,
     ssh: bool,
 ) -> Result<()> {
+    let own_version = env!("CARGO_PKG_VERSION");
     let staged = std::env::current_exe()?;
-    let root = local_app_data()?.join("Corvid-SSH");
+    let state_dir = state_path(None)?;
+    let store = state_dir.join("daemon-bin");
+    let install_dir = corvid_update::daemon::install_directory(&state_dir, own_version)?;
     ensure!(
-        staged.parent() == Some(root.as_path())
+        staged.parent() == Some(install_dir.as_path())
             && staged
                 .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvid-")),
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvidd-")),
         "the managed upgrade must run from a staged Corvid binary"
     );
-    let installation = StateDirectory::open(&root)?;
+    let _store_dir = StateDirectory::open(&store)?;
+    let installation = StateDirectory::open(&install_dir)?;
     let directory = StateDirectory::create_all(runtime)?;
     let _startup = lock_startup(&directory, Instant::now() + COMMAND_TIMEOUT).await?;
-    super::verify_installed_version(&root.join("corvid.exe"), previous_version).await?;
+    let legacy_binary = validated_legacy_binary();
+    super::verify_managed_upgrade(
+        runtime,
+        &state_dir,
+        own_version,
+        previous_version,
+        legacy_binary.as_deref(),
+    )
+    .await?;
+
     let image = std::fs::read(&staged).context("reading the staged Corvid binary")?;
-    let previous = installation
-        .read_private_file("corvid.exe", 64 * 1024 * 1024)?
-        .context("the managed Corvid binary is missing")?;
+    let previous =
+        installation.read_private_file(corvid_update::daemon::EXECUTABLE, 64 * 1024 * 1024)?;
+    let previous_running = match DaemonProcess::open(runtime).await {
+        Ok(process) => process.image_path().ok(),
+        Err(_) => None,
+    };
     let target = stop_for_upgrade(runtime, &directory, expected_host).await?;
     if target.is_none()
         && let Some(host) = expected_host
     {
         ensure!(
-            super::identity::stored_host_id(&state_path(None)?)? == Some(host),
+            super::identity::stored_host_id(&state_dir)? == Some(host),
             ProtocolFault::new(
                 "HostMismatch",
                 "SSH alias points to a different Corvid host"
@@ -217,27 +233,46 @@ pub async fn upgrade_managed(
         || state_path(None),
         |target| Ok(target.state_directory.clone()),
     )?;
+    let executable = install_dir.join(corvid_update::daemon::EXECUTABLE);
     {
         let _instance = directory.lock_instance()?;
-        installation.replace_private_file("corvid.exe", &image)?;
+        installation.replace_private_file(corvid_update::daemon::EXECUTABLE, &image)?;
     }
     // The published image is used for the new daemon, while this helper remains staged.
-    let executable = root.join("corvid.exe");
     let result = start_image(&executable, runtime, &state, ssh)
         .await
         .context("starting the updated managed Windows daemon");
     if result.is_err() {
         let _instance = directory.lock_instance()?;
-        installation.replace_private_file("corvid.exe", &previous)?;
+        if let Some(ref prev_bytes) = previous {
+            installation.replace_private_file(corvid_update::daemon::EXECUTABLE, prev_bytes)?;
+        } else {
+            let _ = std::fs::remove_file(&executable);
+        }
         drop(_instance);
-        if target.is_some() {
-            start_image(&executable, runtime, &state, ssh)
+        if target.is_some()
+            && let Some(ref prev_exe) = previous_running
+            && prev_exe.is_file()
+        {
+            start_image(prev_exe, runtime, &state, ssh)
                 .await
                 .context("restarting the previous Windows daemon after the update failed")?;
         }
     }
     result?;
-    verify_replacement(runtime, target.as_ref()).await
+    verify_replacement(runtime, target.as_ref()).await?;
+    if let Some(legacy) = legacy_binary {
+        let _ = std::fs::remove_file(&legacy);
+    }
+    Ok(())
+}
+
+fn validated_legacy_binary() -> Option<PathBuf> {
+    let legacy_root = local_app_data().ok()?.join("Corvid-SSH");
+    let _dir = StateDirectory::open(&legacy_root).ok()?;
+    let candidate = legacy_root.join("corvid.exe");
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    (meta.is_file() && !meta.file_type().is_symlink()).then_some(candidate)
 }
 
 async fn daemon_running(runtime: &Path) -> Result<bool> {
