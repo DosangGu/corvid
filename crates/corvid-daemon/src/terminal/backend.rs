@@ -14,7 +14,7 @@ use corvid_vt::input::WriteFailure;
 
 pub(super) enum Backend {
     Local(Box<TerminalSession>),
-    Hosted(Client),
+    Hosted(Box<Client>),
 }
 
 pub(super) struct Tick {
@@ -40,7 +40,9 @@ impl Backend {
         viewport: Viewport,
     ) -> Result<Self> {
         if let Some(host) = host {
-            return Ok(Self::Hosted(Client::start(host, id, command, viewport)?));
+            return Ok(Self::Hosted(Box::new(Client::start(
+                host, id, command, viewport,
+            )?)));
         }
         Ok(Self::Local(Box::new(TerminalSession::start(
             command, viewport,
@@ -48,7 +50,7 @@ impl Backend {
     }
 
     pub(super) fn recover(root: &Path, id: Uuid) -> Result<Self> {
-        Ok(Self::Hosted(Client::connect(root, id, false)?))
+        Ok(Self::Hosted(Box::new(Client::connect(root, id, false)?)))
     }
 
     pub(super) fn poll(&mut self, clipboard_enabled: bool, clipboard_reset: bool) -> Result<Tick> {
@@ -328,6 +330,22 @@ impl Backend {
         match self {
             Self::Local(session) => session.pid(),
             Self::Hosted(client) => client.pid,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn host_version(&self) -> Option<String> {
+        match self {
+            Self::Local(_) => Some(env!("CARGO_PKG_VERSION").to_owned()),
+            Self::Hosted(client) => client.host_version.clone(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn host_outdated(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Hosted(client) => client.host_outdated(),
         }
     }
 
