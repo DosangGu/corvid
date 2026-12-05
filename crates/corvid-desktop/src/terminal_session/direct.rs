@@ -559,6 +559,8 @@ impl DirectWorkspace {
                 reported_directory: pane.screen.reported_directory(),
                 execution_context: pane.screen.execution_context(),
                 user_vars: pane.screen.user_vars(),
+                host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                host_outdated: false,
             });
         }
         Arc::new(Inventory {

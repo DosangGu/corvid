@@ -565,3 +565,54 @@ fn hub_role_accepts_hub_queries_and_rejects_tui_input_and_attach() {
             .is_err()
     );
 }
+
+#[test]
+fn restart_terminal_is_tui_only_and_terminal_state_carries_host_outdated() {
+    use prost::Message as _;
+
+    let tui_req = hello(
+        "tui-hello".into(),
+        None,
+        vec![corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY.into()],
+    );
+    let (tui_session, _) = accept_hello(
+        &tui_req,
+        PeerRole::Tui,
+        "host-1",
+        "epoch-1",
+        &[corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY],
+    )
+    .unwrap();
+    let restart_env = tui_session.envelope(
+        Some("restart-1".into()),
+        Body::RestartTerminal(corvid_protocol::wire::RestartTerminal {
+            expected_view_revision: Some(1),
+            location: Some(corvid_protocol::wire::ViewSelection {
+                workspace_id: "w".into(),
+                tab_id: "t".into(),
+                pane_id: "p".into(),
+            }),
+        }),
+    );
+    assert!(tui_session.validate_request(&restart_env).is_ok());
+
+    let ctrl_req = hello("ctrl-hello".into(), Some("ctrl-1".into()), Vec::new());
+    let (ctrl_session, _) =
+        accept_hello(&ctrl_req, PeerRole::Control, "host-1", "epoch-1", &[]).unwrap();
+    let bad_ctrl = ctrl_session.envelope(
+        Some("bad-restart".into()),
+        Body::RestartTerminal(corvid_protocol::wire::RestartTerminal::default()),
+    );
+    assert!(ctrl_session.validate_request(&bad_ctrl).is_err());
+
+    let state = corvid_protocol::wire::TerminalState {
+        terminal_id: "term-1".into(),
+        host_version: Some("0.8.2".into()),
+        host_outdated: true,
+        ..Default::default()
+    };
+    let decoded =
+        corvid_protocol::wire::TerminalState::decode(state.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.host_version.as_deref(), Some("0.8.2"));
+    assert!(decoded.host_outdated);
+}

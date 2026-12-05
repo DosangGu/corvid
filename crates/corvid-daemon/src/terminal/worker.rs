@@ -45,6 +45,7 @@ const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Reply<T> = Result<T, ProtocolFault>;
 
+#[derive(Default)]
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
@@ -242,6 +243,10 @@ enum Command {
         oneshot::Sender<Reply<()>>,
     ),
     Retain(bool, oneshot::Sender<Reply<Option<RetainedTerminal>>>),
+    Restart(
+        Option<std::path::PathBuf>,
+        oneshot::Sender<Reply<(Uuid, Option<InputRoute>)>>,
+    ),
 }
 
 #[derive(Clone)]
@@ -390,6 +395,17 @@ impl TerminalHandle {
         let (send, receive) = oneshot::channel();
         self.commands
             .try_send(Command::Retain(retain, send))
+            .map_err(|_| overloaded())?;
+        timeout_reply(receive).await
+    }
+
+    pub(crate) async fn restart(
+        &self,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Reply<(Uuid, Option<InputRoute>)> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .try_send(Command::Restart(cwd, send))
             .map_err(|_| overloaded())?;
         timeout_reply(receive).await
     }
@@ -582,6 +598,11 @@ impl Worker {
                     let _ = reply.send(self.retain(retain));
                 }
             }
+            Command::Restart(cwd, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.restart(cwd));
+                }
+            }
             Command::Action {
                 client,
                 request_id,
@@ -742,6 +763,58 @@ impl Worker {
             shell: terminal.shell,
             host_id: terminal.session.host_id(),
         }))
+    }
+
+    fn restart(&mut self, cwd: Option<std::path::PathBuf>) -> Reply<(Uuid, Option<InputRoute>)> {
+        if self.retaining
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.frozen || lease.switch_pending)
+        {
+            return Err(input_busy());
+        }
+        let viewport = if let Some(lease) = &self.lease {
+            self.scope
+                .content(lease.viewport, lease.location, lease.keymap)
+        } else {
+            self.hidden_viewport
+                .borrow()
+                .unwrap_or_else(|| Viewport::new(80, 24).expect("default viewport"))
+        };
+        if let Some(mut old) = self.terminal.take() {
+            let _ = old.session.stop();
+        }
+        let launch = Launch {
+            cwd,
+            ..Default::default()
+        };
+        let spawned = Running::spawn(launch, viewport, &self.scope).map_err(|error| {
+            self.live.store(false, Ordering::Release);
+            ProtocolFault::new("TerminalUnavailable", &error.to_string())
+        })?;
+        let new_id = spawned.id;
+        self.terminal = Some(spawned);
+        self.live.store(true, Ordering::Release);
+        let route = if let Some(lease) = &mut self.lease {
+            lease.route.terminal_id = new_id;
+            lease.previous = None;
+            lease.status = None;
+            lease.sent_images.entries.clear();
+            lease.pending_image_upload = None;
+            lease.paste = None;
+            lease.leader = None;
+            lease.picker = None;
+            lease.command_help = false;
+            lease.naming = None;
+            lease.armed = true;
+            lease.next_frame = Instant::now();
+            Some(lease.route)
+        } else {
+            None
+        };
+        self.bump_screen_version();
+        Ok((new_id, route))
     }
 
     fn attach(&mut self, spec: AttachSpec) -> Reply<InputRoute> {
@@ -1533,8 +1606,10 @@ impl Running {
             let cwd = launch.cwd.clone();
             let (session, process, shell) = TerminalProcess::spawn(launch, viewport, scope, id)?;
             let location = scope.location;
+            let host_version = session.host_version();
+            let host_outdated = session.host_outdated();
             scope.registry.request(move |registry| {
-                registry.terminal_started(id, location);
+                registry.terminal_started(id, location, host_version, host_outdated);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
                 }
@@ -1575,10 +1650,12 @@ impl Running {
         let cwd = launch.cwd.clone();
         let command = launch.into_command()?;
         let session = Backend::start(scope.host.as_ref(), id, command, viewport);
-        if session.is_ok() {
+        if let Ok(ref started) = session {
             let location = scope.location;
+            let host_version = started.host_version();
+            let host_outdated = started.host_outdated();
             scope.registry.request(move |registry| {
-                registry.terminal_started(id, location);
+                registry.terminal_started(id, location, host_version, host_outdated);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
                 }
@@ -1608,10 +1685,12 @@ impl Running {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let process = TerminalProcess::started(&session, scope, saved.id);
         let location = scope.location;
+        let host_version = session.host_version();
+        let host_outdated = session.host_outdated();
         scope
             .registry
             .request(move |registry| {
-                registry.terminal_started(saved.id, location);
+                registry.terminal_started(saved.id, location, host_version, host_outdated);
             })
             .ok_or_else(terminal_fault)?;
         Ok(Self {

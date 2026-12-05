@@ -78,6 +78,7 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
     corvid_protocol::KITTY_DND_CAPABILITY,
+    corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
     LEGACY_DEFAULT_LAUNCH_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -515,6 +516,46 @@ impl TuiConnection<'_> {
                 Ok(target) => return self.close(target, request.request_id, false).await,
                 Err(fault) => self.fault(request.request_id, fault).await?,
             },
+            Body::RestartTerminal(restart) => {
+                let result = match require_view(
+                    restart.expected_view_revision,
+                    self.active.route.view_revision,
+                ) {
+                    Ok(()) => match restart
+                        .location
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing restart location"))
+                        .and_then(parse_selection)
+                    {
+                        Ok(location) => self
+                            .workspaces
+                            .restart_terminal(self.active.route.client_id, location)
+                            .await
+                            .map(|(new_id, new_route)| (location, new_id, new_route)),
+                        Err(fault) => Err(fault),
+                    },
+                    Err(fault) => Err(fault),
+                };
+                match result {
+                    Ok((location, new_id, new_route)) => {
+                        if let Some(route) = new_route
+                            && self.active.location == location
+                        {
+                            self.active.route = route;
+                        }
+                        let route_token = wire_route(new_route.unwrap_or(self.active.route));
+                        self.send(
+                            request.request_id,
+                            Body::TerminalRestarted(corvid_protocol::wire::TerminalRestarted {
+                                terminal_id: new_id.to_string(),
+                                route_token: Some(route_token),
+                            }),
+                        )
+                        .await?;
+                    }
+                    Err(fault) => self.fault(request.request_id, fault).await?,
+                }
+            }
             Body::FocusViewAgent(agent) => {
                 return self
                     .focus_own_agent(agent, request.request_id.clone())
