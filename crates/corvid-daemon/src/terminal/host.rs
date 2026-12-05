@@ -23,11 +23,21 @@ use super::session::{ReadState, TerminalSession};
 use corvid_vt::input::{Kind, WriteFailure};
 
 mod native;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod scm_rights;
 use native::{read_message as receive_host_message, write_message as send_host_message};
 
 pub const COMMAND: &str = "terminal-host";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const ADOPT_COMMAND: &str = "terminal-host-adopt";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const LIVE_MIGRATE_CAPABILITY: &str = "live_migrate.v1";
 const TICK: Duration = Duration::from_millis(8);
 const VERSION: u32 = 1;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MIGRATE_SOCKET: &str = "migrate.sock";
 
 #[derive(Clone, Copy, Debug, Enumeration, PartialEq, Eq)]
 #[repr(i32)]
@@ -49,6 +59,9 @@ pub(super) enum Operation {
     SetKittyGraphics = 14,
     GetImage = 15,
     TickAnimations = 16,
+    ExportHandoff = 17,
+    CommitMigrate = 18,
+    AbortMigrate = 19,
 }
 
 #[derive(Clone, Message, PartialEq)]
@@ -172,6 +185,8 @@ pub(super) struct Response {
     pub(super) host_version: String,
     #[prost(string, repeated, tag = "40")]
     pub(super) host_capabilities: Vec<String>,
+    #[prost(bytes = "vec", tag = "41")]
+    handoff_meta: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -207,6 +222,7 @@ impl Response {
 
 pub(super) struct Client {
     connection: native::ClientConnection,
+    pub(super) host_id: Uuid,
     pub(super) pid: Option<u32>,
     #[cfg(windows)]
     pub(super) process_key: Option<crate::native_process::ProcessKey>,
@@ -366,10 +382,20 @@ impl Client {
     }
 
     pub(super) fn connect(root: &Path, id: Uuid, starting: bool) -> Result<Self> {
-        let directory = directory(root, id);
+        Self::connect_at(root, id, id, starting)
+    }
+
+    pub(super) fn connect_at(
+        root: &Path,
+        host_id: Uuid,
+        terminal_id: Uuid,
+        starting: bool,
+    ) -> Result<Self> {
+        let directory = directory(root, host_id);
         let connection = native::ClientConnection::connect(directory.clone(), starting)?;
         let mut client = Self {
             connection,
+            host_id,
             pid: None,
             #[cfg(windows)]
             process_key: None,
@@ -381,7 +407,7 @@ impl Client {
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
-            bytes: id.as_bytes().to_vec(),
+            bytes: terminal_id.as_bytes().to_vec(),
             version: VERSION,
             ..Default::default()
         })?;
@@ -401,6 +427,115 @@ impl Client {
 
     pub(super) fn host_outdated(&self) -> bool {
         self.host_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn supports_live_migrate(&self) -> bool {
+        self.host_capabilities
+            .iter()
+            .any(|cap| cap == LIVE_MIGRATE_CAPABILITY)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn migrate_to(&mut self, config: &HostConfig, terminal_id: Uuid) -> Result<Self> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+
+        let mut token = Vec::with_capacity(32);
+        token.extend_from_slice(Uuid::new_v4().as_bytes());
+        token.extend_from_slice(Uuid::new_v4().as_bytes());
+
+        let export = self.call(Request {
+            operation: Operation::ExportHandoff as i32,
+            bytes: token.clone(),
+            ..Default::default()
+        })?;
+        ensure!(
+            !export.rejected && !export.handoff_meta.is_empty(),
+            "terminal host could not export handoff state"
+        );
+
+        let old_dir = directory(&config.root, self.host_id);
+        let new_host_id = Uuid::new_v4();
+        let new_dir = directory(&config.root, new_host_id);
+        let mut child: Option<std::process::Child> = None;
+
+        let migrated = (|| -> Result<Self> {
+            let mut migrate_stream = UnixStream::connect(old_dir.join(MIGRATE_SOCKET))
+                .context("connecting to terminal host migration socket")?;
+            scm_rights::set_stream_timeout(&migrate_stream, COMMAND_TIMEOUT)?;
+            migrate_stream.write_all(&token)?;
+            migrate_stream.flush()?;
+            let (status, fds) = scm_rights::recv_message_with_fds(&migrate_stream)?;
+            ensure!(status == b"OK", "terminal host rejected migration transfer");
+            ensure!(
+                fds.len() >= 2,
+                "terminal host returned too few handoff descriptors"
+            );
+
+            let (mut daemon_sock, host_sock) = UnixStream::pair()?;
+            scm_rights::set_stream_timeout(&daemon_sock, COMMAND_TIMEOUT)?;
+            scm_rights::set_stream_timeout(&host_sock, COMMAND_TIMEOUT)?;
+            let host_fd = host_sock.as_raw_fd();
+
+            let mut helper = Command::new(&config.executable);
+            helper
+                .arg(ADOPT_COMMAND)
+                .arg(&new_dir)
+                .arg(terminal_id.to_string())
+                .arg(host_fd.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                helper.pre_exec(move || {
+                    if nix::libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    scm_rights::clear_cloexec(std::os::fd::BorrowedFd::borrow_raw(host_fd))
+                        .map_err(std::io::Error::other)?;
+                    Ok(())
+                });
+            }
+            let spawned = helper.spawn().context("spawning adopted terminal host")?;
+            child = Some(spawned);
+            drop(host_sock);
+
+            let raw_fds: Vec<_> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+            scm_rights::send_message_with_fds(&daemon_sock, &export.handoff_meta, &raw_fds)?;
+            drop(fds);
+
+            let mut ready = [0u8; 5];
+            std::io::Read::read_exact(&mut daemon_sock, &mut ready)
+                .context("waiting for adopted terminal host readiness")?;
+            ensure!(&ready == b"READY", "adopted terminal host failed readiness");
+
+            Self::connect_at(&config.root, new_host_id, terminal_id, true)
+        })();
+
+        match migrated {
+            Ok(new_client) => {
+                if let Some(mut spawned) = child {
+                    std::thread::spawn(move || {
+                        let _ = spawned.wait();
+                    });
+                }
+                let _ = self.command(Operation::CommitMigrate, Vec::new());
+                let _ = std::fs::remove_dir_all(&old_dir);
+                Ok(new_client)
+            }
+            Err(error) => {
+                if let Some(mut spawned) = child {
+                    let _ = spawned.kill();
+                    let _ = spawned.wait();
+                }
+                let _ = std::fs::remove_dir_all(&new_dir);
+                let _ = self.command(Operation::AbortMigrate, Vec::new());
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn command(&mut self, operation: Operation, bytes: Vec<u8>) -> Result<Response> {
@@ -607,11 +742,60 @@ fn numeric_arg<T: std::str::FromStr>(args: &mut impl Iterator<Item = OsString>) 
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::net::UnixStream;
+
+    let path = PathBuf::from(args.next().context("missing terminal host directory")?);
+    let id: Uuid = numeric_arg(&mut args)?;
+    let bootstrap_fd: i32 = numeric_arg(&mut args)?;
+    let mut bootstrap = unsafe { UnixStream::from_raw_fd(bootstrap_fd) };
+    scm_rights::set_stream_timeout(&bootstrap, COMMAND_TIMEOUT)?;
+    let (meta_bytes, mut fds) = scm_rights::recv_message_with_fds(&bootstrap)?;
+    ensure!(fds.len() >= 2, "missing adopted handoff descriptors");
+
+    let pty_fd = fds.remove(0);
+    let snap_fd = fds.remove(0);
+    #[cfg(target_os = "linux")]
+    let pidfd = (!fds.is_empty()).then(|| fds.remove(0));
+
+    let (handoff, child_pid, child_birth, _has_pidfd, _snapshot_len) =
+        wire_to_handoff(&meta_bytes)?;
+    let snap_file = std::fs::File::from(snap_fd);
+    let screen = corvid_vt::TerminalScreen::from_handoff(snap_file, handoff)?;
+    let pty = super::TerminalPty::adopt(
+        pty_fd,
+        child_pid,
+        child_birth,
+        #[cfg(target_os = "linux")]
+        pidfd,
+    )?;
+    let session = TerminalSession::from_adopted(pty, screen);
+
+    compio::runtime::Runtime::new()?.block_on(async {
+        let runtime = RuntimeDir::create(&path)?;
+        let instance = runtime.lock_instance()?;
+        let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
+        bootstrap.write_all(b"READY")?;
+        bootstrap.flush()?;
+        drop(bootstrap);
+        let mut host = Host::from_adopted(&path, id, session);
+        serve_unix_loop(&listener, &mut host).await
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<()> {
     let runtime = RuntimeDir::create(path)?;
     let instance = runtime.lock_instance()?;
     let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
-    let mut host = Host::new(id, command, size)?;
+    let mut host = Host::new(path, id, command, size)?;
+    serve_unix_loop(&listener, &mut host).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn serve_unix_loop(listener: &crate::platform::Listener<'_>, host: &mut Host) -> Result<()> {
     loop {
         let stream = host
             .wait(async {
@@ -637,7 +821,7 @@ async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -
     let runtime = StateDirectory::create_all(path)?;
     let _instance = runtime.lock_instance()?;
     let listener = crate::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
-    let mut host = Host::new(id, command, size)?;
+    let mut host = Host::new(path, id, command, size)?;
     loop {
         let stream = host.wait(listener.accept()).await?;
         match host.attached(stream).await {
@@ -652,27 +836,51 @@ async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -
 
 struct Host {
     id: Uuid,
+    #[cfg_attr(windows, allow(dead_code))]
+    host_dir: PathBuf,
     session: TerminalSession,
     previous: Option<ScreenSnapshot>,
     exit: Option<ExitStatus>,
     failure: Option<WriteFailure>,
     changed: bool,
     retain: bool,
+    migrating: bool,
+    commit_exit: bool,
     deadline: Instant,
 }
 
 impl Host {
-    fn new(id: Uuid, command: CommandBuilder, size: Viewport) -> Result<Self> {
+    fn new(host_dir: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<Self> {
         Ok(Self {
             id,
+            host_dir: host_dir.to_path_buf(),
             session: TerminalSession::start(command, size)?,
             previous: None,
             exit: None,
             failure: None,
             changed: true,
             retain: false,
+            migrating: false,
+            commit_exit: false,
             deadline: Instant::now() + COMMAND_TIMEOUT,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn from_adopted(host_dir: &Path, id: Uuid, session: TerminalSession) -> Self {
+        Self {
+            id,
+            host_dir: host_dir.to_path_buf(),
+            session,
+            previous: None,
+            exit: None,
+            failure: None,
+            changed: true,
+            retain: false,
+            migrating: false,
+            commit_exit: false,
+            deadline: Instant::now() + COMMAND_TIMEOUT,
+        }
     }
 
     async fn wait<S>(&mut self, accept: impl Future<Output = Result<S>>) -> Result<S> {
@@ -745,12 +953,17 @@ impl Host {
             };
             let Ok(request) = request else { break };
             let response = self.handle(request);
+            let should_exit = self.commit_exit;
             if !matches!(
                 host_timeout(COMMAND_TIMEOUT, send_host_message(&mut stream, response)).await,
                 Ok(Ok(()))
-            ) {
+            ) || should_exit
+            {
                 break;
             }
+        }
+        if self.commit_exit {
+            return Ok(false);
         }
         self.session.screen.configure_clipboard(false, true);
         if self.retain {
@@ -760,6 +973,9 @@ impl Host {
     }
 
     fn advance(&mut self) -> Result<()> {
+        if self.migrating {
+            return Ok(());
+        }
         if self.exit.is_none() {
             let (state, output) = self.session.read_output()?;
             self.changed |= output;
@@ -950,13 +1166,289 @@ impl Host {
                 let replies = self.session.screen.set_colors(colors)?;
                 self.session.input.reply(replies)?;
             }
+            Operation::ExportHandoff => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    response.handoff_meta = self.export_handoff(&request.bytes)?;
+                }
+                #[cfg(windows)]
+                bail!("live terminal host migration is unsupported on Windows");
+            }
+            Operation::CommitMigrate => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    self.session.pty_mut().disarm_for_handoff();
+                    self.retain = false;
+                    self.commit_exit = true;
+                }
+                #[cfg(windows)]
+                bail!("live terminal host migration is unsupported on Windows");
+            }
+            Operation::AbortMigrate => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let _ = std::fs::remove_file(self.host_dir.join(MIGRATE_SOCKET));
+                    self.migrating = false;
+                }
+            }
         }
         Ok(())
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn export_handoff(&mut self, token: &[u8]) -> Result<Vec<u8>> {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        ensure!(self.exit.is_none(), "terminal already exited");
+        ensure!(!self.session.input.paste_pending(), "paste is pending");
+        ensure!(token.len() == 32, "invalid migration token");
+
+        self.migrating = true;
+        if let Err(error) = self.session.fence_input() {
+            self.migrating = false;
+            return Err(error);
+        }
+
+        let snap_path = self
+            .host_dir
+            .join(format!(".handoff-snap-{}", Uuid::new_v4().simple()));
+        let mut snap_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&snap_path)?;
+        let _ = std::fs::remove_file(&snap_path);
+
+        let mut writer = LimitWriter {
+            inner: &mut snap_file,
+            written: 0,
+            limit: MAX_SNAPSHOT_BYTES,
+        };
+        let handoff = match self.session.screen.export_handoff(&mut writer) {
+            Ok(handoff) => handoff,
+            Err(error) => {
+                self.migrating = false;
+                return Err(error);
+            }
+        };
+        let snapshot_len = writer.written;
+        snap_file.flush()?;
+        snap_file.seek(SeekFrom::Start(0))?;
+
+        let pty_fd = self.session.pty().clone_master_fd()?;
+        let (child_pid, child_birth) = self
+            .session
+            .pty()
+            .child_identity()
+            .context("missing terminal child identity")?;
+        #[cfg(target_os = "linux")]
+        let pidfd = self.session.pty().open_pidfd();
+        #[cfg(target_os = "linux")]
+        let has_pidfd = pidfd.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_pidfd = false;
+
+        let meta = handoff_to_wire(&handoff, child_pid, child_birth, has_pidfd, snapshot_len);
+
+        let socket_path = self.host_dir.join(MIGRATE_SOCKET);
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)?;
+        let expected_token = token.to_vec();
+        let cleanup_path = socket_path.clone();
+
+        std::thread::spawn(move || {
+            use std::os::fd::AsFd as _;
+            let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+            let timeout = PollTimeout::try_from(COMMAND_TIMEOUT).unwrap_or(PollTimeout::MAX);
+            if poll(&mut fds, timeout).ok().is_some_and(|n| n > 0)
+                && let Ok((mut stream, _)) = listener.accept()
+            {
+                let _ = scm_rights::set_stream_timeout(&stream, COMMAND_TIMEOUT);
+                let mut got = vec![0u8; expected_token.len()];
+                if stream.read_exact(&mut got).is_ok() && got == expected_token {
+                    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                    let mut raw_fds = vec![pty_fd.as_raw_fd(), snap_file.as_raw_fd()];
+                    #[cfg(target_os = "linux")]
+                    if let Some(pidfd) = &pidfd {
+                        raw_fds.push(pidfd.as_raw_fd());
+                    }
+                    let _ = scm_rights::send_message_with_fds(&stream, b"OK", &raw_fds);
+                }
+            }
+            let _ = std::fs::remove_file(&cleanup_path);
+        });
+
+        Ok(meta)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LimitWriter<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+    limit: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<W: std::io::Write> std::io::Write for LimitWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("snapshot size overflow"))?;
+        if next > self.limit {
+            return Err(std::io::Error::other(
+                "terminal snapshot exceeds size limit",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Message)]
+struct TerminalHandoffWire {
+    #[prost(uint32, tag = "1")]
+    cols: u32,
+    #[prost(uint32, tag = "2")]
+    rows: u32,
+    #[prost(uint32, tag = "3")]
+    cell_width_px: u32,
+    #[prost(uint32, tag = "4")]
+    cell_height_px: u32,
+    #[prost(bool, tag = "5")]
+    kitty_enabled: bool,
+    #[prost(bool, tag = "6")]
+    kitty_allow_file_transfer: bool,
+    #[prost(bool, optional, tag = "7")]
+    current_dark_mode: Option<bool>,
+    #[prost(string, tag = "8")]
+    title: String,
+    #[prost(message, optional, tag = "9")]
+    reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
+    #[prost(bool, optional, tag = "10")]
+    prompt_phase: Option<bool>,
+    #[prost(message, optional, tag = "11")]
+    program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    #[prost(message, optional, tag = "12")]
+    execution_context: Option<corvid_protocol::wire::ExecutionContext>,
+    #[prost(message, optional, tag = "13")]
+    base_colors: Option<corvid_protocol::wire::TerminalColors>,
+    #[prost(message, optional, tag = "14")]
+    effective_colors: Option<corvid_protocol::wire::TerminalColors>,
+    #[prost(
+        enumeration = "corvid_protocol::wire::PointerShape",
+        optional,
+        tag = "15"
+    )]
+    pointer_shape: Option<i32>,
+    #[prost(message, repeated, tag = "16")]
+    user_vars: Vec<corvid_protocol::wire::UserVar>,
+    #[prost(string, repeated, tag = "17")]
+    dnd_accept_mimes: Vec<String>,
+    #[prost(uint32, tag = "18")]
+    child_pid: u32,
+    #[prost(uint64, optional, tag = "19")]
+    child_birth: Option<u64>,
+    #[prost(bool, tag = "20")]
+    has_pidfd: bool,
+    #[prost(uint64, tag = "21")]
+    snapshot_len: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handoff_to_wire(
+    handoff: &corvid_vt::TerminalHandoff,
+    child_pid: u32,
+    child_birth: Option<u64>,
+    has_pidfd: bool,
+    snapshot_len: u64,
+) -> Vec<u8> {
+    TerminalHandoffWire {
+        cols: handoff.engine.viewport.cols.get().into(),
+        rows: handoff.engine.viewport.rows.get().into(),
+        cell_width_px: handoff.engine.cell_width_px,
+        cell_height_px: handoff.engine.cell_height_px,
+        kitty_enabled: handoff.engine.kitty_graphics_policy.enabled,
+        kitty_allow_file_transfer: handoff.engine.kitty_graphics_policy.allow_file_transfer,
+        current_dark_mode: handoff.engine.current_dark_mode,
+        title: handoff.engine.title.clone(),
+        reported_directory: handoff.engine.reported_directory.clone(),
+        prompt_phase: handoff.engine.prompt_phase,
+        program_status: handoff.sidecar.program_status.clone(),
+        execution_context: handoff.sidecar.execution_context.clone(),
+        base_colors: handoff.sidecar.base_colors.clone(),
+        effective_colors: handoff.sidecar.effective_colors.clone(),
+        pointer_shape: handoff.sidecar.pointer_shape.map(Into::into),
+        user_vars: handoff.sidecar.user_vars.clone(),
+        dnd_accept_mimes: handoff.sidecar.dnd_accept_mimes.clone(),
+        child_pid,
+        child_birth,
+        has_pidfd,
+        snapshot_len,
+    }
+    .encode_to_vec()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wire_to_handoff(
+    bytes: &[u8],
+) -> Result<(corvid_vt::TerminalHandoff, u32, Option<u64>, bool, u64)> {
+    let wire = TerminalHandoffWire::decode(bytes)?;
+    let size = viewport(wire.cols, wire.rows)?;
+    let pointer_shape = wire
+        .pointer_shape
+        .and_then(|raw| corvid_protocol::wire::PointerShape::try_from(raw).ok());
+    let handoff = corvid_vt::TerminalHandoff {
+        engine: corvid_vt::GhosttyHandoffMeta {
+            viewport: size,
+            cell_width_px: wire.cell_width_px,
+            cell_height_px: wire.cell_height_px,
+            kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy {
+                enabled: wire.kitty_enabled,
+                allow_file_transfer: wire.kitty_allow_file_transfer,
+            },
+            current_dark_mode: wire.current_dark_mode,
+            title: wire.title,
+            reported_directory: wire.reported_directory,
+            prompt_phase: wire.prompt_phase,
+        },
+        sidecar: corvid_vt::NormalizerHandoff {
+            program_status: wire.program_status,
+            execution_context: wire.execution_context,
+            base_colors: wire.base_colors,
+            effective_colors: wire.effective_colors,
+            pointer_shape,
+            user_vars: wire.user_vars,
+            dnd_accept_mimes: wire.dnd_accept_mimes,
+        },
+    };
+    Ok((
+        handoff,
+        wire.child_pid,
+        wire.child_birth,
+        wire.has_pidfd,
+        wire.snapshot_len,
+    ))
 }
 
 fn host_capabilities() -> Vec<String> {
-    vec![corvid_protocol::KITTY_GRAPHICS_CAPABILITY.to_owned()]
+    #[allow(unused_mut)]
+    let mut caps = vec![corvid_protocol::KITTY_GRAPHICS_CAPABILITY.to_owned()];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    caps.push(LIVE_MIGRATE_CAPABILITY.to_owned());
+    caps
 }
 
 fn viewport(cols: u32, rows: u32) -> Result<Viewport> {
@@ -1050,5 +1542,193 @@ mod tests {
             (!legacy_decoded.host_version.is_empty()).then_some(legacy_decoded.host_version);
         assert!(legacy_version.is_none());
         assert_ne!(legacy_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn scm_rights_round_trips_payload_and_file_descriptors() {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("payload.bin");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+            .unwrap();
+        file.write_all(b"snapshot-bytes").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let (tx, rx) = UnixStream::pair().unwrap();
+        scm_rights::set_stream_timeout(&tx, COMMAND_TIMEOUT).unwrap();
+        scm_rights::set_stream_timeout(&rx, COMMAND_TIMEOUT).unwrap();
+
+        let raw_fds = [file.as_raw_fd()];
+        scm_rights::send_message_with_fds(&tx, b"HELLO", &raw_fds).unwrap();
+        drop(file);
+        drop(tx);
+
+        let (payload, mut fds) = scm_rights::recv_message_with_fds(&rx).unwrap();
+        assert_eq!(payload, b"HELLO");
+        assert_eq!(fds.len(), 1);
+        let mut received_file = std::fs::File::from(fds.remove(0));
+        let mut contents = Vec::new();
+        received_file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"snapshot-bytes");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn host_export_handoff_adopt_abort_and_chain_migration() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = dir.path().join("host-1");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let id = Uuid::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "echo BEFORE; exec sleep 30"]);
+        let size = Viewport::new(40, 10).unwrap();
+
+        let mut host = Host::new(&host_dir, id, cmd, size).unwrap();
+        host.session
+            .screen
+            .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy::local())
+            .unwrap();
+        host.session.resize_with_cell_size(size, 8, 16).unwrap();
+        host.session
+            .screen
+            .process(b"\x1b_Gi=9,a=T,f=32,s=1,v=1,c=1,r=1;/wAA/w==\x1b\\")
+            .unwrap();
+
+        // Wait for "BEFORE" from the child PTY.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            host.advance().unwrap();
+            if host
+                .session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("BEFORE")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            host.session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("BEFORE")
+        );
+
+        // First test AbortMigrate rollback: export then abort, verify host resumes.
+        let token = vec![7u8; 32];
+        let _ = host.export_handoff(&token).unwrap();
+        assert!(host.migrating);
+        assert!(host_dir.join(MIGRATE_SOCKET).exists());
+        let abort_resp = host.handle(Request {
+            operation: Operation::AbortMigrate as i32,
+            ..Default::default()
+        });
+        assert!(!abort_resp.rejected);
+        assert!(!host.migrating);
+        assert!(!host_dir.join(MIGRATE_SOCKET).exists());
+
+        // Now perform full ExportHandoff -> SCM_RIGHTS transfer -> Adopt -> CommitMigrate.
+        let meta_bytes = host.export_handoff(&token).unwrap();
+        let mut stream = UnixStream::connect(host_dir.join(MIGRATE_SOCKET)).unwrap();
+        scm_rights::set_stream_timeout(&stream, COMMAND_TIMEOUT).unwrap();
+        stream.write_all(&token).unwrap();
+        stream.flush().unwrap();
+        let (status, mut fds) = scm_rights::recv_message_with_fds(&stream).unwrap();
+        assert_eq!(status, b"OK");
+        assert!(fds.len() >= 2);
+
+        let pty_fd = fds.remove(0);
+        let snap_fd = fds.remove(0);
+        #[cfg(target_os = "linux")]
+        let pidfd = (!fds.is_empty()).then(|| fds.remove(0));
+
+        let (handoff, child_pid, child_birth, _has_pidfd, _snapshot_len) =
+            wire_to_handoff(&meta_bytes).unwrap();
+        let screen =
+            corvid_vt::TerminalScreen::from_handoff(std::fs::File::from(snap_fd), handoff).unwrap();
+        let pty = super::super::TerminalPty::adopt(
+            pty_fd,
+            child_pid,
+            child_birth,
+            #[cfg(target_os = "linux")]
+            pidfd,
+        )
+        .unwrap();
+        let adopted_session = TerminalSession::from_adopted(pty, screen);
+
+        let commit_resp = host.handle(Request {
+            operation: Operation::CommitMigrate as i32,
+            ..Default::default()
+        });
+        assert!(!commit_resp.rejected);
+        assert!(host.commit_exit);
+        drop(host);
+
+        // Child must still be alive after old Host dropped!
+        let host_dir2 = dir.path().join("host-2");
+        std::fs::create_dir_all(&host_dir2).unwrap();
+        let mut host2 = Host::from_adopted(&host_dir2, id, adopted_session);
+        assert!(
+            host2
+                .session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("BEFORE")
+        );
+        assert_eq!(host2.session.screen.image_placements().unwrap().len(), 1);
+        assert!(host2.session.try_wait().unwrap().is_none());
+
+        // Chain a second migration from the already-adopted host2.
+        let meta_bytes2 = host2.export_handoff(&token).unwrap();
+        let mut stream2 = UnixStream::connect(host_dir2.join(MIGRATE_SOCKET)).unwrap();
+        scm_rights::set_stream_timeout(&stream2, COMMAND_TIMEOUT).unwrap();
+        stream2.write_all(&token).unwrap();
+        stream2.flush().unwrap();
+        let (status2, mut fds2) = scm_rights::recv_message_with_fds(&stream2).unwrap();
+        assert_eq!(status2, b"OK");
+        let pty_fd2 = fds2.remove(0);
+        let snap_fd2 = fds2.remove(0);
+        #[cfg(target_os = "linux")]
+        let pidfd2 = (!fds2.is_empty()).then(|| fds2.remove(0));
+
+        let (handoff2, child_pid2, child_birth2, _, _) = wire_to_handoff(&meta_bytes2).unwrap();
+        assert_eq!(child_pid2, child_pid);
+        let screen2 =
+            corvid_vt::TerminalScreen::from_handoff(std::fs::File::from(snap_fd2), handoff2)
+                .unwrap();
+        let mut pty2 = super::super::TerminalPty::adopt(
+            pty_fd2,
+            child_pid2,
+            child_birth2,
+            #[cfg(target_os = "linux")]
+            pidfd2,
+        )
+        .unwrap();
+        let _ = host2.handle(Request {
+            operation: Operation::CommitMigrate as i32,
+            ..Default::default()
+        });
+        drop(host2);
+
+        assert!(screen2.snapshot().unwrap().contents().contains("BEFORE"));
+        assert!(pty2.stop().is_some());
     }
 }

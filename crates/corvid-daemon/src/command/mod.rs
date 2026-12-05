@@ -10,18 +10,30 @@ use anyhow::Result;
 pub fn run_helper() -> Option<ExitCode> {
     let mut args = std::env::args_os();
     let _invoked_as = args.next()?;
+    let command = args.next()?;
 
-    if args.next().as_deref() != Some(OsStr::new(crate::terminal::HOST_COMMAND)) {
-        return None;
+    if command == OsStr::new(crate::terminal::HOST_COMMAND) {
+        return Some(match crate::terminal::run_helper(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("corvid terminal host: {error:#}");
+                ExitCode::FAILURE
+            }
+        });
     }
 
-    Some(match crate::terminal::run_helper(args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("corvid terminal host: {error:#}");
-            ExitCode::FAILURE
-        }
-    })
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if command == OsStr::new(crate::terminal::HOST_ADOPT_COMMAND) {
+        return Some(match crate::terminal::run_adopt_helper(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("corvid terminal host: {error:#}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    None
 }
 
 /// Serve a runtime until it stops or receives an OS shutdown signal.

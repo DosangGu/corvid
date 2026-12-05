@@ -27,6 +27,10 @@ pub(crate) use worker::{
     Action, AttachSpec, Event, Launch, LaunchScope, Render, RetainedTerminal, TerminalHandle,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use host::ADOPT_COMMAND as HOST_ADOPT_COMMAND;
 pub(crate) use host::COMMAND as HOST_COMMAND;
 pub(crate) use host::HostConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use host::run_adopt_helper;
 pub use host::run_helper;
