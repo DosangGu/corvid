@@ -1002,7 +1002,11 @@ impl Interactive {
             notification,
             clipboard_write,
             command_history,
-            kitty_graphics: kitty_graphics.then(crate::kitty_graphics::TuiKittyGraphics::default),
+            kitty_graphics: kitty_graphics.then(|| {
+                let mut kg = crate::kitty_graphics::TuiKittyGraphics::default();
+                kg.set_cell_size(fallback_cell_size.0, fallback_cell_size.1);
+                kg
+            }),
             kitty_dnd: kitty_dnd.then(crate::kitty_dnd::TuiKittyDnd::default),
             terminal_modes: TuiTerminalModes::new(kitty_keyboard),
             current_pane,
@@ -1557,6 +1561,9 @@ impl Interactive {
         if cell_width_px == 0 || cell_height_px == 0 {
             cell_width_px = self.fallback_cell_size.0;
             cell_height_px = self.fallback_cell_size.1;
+        }
+        if let Some(kg) = &mut self.kitty_graphics {
+            kg.set_cell_size(cell_width_px, cell_height_px);
         }
         if viewport == self.viewport || self.keys.capturing_paste() {
             return Ok(());

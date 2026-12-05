@@ -59,6 +59,7 @@ pub(crate) struct TuiKittyGraphics {
     pending_deletes: Vec<u32>,
     next_outer_id: u32,
     current_pane: String,
+    cell_size: (u32, u32),
     desired_placements: Vec<TerminalImagePlacement>,
     displayed: Vec<DisplayedPlacement>,
 }
@@ -71,6 +72,7 @@ impl Default for TuiKittyGraphics {
             pending_deletes: Vec::new(),
             next_outer_id: 1,
             current_pane: String::new(),
+            cell_size: (0, 0),
             desired_placements: Vec::new(),
             displayed: Vec::new(),
         }
@@ -78,6 +80,9 @@ impl Default for TuiKittyGraphics {
 }
 
 impl TuiKittyGraphics {
+    pub(crate) fn set_cell_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
+        self.cell_size = (cell_width_px, cell_height_px);
+    }
     pub(crate) fn ingest_image(&mut self, chunk: TerminalImage) -> Option<Vec<u8>> {
         let key = (
             chunk.pane_id.clone(),
@@ -112,6 +117,11 @@ impl TuiKittyGraphics {
     ) -> Vec<u8> {
         self.current_pane = pane_id.to_owned();
         self.desired_placements = placements.to_vec();
+        let (cell_w, cell_h) = self.cell_size;
+        let normalized: Vec<TerminalImagePlacement> = placements
+            .iter()
+            .filter_map(|p| clip_and_normalize_placement(p, cell_w, cell_h))
+            .collect();
 
         let mut out = Vec::with_capacity(ansi.len() + 256);
         out.extend_from_slice(b"\x1b[?2026h");
@@ -122,7 +132,7 @@ impl TuiKittyGraphics {
                 self.displayed.clear();
             }
         } else {
-            self.emit_stale_deletes(&mut out, pane_id, placements);
+            self.emit_stale_deletes(&mut out, pane_id, &normalized);
         }
 
         for outer_id in self.pending_deletes.drain(..) {
@@ -131,9 +141,9 @@ impl TuiKittyGraphics {
 
         out.extend_from_slice(ansi);
 
-        let placement_ids = assign_outer_placement_ids(placements);
-        let mut next_displayed = Vec::with_capacity(placements.len());
-        for (placement, pid) in placements.iter().zip(placement_ids) {
+        let placement_ids = assign_outer_placement_ids(&normalized);
+        let mut next_displayed = Vec::with_capacity(normalized.len());
+        for (placement, pid) in normalized.iter().zip(placement_ids) {
             let Some((outer_id, uploaded)) =
                 self.touch_image(pane_id, placement.image_id, placement.image_generation)
             else {
@@ -147,7 +157,7 @@ impl TuiKittyGraphics {
                     d.outer_id == outer_id && d.placement_id == pid && d.placement == *placement
                 });
             if !already_displayed {
-                emit_placement(&mut out, outer_id, pid, placement);
+                emit_placement(&mut out, outer_id, pid, placement, cell_w, cell_h);
             }
             next_displayed.push(DisplayedPlacement {
                 outer_id,
@@ -351,11 +361,112 @@ fn assign_outer_placement_ids(placements: &[TerminalImagePlacement]) -> Vec<u32>
     ids
 }
 
+fn scale_round(value: u32, numer: u32, denom: u32) -> u32 {
+    if denom == 0 {
+        return 0;
+    }
+    ((u64::from(value) * u64::from(numer) + u64::from(denom) / 2) / u64::from(denom)) as u32
+}
+
+fn clip_and_normalize_placement(
+    placement: &TerminalImagePlacement,
+    cell_width_px: u32,
+    cell_height_px: u32,
+) -> Option<TerminalImagePlacement> {
+    let mut p = *placement;
+    if p.viewport_col < 0 {
+        let trim_cols = (-p.viewport_col) as u32;
+        if trim_cols >= p.grid_cols {
+            return None;
+        }
+        if p.pixel_width > 0 && cell_width_px > 0 {
+            let trim_px = trim_cols
+                .saturating_mul(cell_width_px)
+                .saturating_sub(p.cell_offset_x);
+            if trim_px >= p.pixel_width {
+                return None;
+            }
+            let old_px = p.pixel_width;
+            p.pixel_width = old_px - trim_px;
+            if p.source_width > 0 {
+                let src_trim = scale_round(p.source_width, trim_px, old_px).min(p.source_width);
+                p.source_x = p.source_x.saturating_add(src_trim);
+                p.source_width -= src_trim;
+                if p.source_width == 0 {
+                    return None;
+                }
+            }
+            p.cell_offset_x = 0;
+        } else if p.source_width > 0 {
+            let src_trim = scale_round(p.source_width, trim_cols, p.grid_cols).min(p.source_width);
+            p.source_x = p.source_x.saturating_add(src_trim);
+            p.source_width -= src_trim;
+            if p.source_width == 0 {
+                return None;
+            }
+            p.cell_offset_x = 0;
+        }
+        p.grid_cols -= trim_cols;
+        p.viewport_col = 0;
+    }
+    if p.viewport_row < 0 {
+        let trim_rows = (-p.viewport_row) as u32;
+        if trim_rows >= p.grid_rows {
+            return None;
+        }
+        if p.pixel_height > 0 && cell_height_px > 0 {
+            let trim_px = trim_rows
+                .saturating_mul(cell_height_px)
+                .saturating_sub(p.cell_offset_y);
+            if trim_px >= p.pixel_height {
+                return None;
+            }
+            let old_px = p.pixel_height;
+            p.pixel_height = old_px - trim_px;
+            if p.source_height > 0 {
+                let src_trim = scale_round(p.source_height, trim_px, old_px).min(p.source_height);
+                p.source_y = p.source_y.saturating_add(src_trim);
+                p.source_height -= src_trim;
+                if p.source_height == 0 {
+                    return None;
+                }
+            }
+            p.cell_offset_y = 0;
+        } else if p.source_height > 0 {
+            let src_trim =
+                scale_round(p.source_height, trim_rows, p.grid_rows).min(p.source_height);
+            p.source_y = p.source_y.saturating_add(src_trim);
+            p.source_height -= src_trim;
+            if p.source_height == 0 {
+                return None;
+            }
+            p.cell_offset_y = 0;
+        }
+        p.grid_rows -= trim_rows;
+        p.viewport_row = 0;
+    }
+    if cell_width_px > 0 && p.cell_offset_x >= cell_width_px {
+        let advance_cols = p.cell_offset_x / cell_width_px;
+        p.viewport_col = p.viewport_col.saturating_add(advance_cols as i32);
+        p.grid_cols = p.grid_cols.saturating_sub(advance_cols).max(1);
+        p.cell_offset_x %= cell_width_px;
+    }
+    if cell_height_px > 0 && p.cell_offset_y >= cell_height_px {
+        let advance_rows = p.cell_offset_y / cell_height_px;
+        p.viewport_row = p.viewport_row.saturating_add(advance_rows as i32);
+        p.grid_rows = p.grid_rows.saturating_sub(advance_rows).max(1);
+        p.cell_offset_y %= cell_height_px;
+    }
+    Some(p)
+}
+
 fn emit_placement(
     out: &mut Vec<u8>,
     outer_id: u32,
     placement_id: u32,
     placement: &TerminalImagePlacement,
+    cell_width_px: u32,
+    cell_height_px: u32,
 ) {
     let row = u32::try_from(placement.viewport_row.max(0))
         .unwrap_or(0)
@@ -369,10 +480,55 @@ fn emit_placement(
         "\x1b_Ga=p,i={outer_id},p={placement_id},C=1,q=2,z={}",
         placement.z
     );
-    if placement.grid_cols > 0 {
+    let native_1_to_1 = placement.pixel_width > 0
+        && placement.pixel_height > 0
+        && placement.source_width > 0
+        && placement.source_height > 0
+        && placement.pixel_width == placement.source_width
+        && placement.pixel_height == placement.source_height;
+    let (emit_cols, emit_rows) = if native_1_to_1 {
+        (false, false)
+    } else if cell_width_px > 0
+        && cell_height_px > 0
+        && placement.pixel_width > 0
+        && placement.pixel_height > 0
+    {
+        let fits_cols = placement.grid_cols > 0
+            && placement
+                .cell_offset_x
+                .saturating_add(placement.pixel_width)
+                .abs_diff(placement.grid_cols.saturating_mul(cell_width_px))
+                <= 1;
+        let fits_rows = placement.grid_rows > 0
+            && placement
+                .cell_offset_y
+                .saturating_add(placement.pixel_height)
+                .abs_diff(placement.grid_rows.saturating_mul(cell_height_px))
+                <= 1;
+        if fits_cols && fits_rows {
+            (true, true)
+        } else if fits_cols {
+            (true, false)
+        } else if fits_rows {
+            (false, true)
+        } else if placement.source_width == placement.pixel_width
+            || placement.source_height == placement.pixel_height
+        {
+            (false, false)
+        } else if u64::from(placement.pixel_width) * u64::from(cell_height_px)
+            >= u64::from(placement.pixel_height) * u64::from(cell_width_px)
+        {
+            (placement.grid_cols > 0, false)
+        } else {
+            (false, placement.grid_rows > 0)
+        }
+    } else {
+        (placement.grid_cols > 0, placement.grid_rows > 0)
+    };
+    if emit_cols && placement.grid_cols > 0 {
         let _ = write!(out, ",c={}", placement.grid_cols);
     }
-    if placement.grid_rows > 0 {
+    if emit_rows && placement.grid_rows > 0 {
         let _ = write!(out, ",r={}", placement.grid_rows);
     }
     if placement.cell_offset_x > 0 {
@@ -594,5 +750,128 @@ mod tests {
             String::from_utf8(kg.render_frame(b"", "p1", &[strip_a, strip_b], false)).unwrap();
         assert!(rendered.contains("p=1,"), "missing p=1 in {rendered:?}");
         assert!(rendered.contains("p=2,"), "missing p=2 in {rendered:?}");
+    }
+
+    #[test]
+    fn preserves_aspect_ratio_clips_negative_rows_and_normalizes_cell_offsets() {
+        let mut kg = TuiKittyGraphics::default();
+        kg.set_cell_size(8, 16);
+        let png = b"\x89PNG\r\n\x1a\naspect".to_vec();
+        assert!(
+            kg.ingest_image(TerminalImage {
+                pane_id: "p1".into(),
+                image_id: 21,
+                image_generation: 1,
+                width: 100,
+                height: 100,
+                total_bytes: png.len() as u32,
+                offset: 0,
+                png_chunk: png,
+            })
+            .is_none()
+        );
+
+        // 1) 1:1 native pixel partial tile omits both c= and r=.
+        let native_tile = TerminalImagePlacement {
+            image_id: 21,
+            image_generation: 1,
+            layer: corvid_protocol::wire::ImageLayer::BelowText.into(),
+            z: -1,
+            viewport_col: 1,
+            viewport_row: 1,
+            grid_cols: 1,
+            grid_rows: 1,
+            cell_offset_x: 0,
+            cell_offset_y: 0,
+            pixel_width: 4,
+            pixel_height: 8,
+            source_x: 0,
+            source_y: 0,
+            source_width: 4,
+            source_height: 8,
+            placement_id: 1,
+        };
+        let out_native =
+            String::from_utf8(kg.render_frame(b"", "p1", &[native_tile], true)).unwrap();
+        assert!(
+            !out_native.contains(",c="),
+            "unexpected c= in {out_native:?}"
+        );
+        assert!(
+            !out_native.contains(",r="),
+            "unexpected r= in {out_native:?}"
+        );
+
+        // 2) Landscape letterboxed placement (fits cols, shorter than rows) emits c= only.
+        let landscape = TerminalImagePlacement {
+            grid_cols: 10,
+            grid_rows: 5,
+            cell_offset_y: 12,
+            pixel_width: 80,
+            pixel_height: 56,
+            source_width: 100,
+            source_height: 70,
+            ..native_tile
+        };
+        let out_land = String::from_utf8(kg.render_frame(b"", "p1", &[landscape], true)).unwrap();
+        assert!(out_land.contains(",c=10"), "missing c=10 in {out_land:?}");
+        assert!(!out_land.contains(",r="), "unexpected r= in {out_land:?}");
+
+        // 3) Portrait letterboxed placement (fits rows, narrower than cols) emits r= only.
+        let portrait = TerminalImagePlacement {
+            grid_cols: 10,
+            grid_rows: 5,
+            cell_offset_x: 10, // >= cell_w (8) -> normalizes to col + 1, X=2
+            pixel_width: 56,
+            pixel_height: 80,
+            source_width: 70,
+            source_height: 100,
+            ..native_tile
+        };
+        let out_port = String::from_utf8(kg.render_frame(b"", "p1", &[portrait], true)).unwrap();
+        assert!(
+            out_port.contains("\x1b[2;3H"),
+            "expected normalized col 3 in {out_port:?}"
+        );
+        assert!(out_port.contains(",X=2"), "expected X=2 in {out_port:?}");
+        assert!(out_port.contains(",r=5"), "missing r=5 in {out_port:?}");
+        assert!(!out_port.contains(",c="), "unexpected c= in {out_port:?}");
+
+        // 4) Negative viewport_row clips top rows proportionally; completely off-screen drops.
+        let scrolled = TerminalImagePlacement {
+            viewport_row: -1,
+            grid_cols: 4,
+            grid_rows: 4,
+            pixel_width: 32,
+            pixel_height: 64,
+            source_x: 0,
+            source_y: 0,
+            source_width: 32,
+            source_height: 128,
+            ..native_tile
+        };
+        let offscreen = TerminalImagePlacement {
+            viewport_row: -2,
+            grid_rows: 2,
+            ..scrolled
+        };
+        let out_scroll =
+            String::from_utf8(kg.render_frame(b"", "p1", &[scrolled, offscreen], true)).unwrap();
+        assert!(
+            out_scroll.contains("\x1b[1;2H"),
+            "expected row 1 in {out_scroll:?}"
+        );
+        assert!(
+            out_scroll.contains(",y=32,"),
+            "expected y=32 in {out_scroll:?}"
+        );
+        assert!(
+            out_scroll.contains(",h=96"),
+            "expected h=96 in {out_scroll:?}"
+        );
+        assert!(
+            !out_scroll.contains("p=2,"),
+            "offscreen placement must be dropped"
+        );
     }
 }
