@@ -17,7 +17,15 @@ pub mod shell;
 mod snapshot;
 
 pub use corvid_protocol::ansi_screen::Width as CellWidth;
+pub use ghostty::GhosttyHandoffMeta;
+pub use sgr::NormalizerHandoff;
 pub use snapshot::ScreenSnapshot;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalHandoff {
+    pub engine: GhosttyHandoffMeta,
+    pub sidecar: NormalizerHandoff,
+}
 
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
@@ -77,6 +85,24 @@ impl TerminalScreen {
             engine: ghostty::Ghostty::new(viewport)?,
             sgr: sgr::Normalizer::default(),
         })
+    }
+
+    pub fn export_handoff(
+        &self,
+        snapshot_writer: &mut dyn std::io::Write,
+    ) -> Result<TerminalHandoff> {
+        let engine = self.engine.export_snapshot(snapshot_writer)?;
+        let sidecar = self.sgr.export_handoff();
+        Ok(TerminalHandoff { engine, sidecar })
+    }
+
+    pub fn from_handoff(
+        snapshot_reader: impl std::io::Read,
+        handoff: TerminalHandoff,
+    ) -> Result<Self> {
+        let engine = ghostty::Ghostty::from_snapshot(snapshot_reader, handoff.engine)?;
+        let sgr = sgr::Normalizer::from_handoff(handoff.sidecar);
+        Ok(Self { engine, sgr })
     }
 
     pub fn title(&self) -> &str {

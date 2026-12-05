@@ -19,6 +19,17 @@ use program_status::{Event, Programs};
 pub(super) use shell_markers::ShellMarker;
 use user_vars::{Event as UserVarEvent, UserVars};
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NormalizerHandoff {
+    pub program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    pub execution_context: Option<corvid_protocol::wire::ExecutionContext>,
+    pub base_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pub effective_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pub pointer_shape: Option<corvid_protocol::wire::PointerShape>,
+    pub user_vars: Vec<corvid_protocol::wire::UserVar>,
+    pub dnd_accept_mimes: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Normalizer {
     parser: vte::Parser,
@@ -172,6 +183,30 @@ impl Normalizer {
 
     pub(super) fn take_dnd_requests(&mut self) -> Vec<corvid_protocol::wire::TerminalDndRequest> {
         self.dnd.take_requests()
+    }
+
+    pub(super) fn export_handoff(&self) -> NormalizerHandoff {
+        NormalizerHandoff {
+            program_status: self.programs.summary(),
+            execution_context: self.context.snapshot(),
+            base_colors: self.colors.base_colors(),
+            effective_colors: self.colors.effective_colors(),
+            pointer_shape: self.pointer.current(),
+            user_vars: self.user_vars.snapshot(),
+            dnd_accept_mimes: self.dnd.accept_mimes(),
+        }
+    }
+
+    pub(super) fn from_handoff(handoff: NormalizerHandoff) -> Self {
+        Self {
+            programs: Programs::from_summary(handoff.program_status),
+            context: ContextStack::from_snapshot(handoff.execution_context),
+            colors: DynamicColors::from_handoff(handoff.base_colors, handoff.effective_colors),
+            pointer: PointerStack::from_current(handoff.pointer_shape),
+            user_vars: UserVars::from_snapshot(handoff.user_vars),
+            dnd: DndState::from_accept_mimes(handoff.dnd_accept_mimes),
+            ..Default::default()
+        }
     }
 }
 

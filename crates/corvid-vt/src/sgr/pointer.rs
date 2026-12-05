@@ -61,6 +61,14 @@ impl PointerStack {
         }
     }
 
+    pub(super) fn from_current(shape: Option<PointerShape>) -> Self {
+        let mut stack = Self::default();
+        if let Some(shape) = shape {
+            stack.stack.push(shape);
+        }
+        stack
+    }
+
     pub(super) fn current(&self) -> Option<PointerShape> {
         self.stack.last().copied()
     }

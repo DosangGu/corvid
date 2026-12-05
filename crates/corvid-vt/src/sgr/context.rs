@@ -55,6 +55,21 @@ impl ContextStack {
         }
     }
 
+    pub(super) fn from_snapshot(context: Option<ExecutionContext>) -> Self {
+        let entries = context
+            .map(|ctx| {
+                ctx.entries
+                    .into_iter()
+                    .take(MAX_EXECUTION_CONTEXT_DEPTH)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            entries,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn snapshot(&self) -> Option<ExecutionContext> {
         (!self.entries.is_empty()).then(|| ExecutionContext {
             entries: self.entries.clone(),
