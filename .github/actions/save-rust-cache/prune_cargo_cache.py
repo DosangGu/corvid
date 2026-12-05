@@ -61,7 +61,7 @@ def load_external_metadata(manifest_dir):
     raw = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
         cwd=manifest_dir,
-        text=True,
+        encoding="utf-8",
     )
     meta = json.loads(raw)
     workspace_ids = set(meta.get("workspace_members", []))
