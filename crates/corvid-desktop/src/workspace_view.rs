@@ -331,6 +331,7 @@ pub struct WorkspaceView {
     agent_deck: agent_deck::Settings,
     switcher_open: bool,
     switcher: switcher::Picker,
+    dismissed_legacy_hosts: std::collections::HashSet<String>,
     terminal_window: WindowHandle<Self>,
     management_window: Option<WindowHandle<management::ManagementView>>,
     management_page: management::Page,
@@ -424,6 +425,7 @@ impl WorkspaceView {
             agent_deck,
             switcher_open: false,
             switcher: switcher::Picker::default(),
+            dismissed_legacy_hosts: std::collections::HashSet::new(),
             terminal_window: window.window_handle().downcast().expect("workspace window"),
             management_window: None,
             management_page: management::Page::Connections,
@@ -1316,6 +1318,42 @@ impl WorkspaceView {
         cx.spawn(async move |_, _| {
             if reply.await == Ok(confirm_index) {
                 session.close(target);
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_restart_panes(
+        &self,
+        title: &str,
+        targets: Vec<ViewSelection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.ui().can_restart())
+        else {
+            return;
+        };
+        let restart = PromptButton::ok("Restart pane");
+        let cancel = PromptButton::cancel("Cancel");
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some("Running processes in the selected pane(s) will stop and a fresh shell will start on the updated terminal host."),
+            &[cancel, restart],
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            if reply.await == Ok(1) {
+                for target in targets {
+                    session.restart_terminal(target);
+                }
             }
         })
         .detach();

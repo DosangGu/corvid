@@ -1035,6 +1035,7 @@ pub(super) async fn run(
                         | Action::DisconnectOthers(_)
                         | Action::OpenAgentDeck(_)
                         | Action::CommitNavigation
+                        | Action::RestartTerminal(_)
                         | Action::UpgradeDaemon => {}
                     }
                 }

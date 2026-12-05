@@ -65,8 +65,17 @@ target/debug/corvidd daemon
 ```
 
 Ghostty owns the PTY text, cursor and input modes, query replies, reflow, and
-history of every new terminal host. Terminal hosts retained through a daemon
-upgrade continue running their original emulator. Corvid copies changed
+history of every new terminal host. On Unix, terminal hosts supporting
+`live_migrate.v1` migrate live during daemon replacement via `SCM_RIGHTS` FD
+passing (`pty_fd`, private unlinked `ghostty_vt::snapshot` file, and Linux
+`pidfd`) into `terminal-host-adopt` (`TerminalPty::Adopted`), preserving the
+running child process, scrollback, and Kitty graphics images. Because an
+adopted non-parent host cannot call `waitpid`, child exit status is reported as
+synthetic code `0`, and OSC 133 `TrackedGridRef` command-history anchors reset
+across migration while `prompt_phase` is preserved. Legacy/Windows hosts that
+cannot migrate keep running their original emulator and report
+`TerminalState.host_outdated`, allowing in-place `RestartTerminal` from Desktop
+or TUI (`Ctrl-] R`). Corvid copies changed
 Ghostty rows into immutable text snapshots and encodes ANSI against the last
 frame acknowledged by each client. Corvid handles clipboard consent and
 delivery. The TUI forwards the ANSI to its outer terminal. Desktop decodes

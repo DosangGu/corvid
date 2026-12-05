@@ -772,6 +772,22 @@ impl TuiConnection<'_> {
                     return Ok(true);
                 }
             }
+            Event::Restart(location) => {
+                match self
+                    .workspaces
+                    .restart_terminal(self.active.route.client_id, location)
+                    .await
+                {
+                    Ok((_, new_route)) => {
+                        if let Some(route) = new_route
+                            && self.active.location == location
+                        {
+                            self.active.route = route;
+                        }
+                    }
+                    Err(fault) => self.fault(None, fault).await?,
+                }
+            }
             Event::PairController => self.pair(None).await?,
             Event::DisconnectOthers => self.disconnect_others(None).await?,
         }

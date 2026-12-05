@@ -199,6 +199,7 @@ pub(crate) enum Event {
     Tab(TabCommand),
     Click(Uuid, Mouse),
     Close(corvid_core::layout::CloseTarget),
+    Restart(corvid_core::layout::Location),
     PairController,
     DisconnectOthers,
 }
@@ -755,6 +756,7 @@ impl Worker {
             lease.leader = None;
             lease.picker = None;
             lease.command_help = false;
+            lease.host_outdated = false;
             lease.naming = None;
         }
         self.retaining = retain;
@@ -806,6 +808,7 @@ impl Worker {
             lease.leader = None;
             lease.picker = None;
             lease.command_help = false;
+            lease.host_outdated = false;
             lease.naming = None;
             lease.armed = true;
             lease.next_frame = Instant::now();
@@ -1127,6 +1130,24 @@ impl Worker {
                         let target = kind.target(lease.location);
                         if lease.events.try_send(Event::Close(target)).is_err() {
                             self.revoke();
+                        }
+                    }
+                    Some(KeyCommand::RestartPane) => {
+                        if lease.confirm_restart {
+                            lease.confirm_restart = false;
+                            lease.notice = None;
+                            if lease
+                                .events
+                                .try_send(Event::Restart(lease.location))
+                                .is_err()
+                            {
+                                self.revoke();
+                            }
+                        } else {
+                            lease.confirm_restart = true;
+                            lease.set_notice(
+                                "Restart this pane with updated terminal host? Running jobs will stop. [y/N]",
+                            );
                         }
                     }
                     Some(KeyCommand::Browse(kind)) => {
@@ -1944,6 +1965,8 @@ struct Lease {
     composition: Option<CompositionCache>,
     navigation_dirty: bool,
     command_help: bool,
+    confirm_restart: bool,
+    host_outdated: bool,
     armed: bool,
     frozen: bool,
     switch_pending: bool,
@@ -2086,6 +2109,8 @@ impl Lease {
             composition: keymap.workspace_ui.then(CompositionCache::new),
             navigation_dirty: false,
             command_help: false,
+            confirm_restart: false,
+            host_outdated: false,
             naming: None,
             armed,
             frozen: false,
@@ -2326,6 +2351,16 @@ impl Lease {
             });
         }
 
+        if self.confirm_restart {
+            self.confirm_restart = false;
+            self.notice = None;
+            self.input_sequence = sequence;
+            if matches!(bytes.as_slice(), b"y" | b"Y") {
+                return Ok(Some(KeyCommand::RestartPane));
+            }
+            return Ok(None);
+        }
+
         if self
             .leader
             .is_some_and(|started| started.elapsed() >= LEADER_TIMEOUT)
@@ -2478,7 +2513,14 @@ impl Lease {
                 .then(|| layout.pane_title(self.location, &display.titles))
                 .flatten()
         });
-        let ansi = status::line(&layout, self.location, cols, mode, pane.as_deref());
+        let ansi = status::line(
+            &layout,
+            self.location,
+            cols,
+            mode,
+            pane.as_deref(),
+            self.host_outdated,
+        );
         let changed = self
             .status
             .as_ref()
@@ -2881,6 +2923,7 @@ impl Lease {
             self.navigation_dirty = false;
             return Ok(Some((history.paint(rect), LastFrame::History)));
         }
+        self.host_outdated = terminal.session.host_outdated();
         let status_changed = self.refresh_status(metadata);
         if self.leader.is_some() || self.command_help {
             if matches!(self.previous, Some(LastFrame::Commands(expanded)) if expanded == self.command_help)

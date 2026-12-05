@@ -34,6 +34,7 @@ pub(super) fn line(
     cols: u16,
     mode: InputMode,
     pane: Option<&str>,
+    host_outdated: bool,
 ) -> String {
     let width = usize::from(cols - 1);
     let (style, title, help) = match mode {
@@ -49,6 +50,18 @@ pub(super) fn line(
         ""
     };
     remaining -= help.width();
+    let legacy_badge = if host_outdated {
+        if remaining >= 42 {
+            " [legacy host · Ctrl-] R]"
+        } else if remaining >= 24 {
+            " [legacy host]"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    remaining -= legacy_badge.width();
 
     if let Some(workspace) = layout
         .workspaces
@@ -78,6 +91,7 @@ pub(super) fn line(
             text.push_str(&title);
         }
     }
+    text.push_str(legacy_badge);
     text.push_str(help);
     text
 }
@@ -150,4 +164,24 @@ pub(super) fn clip(text: &str, mut room: usize) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_line_shows_legacy_host_badge_when_outdated() {
+        let layout = Layout::empty_terminal();
+        let location = layout.primary().expect("initial pane");
+
+        let wide = line(&layout, location, 120, InputMode::Passthrough, None, true);
+        assert!(wide.contains("[legacy host · Ctrl-] R]"), "wide: {wide:?}");
+
+        let medium = line(&layout, location, 60, InputMode::Passthrough, None, true);
+        assert!(medium.contains("[legacy host]"), "medium: {medium:?}");
+
+        let current = line(&layout, location, 120, InputMode::Passthrough, None, false);
+        assert!(!current.contains("legacy host"), "current: {current:?}");
+    }
 }

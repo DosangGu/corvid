@@ -529,13 +529,7 @@ the host identity and live terminal-host protocol before adopting those sessions
 epoch requires fresh client identities and writer routes. Older updater clients retain their
 idle-only contract through explicit handoff capability negotiation.
 
-Terminal hosts keep their launching implementation until their sessions end. New terminals
-use the updated executable. A planned handoff allows the retained Unix agent association or
-Windows ConPTY root to keep its original observer epoch. The replacement validates the
-hook producer before publishing current activity. Input evidence from the retained
-prompt is Unverified until a matching hook confirms or closes it. Automatic recovery
-after an unplanned PTY-owner failure remains deferred. Adoption requires the explicit
-handoff record and private protocol identity.
+On Unix, terminal hosts that advertise `live_migrate.v1` are migrated live during `handoff::recover()`: the replacement daemon transfers the PTY master descriptor (and `pidfd` on Linux), a `ghostty_vt::snapshot` binary stream, and bounded sidecar state via `SCM_RIGHTS` into a fresh `terminal-host-adopt` process bound to a new `RetainedTerminal.host_id` directory, keeping the child shell/agent alive while upgrading the VT engine; any failure rolls back via `AbortMigrate` with zero session loss. Non-migratable legacy hosts, Windows ConPTY hosts, or rollback cases retain their original process and surface `TerminalState.host_outdated` so Desktop and TUI offer an explicit in-place `RestartTerminal` action (preserving layout slot and daemon-verified CWD). A planned handoff allows the retained Unix agent association or Windows ConPTY root to keep its original observer epoch. The replacement validates the hook producer before publishing current activity. Input evidence from the retained prompt is Unverified until a matching hook confirms or closes it. Automatic recovery after an unplanned PTY-owner failure remains deferred. Adoption requires the explicit handoff record and private protocol identity.
 
 ### 12.3 Stored data and privacy
 

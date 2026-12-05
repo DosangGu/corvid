@@ -33,6 +33,7 @@ pub(super) fn paint(
         }
         if keymap.close {
             lines.push("X  End pane    T  End tab    S  End workspace");
+            lines.push("R  Restart pane (upgrade terminal host)");
             lines.push("   Ending a view stops its terminals and jobs.");
         }
         if keymap.pairing {
