@@ -67,6 +67,8 @@ pub(crate) struct LaunchScope {
 pub(crate) struct RetainedTerminal {
     pub(crate) id: Uuid,
     shell: bool,
+    #[serde(default)]
+    pub(crate) host_id: Option<Uuid>,
 }
 
 impl LaunchScope {
@@ -738,6 +740,7 @@ impl Worker {
         Ok(live.then_some(RetainedTerminal {
             id: terminal.id,
             shell: terminal.shell,
+            host_id: terminal.session.host_id(),
         }))
     }
 
@@ -1599,8 +1602,9 @@ impl Running {
     }
 
     fn recover(saved: RetainedTerminal, scope: &LaunchScope) -> Result<Self> {
-        let root = &scope.host.as_ref().ok_or_else(terminal_fault)?.root;
-        let session = Backend::recover(root, saved.id)?;
+        let host = scope.host.as_ref();
+        let root = &host.ok_or_else(terminal_fault)?.root;
+        let session = Backend::recover(host, root, &saved)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let process = TerminalProcess::started(&session, scope, saved.id);
         let location = scope.location;

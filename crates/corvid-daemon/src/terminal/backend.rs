@@ -49,8 +49,25 @@ impl Backend {
         )?)))
     }
 
-    pub(super) fn recover(root: &Path, id: Uuid) -> Result<Self> {
-        Ok(Self::Hosted(Box::new(Client::connect(root, id, false)?)))
+    pub(super) fn recover(
+        host: Option<&HostConfig>,
+        root: &Path,
+        saved: &super::RetainedTerminal,
+    ) -> Result<Self> {
+        let host_id = saved.host_id.unwrap_or(saved.id);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut client = Client::connect_at(root, host_id, saved.id, false)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if client.host_outdated()
+            && client.supports_live_migrate()
+            && let Some(config) = host
+            && let Ok(migrated) = client.migrate_to(config, saved.id)
+        {
+            client = migrated;
+        }
+        #[cfg(windows)]
+        let _ = host;
+        Ok(Self::Hosted(Box::new(client)))
     }
 
     pub(super) fn poll(&mut self, clipboard_enabled: bool, clipboard_reset: bool) -> Result<Tick> {
@@ -330,6 +347,13 @@ impl Backend {
         match self {
             Self::Local(session) => session.pid(),
             Self::Hosted(client) => client.pid,
+        }
+    }
+
+    pub(super) fn host_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Local(_) => None,
+            Self::Hosted(client) => Some(client.host_id),
         }
     }
 

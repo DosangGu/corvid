@@ -31,7 +31,6 @@ impl TerminalSession {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[allow(dead_code)]
     pub(super) fn from_adopted(pty: TerminalPty, screen: TerminalScreen) -> Self {
         Self {
             pty,
@@ -41,13 +40,11 @@ impl TerminalSession {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[allow(dead_code)]
     pub(super) fn pty(&self) -> &TerminalPty {
         &self.pty
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[allow(dead_code)]
     pub(super) fn pty_mut(&mut self) -> &mut TerminalPty {
         &mut self.pty
     }
