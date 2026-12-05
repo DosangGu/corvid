@@ -1,0 +1,44 @@
+name: Restore split Rust cache
+description: Restore shared Cargo sources cache and per-target compiled cache
+inputs:
+  target-path:
+    description: Newline-delimited list of target paths to restore
+    required: true
+  target-key:
+    description: Primary cache key for the target cache
+    required: true
+  target-restore-keys:
+    description: Restore keys for the target cache
+    required: true
+outputs:
+  sources-cache-hit:
+    description: Whether the shared Cargo sources cache was an exact hit
+    value: ${{ steps.sources.outputs.cache-hit }}
+  sources-primary-key:
+    description: Primary cache key for the shared Cargo sources cache
+    value: ${{ steps.sources.outputs.cache-primary-key }}
+  target-cache-hit:
+    description: Whether the per-target cache was an exact hit
+    value: ${{ steps.target.outputs.cache-hit }}
+  target-primary-key:
+    description: Primary cache key for the per-target cache
+    value: ${{ steps.target.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - name: Restore shared Cargo sources
+      id: sources
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: cargo-sources-${{ runner.os }}-v1-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-sources-${{ runner.os }}-v1-
+    - name: Restore target build cache
+      id: target
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.target-path }}
+        key: ${{ inputs.target-key }}
+        restore-keys: ${{ inputs.target-restore-keys }}

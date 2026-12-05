@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/checks-agent-deck.yml'
       - '.github/actions/apt-install/**'
-      - '.github/actions/save-rust-cache/**'
+      - '.github/actions/rust-cache/**'
       - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -54,21 +54,21 @@ jobs:
           echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
-          path: &agent-deck-cache-paths |
-            ~/.cargo/registry
-            ~/.cargo/git
+          target-path: &agent-deck-cache-paths |
             target/debug
-          key: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-
+          target-key: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-
       - run: cargo clippy --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation --features corvid-agent-deck-ui/ui-tests --all-targets -- -D warnings
       - run: cargo test --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation
-      - uses: ./.github/actions/save-rust-cache
-        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
         with:
-          path: *agent-deck-cache-paths
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          target-path: *agent-deck-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
           profile-dirs: target/debug

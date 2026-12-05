@@ -7,7 +7,7 @@ on:
       - '.github/workflows/checks-daemon.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/install-zig/**'
-      - '.github/actions/save-rust-cache/**'
+      - '.github/actions/rust-cache/**'
       - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -53,15 +53,13 @@ jobs:
           echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
-          path: &daemon-cache-paths |
-            ~/.cargo/registry
-            ~/.cargo/git
+          target-path: &daemon-cache-paths |
             target/debug
-          key: checks-daemon-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-daemon.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: checks-daemon-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-daemon.yml') }}-
+          target-key: checks-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-daemon.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-daemon.yml') }}-
       - name: Reject Tokio in the Linux dependency graph
         shell: bash
         run: |
@@ -75,10 +73,12 @@ jobs:
         run: cargo check --locked -p corvid-protocol --no-default-features --features compio --lib
       - run: cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update --all-targets -- -D warnings
       - run: cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update
-      - uses: ./.github/actions/save-rust-cache
-        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
         with:
-          path: *daemon-cache-paths
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          target-path: *daemon-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
           profile-dirs: target/debug

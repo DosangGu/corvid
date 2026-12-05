@@ -7,7 +7,7 @@ on:
       - '.github/workflows/checks-desktop.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/install-zig/**'
-      - '.github/actions/save-rust-cache/**'
+      - '.github/actions/rust-cache/**'
       - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -74,15 +74,13 @@ jobs:
           echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
-          path: &desktop-check-cache-paths |
-            ~/.cargo/registry
-            ~/.cargo/git
+          target-path: &desktop-check-cache-paths |
             target/debug
-          key: checks-desktop-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-desktop.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: checks-desktop-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-desktop.yml') }}-
+          target-key: checks-desktop-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-desktop.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-desktop-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-desktop.yml') }}-
       - run: cargo clippy --locked -p corvid-desktop --all-targets -- -D warnings
       - name: Desktop unit and IPC fixture tests
         # Real-daemon terminal, relaunch and recovery scenarios run in release qualification.
@@ -98,12 +96,14 @@ jobs:
         run: |
           cargo build --locked -p corvid-daemon -p corvid-tui -p corvid-desktop
           xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/ui/linux/test_desktop.py --build target/debug --standalone-daemon
-      - uses: ./.github/actions/save-rust-cache
-        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
         with:
-          path: *desktop-check-cache-paths
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          target-path: *desktop-check-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
           profile-dirs: target/debug
 
   native-fonts:
@@ -124,15 +124,13 @@ jobs:
       - name: macOS build environment
         if: runner.os == 'macOS'
         run: bash deploy/macos/prepare-build.sh
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
-          path: &desktop-fonts-cache-paths |
-            ~/.cargo/registry
-            ~/.cargo/git
+          target-path: &desktop-fonts-cache-paths |
             target/debug
-          key: checks-desktop-fonts-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-desktop.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: checks-desktop-fonts-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-desktop.yml') }}-
+          target-key: checks-desktop-fonts-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-desktop.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-desktop-fonts-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-desktop.yml') }}-
       - name: Workspace lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build Desktop, TUI, and the standalone daemon
@@ -150,10 +148,12 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 10
         run: cargo test --locked -p corvid-tui --test windows_daemon
-      - uses: ./.github/actions/save-rust-cache
-        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
         with:
-          path: *desktop-fonts-cache-paths
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          target-path: *desktop-fonts-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
           profile-dirs: target/debug
