@@ -37,11 +37,19 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 
 ## Core Workflow and Scope
 
-- Start each independent task in a dedicated branch and Git worktree based on
-  the latest `origin/main`; never commit or push directly to `main`.
-- Open one PR per coherent unit of work, follow CI checks to completion, and
-  leave the PR open for review unless the user requests a merge. Clean up local
-  build artifacts, temporary files, and the dedicated worktree after completion.
+- Start each single-PR task in a dedicated branch (for example `feat/...`,
+  `fix/...`, `docs/...`, or `ci/...`) and Git worktree based on the latest
+  `origin/main`, and open one PR against `main`.
+- For multi-PR features, use an integration branch `feature/<name>` based on
+  the latest `origin/main`: start sub-tasks from `origin/feature/<name>`,
+  squash-merge sub-PRs into `feature/<name>`, sync `main` via merge commits
+  (never rebase or force-push), and merge `feature/<name>` into `main` via a
+  merge commit before cleanup. See
+  [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
+- Never commit or push directly to `main` or directly to an existing
+  `feature/*` branch. Leave PRs open for review unless the user requests a
+  merge, and clean up local build artifacts, temporary files, and dedicated
+  worktrees after completion.
 - Keep changes focused on the current task's objective; defer out-of-scope
   discoveries with `TODO: <unique, specific title>` comments.
 

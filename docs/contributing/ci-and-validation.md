@@ -2,11 +2,13 @@
 
 ## Pull requests
 
-PR workflows run automatically when the target branch is `main`. On those
-PRs, **Checks / Basics** verifies whitespace, Rust formatting, Python script
-syntax and undefined names (`pyflakes3`), and workspace version consistency. Component workflows also require a match for their
-source, shared dependencies, or build inputs. A documentation-only PR to
-`main` runs Basics.
+**Checks / Basics** runs automatically on PRs targeting `main` or `feature/**`
+and verifies whitespace, Rust formatting, Python script syntax and undefined
+names (`pyflakes3`), and workspace version consistency. Component workflows and
+**Checks / Release** run automatically only when the target branch is `main`
+(including the final `feature/<name>` → `main` PR) and, for component workflows,
+also require a path match for their source, shared dependencies, or build
+inputs. A documentation-only PR to `main` runs Basics.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
@@ -19,10 +21,10 @@ source, shared dependencies, or build inputs. A documentation-only PR to
 
 Workspace manifest, lockfile, and Rust toolchain changes run the component
 workflows. GitHub does not create component workflow runs for PRs outside their
-path filters. Basics runs on every PR to `main` and has a stable job name if
-the repository elects to require it there. Workflows with `workflow_dispatch`
-can be launched manually after they are available on `main`, including on
-branches used by stacked PRs.
+path filters or targeting `feature/**`. Basics runs on every PR to `main` and
+`feature/**` and has a stable job name (`PR basics`) required by branch rulesets.
+Workflows with `workflow_dispatch` can be launched manually after they are
+available on `main`, including on `feature/*` or stacked branches.
 
 GitHub's native stack feature evaluates workflow branch filters against the
 stack's trunk for every entry. To run CI only as each PR reaches `main`,
