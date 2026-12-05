@@ -85,7 +85,13 @@ def verify(args, root, test_binary):
     (root / "installed-version").write_text("0.1.2")
     store_dir = root / "state/corvid/daemon-bin/0.1.2" / target
     store_dir.mkdir(parents=True)
-    for d in (root / "state/corvid/daemon-bin", root / "state/corvid/daemon-bin/0.1.2", store_dir):
+    for d in (
+        root / "state",
+        root / "state/corvid",
+        root / "state/corvid/daemon-bin",
+        root / "state/corvid/daemon-bin/0.1.2",
+        store_dir,
+    ):
         d.chmod(0o700)
     installed = store_dir / "corvidd"
     installed.write_text(
