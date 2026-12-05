@@ -96,11 +96,12 @@ jobs:
         timeout-minutes: 10
         run: python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *tui-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/debug

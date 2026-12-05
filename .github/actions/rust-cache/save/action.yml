@@ -16,6 +16,14 @@ inputs:
   sources-cache-hit:
     description: Output sources-cache-hit from rust-cache/restore
     required: true
+  sources-matched-key:
+    description: Output sources-matched-key from rust-cache/restore
+    required: false
+    default: ''
+  save-target:
+    description: Whether to save the per-target compiled cache
+    required: false
+    default: 'true'
   profile-dirs:
     description: Space-separated Cargo profile directories to prune
     required: true
@@ -23,12 +31,14 @@ runs:
   using: composite
   steps:
     - name: Prune workspace and scratch Cargo artifacts
-      if: inputs.target-cache-hit != 'true' || inputs.sources-cache-hit != 'true'
+      if: (inputs.save-target == 'true' && inputs.target-cache-hit != 'true') || (inputs.sources-cache-hit != 'true' && (github.ref == 'refs/heads/main' || inputs.sources-matched-key == ''))
       shell: bash
       env:
         PROFILE_DIRS: ${{ inputs.profile-dirs }}
+        SAVE_TARGET: ${{ inputs.save-target }}
         TARGET_CACHE_HIT: ${{ inputs.target-cache-hit }}
         SOURCES_CACHE_HIT: ${{ inputs.sources-cache-hit }}
+        SOURCES_MATCHED_KEY: ${{ inputs.sources-matched-key }}
       run: |
         set -euo pipefail
         if command -v python3 >/dev/null 2>&1; then
@@ -37,18 +47,18 @@ runs:
           py=python
         fi
         args=()
-        if [[ "$TARGET_CACHE_HIT" != "true" ]]; then
+        if [[ "$SAVE_TARGET" == "true" && "$TARGET_CACHE_HIT" != "true" ]]; then
           read -r -a dirs <<< "$PROFILE_DIRS"
           for d in "${dirs[@]}"; do
             args+=(--profile-dir "$d")
           done
         fi
-        if [[ "$SOURCES_CACHE_HIT" != "true" ]]; then
+        if [[ "$SOURCES_CACHE_HIT" != "true" && ( "${GITHUB_REF}" == "refs/heads/main" || -z "$SOURCES_MATCHED_KEY" ) ]]; then
           args+=(--prune-cargo-home)
         fi
         "$py" "${{ github.action_path }}/../prune_cargo_cache.py" "${args[@]}"
     - name: Save shared Cargo sources
-      if: inputs.sources-cache-hit != 'true'
+      if: inputs.sources-cache-hit != 'true' && (github.ref == 'refs/heads/main' || inputs.sources-matched-key == '')
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -56,7 +66,7 @@ runs:
           ~/.cargo/git
         key: ${{ inputs.sources-key }}
     - name: Save target build cache
-      if: inputs.target-cache-hit != 'true'
+      if: inputs.save-target == 'true' && inputs.target-cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.target-path }}

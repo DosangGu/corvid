@@ -110,11 +110,12 @@ jobs:
           path: target/ui-tests/
           if-no-files-found: ignore
       - uses: ./.github/actions/rust-cache/save
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true') }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           target-path: *rust-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/release target/${{ matrix.target }}/release

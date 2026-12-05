@@ -74,11 +74,12 @@ jobs:
       - run: cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update --all-targets -- -D warnings
       - run: cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update
       - uses: ./.github/actions/rust-cache/save
-        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        if: success()
         with:
           target-path: *daemon-cache-paths
           target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
           target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
           sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
           sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/debug
