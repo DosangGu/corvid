@@ -30,6 +30,28 @@ impl TerminalSession {
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(dead_code)]
+    pub(super) fn from_adopted(pty: TerminalPty, screen: TerminalScreen) -> Self {
+        Self {
+            pty,
+            screen,
+            input: InputQueue::default(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(dead_code)]
+    pub(super) fn pty(&self) -> &TerminalPty {
+        &self.pty
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(dead_code)]
+    pub(super) fn pty_mut(&mut self) -> &mut TerminalPty {
+        &mut self.pty
+    }
+
     pub(super) fn history(&mut self, shell_only: bool) -> Result<TerminalHistory> {
         if !shell_only {
             return self.screen.history();
@@ -77,7 +99,11 @@ impl TerminalSession {
         let mut output = false;
         for _ in 0..16 {
             match self.pty.read(&mut bytes) {
-                Ok(0) => return Ok((ReadState::Eof, output)),
+                Ok(0) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    self.pty.mark_eof();
+                    return Ok((ReadState::Eof, output));
+                }
                 Ok(count) => {
                     self.input.reply(self.screen.process(&bytes[..count])?)?;
                     output = true;

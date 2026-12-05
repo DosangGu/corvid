@@ -332,6 +332,22 @@ impl Backend {
     }
 
     #[allow(dead_code)]
+    pub(super) fn host_version(&self) -> Option<String> {
+        match self {
+            Self::Local(_) => Some(env!("CARGO_PKG_VERSION").to_owned()),
+            Self::Hosted(client) => client.host_version.clone(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn host_outdated(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Hosted(client) => client.host_outdated(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn status(&mut self) -> Result<Option<ExitStatus>> {
         match self {
             Self::Local(session) => Ok(session.try_wait()?),
