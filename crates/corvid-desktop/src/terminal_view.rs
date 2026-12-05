@@ -552,10 +552,11 @@ fn hit_cell(
         .then_some((row, col))
 }
 
-fn hit_pixel(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (u16, u16) {
+fn hit_pixel(bounds: Bounds<Pixels>, metrics: Metrics, position: Point<Pixels>) -> (u16, u16) {
     let relative = position - bounds.origin;
-    let x = (f32::from(relative.x).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
-    let y = (f32::from(relative.y).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
+    let scale = metrics.scale_factor();
+    let x = ((f32::from(relative.x) * scale).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
+    let y = ((f32::from(relative.y) * scale).round() as i32).clamp(1, i32::from(u16::MAX)) as u16;
     (x, y)
 }
 
@@ -910,7 +911,7 @@ impl TerminalView {
             self.session.wheel_target(&self.pane),
         ) {
             self.last_hover_cell = None;
-            let pixel = hit_pixel(bounds, event.position);
+            let pixel = hit_pixel(bounds, metrics, event.position);
             self.session.send_mouse(
                 &self.pane,
                 route,
@@ -991,7 +992,7 @@ impl TerminalView {
         if let Some(capture) = self.mouse_capture {
             if event.pressed_button == Some(capture.button) {
                 let cell = metrics.position(bounds, event.position);
-                let pixel = hit_pixel(bounds, event.position);
+                let pixel = hit_pixel(bounds, metrics, event.position);
                 let moved = if self.session.sgr_pixels_mouse(&self.pane) {
                     pixel != capture.pixel
                 } else {
@@ -1049,7 +1050,7 @@ impl TerminalView {
         } else if event.pressed_button.is_none()
             && let Some(cell) = hit_cell(bounds, metrics, event.position)
         {
-            let pixel = hit_pixel(bounds, event.position);
+            let pixel = hit_pixel(bounds, metrics, event.position);
             let hover_moved = if self.session.sgr_pixels_mouse(&self.pane) {
                 self.last_hover_pixel != Some(pixel)
             } else {
@@ -1157,7 +1158,7 @@ impl TerminalView {
                     .map_or((capture.cell, capture.pixel), |(bounds, metrics)| {
                         (
                             metrics.position(bounds, event.position),
-                            hit_pixel(bounds, event.position),
+                            hit_pixel(bounds, metrics, event.position),
                         )
                     });
             self.session.send_mouse(
@@ -1563,7 +1564,7 @@ impl TerminalView {
                 &self.pane,
                 (epoch, live),
                 metrics.position(bounds, event.position),
-                Some(hit_pixel(bounds, event.position)),
+                Some(hit_pixel(bounds, metrics, event.position)),
                 rows,
                 modifiers,
             );
@@ -2005,6 +2006,7 @@ impl Render for TerminalView {
                     );
                     if terminal.history.is_none() {
                         frame.images = terminal.session.resolved_image_placements(&terminal.pane);
+                        frame.image_cell_size = terminal.session.pane_cell_size(&terminal.pane);
                     }
                     // Hit testing needs the painted screen even when newer output is available.
                     terminal.displayed.replace(Some(displayed));
@@ -2030,6 +2032,9 @@ impl Render for TerminalView {
                     None
                 };
                 let active = focus.is_focused(window) && window.is_window_active();
+                for image in view.read(cx).session.take_evicted_images() {
+                    let _ = window.drop_image(image);
+                }
                 window.handle_input(
                     &focus,
                     TerminalInput {

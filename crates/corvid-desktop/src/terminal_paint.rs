@@ -77,6 +77,7 @@ pub struct Metrics {
     font_size: Pixels,
     baseline: Pixels,
     underline_offset: Pixels,
+    scale_factor: f32,
 }
 
 impl Metrics {
@@ -87,7 +88,9 @@ impl Metrics {
             &[text_run(1, Style::default(), family)],
             None,
         );
-        Self::from_reference(line.width, line.ascent, line.descent, font_size)
+        let mut metrics = Self::from_reference(line.width, line.ascent, line.descent, font_size);
+        metrics.scale_factor = window.scale_factor().max(1.0);
+        metrics
     }
 
     fn from_reference(width: Pixels, ascent: Pixels, descent: Pixels, font_size: Pixels) -> Self {
@@ -98,15 +101,28 @@ impl Metrics {
             font_size,
             baseline: centered_baseline(row, ascent, descent),
             underline_offset: descent * 0.618,
+            scale_factor: 1.0,
         }
+    }
+
+    pub fn scale_factor(self) -> f32 {
+        self.scale_factor
+    }
+
+    #[cfg(test)]
+    pub fn with_scale_factor(mut self, scale_factor: f32) -> Self {
+        self.scale_factor = scale_factor.max(1.0);
+        self
     }
 
     pub fn grid(self, bounds: Bounds<Pixels>) -> Grid {
         Grid::with_cell_size(
             (f32::from(bounds.size.height) / f32::from(self.row)) as u16,
             (f32::from(bounds.size.width) / f32::from(self.column)) as u16,
-            f32::from(self.column).round().max(1.0) as u32,
-            f32::from(self.row).round().max(1.0) as u32,
+            (f32::from(self.column) * self.scale_factor)
+                .round()
+                .max(1.0) as u32,
+            (f32::from(self.row) * self.scale_factor).round().max(1.0) as u32,
         )
     }
 
@@ -143,6 +159,7 @@ pub struct Frame {
         corvid_protocol::wire::TerminalImagePlacement,
         std::sync::Arc<gpui::RenderImage>,
     )>,
+    pub image_cell_size: Option<(u32, u32)>,
 }
 
 impl Default for Frame {
@@ -152,6 +169,7 @@ impl Default for Frame {
             cursor: None,
             background: BACKGROUND,
             images: Vec::new(),
+            image_cell_size: None,
         }
     }
 }
@@ -319,6 +337,7 @@ impl Frame {
             cursor,
             background: colors.background,
             images: Vec::new(),
+            image_cell_size: None,
         }
     }
 
@@ -338,6 +357,7 @@ impl Frame {
             bounds,
             metrics,
             &self.images,
+            self.image_cell_size,
             corvid_protocol::wire::ImageLayer::BelowBackground,
             window,
         );
@@ -356,6 +376,7 @@ impl Frame {
             bounds,
             metrics,
             &self.images,
+            self.image_cell_size,
             corvid_protocol::wire::ImageLayer::BelowText,
             window,
         );
@@ -429,6 +450,7 @@ impl Frame {
             bounds,
             metrics,
             &self.images,
+            self.image_cell_size,
             corvid_protocol::wire::ImageLayer::AboveText,
             window,
         );
@@ -473,6 +495,7 @@ fn paint_image_layer(
         corvid_protocol::wire::TerminalImagePlacement,
         std::sync::Arc<gpui::RenderImage>,
     )],
+    cell_size_override: Option<(u32, u32)>,
     layer: corvid_protocol::wire::ImageLayer,
     window: &mut Window,
 ) {
@@ -487,7 +510,13 @@ fn paint_image_layer(
     let scale_factor = window.scale_factor();
     window.paint_layer(|window| {
         for (placement, image) in layer_items {
-            let dest = image_dest_bounds(bounds.origin, metrics, scale_factor, placement);
+            let dest = image_dest_bounds(
+                bounds.origin,
+                metrics,
+                scale_factor,
+                cell_size_override,
+                placement,
+            );
             let Some((clip, image_bounds)) =
                 image_paint_bounds(bounds, dest, image.size(0), placement)
             else {
@@ -509,10 +538,23 @@ fn image_dest_bounds(
     pane_origin: Point<Pixels>,
     metrics: Metrics,
     scale_factor: f32,
+    cell_size_override: Option<(u32, u32)>,
     placement: &corvid_protocol::wire::TerminalImagePlacement,
 ) -> Bounds<Pixels> {
-    let cell_w = f32::from(metrics.column).round().max(1.0);
-    let cell_h = f32::from(metrics.row).round().max(1.0);
+    let cell_w = cell_size_override
+        .and_then(|(w, _)| (w > 0).then_some(w as f32))
+        .unwrap_or_else(|| {
+            (f32::from(metrics.column) * metrics.scale_factor)
+                .round()
+                .max(1.0)
+        });
+    let cell_h = cell_size_override
+        .and_then(|(_, h)| (h > 0).then_some(h as f32))
+        .unwrap_or_else(|| {
+            (f32::from(metrics.row) * metrics.scale_factor)
+                .round()
+                .max(1.0)
+        });
     let scale_x = f32::from(metrics.column) / cell_w;
     let scale_y = f32::from(metrics.row) / cell_h;
     let x = pane_origin.x
@@ -626,6 +668,48 @@ fn paint_text(
     window: &mut Window,
 ) {
     if text.trim().is_empty() {
+        if style.underline.is_none() && !style.strikethrough && !style.overline {
+            return;
+        }
+        let baseline = cell.origin + point(px(0.), metrics.baseline);
+        let ul_color = style.underline_color.unwrap_or(style.fg);
+        if !style.underline.is_none() {
+            window.paint_underline(
+                baseline + point(px(0.), metrics.underline_offset),
+                cell.size.width,
+                &UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(ul_color).into()),
+                    wavy: style.underline == CellUnderlineStyle::Curly,
+                },
+            );
+            if style.underline == CellUnderlineStyle::Double {
+                window.paint_underline(
+                    baseline + point(px(0.), metrics.underline_offset - px(2.)),
+                    cell.size.width,
+                    &UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(rgb(ul_color).into()),
+                        wavy: false,
+                    },
+                );
+            }
+        }
+        if style.strikethrough {
+            window.paint_quad(fill(
+                Bounds::new(
+                    cell.origin + point(px(0.), metrics.row * 0.5),
+                    size(cell.size.width, px(1.)),
+                ),
+                rgb(style.fg),
+            ));
+        }
+        if style.overline {
+            window.paint_quad(fill(
+                Bounds::new(cell.origin, size(cell.size.width, px(1.))),
+                rgb(style.fg),
+            ));
+        }
         return;
     }
     let run = text_run(text.len(), style, family);
@@ -865,11 +949,33 @@ mod tests {
         bottom.pixel_height = 12;
 
         for scale in [1.0_f32, 1.5_f32] {
-            let b0 = image_dest_bounds(origin, metrics, scale, &top);
-            let b1 = image_dest_bounds(origin, metrics, scale, &middle);
-            let b2 = image_dest_bounds(origin, metrics, scale, &bottom);
+            let b0 = image_dest_bounds(origin, metrics, scale, None, &top);
+            let b1 = image_dest_bounds(origin, metrics, scale, None, &middle);
+            let b2 = image_dest_bounds(origin, metrics, scale, None, &bottom);
             assert_eq!(b0.bottom_right().y, b1.origin.y);
             assert_eq!(b1.bottom_right().y, b2.origin.y);
         }
+
+        // 2x Retina: Metrics::grid reports 2x physical cell size (17x35),
+        // and image_dest_bounds maps physical placement coordinates back to logical Pixels.
+        let retina = metrics.with_scale_factor(2.0);
+        let grid = retina.grid(Bounds::new(point(px(0.), px(0.)), size(px(83.), px(174.))));
+        assert_eq!((grid.cell_width_px, grid.cell_height_px), (17, 35));
+        let mut p_2x = test_placement(0, 0, 170, 350);
+        p_2x.grid_cols = 10;
+        p_2x.grid_rows = 10;
+        p_2x.pixel_width = 170;
+        p_2x.pixel_height = 350;
+        let b_2x = image_dest_bounds(origin, retina, 2.0, None, &p_2x);
+        assert!((f32::from(b_2x.size.height) - 174.0).abs() <= 0.5);
+
+        // Observe mode override: writer cell size (8x16) differs from local cell size.
+        let mut p_obs = test_placement(0, 0, 80, 16);
+        p_obs.grid_cols = 10;
+        p_obs.grid_rows = 1;
+        p_obs.pixel_width = 80;
+        p_obs.pixel_height = 16;
+        let b_obs = image_dest_bounds(origin, metrics, 1.0, Some((8, 16)), &p_obs);
+        assert_eq!(b_obs.size.height, px(17.));
     }
 }
