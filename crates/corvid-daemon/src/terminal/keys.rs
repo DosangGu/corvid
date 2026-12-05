@@ -47,6 +47,7 @@ pub(super) enum KeyCommand {
     Detach,
     Tab(TabCommand),
     Close(CloseKind),
+    RestartPane,
     PickTab,
     Browse(super::navigation::Kind),
     PreviousCommand,
@@ -112,6 +113,7 @@ impl Keymap {
             b"\"" if self.panes => Some(KeyCommand::Tab(TabCommand::Split(Axis::Vertical))),
             b"o" if self.panes => Some(KeyCommand::Tab(TabCommand::NextPane)),
             b"X" if self.close => Some(KeyCommand::Close(CloseKind::Pane)),
+            b"R" if self.close => Some(KeyCommand::RestartPane),
             b"T" if self.close => Some(KeyCommand::Close(CloseKind::Tab)),
             b"S" if self.close => Some(KeyCommand::Close(CloseKind::Workspace)),
             [digit @ b'1'..=b'9'] if self.tabs => Some(KeyCommand::Tab(TabCommand::Index(
@@ -130,4 +132,25 @@ pub(super) fn shortcut_keys(bytes: &[u8]) -> &[u8] {
         .ok()
         .and_then(dubeolsik_key)
         .map_or(bytes, str::as_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_pane_key_requires_close_capability() {
+        let mut keymap = Keymap::default();
+        assert!(keymap.command(b"R").is_none());
+        keymap.close = true;
+        assert!(matches!(
+            keymap.command(b"R"),
+            Some(KeyCommand::RestartPane)
+        ));
+        keymap.workspace_ui = true;
+        assert!(matches!(
+            keymap.command(b"R"),
+            Some(KeyCommand::RestartPane)
+        ));
+    }
 }

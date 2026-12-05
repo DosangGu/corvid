@@ -20,6 +20,8 @@ pub(super) enum MenuAction {
     Zoom,
     Settings,
     UpgradeDaemon,
+    RestartPane,
+    RestartAllOutdatedPanes,
     DisconnectOthers,
     Detach,
     ClosePane,
@@ -97,6 +99,21 @@ impl WorkspaceView {
             if !ui.direct_mode && ui.daemon_upgrade_available.is_some() {
                 items.push((MenuAction::UpgradeDaemon, "Upgrade Corvid daemon…", ""));
             }
+            if ui.can_restart() {
+                let empty_dismissed = std::collections::HashSet::new();
+                if active_outdated_terminal(&ui, &empty_dismissed).is_some() {
+                    items.push((MenuAction::RestartPane, "Restart pane (upgrade host)…", ""));
+                }
+                if let Some(selected) = ui.selected.as_ref()
+                    && outdated_locations_in_workspace(&ui, &selected.workspace_id).len() > 1
+                {
+                    items.push((
+                        MenuAction::RestartAllOutdatedPanes,
+                        "Restart all legacy panes…",
+                        "",
+                    ));
+                }
+            }
             if !ui.direct_mode && ui.can_write() && ui.session_clients_supported {
                 items.push((
                     MenuAction::DisconnectOthers,
@@ -173,6 +190,34 @@ impl WorkspaceView {
             MenuAction::UpgradeDaemon => {
                 if let Some(session) = &self.session {
                     session.upgrade_daemon();
+                }
+            }
+            MenuAction::RestartPane => {
+                let empty_dismissed = std::collections::HashSet::new();
+                if let Some(ui) = self.session.as_ref().map(Session::ui)
+                    && let Some((_, _, location)) = active_outdated_terminal(&ui, &empty_dismissed)
+                {
+                    self.confirm_restart_panes(
+                        "Restart this pane with the updated terminal host?",
+                        vec![location],
+                        window,
+                        cx,
+                    );
+                }
+            }
+            MenuAction::RestartAllOutdatedPanes => {
+                if let Some(ui) = self.session.as_ref().map(Session::ui)
+                    && let Some(selected) = ui.selected.as_ref()
+                {
+                    let targets = outdated_locations_in_workspace(&ui, &selected.workspace_id);
+                    if !targets.is_empty() {
+                        self.confirm_restart_panes(
+                            "Restart all legacy panes with the updated terminal host?",
+                            targets,
+                            window,
+                            cx,
+                        );
+                    }
                 }
             }
             MenuAction::DisconnectOthers => self.disconnect_others(window, cx),
@@ -438,7 +483,25 @@ impl WorkspaceView {
                         .map(|status| status.label())
                 })
                 .flatten();
+            let outdated_tab = ui.connected
+                && ui.inventory_ready
+                && inventory.is_some_and(|inventory| {
+                    inventory.terminals.iter().any(|terminal| {
+                        terminal.host_outdated
+                            && terminal.location.as_ref().is_some_and(|location| {
+                                location.workspace_id == workspace.workspace_id
+                                    && location.tab_id == tab.tab_id
+                            })
+                    })
+                });
             let title = tab_display_title(&tab.label, program_summary);
+            let badge = if attention {
+                Some("!")
+            } else if outdated_tab {
+                Some("•")
+            } else {
+                None
+            };
             let button = title::button(
                 button_frame("select-tab", active)
                     .bg(rgb(fill))
@@ -446,7 +509,7 @@ impl WorkspaceView {
                     .min_w_0()
                     .flex_shrink(1.),
                 title.clone(),
-                attention.then_some("!"),
+                badge,
             )
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.dismiss_overlay(window, cx);
@@ -646,6 +709,79 @@ impl WorkspaceView {
                 })),
         )
     }
+
+    fn legacy_host_banner(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if ui.direct_mode {
+            return None;
+        }
+        let (terminal_id, host_version, location) =
+            active_outdated_terminal(ui, &self.dismissed_legacy_hosts)?;
+        let label = match host_version {
+            Some(version) => format!(
+                "Legacy terminal host (v{version}) — restart pane to enable latest features"
+            ),
+            None => "Legacy terminal host — restart pane to enable latest features".to_owned(),
+        };
+        let dismiss_id = terminal_id;
+        Some(
+            div()
+                .id("legacy-host-banner")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(ui_px(10.))
+                .px(ui_px(12.))
+                .py(ui_px(6.))
+                .bg(rgb(PANEL))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(TEXT))
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(ui_px(6.))
+                        .when(ui.can_restart(), |row| {
+                            row.child(
+                                button("restart-legacy-pane", "Restart pane", true).on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.confirm_restart_panes(
+                                            "Restart this pane with the updated terminal host?",
+                                            vec![location.clone()],
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("dismiss-legacy-host-banner")
+                                .px(ui_px(6.))
+                                .rounded_md()
+                                .text_size(ui_px(15.))
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                                .child("×")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.dismissed_legacy_hosts.insert(dismiss_id.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+    }
 }
 
 impl Render for WorkspaceView {
@@ -712,6 +848,10 @@ impl Render for WorkspaceView {
             .when_some(
                 ui.as_ref().and_then(|ui| self.restore_errors(ui, cx)),
                 |root, errors| root.child(errors),
+            )
+            .when_some(
+                ui.as_ref().and_then(|ui| self.legacy_host_banner(ui, cx)),
+                |root, banner| root.child(banner),
             )
             .child(
                 div()
@@ -816,6 +956,54 @@ fn workspace_header_title(location: &str, workspace_label: Option<&str>) -> Stri
     })
 }
 
+fn active_outdated_terminal(
+    ui: &Ui,
+    dismissed: &std::collections::HashSet<String>,
+) -> Option<(String, Option<String>, ViewSelection)> {
+    if !ui.connected || !ui.inventory_ready {
+        return None;
+    }
+    let selected = ui.selected.as_ref()?;
+    let inventory = ui.inventory.as_ref()?;
+    let terminal = inventory.terminals.iter().find(|terminal| {
+        terminal.host_outdated
+            && terminal
+                .location
+                .as_ref()
+                .is_some_and(|location| location == selected)
+    })?;
+    if dismissed.contains(&terminal.terminal_id) {
+        return None;
+    }
+    Some((
+        terminal.terminal_id.clone(),
+        terminal.host_version.clone(),
+        selected.clone(),
+    ))
+}
+
+fn outdated_locations_in_workspace(ui: &Ui, workspace_id: &str) -> Vec<ViewSelection> {
+    let Some(inventory) = ui
+        .inventory
+        .as_ref()
+        .filter(|_| ui.connected && ui.inventory_ready)
+    else {
+        return Vec::new();
+    };
+    inventory
+        .terminals
+        .iter()
+        .filter(|terminal| terminal.host_outdated)
+        .filter_map(|terminal| {
+            terminal
+                .location
+                .as_ref()
+                .filter(|location| location.workspace_id == workspace_id)
+                .cloned()
+        })
+        .collect()
+}
+
 fn tab_display_title(tab_label: &str, program_summary: Option<&str>) -> String {
     let label = corvid_core::layout::clean_title(tab_label);
     program_summary.map_or(label.clone(), |summary| format!("{label} · {summary}"))
@@ -846,6 +1034,7 @@ mod tests {
             connected,
             changing: false,
             close_supported: true,
+            restart_supported: true,
             reorder_supported: false,
             tab_preview_supported: false,
             session_clients_supported: false,
@@ -891,5 +1080,62 @@ mod tests {
             "Local / مشروع"
         );
         assert_eq!(tab_display_title("שלום", None), "שלום");
+    }
+
+    #[test]
+    fn outdated_terminal_detection_respects_per_terminal_dismissal_and_workspace_scope() {
+        let mut ui = test_ui(true, false, "");
+        let sel1 = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t1".into(),
+            pane_id: "p1".into(),
+        };
+        let sel2 = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t2".into(),
+            pane_id: "p2".into(),
+        };
+        let other_ws = ViewSelection {
+            workspace_id: "w2".into(),
+            tab_id: "t3".into(),
+            pane_id: "p3".into(),
+        };
+        ui.selected = Some(sel1.clone());
+        ui.inventory = Some(Arc::new(Inventory {
+            terminals: vec![
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: "term-old-1".into(),
+                    location: Some(sel1.clone()),
+                    host_version: Some("0.8.2".into()),
+                    host_outdated: true,
+                    ..Default::default()
+                },
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: "term-old-2".into(),
+                    location: Some(sel2.clone()),
+                    host_version: None,
+                    host_outdated: true,
+                    ..Default::default()
+                },
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: "term-other-ws".into(),
+                    location: Some(other_ws),
+                    host_version: Some("0.8.2".into()),
+                    host_outdated: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+
+        let mut dismissed = std::collections::HashSet::new();
+        assert_eq!(
+            active_outdated_terminal(&ui, &dismissed),
+            Some(("term-old-1".into(), Some("0.8.2".into()), sel1.clone()))
+        );
+        assert_eq!(outdated_locations_in_workspace(&ui, "w1"), vec![sel1, sel2]);
+
+        dismissed.insert("term-old-1".into());
+        assert_eq!(active_outdated_terminal(&ui, &dismissed), None);
     }
 }

@@ -364,6 +364,7 @@ pub struct Ui {
     pub connected: bool,
     pub changing: bool,
     pub close_supported: bool,
+    pub restart_supported: bool,
     pub reorder_supported: bool,
     pub tab_preview_supported: bool,
     pub session_clients_supported: bool,
@@ -383,6 +384,10 @@ impl Ui {
 
     pub fn can_close(&self) -> bool {
         self.can_write() && self.close_supported && !self.changing
+    }
+
+    pub fn can_restart(&self) -> bool {
+        self.can_write() && self.restart_supported && !self.changing && !self.direct_mode
     }
 
     pub fn can_reorder_tabs(&self) -> bool {
@@ -555,6 +560,7 @@ impl Shared {
                 connected: false,
                 changing: true,
                 close_supported: false,
+                restart_supported: false,
                 reorder_supported: false,
                 tab_preview_supported: false,
                 session_clients_supported: false,
@@ -1025,6 +1031,7 @@ enum Action {
     Select(ViewSelection, bool),
     Create(Target, Option<corvid_protocol::wire::AgentProvider>),
     Close(CloseView),
+    RestartTerminal(ViewSelection),
     OpenAgentDeck(agent_deck::Settings),
     FocusAgent(agent_deck::FocusRequest),
     CommitNavigation,
@@ -1661,6 +1668,10 @@ impl Session {
         self.change(Action::Close(target));
     }
 
+    pub fn restart_terminal(&self, location: ViewSelection) {
+        self.change(Action::RestartTerminal(location));
+    }
+
     pub(crate) fn tab_reorder_view(&self) -> Option<TabReorderView> {
         let snapshot = self.shared.snapshot();
         (snapshot.ui.can_reorder_tabs() && !self.changing(&snapshot)).then(|| TabReorderView {
@@ -1825,6 +1836,7 @@ enum Operation {
     ClaimClose(CloseView),
     View,
     Close,
+    RestartTerminal,
     Resize { requested_cell_size: bool },
     DisconnectOthers,
 }
@@ -2478,6 +2490,11 @@ async fn attach_session(
         .capabilities
         .iter()
         .any(|name| name == CLOSE_VIEW_CAPABILITY);
+    let restart_supported = link
+        .session()
+        .capabilities
+        .iter()
+        .any(|name| name == corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY);
     let reorder_supported = link
         .session()
         .capabilities
@@ -2516,6 +2533,7 @@ async fn attach_session(
     shared.update_ui(move |ui| {
         ui.tab_preview_supported = tab_preview_supported;
         ui.close_supported = close_supported;
+        ui.restart_supported = restart_supported;
         ui.reorder_supported = reorder_supported;
         ui.naming_supported = naming_supported;
         ui.split_target_supported = split_target_supported;
@@ -2957,6 +2975,16 @@ async fn attach(
             .terminal_capabilities
             .push(corvid_protocol::KITTY_DND_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY.into());
+    }
     if request.create_tab.is_some()
         && link
             .session()
@@ -3284,6 +3312,16 @@ impl Client<'_> {
             Action::Close(target) => {
                 self.request(Body::CloseView(target), Operation::Close)
                     .await?
+            }
+            Action::RestartTerminal(location) => {
+                self.request(
+                    Body::RestartTerminal(corvid_protocol::wire::RestartTerminal {
+                        expected_view_revision: Some(self.route.view_revision),
+                        location: Some(location),
+                    }),
+                    Operation::RestartTerminal,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -3776,6 +3814,36 @@ impl Client<'_> {
                         count => format!("Disconnected {count} other clients."),
                     };
                 });
+            }
+            Body::TerminalRestarted(reply) => {
+                let pending = self
+                    .pending
+                    .take()
+                    .context("unexpected terminal restart result")?;
+                ensure!(
+                    id.as_deref() == Some(&pending.id)
+                        && matches!(pending.kind, Operation::RestartTerminal),
+                    "terminal restart result targets another request"
+                );
+                if let Some(route) = reply.route_token
+                    && route.terminal_id == reply.terminal_id
+                {
+                    self.route = route;
+                }
+                let terminal_id = reply.terminal_id;
+                self.shared.publish_view(move |state| {
+                    let ui = Arc::make_mut(&mut state.ui);
+                    ui.changing = false;
+                    ui.terminal_id = Some(terminal_id);
+                    ui.message.clear();
+                    Arc::make_mut(&mut state.pane_images).clear();
+                });
+                let _ = self
+                    .link
+                    .send(Body::RedrawView(corvid_protocol::wire::RedrawView {
+                        view_revision: Some(self.route.view_revision),
+                    }))
+                    .await;
             }
             Body::Detach(_) => {
                 if self.pending.as_ref().is_some_and(|pending| {
