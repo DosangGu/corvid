@@ -1311,6 +1311,7 @@ fn coalesce_image_placements(
             p.image_id,
             p.image_generation,
             p.viewport_row,
+            p.cell_offset_y,
             p.viewport_col,
             p.placement_id,
         )
@@ -1333,6 +1334,7 @@ fn coalesce_image_placements(
             p.image_id,
             p.image_generation,
             p.viewport_col,
+            p.cell_offset_x,
             p.viewport_row,
             p.placement_id,
         )
@@ -1366,10 +1368,6 @@ fn same_image_plane(a: &TerminalImagePlacement, b: &TerminalImagePlacement) -> b
         && a.image_generation == b.image_generation
         && a.layer == b.layer
         && a.z == b.z
-        && a.cell_offset_x == 0
-        && a.cell_offset_y == 0
-        && b.cell_offset_x == 0
-        && b.cell_offset_y == 0
         && a.source_width > 0
         && a.source_height > 0
         && b.source_width > 0
@@ -1377,6 +1375,7 @@ fn same_image_plane(a: &TerminalImagePlacement, b: &TerminalImagePlacement) -> b
 }
 
 fn axis_pixels_match(
+    prev_offset_px: u32,
     prev_px: u32,
     next_px: u32,
     prev_cells: u32,
@@ -1385,13 +1384,27 @@ fn axis_pixels_match(
     next_src: u32,
 ) -> bool {
     if prev_px == 0 && next_px == 0 {
-        return true;
+        return prev_offset_px == 0;
     }
-    prev_px > 0
-        && next_px > 0
-        && (cell_px == 0 || prev_px == prev_cells.saturating_mul(cell_px))
-        && u64::from(prev_px).saturating_mul(u64::from(next_src))
-            == u64::from(next_px).saturating_mul(u64::from(prev_src))
+    if prev_px == 0 || next_px == 0 {
+        return false;
+    }
+    if cell_px > 0 {
+        let prev_end_px = prev_offset_px.saturating_add(prev_px);
+        let target_end_px = prev_cells.saturating_mul(cell_px);
+        let aligned = prev_end_px == target_end_px
+            || (prev_offset_px > 0 && prev_end_px.abs_diff(target_end_px) <= 1);
+        if !aligned {
+            return false;
+        }
+    }
+    let lhs = u64::from(prev_px).saturating_mul(u64::from(next_src));
+    let rhs = u64::from(next_px).saturating_mul(u64::from(prev_src));
+    let tolerance = u64::from(prev_px)
+        .saturating_add(u64::from(next_px))
+        .saturating_add(u64::from(prev_src))
+        .saturating_add(u64::from(next_src));
+    lhs.abs_diff(rhs) <= tolerance
 }
 
 fn try_merge_horizontal(
@@ -1402,15 +1415,26 @@ fn try_merge_horizontal(
     let Ok(prev_cols) = i32::try_from(prev.grid_cols) else {
         return false;
     };
+    let Some(prev_src_end) = prev.source_x.checked_add(prev.source_width) else {
+        return false;
+    };
+    let Some(next_src_end) = next.source_x.checked_add(next.source_width) else {
+        return false;
+    };
     if !same_image_plane(prev, next)
         || prev.viewport_row != next.viewport_row
         || prev.grid_rows != next.grid_rows
+        || prev.cell_offset_y != next.cell_offset_y
+        || next.cell_offset_x != 0
         || prev.viewport_col.checked_add(prev_cols) != Some(next.viewport_col)
         || prev.source_y != next.source_y
         || prev.source_height != next.source_height
-        || prev.source_x.checked_add(prev.source_width) != Some(next.source_x)
+        || prev.source_x > next.source_x
+        || prev_src_end.abs_diff(next.source_x) > 1
+        || next_src_end < prev_src_end
         || prev.pixel_height != next.pixel_height
         || !axis_pixels_match(
+            prev.cell_offset_x,
             prev.pixel_width,
             next.pixel_width,
             prev.grid_cols,
@@ -1424,12 +1448,17 @@ fn try_merge_horizontal(
     let Some(grid_cols) = prev.grid_cols.checked_add(next.grid_cols) else {
         return false;
     };
-    let Some(pixel_width) = prev.pixel_width.checked_add(next.pixel_width) else {
+    let prev_span = if cell_width_px > 0 && prev.pixel_width > 0 {
+        prev.grid_cols
+            .saturating_mul(cell_width_px)
+            .saturating_sub(prev.cell_offset_x)
+    } else {
+        prev.pixel_width
+    };
+    let Some(pixel_width) = prev_span.checked_add(next.pixel_width) else {
         return false;
     };
-    let Some(source_width) = prev.source_width.checked_add(next.source_width) else {
-        return false;
-    };
+    let source_width = next_src_end - prev.source_x;
     prev.grid_cols = grid_cols;
     prev.pixel_width = pixel_width;
     prev.source_width = source_width;
@@ -1444,15 +1473,26 @@ fn try_merge_vertical(
     let Ok(prev_rows) = i32::try_from(prev.grid_rows) else {
         return false;
     };
+    let Some(prev_src_end) = prev.source_y.checked_add(prev.source_height) else {
+        return false;
+    };
+    let Some(next_src_end) = next.source_y.checked_add(next.source_height) else {
+        return false;
+    };
     if !same_image_plane(prev, next)
         || prev.viewport_col != next.viewport_col
         || prev.grid_cols != next.grid_cols
+        || prev.cell_offset_x != next.cell_offset_x
+        || next.cell_offset_y != 0
         || prev.pixel_width != next.pixel_width
         || prev.source_x != next.source_x
         || prev.source_width != next.source_width
         || prev.viewport_row.checked_add(prev_rows) != Some(next.viewport_row)
-        || prev.source_y.checked_add(prev.source_height) != Some(next.source_y)
+        || prev.source_y > next.source_y
+        || prev_src_end.abs_diff(next.source_y) > 1
+        || next_src_end < prev_src_end
         || !axis_pixels_match(
+            prev.cell_offset_y,
             prev.pixel_height,
             next.pixel_height,
             prev.grid_rows,
@@ -1466,12 +1506,17 @@ fn try_merge_vertical(
     let Some(grid_rows) = prev.grid_rows.checked_add(next.grid_rows) else {
         return false;
     };
-    let Some(pixel_height) = prev.pixel_height.checked_add(next.pixel_height) else {
+    let prev_span = if cell_height_px > 0 && prev.pixel_height > 0 {
+        prev.grid_rows
+            .saturating_mul(cell_height_px)
+            .saturating_sub(prev.cell_offset_y)
+    } else {
+        prev.pixel_height
+    };
+    let Some(pixel_height) = prev_span.checked_add(next.pixel_height) else {
         return false;
     };
-    let Some(source_height) = prev.source_height.checked_add(next.source_height) else {
-        return false;
-    };
+    let source_height = next_src_end - prev.source_y;
     prev.grid_rows = grid_rows;
     prev.pixel_height = pixel_height;
     prev.source_height = source_height;

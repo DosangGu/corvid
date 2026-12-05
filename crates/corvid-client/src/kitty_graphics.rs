@@ -131,8 +131,9 @@ impl TuiKittyGraphics {
 
         out.extend_from_slice(ansi);
 
+        let placement_ids = assign_outer_placement_ids(placements);
         let mut next_displayed = Vec::with_capacity(placements.len());
-        for (idx, placement) in placements.iter().enumerate() {
+        for (placement, pid) in placements.iter().zip(placement_ids) {
             let Some((outer_id, uploaded)) =
                 self.touch_image(pane_id, placement.image_id, placement.image_generation)
             else {
@@ -141,11 +142,6 @@ impl TuiKittyGraphics {
             if !uploaded {
                 self.emit_transmit(&mut out, outer_id);
             }
-            let pid = if placement.placement_id > 0 {
-                placement.placement_id
-            } else {
-                u32::try_from(idx + 1).unwrap_or(u32::MAX)
-            };
             let already_displayed = !full_redraw
                 && self.displayed.iter().any(|d| {
                     d.outer_id == outer_id && d.placement_id == pid && d.placement == *placement
@@ -180,15 +176,11 @@ impl TuiKittyGraphics {
         pane_id: &str,
         placements: &[TerminalImagePlacement],
     ) {
+        let placement_ids = assign_outer_placement_ids(placements);
         let mut kept = Vec::with_capacity(self.displayed.len());
         let displayed = std::mem::take(&mut self.displayed);
         for d in displayed {
-            let still_present = placements.iter().enumerate().any(|(idx, p)| {
-                let pid = if p.placement_id > 0 {
-                    p.placement_id
-                } else {
-                    u32::try_from(idx + 1).unwrap_or(u32::MAX)
-                };
+            let still_present = placements.iter().zip(&placement_ids).any(|(p, &pid)| {
                 self.lookup_outer_id(pane_id, p.image_id, p.image_generation) == Some(d.outer_id)
                     && pid == d.placement_id
                     && *p == d.placement
@@ -338,6 +330,25 @@ impl TuiKittyGraphics {
         }
         true
     }
+}
+
+fn assign_outer_placement_ids(placements: &[TerminalImagePlacement]) -> Vec<u32> {
+    let mut used: HashMap<(u32, u64), Vec<u32>> = HashMap::new();
+    let mut ids = Vec::with_capacity(placements.len());
+    for placement in placements {
+        let key = (placement.image_id, placement.image_generation);
+        let seen = used.entry(key).or_default();
+        let pid = if placement.placement_id > 0 && !seen.contains(&placement.placement_id) {
+            placement.placement_id
+        } else {
+            (1..=u32::MAX)
+                .find(|candidate| !seen.contains(candidate))
+                .unwrap_or(u32::MAX)
+        };
+        seen.push(pid);
+        ids.push(pid);
+    }
+    ids
 }
 
 fn emit_placement(
@@ -534,5 +545,54 @@ mod tests {
         );
         assert_eq!(kg.entries.len(), 1);
         assert_eq!(kg.entries[0].png_bytes, png);
+    }
+
+    #[test]
+    fn assigns_distinct_outer_placement_ids_when_strips_share_placement_id() {
+        let mut kg = TuiKittyGraphics::default();
+        let png = b"\x89PNG\r\n\x1a\nmulti-strip".to_vec();
+        assert!(
+            kg.ingest_image(TerminalImage {
+                pane_id: "p1".into(),
+                image_id: 7,
+                image_generation: 1,
+                width: 16,
+                height: 32,
+                total_bytes: png.len() as u32,
+                offset: 0,
+                png_chunk: png,
+            })
+            .is_none()
+        );
+
+        let strip_a = TerminalImagePlacement {
+            image_id: 7,
+            image_generation: 1,
+            layer: corvid_protocol::wire::ImageLayer::BelowText.into(),
+            z: -1,
+            viewport_col: 0,
+            viewport_row: 0,
+            grid_cols: 2,
+            grid_rows: 1,
+            cell_offset_x: 0,
+            cell_offset_y: 0,
+            pixel_width: 16,
+            pixel_height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 16,
+            source_height: 16,
+            placement_id: 1,
+        };
+        let strip_b = TerminalImagePlacement {
+            viewport_row: 1,
+            source_y: 16,
+            ..strip_a
+        };
+
+        let rendered =
+            String::from_utf8(kg.render_frame(b"", "p1", &[strip_a, strip_b], false)).unwrap();
+        assert!(rendered.contains("p=1,"), "missing p=1 in {rendered:?}");
+        assert!(rendered.contains("p=2,"), "missing p=2 in {rendered:?}");
     }
 }

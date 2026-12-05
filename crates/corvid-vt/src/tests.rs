@@ -1734,3 +1734,94 @@ fn coalesces_occluded_tiled_image_into_minimal_rects() {
         ]
     );
 }
+
+#[test]
+fn coalesces_virtual_unicode_placeholder_strips_for_non_divisible_and_centered_images() {
+    use base64::Engine as _;
+
+    const DIACRITICS: [char; 10] = [
+        '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}',
+        '\u{033F}', '\u{0346}', '\u{034A}',
+    ];
+
+    fn run_virtual_case(
+        id: u32,
+        img_w: u32,
+        img_h: u32,
+        cols: usize,
+        rows: usize,
+    ) -> Vec<corvid_protocol::wire::TerminalImagePlacement> {
+        let mut terminal = terminal(cols as u16 + 4, rows as u16 + 2);
+        terminal.set_kitty_graphics_enabled(true).unwrap();
+        terminal
+            .resize_with_cell_size(
+                Viewport::new(cols as u16 + 4, rows as u16 + 2).unwrap(),
+                8,
+                17,
+            )
+            .unwrap();
+
+        let raw = vec![0x80u8; (img_w * img_h * 4) as usize];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let header =
+            format!("\x1b_Gq=2,a=T,U=1,i={id},p=1,f=32,s={img_w},v={img_h},c={cols},r={rows}");
+        let mut seq = Vec::new();
+        let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let m = usize::from(idx + 1 < chunks.len());
+            if idx == 0 {
+                seq.extend_from_slice(format!("{header},m={m};").as_bytes());
+            } else {
+                seq.extend_from_slice(format!("\x1b_Gm={m};").as_bytes());
+            }
+            seq.extend_from_slice(chunk);
+            seq.extend_from_slice(b"\x1b\\");
+        }
+        terminal.process(&seq).unwrap();
+
+        let mut grid = format!("\x1b[38;5;{id}m");
+        for (row, &row_dia) in DIACRITICS.iter().take(rows).enumerate() {
+            grid.push_str(&format!("\x1b[{};1H", row + 1));
+            for &col_dia in DIACRITICS.iter().take(cols) {
+                grid.push('\u{10EEEE}');
+                grid.push(row_dia);
+                grid.push(col_dia);
+            }
+        }
+        grid.push_str("\x1b[0m");
+        terminal.process(grid.as_bytes()).unwrap();
+        terminal.image_placements().unwrap()
+    }
+
+    // Landscape non-divisible image (100x67 across 10x6 cells of 8x17):
+    // triggers top/bottom letterbox offsets and +/-1px source_y rounding jitter.
+    let landscape = run_virtual_case(11, 100, 67, 10, 6);
+    assert_eq!(landscape.len(), 1, "landscape placements: {landscape:#?}");
+    assert_eq!(
+        (
+            landscape[0].source_x,
+            landscape[0].source_y,
+            landscape[0].source_width,
+            landscape[0].source_height,
+            landscape[0].grid_cols,
+            landscape[0].grid_rows,
+        ),
+        (0, 0, 100, 67, 10, 4)
+    );
+
+    // Portrait non-divisible image (67x100 across 10x6 cells of 8x17):
+    // triggers horizontal centering (cell_offset_x > 0) on every row.
+    let portrait = run_virtual_case(12, 67, 100, 10, 6);
+    assert_eq!(portrait.len(), 1, "portrait placements: {portrait:#?}");
+    assert_eq!(
+        (
+            portrait[0].source_x,
+            portrait[0].source_y,
+            portrait[0].source_width,
+            portrait[0].source_height,
+            portrait[0].grid_cols,
+            portrait[0].grid_rows,
+        ),
+        (0, 0, 67, 100, 10, 6)
+    );
+}

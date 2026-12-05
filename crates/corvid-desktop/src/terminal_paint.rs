@@ -484,25 +484,10 @@ fn paint_image_layer(
         return;
     }
     layer_items.sort_by_key(|(placement, _)| placement.z);
+    let scale_factor = window.scale_factor();
     window.paint_layer(|window| {
         for (placement, image) in layer_items {
-            let x = bounds.origin.x
-                + metrics.column * (placement.viewport_col as f32)
-                + px(placement.cell_offset_x as f32);
-            let y = bounds.origin.y
-                + metrics.row * (placement.viewport_row as f32)
-                + px(placement.cell_offset_y as f32);
-            let w = if placement.pixel_width > 0 {
-                px(placement.pixel_width as f32)
-            } else {
-                metrics.column * (placement.grid_cols.max(1) as f32)
-            };
-            let h = if placement.pixel_height > 0 {
-                px(placement.pixel_height as f32)
-            } else {
-                metrics.row * (placement.grid_rows.max(1) as f32)
-            };
-            let dest = Bounds::new(point(x, y), size(w, h));
+            let dest = image_dest_bounds(bounds.origin, metrics, scale_factor, placement);
             let Some((clip, image_bounds)) =
                 image_paint_bounds(bounds, dest, image.size(0), placement)
             else {
@@ -518,6 +503,35 @@ fn paint_image_layer(
             );
         }
     });
+}
+
+fn image_dest_bounds(
+    pane_origin: Point<Pixels>,
+    metrics: Metrics,
+    scale_factor: f32,
+    placement: &corvid_protocol::wire::TerminalImagePlacement,
+) -> Bounds<Pixels> {
+    let cell_w = f32::from(metrics.column).round().max(1.0);
+    let cell_h = f32::from(metrics.row).round().max(1.0);
+    let scale_x = f32::from(metrics.column) / cell_w;
+    let scale_y = f32::from(metrics.row) / cell_h;
+    let x = pane_origin.x
+        + metrics.column * (placement.viewport_col as f32)
+        + px(placement.cell_offset_x as f32 * scale_x);
+    let y = pane_origin.y
+        + metrics.row * (placement.viewport_row as f32)
+        + px(placement.cell_offset_y as f32 * scale_y);
+    let w = if placement.pixel_width > 0 {
+        px(placement.pixel_width as f32 * scale_x)
+    } else {
+        metrics.column * (placement.grid_cols.max(1) as f32)
+    };
+    let h = if placement.pixel_height > 0 {
+        px(placement.pixel_height as f32 * scale_y)
+    } else {
+        metrics.row * (placement.grid_rows.max(1) as f32)
+    };
+    graphic::snap(Bounds::new(point(x, y), size(w, h)), scale_factor)
 }
 
 fn image_paint_bounds(
@@ -821,5 +835,41 @@ mod tests {
         // Placement outside pane returns None.
         let outside = Bounds::new(point(px(200.), px(200.)), size(px(8.), px(16.)));
         assert!(image_paint_bounds(pane, outside, img, &test_placement(0, 0, 8, 16)).is_none());
+    }
+
+    #[test]
+    fn image_dest_bounds_scales_fractional_cell_metrics_without_horizontal_seams() {
+        let metrics = Metrics::from_reference(px(8.3), px(13.4), px(4.0), px(14.));
+        assert_eq!(metrics.row, px(17.4));
+        let origin = point(px(12.), px(24.));
+
+        let mut top = test_placement(0, 0, 80, 12);
+        top.grid_cols = 10;
+        top.grid_rows = 1;
+        top.cell_offset_y = 5;
+        top.pixel_width = 80;
+        top.pixel_height = 12;
+
+        let mut middle = test_placement(0, 12, 80, 85);
+        middle.viewport_row = 1;
+        middle.grid_cols = 10;
+        middle.grid_rows = 5;
+        middle.pixel_width = 80;
+        middle.pixel_height = 85;
+
+        let mut bottom = test_placement(0, 97, 80, 12);
+        bottom.viewport_row = 6;
+        bottom.grid_cols = 10;
+        bottom.grid_rows = 1;
+        bottom.pixel_width = 80;
+        bottom.pixel_height = 12;
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let b0 = image_dest_bounds(origin, metrics, scale, &top);
+            let b1 = image_dest_bounds(origin, metrics, scale, &middle);
+            let b2 = image_dest_bounds(origin, metrics, scale, &bottom);
+            assert_eq!(b0.bottom_right().y, b1.origin.y);
+            assert_eq!(b1.bottom_right().y, b2.origin.y);
+        }
     }
 }
