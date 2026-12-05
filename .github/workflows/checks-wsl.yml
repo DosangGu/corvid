@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/checks-wsl.yml'
       - '.github/actions/apt-install/**'
+      - '.github/actions/rust-cache/**'
       - 'deploy/test_wsl.py'
       - 'crates/corvid-client/src/endpoint/**'
       - 'crates/corvid-desktop/src/terminal_session/wsl_test.rs'
@@ -21,6 +22,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
@@ -87,6 +89,14 @@ jobs:
           rustup toolchain install --no-self-update
           rustup target add x86_64-unknown-linux-musl
       - uses: ./.github/actions/install-zig
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &wsl-daemon-cache-paths |
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          target-key: rust-ubuntu-latest-x86_64-unknown-linux-musl-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: rust-ubuntu-latest-x86_64-unknown-linux-musl-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
       - name: Build the Linux daemon for WSL
         env:
           CC: musl-gcc
@@ -97,6 +107,15 @@ jobs:
           name: wsl-daemon
           path: target/x86_64-unknown-linux-musl/release/corvidd
           if-no-files-found: error
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        with:
+          target-path: *wsl-daemon-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          profile-dirs: target/release target/x86_64-unknown-linux-musl/release
 
   lifecycle:
     needs: [probe, daemon]
@@ -112,6 +131,14 @@ jobs:
           pattern: wsl-*
           path: target/wsl
           merge-multiple: true
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &wsl-lifecycle-cache-paths |
+            target/release
+            target/x86_64-pc-windows-msvc/release
+          target-key: desktop-windows-latest-x86_64-pc-windows-msvc-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: desktop-windows-latest-x86_64-pc-windows-msvc-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
       - name: Build the Desktop test executable
         shell: pwsh
         run: |
@@ -129,3 +156,12 @@ jobs:
           $artifacts = @(Get-Content target/wsl/cargo.jsonl | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.executable -and $_.profile.test })
           if ($artifacts.Length -ne 1) { throw 'Expected one Desktop test executable' }
           python deploy/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --daemon target/wsl/corvidd --desktop-test $artifacts[0].executable
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        with:
+          target-path: *wsl-lifecycle-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          profile-dirs: target/release target/x86_64-pc-windows-msvc/release

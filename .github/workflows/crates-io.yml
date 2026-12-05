@@ -25,6 +25,9 @@ jobs:
     if: github.repository == 'DosangGu/corvid' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
     runs-on: ubuntu-latest
     environment: ${{ inputs.trusted_publishing && 'crates-io' || 'crates.io' }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Resolve the published release
         id: release
@@ -59,6 +62,13 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update --error-on=any
           sudo apt-get -o Acquire::Retries=3 install -y ncurses-bin
           rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &source-packages-cache-paths |
+            target/crates-io/debug
+          target-key: source-packages-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/crates_io.py') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: source-packages-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/crates_io.py') }}-
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: inputs.trusted_publishing
         id: auth
@@ -66,6 +76,7 @@ jobs:
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_TARGET_DIR: target/crates-io
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           : "${CARGO_REGISTRY_TOKEN:?crates.io publishing requires a registry token}"
@@ -95,3 +106,12 @@ jobs:
           install_root="$RUNNER_TEMP/corvid-crates-io"
           cargo install --locked --registry crates-io --root "$install_root" --version "$version" corvid-tui
           test "$("$install_root/bin/corvid" --version)" = "corvid $version"
+      - uses: ./.github/actions/rust-cache/save
+        if: success() && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true')
+        with:
+          target-path: *source-packages-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          profile-dirs: target/crates-io/debug

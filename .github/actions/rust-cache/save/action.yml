@@ -1,0 +1,63 @@
+name: Save split Rust cache
+description: Prune and save shared Cargo sources cache and per-target compiled cache
+inputs:
+  target-path:
+    description: Newline-delimited list of target paths to save
+    required: true
+  target-key:
+    description: Primary cache key for the target cache
+    required: true
+  target-cache-hit:
+    description: Output target-cache-hit from rust-cache/restore
+    required: true
+  sources-key:
+    description: Primary cache key for the shared Cargo sources cache
+    required: true
+  sources-cache-hit:
+    description: Output sources-cache-hit from rust-cache/restore
+    required: true
+  profile-dirs:
+    description: Space-separated Cargo profile directories to prune
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Prune workspace and scratch Cargo artifacts
+      if: inputs.target-cache-hit != 'true' || inputs.sources-cache-hit != 'true'
+      shell: bash
+      env:
+        PROFILE_DIRS: ${{ inputs.profile-dirs }}
+        TARGET_CACHE_HIT: ${{ inputs.target-cache-hit }}
+        SOURCES_CACHE_HIT: ${{ inputs.sources-cache-hit }}
+      run: |
+        set -euo pipefail
+        if command -v python3 >/dev/null 2>&1; then
+          py=python3
+        else
+          py=python
+        fi
+        args=()
+        if [[ "$TARGET_CACHE_HIT" != "true" ]]; then
+          read -r -a dirs <<< "$PROFILE_DIRS"
+          for d in "${dirs[@]}"; do
+            args+=(--profile-dir "$d")
+          done
+        fi
+        if [[ "$SOURCES_CACHE_HIT" != "true" ]]; then
+          args+=(--prune-cargo-home)
+        fi
+        "$py" "${{ github.action_path }}/../prune_cargo_cache.py" "${args[@]}"
+    - name: Save shared Cargo sources
+      if: inputs.sources-cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ${{ inputs.sources-key }}
+    - name: Save target build cache
+      if: inputs.target-cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.target-path }}
+        key: ${{ inputs.target-key }}

@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/checks-ui.yml'
       - '.github/actions/apt-install/**'
+      - '.github/actions/rust-cache/**'
       - '.github/workflows/package.yml'
       - 'tests/ui/**'
       - 'plugins/agent-deck/tests/ui/**'
@@ -29,6 +30,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
   PYTHONUNBUFFERED: '1'
   MACOSX_DEPLOYMENT_TARGET: '15.0'
 
@@ -75,16 +78,14 @@ jobs:
       - name: macOS build environment
         if: runner.os == 'macOS'
         run: bash deploy/macos/prepare-build.sh
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
-          path: &rust-cache-paths |
-            ~/.cargo/registry
-            ~/.cargo/git
+          target-path: &rust-cache-paths |
             target/release
             target/${{ matrix.target }}/release
-          key: desktop-${{ matrix.runner }}-${{ matrix.target }}-v2-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: desktop-${{ matrix.runner }}-${{ matrix.target }}-v2-
+          target-key: desktop-${{ matrix.runner }}-${{ matrix.target }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: desktop-${{ matrix.runner }}-${{ matrix.target }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
       - name: Build Corvid
         id: build
         run: |
@@ -108,8 +109,12 @@ jobs:
           name: ui-failure-${{ matrix.target }}
           path: target/ui-tests/
           if-no-files-found: ignore
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
+      - uses: ./.github/actions/rust-cache/save
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (steps.rust-cache.outputs.target-cache-hit != 'true' || steps.rust-cache.outputs.sources-cache-hit != 'true') }}
         with:
-          path: *rust-cache-paths
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          target-path: *rust-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          profile-dirs: target/release target/${{ matrix.target }}/release
