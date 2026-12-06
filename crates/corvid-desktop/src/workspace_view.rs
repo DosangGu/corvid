@@ -164,6 +164,18 @@ impl Lifetime {
         }
     }
 
+    fn stop_direct(&self, destination: &Destination) -> bool {
+        let key = destination.with_daemon_mode(false);
+        let mut connections = self.0.borrow_mut();
+        connections.retiring.retain(|old| !old.finished());
+        let Some(mut job) = connections.direct.remove(&key) else {
+            return false;
+        };
+        job.stop(false);
+        connections.retiring.push(job);
+        true
+    }
+
     pub(crate) fn stop(&self) {
         self.stop_active();
         let mut connections = self.0.borrow_mut();
@@ -299,6 +311,39 @@ fn direct_jobs_survive_active_retire_and_stop_on_shutdown() {
         .unwrap();
     lifetime.resume();
     assert!(lifetime.direct_finished(&Destination::DirectLocal));
+    assert!(lifetime.available());
+}
+
+#[cfg(test)]
+#[test]
+fn stop_direct_only_stops_target_machine_and_keeps_other_sessions_alive() {
+    let lifetime = Lifetime::default();
+    let work = Destination::DirectSsh(SshAlias::new("work".into()).unwrap());
+    let (local_job, local_stopping, local_release) = Job::delayed_shutdown();
+    let (work_job, work_stopping, work_release) = Job::delayed_shutdown();
+    let (daemon_job, daemon_stopping, daemon_release) = Job::delayed_shutdown();
+    lifetime.insert_direct(Destination::DirectLocal, local_job);
+    lifetime.insert_direct(work.clone(), work_job);
+    lifetime.replace(daemon_job, false);
+
+    assert!(lifetime.stop_direct(&Destination::DirectLocal));
+    assert!(!lifetime.stop_direct(&Destination::DirectLocal));
+    assert!(!local_stopping.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(work_stopping.try_recv().is_err());
+    assert!(daemon_stopping.try_recv().is_err());
+    assert!(lifetime.direct_finished(&Destination::DirectLocal));
+    assert!(!lifetime.direct_finished(&work));
+
+    local_release.send(()).unwrap();
+    let (removed, cleaned) = std::sync::mpsc::channel();
+    let shutdown = lifetime.start_shutdown(move || removed.send(()).unwrap());
+    work_release.send(()).unwrap();
+    daemon_release.send(()).unwrap();
+    cleaned.recv_timeout(Duration::from_secs(5)).unwrap();
+    corvid_async::task::block_on(crate::desktop_windows::wait_for_shutdown(vec![shutdown]))
+        .unwrap();
+    lifetime.resume();
+    assert!(lifetime.direct_finished(&work));
     assert!(lifetime.available());
 }
 
@@ -703,6 +748,50 @@ impl WorkspaceView {
             window,
             cx,
         );
+    }
+
+    pub(super) fn confirm_disconnect_direct(
+        &self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let direct = destination.with_daemon_mode(false);
+        if !self.has_live_direct_session(&direct) {
+            return;
+        }
+        let title = format!("End {} direct session?", switcher::machine_label(&direct));
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some("The direct session's terminals and their jobs will stop."),
+            &[
+                PromptButton::cancel("Cancel"),
+                PromptButton::ok("Disconnect"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if reply.await == Ok(1) {
+                let _ = view.update_in(cx, |view, _, cx| {
+                    view.end_direct_session(&direct, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn end_direct_session(&mut self, destination: &Destination, cx: &mut Context<Self>) {
+        let direct = destination.with_daemon_mode(false);
+        self.direct_sessions.remove(&direct);
+        self.lifetime.stop_direct(&direct);
+        if self.destination.as_ref() == Some(&direct) {
+            self.naming = None;
+            self.selected = None;
+            self.terminal = None;
+        }
+        self.on_direct_disconnected(&direct);
+        cx.notify();
     }
 
     fn focus_direct_session(

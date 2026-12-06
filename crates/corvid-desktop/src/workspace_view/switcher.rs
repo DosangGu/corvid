@@ -237,6 +237,13 @@ impl WorkspaceView {
         rows
     }
 
+    pub(super) fn on_direct_disconnected(&mut self, destination: &Destination) {
+        let direct = destination.with_daemon_mode(false);
+        if self.switcher.selected == Some(RowKey::Direct(direct.clone())) {
+            self.switcher.selected = Some(RowKey::Machine(direct.with_daemon_mode(true)));
+        }
+    }
+
     fn load_machine(&mut self, destination: Destination, cx: &mut Context<Self>) {
         if destination.is_direct() {
             return;
@@ -584,6 +591,37 @@ impl WorkspaceView {
                         add.opacity(0.5)
                     })
             })
+            .when_some(
+                match &row.key {
+                    RowKey::Direct(destination) => Some(destination.clone()),
+                    _ => None,
+                },
+                |row_element, direct_destination| {
+                    let disconnect = div()
+                        .id("disconnect-direct")
+                        .flex_none()
+                        .px(ui_px(6.))
+                        .rounded_md()
+                        .text_size(ui_px(15.))
+                        .text_color(rgb(MUTED))
+                        .child("×");
+                    row_element.pr(ui_px(4.)).child(if can_create {
+                        disconnect
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.confirm_disconnect_direct(
+                                    direct_destination.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    } else {
+                        disconnect.opacity(0.5)
+                    })
+                },
+            )
     }
 
     fn picker_actions(&self, row: Option<&Row>, cx: &mut Context<Self>) -> Div {
@@ -594,6 +632,18 @@ impl WorkspaceView {
             .pt(ui_px(6.))
             .border_t_1()
             .border_color(rgb(BORDER));
+        if let Some(RowKey::Direct(destination)) = row.map(|row| &row.key)
+            && self.has_live_direct_session(destination)
+        {
+            let destination = destination.clone();
+            actions = actions.child(
+                button("picker-disconnect-direct", "Disconnect", false).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        view.confirm_disconnect_direct(destination.clone(), window, cx);
+                    },
+                )),
+            );
+        }
         if let Some(RowKey::Workspace {
             destination,
             host_id,
