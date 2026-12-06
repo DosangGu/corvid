@@ -7,8 +7,12 @@ use corvid_async::mpsc;
 use corvid_async::time::{Instant, timeout};
 use corvid_presentation::ipc::Completion;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{AgentDeckOpened, FocusDesktopAgent, PresentedRunKey};
-use corvid_protocol::{COMMAND_TIMEOUT, PeerRole, ProtocolFault, accept_hello_with_profiles};
+use corvid_protocol::wire::{
+    AgentDeckOpened, FocusDesktopAgent, PluginRetired, PluginSurfaceOpened, PresentedRunKey,
+};
+use corvid_protocol::{
+    COMMAND_TIMEOUT, EXTENSION_HOST_CAPABILITY, PeerRole, ProtocolFault, accept_hello_with_profiles,
+};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -108,7 +112,7 @@ impl DesktopLink {
             PeerRole::Presentation,
             &host.to_string(),
             &epoch.to_string(),
-            &[CAPABILITY, LIFECYCLE_CAPABILITY],
+            &[CAPABILITY, LIFECYCLE_CAPABILITY, EXTENSION_HOST_CAPABILITY],
             &[],
             Some(env!("CARGO_PKG_VERSION")),
         )?;
@@ -155,6 +159,46 @@ impl DesktopLink {
                             let reply = session.envelope(
                                 Some(id.to_string()),
                                 Body::AgentDeckOpened(AgentDeckOpened {}),
+                            );
+                            timeout(COMMAND_TIMEOUT, writer.envelope(&reply)).await??;
+                        }
+                        Some(Body::RetirePlugin(retire)) => {
+                            ensure!(
+                                !registered
+                                    && retire.plugin_id == "corvid.agent-deck"
+                                    && retire.controller_id.as_deref()
+                                        == Some(controller.to_string().as_str()),
+                                "unexpected plugin retirement scope"
+                            );
+                            let reply = session.envelope(
+                                Some(id.to_string()),
+                                Body::PluginRetired(PluginRetired {}),
+                            );
+                            timeout(COMMAND_TIMEOUT, writer.envelope(&reply)).await??;
+                            ctx.quit();
+                            break;
+                        }
+                        Some(Body::OpenPluginSurface(open)) => {
+                            ensure!(
+                                open.plugin_id == "corvid.agent-deck"
+                                    && open.host_id.as_deref() == Some(host.to_string().as_str())
+                                    && open.controller_id.as_deref()
+                                        == Some(controller.to_string().as_str()),
+                                "unexpected plugin surface identity"
+                            );
+                            if open.register_desktop {
+                                ensure!(!registered, "Desktop already registered");
+                                *self.0.lock().unwrap() = Some(Target {
+                                    generation,
+                                    pid: peer.pid,
+                                    requests: requests.clone(),
+                                });
+                                registered = true;
+                            }
+                            show(ctx);
+                            let reply = session.envelope(
+                                Some(id.to_string()),
+                                Body::PluginSurfaceOpened(PluginSurfaceOpened {}),
                             );
                             timeout(COMMAND_TIMEOUT, writer.envelope(&reply)).await??;
                         }
@@ -378,6 +422,117 @@ mod tests {
             assert_eq!(failure.id, id);
             assert!(failure.failed);
             assert!(!link.connected());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[compio::test]
+    async fn extension_host_open_and_retire_plugin_surface_round_trip() {
+        use corvid_protocol::wire::{OpenPluginSurface, RetirePlugin};
+
+        timeout(COMMAND_TIMEOUT, async {
+            let link = DesktopLink::default();
+            let (scope, _) = scope();
+
+            let (client, server) = corvid_async::io::fixture_pair().unwrap();
+            let server_link = link.clone();
+            let server_scope = scope.clone();
+            let task = corvid_async::task::spawn(async move {
+                server_link
+                    .serve(
+                        Peer {
+                            stream: Box::new(server),
+                            pid: 0,
+                        },
+                        server_scope,
+                    )
+                    .await
+            });
+            let (mut reader, mut writer) = connection::frames(Box::new(client)).await.unwrap();
+            let greeting = hello(
+                Uuid::new_v4().to_string(),
+                None,
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Presentation).unwrap();
+
+            // Wrong plugin_id is rejected.
+            writer
+                .envelope(&session.envelope(
+                    Some(Uuid::new_v4().to_string()),
+                    Body::OpenPluginSurface(OpenPluginSurface {
+                        plugin_id: "other.plugin".into(),
+                        host_id: Some(scope.host.to_string()),
+                        controller_id: Some(scope.controller.to_string()),
+                        register_desktop: false,
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_err());
+            drop((reader, writer));
+
+            // Valid OpenPluginSurface + RetirePlugin succeeds and quits.
+            let (client, server) = corvid_async::io::fixture_pair().unwrap();
+            let server_link = link.clone();
+            let server_scope = scope.clone();
+            let task = corvid_async::task::spawn(async move {
+                server_link
+                    .serve(
+                        Peer {
+                            stream: Box::new(server),
+                            pid: 0,
+                        },
+                        server_scope,
+                    )
+                    .await
+            });
+            let (mut reader, mut writer) = connection::frames(Box::new(client)).await.unwrap();
+            let greeting = hello(
+                Uuid::new_v4().to_string(),
+                None,
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Presentation).unwrap();
+
+            let open_id = Uuid::new_v4().to_string();
+            writer
+                .envelope(&session.envelope(
+                    Some(open_id.clone()),
+                    Body::OpenPluginSurface(OpenPluginSurface {
+                        plugin_id: "corvid.agent-deck".into(),
+                        host_id: Some(scope.host.to_string()),
+                        controller_id: Some(scope.controller.to_string()),
+                        register_desktop: false,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let opened = reader.next_envelope().await.unwrap().unwrap();
+            assert_eq!(opened.request_id, Some(open_id));
+            assert!(matches!(opened.body, Some(Body::PluginSurfaceOpened(_))));
+
+            let retire_id = Uuid::new_v4().to_string();
+            writer
+                .envelope(&session.envelope(
+                    Some(retire_id.clone()),
+                    Body::RetirePlugin(RetirePlugin {
+                        plugin_id: "corvid.agent-deck".into(),
+                        controller_id: Some(scope.controller.to_string()),
+                    }),
+                ))
+                .await
+                .unwrap();
+            let retired = reader.next_envelope().await.unwrap().unwrap();
+            assert_eq!(retired.request_id, Some(retire_id));
+            assert!(matches!(retired.body, Some(Body::PluginRetired(_))));
+            task.await.unwrap().unwrap();
+            assert!(scope.ctx.quitting());
         })
         .await
         .unwrap();

@@ -49,7 +49,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let settings = self.agent_deck.clone();
+        let settings = self.extension_host.clone();
         let store = self.store.clone();
         let lifetime = self.lifetime.clone();
         self.host_switch = Some(cx.spawn_in(window, async move |view, cx| {
