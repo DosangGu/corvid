@@ -128,7 +128,15 @@ impl WorkspaceView {
                 items.extend([
                     (MenuAction::ClosePane, "End this terminal…", ""),
                     (MenuAction::CloseTab, "End this tab…", ""),
-                    (MenuAction::CloseWorkspace, "End this workspace…", ""),
+                    (
+                        MenuAction::CloseWorkspace,
+                        if ui.direct_mode {
+                            "End direct session…"
+                        } else {
+                            "End this workspace…"
+                        },
+                        "",
+                    ),
                 ]);
             }
         }
@@ -222,7 +230,7 @@ impl WorkspaceView {
             }
             MenuAction::DisconnectOthers => self.disconnect_others(window, cx),
             MenuAction::Detach => {
-                self.lifetime.stop();
+                self.lifetime.stop_active();
                 window.focus(&self.setup_focus, cx);
             }
             MenuAction::ClosePane | MenuAction::CloseTab | MenuAction::CloseWorkspace => {
@@ -238,7 +246,15 @@ impl WorkspaceView {
                             Some(selected.tab_id.clone()),
                             None,
                         ),
-                        _ => ("End this workspace and its terminals?", None, None),
+                        _ => (
+                            if ui.as_ref().is_some_and(|ui| ui.direct_mode) {
+                                "End this direct session and its terminals?"
+                            } else {
+                                "End this workspace and its terminals?"
+                            },
+                            None,
+                            None,
+                        ),
                     };
                     self.confirm_close(
                         title,
@@ -264,10 +280,8 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let title = workspace_header_title(
-            self.destination
-                .as_ref()
-                .map_or("Local", Destination::label),
+        let title = toolbar_title(
+            self.destination.as_ref(),
             workspace.map(|workspace| workspace.label.as_str()),
         );
         let switcher_on_right = cfg!(target_os = "macos");
@@ -940,6 +954,15 @@ fn workspace_header_title(location: &str, workspace_label: Option<&str>) -> Stri
     })
 }
 
+fn toolbar_title(destination: Option<&Destination>, workspace_label: Option<&str>) -> String {
+    let location = destination.map_or("Local", Destination::label);
+    if destination.is_some_and(Destination::is_direct) {
+        format!("{} · Direct", corvid_core::layout::clean_title(location))
+    } else {
+        workspace_header_title(location, workspace_label)
+    }
+}
+
 fn active_outdated_terminal(
     ui: &Ui,
     dismissed: &std::collections::HashSet<String>,
@@ -1064,6 +1087,28 @@ mod tests {
             "Local / مشروع"
         );
         assert_eq!(tab_display_title("שלום", None), "שלום");
+    }
+
+    #[test]
+    fn toolbar_title_distinguishes_direct_and_daemon_destinations() {
+        let alias = SshAlias::new("work-box".into()).unwrap();
+        assert_eq!(
+            toolbar_title(Some(&Destination::DirectLocal), Some("ignored")),
+            "Local · Direct"
+        );
+        assert_eq!(
+            toolbar_title(Some(&Destination::DirectSsh(alias.clone())), None),
+            "work-box · Direct"
+        );
+        assert_eq!(
+            toolbar_title(Some(&Destination::Local), Some("API")),
+            "Local / API"
+        );
+        assert_eq!(
+            toolbar_title(Some(&Destination::Ssh(alias)), None),
+            "work-box"
+        );
+        assert_eq!(toolbar_title(None, None), "Local");
     }
 
     #[test]

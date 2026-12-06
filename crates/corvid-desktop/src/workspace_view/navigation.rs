@@ -189,8 +189,14 @@ impl WorkspaceView {
                 PreviousPrompt,
                 CopyLastOutput,
                 Zoom,
-                Workspace(WorkspaceCommand::Detach),
             ]);
+            if self
+                .session
+                .as_ref()
+                .is_none_or(|session| !session.ui().direct_mode)
+            {
+                items.push(Workspace(WorkspaceCommand::Detach));
+            }
         }
         if self.navigation_target().is_some() {
             let agent_launch = self
@@ -314,7 +320,7 @@ impl WorkspaceView {
                 cx,
             ),
             Workspace(WorkspaceCommand::Detach) => {
-                self.lifetime.stop();
+                self.lifetime.stop_active();
                 window.focus(&self.setup_focus, cx);
             }
             NewWorkspace => self.new_workspace(

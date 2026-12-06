@@ -267,15 +267,17 @@ impl DesktopWindows {
         window_ids: Vec<Uuid>,
         cx: &mut App,
     ) {
-        let requested = destination.clone();
+        let daemon_env = daemon_startup_env();
+        let requested = destination;
         let restored = self.0.storage.request(move |registry| {
             if !window_ids.is_empty() {
                 return window_ids
                     .into_iter()
                     .map(|id| {
                         let state = registry.reclaim(id)?;
-                        let picker = state.store.last().is_none();
-                        Ok((state, picker))
+                        let (dest, picker) =
+                            plan_reclaimed_window(state.store.last().is_some(), daemon_env);
+                        Ok((state, dest, picker))
                     })
                     .collect();
             }
@@ -290,24 +292,29 @@ impl DesktopWindows {
                     Some(index) => states.remove(index),
                     None => registry.create()?,
                 };
-                return Ok(vec![(state, false)]);
+                return Ok(vec![(state, Some(destination), false)]);
             }
             if states.is_empty() {
-                return Ok(vec![(registry.create()?, true)]);
+                let (dest, picker) = plan_new_window(daemon_env);
+                return Ok(vec![(registry.create()?, dest, picker)]);
             }
             Ok(states
                 .into_iter()
                 .map(|state| {
-                    let picker = !state.first_launch && state.store.last().is_none();
-                    (state, picker)
+                    let (dest, picker) = plan_restored_window(
+                        state.first_launch,
+                        state.store.last().is_some(),
+                        daemon_env,
+                    );
+                    (state, dest, picker)
                 })
                 .collect())
         });
         let windows = self.clone();
         self.complete_open(restored, cx, move |states, cx| {
             let result = states.and_then(|states| {
-                for (state, picker) in states {
-                    windows.open(state, destination.clone(), picker, cx)?;
+                for (state, destination, picker) in states {
+                    windows.open(state, destination, picker, cx)?;
                 }
                 if let Some(path) = ready_dir {
                     anyhow::ensure!(
@@ -340,10 +347,12 @@ impl DesktopWindows {
         if self.0.quitting.get() {
             return;
         }
+        let (destination, picker) = plan_new_window(daemon_startup_env());
         let created = self.0.storage.request(WindowRegistry::create);
         let windows = self.clone();
         self.complete_open(created, cx, move |state, cx| {
-            if let Err(error) = state.and_then(|state| windows.open(state, None, true, cx)) {
+            if let Err(error) = state.and_then(|state| windows.open(state, destination, picker, cx))
+            {
                 failed(error, cx);
             }
         });
@@ -646,6 +655,40 @@ pub async fn wait_for_shutdown(pending: Vec<watch::Receiver<()>>) {
     }
 }
 
+fn daemon_startup_env() -> bool {
+    std::env::var_os("CORVID_RUNTIME_DIR").is_some()
+}
+
+fn plan_new_window(daemon_env: bool) -> (Option<Destination>, bool) {
+    if daemon_env {
+        (None, true)
+    } else {
+        (Some(Destination::DirectLocal), false)
+    }
+}
+
+fn plan_restored_window(
+    first_launch: bool,
+    has_saved: bool,
+    daemon_env: bool,
+) -> (Option<Destination>, bool) {
+    if daemon_env {
+        (None, !first_launch && !has_saved)
+    } else {
+        (Some(Destination::DirectLocal), false)
+    }
+}
+
+fn plan_reclaimed_window(has_saved: bool, daemon_env: bool) -> (Option<Destination>, bool) {
+    if has_saved {
+        (None, false)
+    } else if daemon_env {
+        (None, true)
+    } else {
+        (Some(Destination::DirectLocal), false)
+    }
+}
+
 async fn listen_for_deck(
     state: std::path::PathBuf,
     requests: mpsc::Sender<(ControlEndpoint, FocusRequest)>,
@@ -704,6 +747,50 @@ async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_plan_tests {
+    use super::*;
+
+    #[test]
+    fn normal_startup_always_opens_local_direct_without_picker() {
+        assert_eq!(
+            plan_new_window(false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(true, false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(false, true, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(false, false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+    }
+
+    #[test]
+    fn update_restore_preserves_saved_daemon_view_and_falls_back_to_local_direct() {
+        assert_eq!(plan_reclaimed_window(true, false), (None, false));
+        assert_eq!(
+            plan_reclaimed_window(false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(plan_reclaimed_window(true, true), (None, false));
+        assert_eq!(plan_reclaimed_window(false, true), (None, true));
+    }
+
+    #[test]
+    fn daemon_env_preserves_picker_and_restore_semantics() {
+        assert_eq!(plan_new_window(true), (None, true));
+        assert_eq!(plan_restored_window(true, false, true), (None, false));
+        assert_eq!(plan_restored_window(false, false, true), (None, true));
+        assert_eq!(plan_restored_window(false, true, true), (None, false));
     }
 }
 

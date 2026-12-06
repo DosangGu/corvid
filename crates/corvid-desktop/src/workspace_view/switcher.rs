@@ -14,18 +14,18 @@ pub(super) struct Picker {
 #[derive(Clone, PartialEq, Eq)]
 enum RowKey {
     Machine(Destination),
+    Direct(Destination),
     Workspace {
         destination: Destination,
         host_id: String,
         workspace_id: String,
     },
-    Connect(Destination),
 }
 
 impl RowKey {
     fn destination(&self) -> &Destination {
         match self {
-            Self::Machine(destination) | Self::Connect(destination) => destination,
+            Self::Machine(destination) | Self::Direct(destination) => destination,
             Self::Workspace { destination, .. } => destination,
         }
     }
@@ -34,7 +34,7 @@ impl RowKey {
         let machine = machine_label(self.destination());
         match self {
             Self::Machine(_) => format!("machine-{machine}"),
-            Self::Connect(_) => format!("connect-{machine}"),
+            Self::Direct(_) => format!("direct-{machine}"),
             Self::Workspace {
                 host_id,
                 workspace_id,
@@ -50,7 +50,6 @@ impl RowKey {
 struct Row {
     key: RowKey,
     title: String,
-    badge: Option<&'static str>,
     status: &'static str,
     expanded: bool,
 }
@@ -87,9 +86,10 @@ impl WorkspaceView {
         self.refresh_wsl(cx);
 
         let destination = self.destination.clone().unwrap_or(Destination::Local);
-        self.load_machine(destination.clone(), cx);
+        let machine_destination = destination.with_daemon_mode(true);
+        self.load_machine(machine_destination.clone(), cx);
         let rows = self.picker_rows();
-        let machine = RowKey::Machine(destination.with_daemon_mode(true));
+        let machine = RowKey::Machine(machine_destination);
         if let Some(index) = rows
             .iter()
             .position(|row| row.status == "Current")
@@ -115,7 +115,7 @@ impl WorkspaceView {
                         .known_sessions
                         .get(destination)
                         .is_some_and(|known| known.inventory.is_some())
-                    || self.has_live_direct_sessions(&destination.with_daemon_mode(false))
+                    || self.has_live_direct_session(&destination.with_daemon_mode(false))
             })
     }
 
@@ -131,6 +131,7 @@ impl WorkspaceView {
         for destination in destinations {
             let label = machine_label(&destination);
             let direct_destination = destination.with_daemon_mode(false);
+            let direct_live = self.has_live_direct_session(&direct_destination);
             let current = self.destination.as_ref() == Some(&destination);
             let current_direct = self.destination.as_ref() == Some(&direct_destination);
             let current_ui = ui.as_ref().filter(|_| current);
@@ -147,31 +148,11 @@ impl WorkspaceView {
                 .flat_map(|inventory| &inventory.workspaces)
                 .filter(|workspace| matches_query(&query, &label, Some(&workspace.label)))
                 .collect();
-            let direct_workspaces = collect_direct_workspace_entries(
-                self.direct_sessions.values().filter_map(|live| {
-                    if live.destination != direct_destination
-                        || self.lifetime.direct_finished(&live.workspace_id)
-                    {
-                        return None;
-                    }
-                    let ui = live.session.ui();
-                    if !ui.connected && !ui.changing {
-                        return None;
-                    }
-                    let workspace_label = ui
-                        .inventory
-                        .as_ref()
-                        .and_then(|inventory| inventory.workspaces.first())
-                        .map(|workspace| workspace.label.clone())
-                        .unwrap_or_else(|| live.fallback_label.clone());
-                    Some((live.workspace_id.clone(), workspace_label))
-                }),
-                &query,
-                &label,
-            );
+            let direct_matches =
+                direct_live && matches_query(&query, &label, Some("Direct terminal"));
 
             let machine_matches = matches_query(&query, &label, None);
-            if !machine_matches && workspaces.is_empty() && direct_workspaces.is_empty() {
+            if !machine_matches && workspaces.is_empty() && !direct_matches {
                 continue;
             }
             workspaces.sort_unstable_by(|left, right| {
@@ -182,7 +163,7 @@ impl WorkspaceView {
 
             let expanded = self.machine_expanded(&destination)
                 || (!query.is_empty()
-                    && (!workspaces.is_empty() || !direct_workspaces.is_empty())
+                    && (!workspaces.is_empty() || direct_matches)
                     && !self.switcher.expanded.contains_key(&destination));
             let status = if loading {
                 "Loading…"
@@ -194,7 +175,9 @@ impl WorkspaceView {
                 "No workspaces"
             } else if live {
                 "Live · detached"
-            } else if let Some(error) = error {
+            } else if let Some(error) =
+                error.filter(|error| !(direct_live && *error == "Corvid daemon is not running"))
+            {
                 error
             } else if inventory.is_some() {
                 "Cached"
@@ -204,7 +187,6 @@ impl WorkspaceView {
             rows.push(Row {
                 key: RowKey::Machine(destination.clone()),
                 title: format!("{} {label}", if expanded { "▾" } else { "▸" }),
-                badge: None,
                 status,
                 expanded,
             });
@@ -212,6 +194,18 @@ impl WorkspaceView {
                 continue;
             }
 
+            if direct_matches {
+                rows.push(Row {
+                    key: RowKey::Direct(direct_destination),
+                    title: "Direct terminal".into(),
+                    status: if current_direct && current_direct_ui.is_some_and(|ui| ui.connected) {
+                        "Current"
+                    } else {
+                        "Live"
+                    },
+                    expanded: false,
+                });
+            }
             if let Some(known) = known {
                 for workspace in workspaces {
                     let selected = current
@@ -228,11 +222,6 @@ impl WorkspaceView {
                             workspace_id: workspace.workspace_id.clone(),
                         },
                         title: corvid_core::layout::clean_title(&workspace.label),
-                        badge: Some(if destination.is_direct() {
-                            "Direct"
-                        } else {
-                            "Daemon"
-                        }),
                         expanded: false,
                         status: if selected {
                             "Current"
@@ -244,37 +233,15 @@ impl WorkspaceView {
                     });
                 }
             }
-            for (workspace_id, workspace_label) in &direct_workspaces {
-                let selected = self.active_direct_id.as_deref() == Some(workspace_id.as_str());
-                rows.push(Row {
-                    key: RowKey::Workspace {
-                        destination: direct_destination.clone(),
-                        host_id: String::new(),
-                        workspace_id: workspace_id.clone(),
-                    },
-                    title: corvid_core::layout::clean_title(workspace_label),
-                    badge: Some("Direct"),
-                    expanded: false,
-                    status: if selected { "Current" } else { "" },
-                });
-            }
-            if machine_matches
-                && !loading
-                && !current_ui.is_some_and(|ui| ui.connected)
-                && !current_direct_ui.is_some_and(|ui| ui.connected)
-                && inventory.is_none_or(|inventory| inventory.workspaces.is_empty())
-                && direct_workspaces.is_empty()
-            {
-                rows.push(Row {
-                    key: RowKey::Connect(destination),
-                    title: "Open terminal…".into(),
-                    badge: None,
-                    status: "",
-                    expanded: false,
-                });
-            }
         }
         rows
+    }
+
+    pub(super) fn on_direct_disconnected(&mut self, destination: &Destination) {
+        let direct = destination.with_daemon_mode(false);
+        if self.switcher.selected == Some(RowKey::Direct(direct.clone())) {
+            self.switcher.selected = Some(RowKey::Machine(direct.with_daemon_mode(true)));
+        }
     }
 
     fn load_machine(&mut self, destination: Destination, cx: &mut Context<Self>) {
@@ -355,6 +322,10 @@ impl WorkspaceView {
                 self.switcher.selected = Some(RowKey::Machine(destination.clone()));
                 self.expand_machine(destination, !expanded, cx);
             }
+            RowKey::Direct(destination) => {
+                self.dismiss_overlay(window, cx);
+                self.connect_direct(destination, window, cx);
+            }
             RowKey::Workspace {
                 destination,
                 host_id,
@@ -362,10 +333,6 @@ impl WorkspaceView {
             } => {
                 self.dismiss_overlay(window, cx);
                 self.open_workspace(destination, host_id, workspace_id, window, cx);
-            }
-            RowKey::Connect(destination) => {
-                self.dismiss_overlay(window, cx);
-                self.switch_to(destination, AttachTarget::FreshDefault, window, cx);
             }
         }
     }
@@ -381,7 +348,7 @@ impl WorkspaceView {
         self.switcher.scroll.scroll_to_top_of_item(0);
         let index = rows
             .iter()
-            .position(|row| matches!(row.key, RowKey::Workspace { .. }));
+            .position(|row| matches!(row.key, RowKey::Direct(_) | RowKey::Workspace { .. }));
         self.select_row(&rows, index.unwrap_or(0));
     }
 
@@ -424,10 +391,8 @@ impl WorkspaceView {
                 if let Some(row) = row {
                     let destination = row.key.destination();
                     if key.key == "left" && !matches!(row.key, RowKey::Machine(_)) {
-                        if let Some(index) = rows
-                            .iter()
-                            .position(|row| row.key == RowKey::Machine(destination.clone()))
-                        {
+                        let machine_key = RowKey::Machine(destination.with_daemon_mode(true));
+                        if let Some(index) = rows.iter().position(|row| row.key == machine_key) {
                             self.select_row(&rows, index);
                         }
                     } else if matches!(row.key, RowKey::Machine(_)) {
@@ -565,20 +530,6 @@ impl WorkspaceView {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(ACTIVE_FILL)))
             .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
-            .when_some(row.badge, |item, badge| {
-                item.child(
-                    div()
-                        .flex_none()
-                        .px(ui_px(5.))
-                        .py(ui_px(1.))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(ui_px(10.))
-                        .text_color(rgb(MUTED))
-                        .child(badge),
-                )
-            })
             .when(!row.status.is_empty(), |item| {
                 item.child(
                     div()
@@ -611,15 +562,66 @@ impl WorkspaceView {
             .child(item)
             .when(machine, |row_element| {
                 let destination = row.key.destination().clone();
+                let direct_destination = destination.with_daemon_mode(false);
+                let direct_live = self.has_live_direct_session(&direct_destination);
+                let direct_active =
+                    self.destination.as_ref() == Some(&direct_destination) && direct_live;
+                let connect = button(
+                    "connect-direct",
+                    if direct_live { "Connected" } else { "Connect" },
+                    direct_active,
+                );
                 let add = button("add-workspace", "+", false);
-                row_element.pr(ui_px(4.)).child(if can_create {
-                    add.on_click(cx.listener(move |view, _, window, cx| {
-                        view.new_workspace(destination.clone(), window, cx);
-                    }))
-                } else {
-                    add.opacity(0.5)
-                })
+                row_element
+                    .pr(ui_px(4.))
+                    .gap(ui_px(4.))
+                    .child(if can_create {
+                        connect.on_click(cx.listener(move |view, _, window, cx| {
+                            view.dismiss_overlay(window, cx);
+                            view.connect_direct(direct_destination.clone(), window, cx);
+                        }))
+                    } else {
+                        connect.opacity(0.5)
+                    })
+                    .child(if can_create {
+                        add.on_click(cx.listener(move |view, _, window, cx| {
+                            view.new_workspace(destination.clone(), window, cx);
+                        }))
+                    } else {
+                        add.opacity(0.5)
+                    })
             })
+            .when_some(
+                match &row.key {
+                    RowKey::Direct(destination) => Some(destination.clone()),
+                    _ => None,
+                },
+                |row_element, direct_destination| {
+                    let disconnect = div()
+                        .id("disconnect-direct")
+                        .flex_none()
+                        .px(ui_px(6.))
+                        .rounded_md()
+                        .text_size(ui_px(15.))
+                        .text_color(rgb(MUTED))
+                        .child("×");
+                    row_element.pr(ui_px(4.)).child(if can_create {
+                        disconnect
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.confirm_disconnect_direct(
+                                    direct_destination.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    } else {
+                        disconnect.opacity(0.5)
+                    })
+                },
+            )
     }
 
     fn picker_actions(&self, row: Option<&Row>, cx: &mut Context<Self>) -> Div {
@@ -630,6 +632,18 @@ impl WorkspaceView {
             .pt(ui_px(6.))
             .border_t_1()
             .border_color(rgb(BORDER));
+        if let Some(RowKey::Direct(destination)) = row.map(|row| &row.key)
+            && self.has_live_direct_session(destination)
+        {
+            let destination = destination.clone();
+            actions = actions.child(
+                button("picker-disconnect-direct", "Disconnect", false).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        view.confirm_disconnect_direct(destination.clone(), window, cx);
+                    },
+                )),
+            );
+        }
         if let Some(RowKey::Workspace {
             destination,
             host_id,
@@ -752,19 +766,6 @@ fn matches_query(query: &str, machine: &str, workspace: Option<&str>) -> bool {
     })
 }
 
-fn collect_direct_workspace_entries(
-    entries: impl IntoIterator<Item = (String, String)>,
-    query: &str,
-    machine_label: &str,
-) -> Vec<(String, String)> {
-    let mut workspaces: Vec<(String, String)> = entries
-        .into_iter()
-        .filter(|(_, label)| matches_query(query, machine_label, Some(label)))
-        .collect();
-    workspaces.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
-    workspaces
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,7 +781,6 @@ mod tests {
                 workspace_id: "same-id".into(),
             },
             title: "Main".into(),
-            badge: Some("Daemon"),
             status: "",
             expanded: false,
         };
@@ -800,35 +800,15 @@ mod tests {
     }
 
     #[test]
-    fn collect_direct_workspace_entries_filters_and_sorts_deterministically() {
-        let entries = vec![
-            ("id-2".to_owned(), "Zeta".to_owned()),
-            ("id-3".to_owned(), "Alpha".to_owned()),
-            ("id-1".to_owned(), "Alpha".to_owned()),
-        ];
-
+    fn direct_row_tracks_its_machine_and_matches_direct_query() {
+        let direct_local = RowKey::Direct(Destination::DirectLocal);
+        assert_eq!(direct_local.destination(), &Destination::DirectLocal);
         assert_eq!(
-            collect_direct_workspace_entries(entries.clone(), "", "Local"),
-            vec![
-                ("id-1".to_owned(), "Alpha".to_owned()),
-                ("id-3".to_owned(), "Alpha".to_owned()),
-                ("id-2".to_owned(), "Zeta".to_owned()),
-            ]
+            direct_local.element_id(),
+            SharedString::from("direct-Local")
         );
-        assert_eq!(
-            collect_direct_workspace_entries(entries.clone(), "alp", "Local"),
-            vec![
-                ("id-1".to_owned(), "Alpha".to_owned()),
-                ("id-3".to_owned(), "Alpha".to_owned()),
-            ]
-        );
-        assert_eq!(
-            collect_direct_workspace_entries(entries, "loc", "Local"),
-            vec![
-                ("id-1".to_owned(), "Alpha".to_owned()),
-                ("id-3".to_owned(), "Alpha".to_owned()),
-                ("id-2".to_owned(), "Zeta".to_owned()),
-            ]
-        );
+        assert!(matches_query("dir", "Local", Some("Direct terminal")));
+        assert!(matches_query("loc", "Local", Some("Direct terminal")));
+        assert!(!matches_query("prod", "Local", Some("Direct terminal")));
     }
 }
