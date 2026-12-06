@@ -29,7 +29,7 @@ impl WorkspaceView {
         self.known_sessions
             .keys()
             .chain(self.destination.iter())
-            .chain(self.direct_sessions.values().map(|live| &live.destination))
+            .chain(self.direct_sessions.keys())
             .filter(|destination| matches(destination))
             .map(|destination| destination.with_daemon_mode(true))
             .collect()

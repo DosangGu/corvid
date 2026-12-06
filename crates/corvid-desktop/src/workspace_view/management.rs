@@ -358,8 +358,12 @@ impl WorkspaceView {
                             ));
                             return;
                         }
+                        let colors = theme.palette().terminal_colors();
                         if let Some(session) = &view.session {
-                            session.update_terminal_colors(theme.palette().terminal_colors());
+                            session.update_terminal_colors(colors.clone());
+                        }
+                        for live in view.direct_sessions.values() {
+                            live.session.update_terminal_colors(colors.clone());
                         }
                         cx.refresh_windows();
                     }))
