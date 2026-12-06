@@ -542,7 +542,7 @@ impl DesktopWindows {
         #[cfg(windows)]
         let args = args.into_iter().chain([
             "--pipe-instance".into(),
-            self.0.settings.pipe_instance.clone().into(),
+            self.0.settings.pipe_instance().into(),
         ]);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| {
