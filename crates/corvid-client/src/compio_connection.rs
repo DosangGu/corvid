@@ -62,9 +62,11 @@ impl<R: AsyncRead, W: AsyncWrite> Connection<R, W> {
         let (input, output) = match peer {
             PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
             PeerRole::Tui => (FrameRole::TuiOutput, FrameRole::StructuredOnly),
-            PeerRole::Control | PeerRole::Presentation | PeerRole::Upgrade | PeerRole::Hub => {
-                (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
-            }
+            PeerRole::Control
+            | PeerRole::Presentation
+            | PeerRole::Upgrade
+            | PeerRole::Hub
+            | PeerRole::Extension => (FrameRole::StructuredOnly, FrameRole::StructuredOnly),
         };
         let mut writer = CompioFrameWriter::start(write, output).await?;
         let mut reader = match CompioFrameReader::start(read, input).await {

@@ -130,6 +130,18 @@ message Envelope {
     HubFocusAgent hub_focus_agent = 208;
     HubAcknowledgeAttention hub_acknowledge_attention = 209;
     HubActionResult hub_action_result = 210;
+
+    // Extension host (tags 240..=279)
+    RegisterPlugin register_plugin = 240;
+    PluginRegistered plugin_registered = 241;
+    OpenPluginSurface open_plugin_surface = 242;
+    PluginSurfaceOpened plugin_surface_opened = 243;
+    RetirePlugin retire_plugin = 244;
+    PluginRetired plugin_retired = 245;
+    UpsertToolbarItem upsert_toolbar_item = 246;
+    RemoveToolbarItem remove_toolbar_item = 247;
+    InvokePluginAction invoke_plugin_action = 248;
+    FocusDesktopTarget focus_desktop_target = 249;
   }
 }
 
@@ -1715,4 +1727,57 @@ message HubActionResult {
   bool ok = 1;
   optional string error_code = 2;
   optional string error_message = 3;
+}
+
+message RegisterPlugin {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  repeated string requested_permissions = 3;
+}
+
+message PluginRegistered {
+  string plugin_id = 1;
+  repeated string granted_permissions = 2;
+}
+
+message OpenPluginSurface {
+  string plugin_id = 1;
+  optional string host_id = 2;
+  optional string controller_id = 3;
+  bool register_desktop = 4;
+}
+
+message PluginSurfaceOpened {}
+
+message RetirePlugin {
+  string plugin_id = 1;
+  optional string controller_id = 2;
+}
+
+message PluginRetired {}
+
+message UpsertToolbarItem {
+  string plugin_id = 1;
+  string item_id = 2;
+  string label = 3;
+  uint32 badge_count = 4;
+  bool highlighted = 5;
+  string action_id = 6;
+}
+
+message RemoveToolbarItem {
+  string plugin_id = 1;
+  string item_id = 2;
+}
+
+message InvokePluginAction {
+  string plugin_id = 1;
+  string action_id = 2;
+}
+
+message FocusDesktopTarget {
+  string host_id = 1;
+  string remote_epoch = 2;
+  optional string agent_run_id = 3;
+  optional string pane_id = 4;
 }
