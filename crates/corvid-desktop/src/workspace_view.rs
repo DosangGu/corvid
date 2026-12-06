@@ -30,7 +30,6 @@ use gpui::{
     div, prelude::*, rgb,
 };
 
-use crate::agent_deck;
 use crate::appearance::{self, Appearance, ui_px};
 use crate::desktop_windows::{DesktopWindows, WindowLaunch};
 use crate::shortcuts;
@@ -328,7 +327,7 @@ pub struct WorkspaceView {
     updates: Option<Task<()>>,
     events: Option<Task<()>>,
     error: Option<String>,
-    agent_deck: agent_deck::Settings,
+    extension_host: corvid_extension_host::ExtensionHostSettings,
     extensions: corvid_extension_host::ExtensionRegistry,
     switcher_open: bool,
     switcher: switcher::Picker,
@@ -380,7 +379,7 @@ impl WorkspaceView {
                 .last()
                 .and_then(|saved| Destination::from_saved(saved.target).ok())
         });
-        let agent_deck = windows.settings();
+        let extension_host = windows.settings();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
         let mut view = Self {
@@ -423,7 +422,7 @@ impl WorkspaceView {
             updates: None,
             events: None,
             error: None,
-            agent_deck,
+            extension_host,
             extensions: corvid_extension_host::ExtensionRegistry::discover_default(
                 std::env::current_exe().ok().as_deref(),
             ),
@@ -764,7 +763,7 @@ impl WorkspaceView {
             .unwrap_or_else(|| destination.label().to_owned());
         let result = Session::start(
             destination.clone(),
-            self.agent_deck.clone(),
+            self.extension_host.clone(),
             self.store.clone(),
             AttachTarget::Direct {
                 workspace_id: Some(workspace_id.clone()),
@@ -810,7 +809,7 @@ impl WorkspaceView {
         }
         let result = Session::start(
             destination.clone(),
-            self.agent_deck.clone(),
+            self.extension_host.clone(),
             self.store.clone(),
             target,
             explicit,
@@ -981,7 +980,7 @@ impl WorkspaceView {
             && action_id == corvid_extension_host::AGENT_DECK_OPEN_ACTION
         {
             if let Some(session) = &self.session {
-                session.open_agent_deck(self.agent_deck.clone());
+                session.open_plugin_surface(plugin_id.to_owned(), self.extension_host.clone());
             }
         } else {
             self.error = Some(format!(

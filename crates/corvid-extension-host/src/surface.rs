@@ -59,7 +59,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
                 open_action: AGENT_DECK_OPEN_ACTION.into(),
             }),
             commands: vec![CommandContribution {
-                id: "agents.open".into(),
+                id: "open-agents".into(),
                 title: "Agents".into(),
                 action: Some(AGENT_DECK_OPEN_ACTION.into()),
             }],
@@ -143,5 +143,19 @@ impl PluginSurfaceJob {
 
     pub async fn close(&mut self) {
         self.agent_deck.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_agent_deck_plugin_json_matches_builtin_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/agent-deck/plugin.json");
+        let loaded = PluginManifest::load_from_file(&manifest_path, PluginTrust::Bundled)
+            .expect("plugins/agent-deck/plugin.json should load cleanly");
+        assert_eq!(loaded, builtin_agent_deck_manifest());
     }
 }

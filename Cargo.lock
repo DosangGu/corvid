@@ -1386,7 +1386,6 @@ dependencies = [
  "cc",
  "clap",
  "compio",
- "corvid-agent-deck",
  "corvid-async",
  "corvid-client",
  "corvid-companion",

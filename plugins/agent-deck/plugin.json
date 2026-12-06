@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "corvid.agent-deck",
+  "name": "Agent Deck",
+  "version": "0.13.3",
+  "publisher": "corvid",
+  "trust": "bundled",
+  "kind": ["ui-surface"],
+  "min_corvid_version": "0.13.0",
+  "entrypoint": {
+    "unix": "corvid-agent-deck",
+    "windows": "corvid-agent-deck.exe",
+    "macos_app": "Corvid Agent Deck.app",
+    "args": []
+  },
+  "permissions": [
+    "read.hosts",
+    "read.agents",
+    "read.attention",
+    "action.focus",
+    "action.ack_attention",
+    "ui.toolbar",
+    "ui.settings",
+    "ui.commands",
+    "ui.surface"
+  ],
+  "contributions": {
+    "toolbar": [
+      {
+        "id": "agents-button",
+        "default_label": "Agents",
+        "position": "right",
+        "action": "open_surface"
+      }
+    ],
+    "settings": {
+      "category": "Agents",
+      "description": "View agent activity and input requests in a separate window. Select an agent to return to its terminal.",
+      "open_action": "open_surface",
+      "open_label": "Open Agents"
+    },
+    "commands": [
+      {
+        "id": "open-agents",
+        "title": "Agents",
+        "action": "open_surface"
+      }
+    ]
+  }
+}

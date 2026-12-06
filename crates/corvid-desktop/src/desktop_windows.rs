@@ -8,6 +8,7 @@ use corvid_client::ControlEndpoint;
 use corvid_client::view_state::ViewStore;
 use corvid_client::view_state::windows::{WindowRegistry, WindowState};
 use corvid_companion::monitor::Scope;
+use corvid_extension_host::ExtensionHostSettings;
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -15,7 +16,6 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::agent_deck;
 use crate::terminal_session::Destination;
 use crate::workspace_view::{Lifetime, WorkspaceView};
 
@@ -38,7 +38,7 @@ pub struct DesktopWindows(Rc<Inner>);
 struct Inner {
     storage: WindowStorage,
     opening: Cell<usize>,
-    settings: agent_deck::Settings,
+    settings: ExtensionHostSettings,
     entries: RefCell<HashMap<Uuid, Entry>>,
     quitting: Cell<bool>,
     applying: Cell<bool>,
@@ -92,9 +92,10 @@ impl WindowStorage {
 }
 
 impl DesktopWindows {
-    pub fn new(settings: agent_deck::Settings) -> Result<Self> {
-        let storage =
-            WindowStorage::start(WindowRegistry::new(settings.state.join("desktop-view")))?;
+    pub fn new(settings: ExtensionHostSettings) -> Result<Self> {
+        let storage = WindowStorage::start(WindowRegistry::new(
+            settings.state_dir().join("desktop-view"),
+        ))?;
         Ok(Self(Rc::new(Inner {
             storage,
             opening: Cell::new(0),
@@ -108,13 +109,13 @@ impl DesktopWindows {
         })))
     }
 
-    pub fn settings(&self) -> agent_deck::Settings {
+    pub fn settings(&self) -> ExtensionHostSettings {
         self.0.settings.clone()
     }
 
     pub fn listen_for_deck(&self, cx: &mut App) -> Result<()> {
         let (requests, mut incoming) = mpsc::channel(8);
-        let state = self.0.settings.state.clone();
+        let state = self.0.settings.state_dir().to_path_buf();
         corvid_async::task::worker("corvid-desktop-focus", move |runtime| {
             runtime.block_on(listen_for_deck(state, requests));
         })?;
@@ -536,7 +537,7 @@ impl DesktopWindows {
             .collect();
         let args = vec![
             std::ffi::OsString::from("--state-dir"),
-            self.0.settings.state.clone().into_os_string(),
+            self.0.settings.state_dir().to_path_buf().into_os_string(),
         ];
         #[cfg(windows)]
         let args = args.into_iter().chain([
@@ -722,7 +723,7 @@ mod tests {
         std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o700))?;
         let cli = package.path().join("corvid");
         let windows =
-            DesktopWindows::new(agent_deck::Settings::from(package.path().join("state")))?;
+            DesktopWindows::new(ExtensionHostSettings::from(package.path().join("state")))?;
         let timed_out = Rc::new(Cell::new(false));
         let expired = timed_out.clone();
 

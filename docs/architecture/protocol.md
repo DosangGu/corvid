@@ -379,6 +379,7 @@ storage schema.
 
 - **Provider registry (`provider_registry.v1`)**: `HelloResult`, `AgentInfo`, `HistoricalRun`, `PresentedRun`, and `PresentedAttention` carry additive optional `provider_id` / `ProviderDescriptor` fields while preserving `AgentProvider` wire compatibility.
 - **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags `200..=210` (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubAgents`, `ListHubAttention`, `HubFocusAgent`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping`. `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
+- **Extension Host & plugin surfaces (`PeerRole::Extension`, `extension_host.v1`, `desktop_focus_target.v1`)**: `Envelope.body` tags `240..=249` (`RegisterPlugin`, `PluginRegistered`, `OpenPluginSurface`, `PluginSurfaceOpened`, `RetirePlugin`, `PluginRetired`, `UpsertToolbarItem`, `RemoveToolbarItem`, `InvokePluginAction`, `FocusDesktopTarget`) coordinate out-of-process plugins loaded from `plugin.json` manifests via `corvid-extension-host`. `PeerRole::Extension` strictly allows only ExtensionHost RPCs and `Ping`. Bundled `corvid.agent-deck` (`plugins/agent-deck/plugin.json`) supports both `OpenPluginSurface`/`RetirePlugin` and legacy `OpenAgentDeck`/`RetireAgentDeck` during rollout.
 
 ## 9. Snapshot and watch consistency
 

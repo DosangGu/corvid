@@ -1033,7 +1033,7 @@ pub(super) async fn run(
                         }
                         Action::Change { .. }
                         | Action::DisconnectOthers(_)
-                        | Action::OpenAgentDeck(_)
+                        | Action::OpenPluginSurface { .. }
                         | Action::CommitNavigation
                         | Action::RestartTerminal(_)
                         | Action::UpgradeDaemon => {}
