@@ -81,6 +81,11 @@ impl ExtensionHostSettings {
         self
     }
 
+    #[cfg(windows)]
+    pub fn pipe_instance(&self) -> &str {
+        &self.0.pipe_instance
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.0.state
     }
