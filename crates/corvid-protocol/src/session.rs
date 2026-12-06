@@ -34,6 +34,7 @@ pub enum PeerRole {
     Presentation,
     Upgrade,
     Hub,
+    Extension,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,8 +289,22 @@ impl Session {
                 }
             }
             (
-                PeerRole::Tui | PeerRole::Control | PeerRole::Presentation | PeerRole::Hub,
+                PeerRole::Tui
+                | PeerRole::Control
+                | PeerRole::Presentation
+                | PeerRole::Hub
+                | PeerRole::Extension,
                 Body::Ping(_),
+            )
+            | (
+                PeerRole::Extension,
+                Body::RegisterPlugin(_)
+                | Body::OpenPluginSurface(_)
+                | Body::RetirePlugin(_)
+                | Body::UpsertToolbarItem(_)
+                | Body::RemoveToolbarItem(_)
+                | Body::InvokePluginAction(_)
+                | Body::FocusDesktopTarget(_),
             )
             | (
                 PeerRole::Hub,

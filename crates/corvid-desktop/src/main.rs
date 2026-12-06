@@ -24,8 +24,6 @@ mod preferences;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod remote_bootstrap;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use corvid_agent_deck::desktop as agent_deck;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod shortcuts;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod snapshot_hub;
@@ -145,15 +143,13 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         options.state_dir,
     )?;
     let preferences_state = state.clone();
-    let agent_deck = agent_deck::Settings {
-        state,
-        #[cfg(windows)]
-        pipe_instance: options.pipe_instance,
-    };
-    if let Err(error) = agent_deck.refresh_in_background() {
-        eprintln!("Could not refresh Agent Deck: {error:#}");
+    let extension_host = corvid_extension_host::ExtensionHostSettings::new(state);
+    #[cfg(windows)]
+    let extension_host = extension_host.with_pipe_instance(options.pipe_instance);
+    if let Err(error) = extension_host.refresh_in_background() {
+        eprintln!("Could not refresh bundled plugins: {error:#}");
     }
-    let windows = DesktopWindows::new(agent_deck)?;
+    let windows = DesktopWindows::new(extension_host)?;
     let app_windows = windows.clone();
 
     #[cfg(target_os = "linux")]

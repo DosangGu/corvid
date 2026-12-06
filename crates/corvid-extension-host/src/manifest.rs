@@ -1,0 +1,340 @@
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+
+use anyhow::{Context, Result, ensure};
+use corvid_protocol::{valid_item_id, valid_plugin_id};
+use serde::{Deserialize, Serialize};
+
+use crate::permissions::PluginPermission;
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
+pub const MAX_PLUGINS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrust {
+    Bundled,
+    User,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginKind {
+    UiSurface,
+    BackgroundService,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEntrypoint {
+    #[serde(default)]
+    pub unix: Option<String>,
+    #[serde(default)]
+    pub windows: Option<String>,
+    #[serde(default)]
+    pub macos_app: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolbarContribution {
+    pub id: String,
+    pub default_label: String,
+    pub position: String,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsContribution {
+    pub category: String,
+    pub description: String,
+    pub open_action: String,
+    #[serde(default)]
+    pub open_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandContribution {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginContributions {
+    #[serde(default)]
+    pub toolbar: Vec<ToolbarContribution>,
+    #[serde(default)]
+    pub settings: Option<SettingsContribution>,
+    #[serde(default)]
+    pub commands: Vec<CommandContribution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub trust: PluginTrust,
+    pub kind: Vec<PluginKind>,
+    pub min_corvid_version: String,
+    pub entrypoint: PluginEntrypoint,
+    #[serde(default)]
+    pub permissions: BTreeSet<PluginPermission>,
+    #[serde(default)]
+    pub contributions: PluginContributions,
+}
+
+impl PluginManifest {
+    pub fn load_from_file(path: &Path, expected_trust: PluginTrust) -> Result<Self> {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("failed to stat manifest {}", path.display()))?;
+        ensure!(meta.is_file(), "plugin manifest must be a regular file");
+        ensure!(
+            meta.len() <= MAX_MANIFEST_BYTES,
+            "plugin manifest exceeds {} bytes",
+            MAX_MANIFEST_BYTES
+        );
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read manifest {}", path.display()))?;
+        let mut manifest: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid plugin manifest JSON in {}", path.display()))?;
+        // Never allow a user-installed manifest to elevate itself to Bundled trust.
+        manifest.trust = expected_trust;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == SCHEMA_VERSION,
+            "unsupported plugin manifest schema_version {}",
+            self.schema_version
+        );
+        ensure!(valid_plugin_id(&self.id), "invalid plugin id '{}'", self.id);
+        ensure!(valid_bounded_text(&self.name, 64), "invalid plugin name");
+        ensure!(
+            valid_bounded_text(&self.publisher, 64),
+            "invalid plugin publisher"
+        );
+        semver::Version::parse(&self.version)
+            .with_context(|| format!("invalid plugin version '{}'", self.version))?;
+        semver::Version::parse(&self.min_corvid_version)
+            .with_context(|| format!("invalid min_corvid_version '{}'", self.min_corvid_version))?;
+        ensure!(!self.kind.is_empty(), "plugin kind must not be empty");
+        if self.kind.contains(&PluginKind::UiSurface) {
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiSurface),
+                "ui-surface plugin must request ui.surface permission"
+            );
+        }
+
+        self.validate_entrypoint()?;
+        self.validate_contributions()?;
+        Ok(())
+    }
+
+    fn validate_entrypoint(&self) -> Result<()> {
+        let paths = [
+            self.entrypoint.unix.as_deref(),
+            self.entrypoint.windows.as_deref(),
+            self.entrypoint.macos_app.as_deref(),
+        ];
+        ensure!(
+            paths.iter().any(Option::is_some),
+            "plugin entrypoint must specify at least one platform path"
+        );
+        for candidate in paths.into_iter().flatten() {
+            ensure!(
+                valid_relative_subpath(candidate),
+                "unsafe plugin entrypoint path '{}'",
+                candidate
+            );
+        }
+        ensure!(self.entrypoint.args.len() <= 16, "too many entrypoint args");
+        for arg in &self.entrypoint.args {
+            ensure!(
+                !arg.is_empty() && arg.len() <= 128 && !arg.chars().any(char::is_control),
+                "invalid entrypoint arg"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_contributions(&self) -> Result<()> {
+        ensure!(
+            self.contributions.toolbar.len() <= 4,
+            "too many toolbar contributions"
+        );
+        if !self.contributions.toolbar.is_empty() {
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiToolbar),
+                "toolbar contributions require ui.toolbar permission"
+            );
+        }
+        for item in &self.contributions.toolbar {
+            ensure!(valid_item_id(&item.id), "invalid toolbar item id");
+            ensure!(
+                valid_bounded_text(&item.default_label, 64),
+                "invalid toolbar default_label"
+            );
+            ensure!(
+                matches!(item.position.as_str(), "left" | "right"),
+                "invalid toolbar position '{}'",
+                item.position
+            );
+            ensure!(valid_item_id(&item.action), "invalid toolbar action id");
+        }
+
+        if let Some(settings) = &self.contributions.settings {
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiSettings),
+                "settings contribution requires ui.settings permission"
+            );
+            ensure!(
+                valid_bounded_text(&settings.category, 64),
+                "invalid settings category"
+            );
+            ensure!(
+                valid_bounded_text(&settings.description, 256),
+                "invalid settings description"
+            );
+            ensure!(
+                valid_item_id(&settings.open_action),
+                "invalid settings open_action"
+            );
+            if let Some(label) = &settings.open_label {
+                ensure!(valid_bounded_text(label, 64), "invalid settings open_label");
+            }
+        }
+
+        ensure!(
+            self.contributions.commands.len() <= 16,
+            "too many command contributions"
+        );
+        if !self.contributions.commands.is_empty() {
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiCommands),
+                "command contributions require ui.commands permission"
+            );
+        }
+        for cmd in &self.contributions.commands {
+            ensure!(valid_item_id(&cmd.id), "invalid command id");
+            ensure!(valid_bounded_text(&cmd.title, 64), "invalid command title");
+            if let Some(action) = &cmd.action {
+                ensure!(valid_item_id(action), "invalid command action id");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_relative_subpath(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn sample_agent_deck_json() -> &'static str {
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.agent-deck",
+            "name": "Agent Deck",
+            "version": "0.13.3",
+            "publisher": "corvid",
+            "trust": "bundled",
+            "kind": ["ui-surface", "background-service"],
+            "min_corvid_version": "0.13.0",
+            "entrypoint": {
+                "unix": "corvid-agent-deck",
+                "windows": "corvid-agent-deck.exe",
+                "macos_app": "Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck",
+                "args": ["--plugin-host"]
+            },
+            "permissions": [
+                "read.hosts",
+                "read.agents",
+                "read.attention",
+                "action.focus",
+                "action.ack_attention",
+                "ui.toolbar",
+                "ui.settings",
+                "ui.commands",
+                "ui.surface"
+            ],
+            "contributions": {
+                "toolbar": [
+                    { "id": "agents-button", "default_label": "Agents", "position": "right", "action": "open_surface" }
+                ],
+                "settings": {
+                    "category": "Agents",
+                    "description": "Manage the floating Agent Deck window.",
+                    "open_action": "open_surface"
+                },
+                "commands": [
+                    { "id": "open-agents", "title": "Open Agent Deck" }
+                ]
+            }
+        }"#
+    }
+
+    #[test]
+    fn loads_valid_agent_deck_manifest_and_forces_trust_from_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.json");
+        std::fs::write(&path, sample_agent_deck_json()).unwrap();
+
+        let bundled = PluginManifest::load_from_file(&path, PluginTrust::Bundled).unwrap();
+        assert_eq!(bundled.id, "corvid.agent-deck");
+        assert_eq!(bundled.trust, PluginTrust::Bundled);
+
+        // Even if the JSON claims "bundled", loading from a user dir forces User trust.
+        let user = PluginManifest::load_from_file(&path, PluginTrust::User).unwrap();
+        assert_eq!(user.trust, PluginTrust::User);
+    }
+
+    #[test]
+    fn rejects_forbidden_permissions_path_traversal_and_missing_ui_permission() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let forbidden = sample_agent_deck_json().replace(r#""ui.surface""#, r#""pty.write""#);
+        let p1 = dir.path().join("forbidden.json");
+        std::fs::write(&p1, forbidden).unwrap();
+        assert!(PluginManifest::load_from_file(&p1, PluginTrust::User).is_err());
+
+        let traversal = sample_agent_deck_json().replace("corvid-agent-deck", "../evil");
+        let p2 = dir.path().join("traversal.json");
+        std::fs::write(&p2, traversal).unwrap();
+        assert!(PluginManifest::load_from_file(&p2, PluginTrust::User).is_err());
+
+        let missing_perm = sample_agent_deck_json().replace(r#""ui.toolbar","#, "");
+        let p3 = dir.path().join("missing-perm.json");
+        std::fs::write(&p3, missing_perm).unwrap();
+        assert!(PluginManifest::load_from_file(&p3, PluginTrust::User).is_err());
+    }
+}

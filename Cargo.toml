@@ -8,6 +8,7 @@ members = [
     "crates/corvid-core",
     "crates/corvid-daemon",
     "crates/corvid-desktop",
+    "crates/corvid-extension-host",
     "crates/corvid-hub",
     "crates/corvid-presentation",
     "crates/corvid-protocol",
@@ -23,6 +24,7 @@ default-members = [
     "crates/corvid-companion",
     "crates/corvid-core",
     "crates/corvid-daemon",
+    "crates/corvid-extension-host",
     "crates/corvid-hub",
     "crates/corvid-presentation",
     "crates/corvid-protocol",
@@ -62,6 +64,7 @@ corvid-client = { path = "crates/corvid-client", version = "=0.13.3" }
 corvid-companion = { path = "crates/corvid-companion", version = "=0.13.3" }
 corvid-core = { path = "crates/corvid-core", version = "=0.13.3" }
 corvid-daemon = { path = "crates/corvid-daemon", version = "=0.13.3" }
+corvid-extension-host = { path = "crates/corvid-extension-host", version = "=0.13.3" }
 corvid-hub = { path = "crates/corvid-hub", version = "=0.13.3" }
 corvid-presentation = { path = "crates/corvid-presentation", version = "=0.13.3" }
 corvid-protocol = { path = "crates/corvid-protocol", version = "=0.13.3", default-features = false }

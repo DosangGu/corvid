@@ -10,7 +10,7 @@ pub(super) enum Page {
     Appearance,
     Terminal,
     Shortcuts,
-    Agents,
+    Plugins,
     About,
 }
 
@@ -161,7 +161,7 @@ impl WorkspaceView {
             (Page::Appearance, "Appearance"),
             (Page::Terminal, "Terminal"),
             (Page::Shortcuts, "Shortcuts"),
-            (Page::Agents, "Agents"),
+            (Page::Plugins, "Plugins"),
             (Page::About, "About & updates"),
         ];
         let content = match self.management_page {
@@ -169,24 +169,8 @@ impl WorkspaceView {
             Page::Appearance => self.appearance_settings(cx),
             Page::Terminal => self.terminal_settings(cx),
             Page::Shortcuts => shortcuts(),
-            Page::Agents => settings_page("Agents")
-                .child(description("View agent activity and input requests in a separate window. Select an agent to return to its terminal."))
-                .child(description("In the Agents window, open Notifications to choose notification types, sound, and pauses."))
-                .when(ui.as_ref().is_some_and(|ui| ui.connected), |page| {
-                    page.child(button("open-agents-settings", "Open Agents", true).on_click(
-                        cx.listener(|view, _, _, _| {
-                            if let Some(session) = &view.session {
-                                session.open_agent_deck(view.agent_deck.clone());
-                            }
-                        }),
-                    ))
-                })
-                .when(!ui.as_ref().is_some_and(|ui| ui.connected), |page| {
-                    page.child(description("Connect to a terminal to view its agents."))
-                })
-                .child(description("Questions and approvals are answered in the terminal.")),
-            Page::About => settings_page("About & updates")
-                .child(self.update_menu(cx)),
+            Page::Plugins => self.plugins_settings(ui.as_ref(), cx),
+            Page::About => settings_page("About & updates").child(self.update_menu(cx)),
         };
         let theme = cx.global::<Appearance>().palette();
         div()
@@ -458,11 +442,77 @@ fn settings_page(title: &'static str) -> Div {
         .child(div().text_size(ui_px(20.)).child(title))
 }
 
-fn description(text: &'static str) -> Div {
+fn description(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(ui_px(13.))
         .text_color(rgb(MUTED))
-        .child(text)
+        .child(text.into())
+}
+
+impl WorkspaceView {
+    fn plugins_settings(&self, ui: Option<&Ui>, cx: &mut Context<Self>) -> Div {
+        let connected = ui.is_some_and(|ui| ui.connected && !ui.direct_mode);
+        let theme = cx.global::<Appearance>().palette();
+        let entries = self.extensions.settings_entries().iter().map(|entry| {
+            let trust = match entry.trust {
+                corvid_extension_host::PluginTrust::Bundled => "Bundled",
+                corvid_extension_host::PluginTrust::User => "User",
+            };
+            let plugin_id = entry.plugin_id.clone();
+            let action_id = entry.action_id.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(ui_px(8.))
+                .p(ui_px(12.))
+                .rounded(px(6.))
+                .bg(rgb(theme.panel))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(ui_px(8.))
+                        .child(div().text_size(ui_px(14.)).child(entry.plugin_name.clone()))
+                        .child(
+                            div()
+                                .text_size(ui_px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(trust),
+                        ),
+                )
+                .child(description(entry.description.clone()))
+                .when(connected, |card| {
+                    card.child(
+                        button(
+                            format!("open-plugin-{}", entry.plugin_id),
+                            entry.open_label.clone(),
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.invoke_plugin_action(&plugin_id, &action_id, window, cx);
+                            },
+                        )),
+                    )
+                })
+        });
+        settings_page("Plugins")
+            .child(description(
+                "Installed plugins extend Corvid Desktop with toolbar items, commands, and separate surface windows.",
+            ))
+            .children(entries)
+            .when(!connected, |page| {
+                page.child(description(
+                    "Connect to a daemon terminal to open plugin surfaces.",
+                ))
+            })
+            .child(description(
+                "Questions and approvals are answered in the terminal.",
+            ))
+    }
 }
 
 fn shortcuts() -> Div {

@@ -48,7 +48,8 @@ mod image_cache;
 use image_cache::TerminalImageCache;
 
 use crate::daemon_prompt::{Prompt, Prompts};
-use crate::{agent_deck, local_bootstrap, remote_bootstrap};
+use crate::{local_bootstrap, remote_bootstrap};
+use corvid_extension_host::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};
 
 pub const MAX_INPUT: usize = 64 * 1024;
 const INPUT_CHUNK: usize = 8192;
@@ -1032,14 +1033,17 @@ enum Action {
     Create(Target, Option<corvid_protocol::wire::AgentProvider>),
     Close(CloseView),
     RestartTerminal(ViewSelection),
-    OpenAgentDeck(agent_deck::Settings),
-    FocusAgent(agent_deck::FocusRequest),
+    OpenPluginSurface {
+        plugin_id: String,
+        settings: ExtensionHostSettings,
+    },
+    FocusAgent(FocusRequest),
     CommitNavigation,
     UpgradeDaemon,
 }
 
 struct Requests {
-    monitor: agent_deck::Settings,
+    monitor: ExtensionHostSettings,
     recorder: Option<Recorder>,
     view_store: ViewStore,
     actions: mpsc::Receiver<Action>,
@@ -1092,7 +1096,7 @@ pub struct MouseEventReport {
 impl Session {
     pub fn start(
         destination: Destination,
-        settings: impl Into<agent_deck::Settings>,
+        settings: impl Into<ExtensionHostSettings>,
         store: ViewStore,
         target: AttachTarget,
         explicit: bool,
@@ -1101,7 +1105,7 @@ impl Session {
         let runtime = session_runtime()?;
         parked.start(runtime);
         let settings = settings.into();
-        let state_dir = settings.state.clone();
+        let state_dir = settings.state_dir().to_path_buf();
         let grid = Grid::new(26, 112);
         let shared = Arc::new(Shared::new(&destination, runtime));
         let (actions, incoming) = mpsc::channel(32);
@@ -1167,7 +1171,7 @@ impl Session {
                 wake_monitor: explicit && ssh,
             };
             let result = runtime.block_on(async {
-                let mut agent_deck = agent_deck::Job::default();
+                let mut plugin_surfaces = PluginSurfaceJob::default();
                 let result = {
                     let client = run_reconnecting(
                         destination,
@@ -1176,7 +1180,7 @@ impl Session {
                         explicit,
                         requests,
                         &state,
-                        &mut agent_deck,
+                        &mut plugin_surfaces,
                     );
                     corvid_async::pin!(client);
                     corvid_async::select! {
@@ -1190,7 +1194,7 @@ impl Session {
                         }
                     }
                 };
-                agent_deck.close().await;
+                plugin_surfaces.close().await;
                 result
             });
             state.update_ui(move |ui| {
@@ -1735,7 +1739,7 @@ impl Session {
         let _ = self.actions.try_send(Action::UpgradeDaemon);
     }
 
-    pub fn focus_agent(&self, request: agent_deck::FocusRequest) {
+    pub fn focus_agent(&self, request: FocusRequest) {
         if let Err(error) = self.actions.try_send(Action::FocusAgent(request))
             && let Action::FocusAgent(request) = error.into_inner()
         {
@@ -1745,9 +1749,12 @@ impl Session {
         }
     }
 
-    pub fn open_agent_deck(&self, settings: agent_deck::Settings) {
+    pub fn open_plugin_surface(&self, plugin_id: String, settings: ExtensionHostSettings) {
         if self.shared.snapshot().ui.connected {
-            let _ = self.actions.try_send(Action::OpenAgentDeck(settings));
+            let _ = self.actions.try_send(Action::OpenPluginSurface {
+                plugin_id,
+                settings,
+            });
         }
     }
 
@@ -1789,8 +1796,8 @@ struct Client<'a> {
     saved_target: SavedTarget,
     link: InteractiveConnection,
     endpoint: ControlEndpoint,
-    agent_deck: &'a mut agent_deck::Job,
-    deck_requests: mpsc::Sender<agent_deck::FocusRequest>,
+    plugin_surfaces: &'a mut PluginSurfaceJob,
+    deck_requests: mpsc::Sender<FocusRequest>,
     deck_result: Option<FocusReply>,
     shared: &'a Shared,
     selected: ViewSelection,
@@ -1848,7 +1855,7 @@ async fn run_reconnecting(
     mut explicit: bool,
     mut requests: Requests,
     shared: &Arc<Shared>,
-    agent_deck: &mut agent_deck::Job,
+    plugin_surfaces: &mut PluginSurfaceJob,
 ) -> Result<String> {
     let ssh = matches!(destination, Destination::Ssh(_));
     let mut reconnecting = matches!(target, AttachTarget::Reconnect { .. });
@@ -1868,7 +1875,7 @@ async fn run_reconnecting(
                 explicit,
                 &mut requests,
                 shared,
-                agent_deck,
+                plugin_surfaces,
             );
             corvid_async::pin!(attempt);
             if let Some(retry) = &retry {
@@ -2576,7 +2583,7 @@ async fn run(
         wake_monitor,
     }: &mut Requests,
     shared: &Arc<Shared>,
-    agent_deck: &mut agent_deck::Job,
+    plugin_surfaces: &mut PluginSurfaceJob,
 ) -> Result<String> {
     let AttachedSession {
         endpoint,
@@ -2646,7 +2653,7 @@ async fn run(
         saved_target: destination.saved_target(),
         link,
         endpoint: endpoint.clone(),
-        agent_deck,
+        plugin_surfaces,
         deck_requests,
         deck_result: None,
         shared,
@@ -2759,11 +2766,9 @@ async fn run(
                 client.set_preview_tab(tab_id).await?;
             }
             Some(request) = deck_focus.recv() => client.focus_from_deck(request).await?,
-            result = client.agent_deck.tasks.join_next() if !client.agent_deck.tasks.is_empty() => {
-                match result {
-                    Some(Ok(Err(error))) => shared.update_ui(move |ui| ui.message = format!("{error:#}")),
-                    Some(Err(_)) => shared.update_ui(|ui| ui.message = "Corvid Agent Deck stopped unexpectedly.".into()),
-                    _ => {}
+            result = client.plugin_surfaces.join_next() if !client.plugin_surfaces.is_empty() => {
+                if let Some(Err(error)) = result {
+                    shared.update_ui(move |ui| ui.message = format!("{error:#}"));
                 }
             }
             _ = tick.tick() => {
@@ -2793,7 +2798,7 @@ async fn run(
 }
 
 async fn refresh_agent_monitor(
-    settings: agent_deck::Settings,
+    settings: ExtensionHostSettings,
     endpoint: ControlEndpoint,
     host: Uuid,
     reconnect: bool,
@@ -3256,16 +3261,22 @@ impl Client<'_> {
                     self.read_history(read).await?;
                 }
             }
-            Action::OpenAgentDeck(settings) if self.agent_deck.tasks.is_empty() => {
+            Action::OpenPluginSurface {
+                plugin_id,
+                settings,
+            } => {
                 let host = self.link.session().host_id.clone();
-                self.agent_deck.spawn(
+                if let Err(error) = self.plugin_surfaces.open_or_show(
+                    &plugin_id,
                     settings,
                     self.endpoint.clone(),
                     host,
                     self.deck_requests.clone(),
-                );
+                ) {
+                    self.shared
+                        .update_ui(move |ui| ui.message = format!("{error:#}"));
+                }
             }
-            Action::OpenAgentDeck(_) => self.agent_deck.show(),
             Action::Input {
                 view_epoch,
                 revision,
@@ -3370,7 +3381,7 @@ impl Client<'_> {
         Ok(())
     }
 
-    async fn focus_from_deck(&mut self, request: agent_deck::FocusRequest) -> Result<()> {
+    async fn focus_from_deck(&mut self, request: FocusRequest) -> Result<()> {
         if request.result.is_closed() {
             return Ok(());
         }

@@ -6,6 +6,7 @@ pub use frame::compio::{CompioFrameReader, CompioFrameWriter};
 
 pub mod dnd;
 pub mod execution_context;
+pub mod extension;
 mod frame;
 pub mod history;
 #[cfg(target_os = "macos")]
@@ -103,6 +104,9 @@ pub const TERMINAL_HOST_RESTART_CAPABILITY: &str = "terminal_host_restart.v1";
 pub const PROVIDER_REGISTRY_CAPABILITY: &str = "provider_registry.v1";
 pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
+pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
+pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
+pub use extension::{valid_item_id, valid_plugin_id, valid_toolbar_item};
 pub use provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
