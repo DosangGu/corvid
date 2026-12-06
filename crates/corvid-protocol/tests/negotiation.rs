@@ -567,6 +567,76 @@ fn hub_role_accepts_hub_queries_and_rejects_tui_input_and_attach() {
 }
 
 #[test]
+fn extension_role_accepts_extension_rpcs_and_rejects_pty_input_and_attach() {
+    let request = hello(
+        "ext-hello".into(),
+        Some("corvid.agent-deck".into()),
+        vec![
+            corvid_protocol::EXTENSION_HOST_CAPABILITY.into(),
+            corvid_protocol::DESKTOP_FOCUS_TARGET_CAPABILITY.into(),
+        ],
+    );
+    let (session, reply) = accept_hello(
+        &request,
+        PeerRole::Extension,
+        "desktop-host",
+        "desktop-epoch",
+        &[
+            corvid_protocol::EXTENSION_HOST_CAPABILITY,
+            corvid_protocol::DESKTOP_FOCUS_TARGET_CAPABILITY,
+        ],
+    )
+    .unwrap();
+    let client_session = check_hello_result(&request, &reply, PeerRole::Extension).unwrap();
+    assert_eq!(session.role, PeerRole::Extension);
+    assert_eq!(client_session.role, PeerRole::Extension);
+
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(corvid_protocol::wire::RegisterPlugin {
+                    plugin_id: "corvid.agent-deck".into(),
+                    plugin_version: "0.13.3".into(),
+                    requested_permissions: vec!["ui.toolbar".into()],
+                }),
+            ))
+            .is_ok()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("tb-1".into()),
+                Body::UpsertToolbarItem(corvid_protocol::wire::UpsertToolbarItem {
+                    plugin_id: "corvid.agent-deck".into(),
+                    item_id: "agents".into(),
+                    label: "Agents".into(),
+                    badge_count: 1,
+                    highlighted: true,
+                    action_id: "open_surface".into(),
+                }),
+            ))
+            .is_ok()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("bad-input".into()),
+                Body::InputChunk(corvid_protocol::wire::InputChunk::default()),
+            ))
+            .is_err()
+    );
+    assert!(
+        session
+            .validate_request(&session.envelope(
+                Some("bad-attach".into()),
+                Body::Attach(corvid_protocol::wire::Attach::default()),
+            ))
+            .is_err()
+    );
+}
+
+#[test]
 fn restart_terminal_is_tui_only_and_terminal_state_carries_host_outdated() {
     use prost::Message as _;
 

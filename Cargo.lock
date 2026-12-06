@@ -1423,6 +1423,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvid-extension-host"
+version = "0.13.3"
+dependencies = [
+ "anyhow",
+ "corvid-protocol",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "corvid-hub"
 version = "0.13.3"
 dependencies = [
