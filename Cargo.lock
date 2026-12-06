@@ -1392,6 +1392,7 @@ dependencies = [
  "corvid-companion",
  "corvid-core",
  "corvid-daemon",
+ "corvid-extension-host",
  "corvid-presentation",
  "corvid-protocol",
  "corvid-tui",
@@ -1427,11 +1428,17 @@ name = "corvid-extension-host"
 version = "0.13.3"
 dependencies = [
  "anyhow",
+ "corvid-agent-deck",
+ "corvid-async",
+ "corvid-client",
+ "corvid-companion",
+ "corvid-presentation",
  "corvid-protocol",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

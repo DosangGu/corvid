@@ -394,13 +394,13 @@ impl WorkspaceView {
             .skip(start)
             .take(10)
             .map(|(row, command)| {
+                let shortcut = command.shortcut();
+                let label = command.label().to_owned();
                 popover_row(("command-row", row), row == index)
-                    .child(div().flex_1().min_w_0().truncate().child(command.label()))
-                    .when_some(command.shortcut(), |row, shortcut| {
-                        row.child(key_badge(shortcut))
-                    })
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when_some(shortcut, |row, shortcut| row.child(key_badge(shortcut)))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.run_command(command, window, cx);
+                        view.run_command(command.clone(), window, cx);
                     }))
                     .into_any_element()
             })

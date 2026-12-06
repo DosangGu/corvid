@@ -329,6 +329,7 @@ pub struct WorkspaceView {
     events: Option<Task<()>>,
     error: Option<String>,
     agent_deck: agent_deck::Settings,
+    extensions: corvid_extension_host::ExtensionRegistry,
     switcher_open: bool,
     switcher: switcher::Picker,
     dismissed_legacy_hosts: std::collections::HashSet<String>,
@@ -423,6 +424,9 @@ impl WorkspaceView {
             events: None,
             error: None,
             agent_deck,
+            extensions: corvid_extension_host::ExtensionRegistry::discover_default(
+                std::env::current_exe().ok().as_deref(),
+            ),
             switcher_open: false,
             switcher: switcher::Picker::default(),
             dismissed_legacy_hosts: std::collections::HashSet::new(),
@@ -960,10 +964,54 @@ impl WorkspaceView {
         known.watch = Some((Instant::now(), task));
     }
 
+    pub(super) fn invoke_plugin_action(
+        &mut self,
+        plugin_id: &str,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        if let Err(err) = self.extensions.authorize_surface(plugin_id) {
+            self.error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        if plugin_id == corvid_extension_host::AGENT_DECK_PLUGIN_ID
+            && action_id == corvid_extension_host::AGENT_DECK_OPEN_ACTION
+        {
+            if let Some(session) = &self.session {
+                session.open_agent_deck(self.agent_deck.clone());
+            }
+        } else {
+            self.error = Some(format!(
+                "Plugin action '{plugin_id}:{action_id}' is not connected yet."
+            ));
+            cx.notify();
+        }
+    }
+
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
+            self.extensions.sync_agent_deck_badge(0);
             return;
         };
+        let needs_input = ui
+            .connected
+            .then_some(())
+            .filter(|_| ui.inventory_ready)
+            .and(ui.inventory.as_ref())
+            .map_or(0, |inventory| {
+                inventory
+                    .agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.terminal_available
+                            && agent.badge == corvid_protocol::wire::AgentBadge::NeedsInput as i32
+                    })
+                    .count()
+            });
+        self.extensions.sync_agent_deck_badge(needs_input as u32);
         self.sync_creation(&ui, window, cx);
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             self.naming = None;

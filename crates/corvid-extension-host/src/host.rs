@@ -1,9 +1,15 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
-use crate::discovery::DiscoveredPlugin;
+use crate::discovery::{DiscoveredPlugin, default_plugin_dirs, discover_in_dirs};
 use crate::manifest::PluginTrust;
 use crate::permissions::PluginPermission;
+use crate::surface::{
+    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
+    builtin_agent_deck_manifest,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolbarItemState {
@@ -43,6 +49,25 @@ pub struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
+    pub fn discover_default(current_exe: Option<&Path>) -> Self {
+        let (bundled, user) = default_plugin_dirs(current_exe);
+        let mut plugins = discover_in_dirs(&bundled, &user);
+        if !plugins
+            .iter()
+            .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
+        {
+            plugins.insert(
+                0,
+                DiscoveredPlugin {
+                    manifest: builtin_agent_deck_manifest(),
+                    root_dir: PathBuf::new(),
+                    executable: None,
+                },
+            );
+        }
+        Self::from_discovered(plugins)
+    }
+
     pub fn from_discovered(plugins: Vec<DiscoveredPlugin>) -> Self {
         let mut toolbar_items = Vec::new();
         let mut settings_entries = Vec::new();
@@ -131,6 +156,21 @@ impl ExtensionRegistry {
         self.toolbar_items
             .retain(|item| !(item.plugin_id == plugin_id && item.item_id == item_id));
         Ok(self.toolbar_items.len() != before)
+    }
+
+    pub fn sync_agent_deck_badge(&mut self, needs_input: u32) {
+        let _ = self.upsert_toolbar_item(ToolbarItemState {
+            plugin_id: AGENT_DECK_PLUGIN_ID.into(),
+            item_id: AGENT_DECK_TOOLBAR_ITEM_ID.into(),
+            label: if needs_input > 0 {
+                format!("Agents · {needs_input} need input")
+            } else {
+                "Agents".into()
+            },
+            badge_count: needs_input,
+            highlighted: needs_input > 0,
+            action_id: AGENT_DECK_OPEN_ACTION.into(),
+        });
     }
 
     pub fn authorize_focus(&self, plugin_id: &str) -> Result<()> {
@@ -243,5 +283,29 @@ mod tests {
                 .unwrap()
         );
         assert!(registry.toolbar_items().is_empty());
+    }
+
+    #[test]
+    fn discover_default_seeds_builtin_agent_deck_and_updates_badge() {
+        let mut registry = ExtensionRegistry::discover_default(None);
+        assert!(
+            registry
+                .plugins()
+                .iter()
+                .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
+        );
+        assert_eq!(registry.toolbar_items().len(), 1);
+        assert_eq!(registry.toolbar_items()[0].label, "Agents");
+        assert!(!registry.toolbar_items()[0].highlighted);
+
+        registry.sync_agent_deck_badge(3);
+        assert_eq!(registry.toolbar_items()[0].label, "Agents · 3 need input");
+        assert_eq!(registry.toolbar_items()[0].badge_count, 3);
+        assert!(registry.toolbar_items()[0].highlighted);
+
+        registry.sync_agent_deck_badge(0);
+        assert_eq!(registry.toolbar_items()[0].label, "Agents");
+        assert_eq!(registry.toolbar_items()[0].badge_count, 0);
+        assert!(!registry.toolbar_items()[0].highlighted);
     }
 }

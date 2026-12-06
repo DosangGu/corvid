@@ -2,6 +2,7 @@ pub mod discovery;
 pub mod host;
 pub mod manifest;
 pub mod permissions;
+pub mod surface;
 
 pub use discovery::{DiscoveredPlugin, default_plugin_dirs, discover_in_dirs};
 pub use host::{CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState};
@@ -11,3 +12,7 @@ pub use manifest::{
     ToolbarContribution,
 };
 pub use permissions::PluginPermission;
+pub use surface::{
+    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
+    ExtensionHostSettings, FocusRequest, PluginSurfaceJob, builtin_agent_deck_manifest,
+};
