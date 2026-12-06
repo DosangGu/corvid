@@ -28,6 +28,7 @@ clap.workspace = true
 corvid-client.workspace = true
 corvid-companion.workspace = true
 corvid-core.workspace = true
+corvid-extension-host.workspace = true
 corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
 corvid-tui.workspace = true

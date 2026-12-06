@@ -270,18 +270,6 @@ impl WorkspaceView {
                 .map_or("Local", Destination::label),
             workspace.map(|workspace| workspace.label.as_str()),
         );
-        let needs_input = ui
-            .filter(|ui| ui.connected && ui.inventory_ready)
-            .and_then(|ui| ui.inventory.as_ref())
-            .map_or(0, |inventory| {
-                inventory
-                    .agents
-                    .iter()
-                    .filter(|agent| {
-                        agent.terminal_available && agent.badge == AgentBadge::NeedsInput as i32
-                    })
-                    .count()
-            });
         let switcher_on_right = cfg!(target_os = "macos");
         let switcher = |cx: &mut Context<Self>| {
             div()
@@ -365,26 +353,22 @@ impl WorkspaceView {
             .when(
                 ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
                 |bar| {
-                    bar.child(
+                    bar.children(self.extensions.toolbar_items().iter().map(|item| {
+                        let plugin_id = item.plugin_id.clone();
+                        let action_id = item.action_id.clone();
+                        let highlighted = item.highlighted || item.badge_count > 0;
                         button(
-                            "agents",
-                            if needs_input > 0 {
-                                format!("Agents · {needs_input} need input")
-                            } else {
-                                "Agents".into()
-                            },
-                            needs_input > 0,
+                            format!("plugin-toolbar-{}-{}", item.plugin_id, item.item_id),
+                            item.label.clone(),
+                            highlighted,
                         )
-                        .when(needs_input > 0, |btn| {
-                            btn.text_color(rgb(NAVIGATION_HIGHLIGHT))
-                        })
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.dismiss_overlay(window, cx);
-                            if let Some(session) = &view.session {
-                                session.open_agent_deck(view.agent_deck.clone());
-                            }
-                        })),
-                    )
+                        .when(highlighted, |btn| btn.text_color(rgb(NAVIGATION_HIGHLIGHT)))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.invoke_plugin_action(&plugin_id, &action_id, window, cx);
+                            },
+                        ))
+                    }))
                 },
             )
             .child(

@@ -35,7 +35,7 @@ impl Overlay {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Command {
     Workspace(WorkspaceCommand),
     NewWorkspace,
@@ -43,7 +43,11 @@ pub(super) enum Command {
     CloseWindow,
     Quit,
     Settings,
-    Agents,
+    Plugin {
+        plugin_id: String,
+        action_id: String,
+        title: String,
+    },
     Reconnect,
     OpenTerminal,
     History(bool),
@@ -53,7 +57,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label(&self) -> &str {
         match self {
             Self::Workspace(action) => action.label(),
             Self::NewWorkspace => "New workspace",
@@ -61,7 +65,7 @@ impl Command {
             Self::CloseWindow => "Close window",
             Self::Quit => "Quit Corvid Desktop",
             Self::Settings => "Settings",
-            Self::Agents => "Agents",
+            Self::Plugin { title, .. } => title.as_str(),
             Self::Reconnect => "Reconnect",
             Self::OpenTerminal => "Open terminal",
             Self::History(false) => "Browse terminal history",
@@ -72,7 +76,7 @@ impl Command {
         }
     }
 
-    pub(super) fn shortcut(self) -> Option<String> {
+    pub(super) fn shortcut(&self) -> Option<String> {
         match self {
             Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
             _ => None,
@@ -163,8 +167,23 @@ impl WorkspaceView {
             items.push(OpenTerminal);
         }
         if self.terminal.is_some() {
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.ui().connected && !s.ui().direct_mode)
+            {
+                items.extend(
+                    self.extensions
+                        .command_entries()
+                        .iter()
+                        .map(|entry| Plugin {
+                            plugin_id: entry.plugin_id.clone(),
+                            action_id: entry.action_id.clone(),
+                            title: entry.title.clone(),
+                        }),
+                );
+            }
             items.extend([
-                Agents,
                 History(false),
                 History(true),
                 PreviousPrompt,
@@ -307,11 +326,11 @@ impl WorkspaceView {
             CloseWindow => self.windows.close_window(window, cx),
             Quit => self.windows.quit(cx),
             Settings => self.open_management(management::Page::Connections, window, cx),
-            Agents => {
-                if let Some(session) = &self.session {
-                    session.open_agent_deck(self.agent_deck.clone());
-                }
-            }
+            Plugin {
+                plugin_id,
+                action_id,
+                ..
+            } => self.invoke_plugin_action(&plugin_id, &action_id, window, cx),
             Reconnect => self.reconnect_ssh(window, cx),
             OpenTerminal => self.switch_to(
                 self.destination.clone().unwrap_or(Destination::Local),
@@ -419,7 +438,7 @@ impl WorkspaceView {
             } => {
                 let commands = self.commands(&query);
                 if key.key == "enter" {
-                    if let Some(&command) = commands.get(index) {
+                    if let Some(command) = commands.get(index).cloned() {
                         self.run_command(command, window, cx);
                         return;
                     }
@@ -833,10 +852,10 @@ pub(super) fn collect_panes(tab: &TabState) -> Vec<PaneEntry> {
     panes
 }
 
-fn matching<'a, T: 'a>(
+fn matching<T>(
     items: impl IntoIterator<Item = T>,
     query: &str,
-    label: impl Fn(&T) -> &'a str,
+    label: impl Fn(&T) -> &str,
 ) -> Vec<T> {
     let query = query.to_lowercase();
     items
