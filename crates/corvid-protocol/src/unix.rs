@@ -51,6 +51,7 @@ pub enum SocketRole {
     Upgrade,
     TerminalHost,
     Hub,
+    Extension,
 }
 
 #[cfg(feature = "compio")]
@@ -64,6 +65,7 @@ impl SocketRole {
             Self::Upgrade => "upgrade.sock",
             Self::TerminalHost => "pty.sock",
             Self::Hub => "hub.sock",
+            Self::Extension => "extension.sock",
         }
     }
 }
