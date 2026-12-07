@@ -1059,6 +1059,31 @@ impl WorkspaceView {
         known.watch = Some((Instant::now(), task));
     }
 
+    pub(crate) fn apply_plugin_toolbar_upsert(
+        &mut self,
+        item: corvid_extension_host::ToolbarItemState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extensions.upsert_toolbar_item(item).is_ok() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_plugin_toolbar_remove(
+        &mut self,
+        plugin_id: &str,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .extensions
+            .remove_toolbar_item(plugin_id, item_id)
+            .is_ok_and(|removed| removed)
+        {
+            cx.notify();
+        }
+    }
+
     pub(super) fn invoke_plugin_action(
         &mut self,
         plugin_id: &str,
@@ -1078,9 +1103,23 @@ impl WorkspaceView {
             if let Some(session) = &self.session {
                 session.open_plugin_surface(plugin_id.to_owned(), self.extension_host.clone());
             }
+        } else if let Some(plugin) = self
+            .extensions
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .cloned()
+        {
+            if let Err(err) = self
+                .windows
+                .invoke_external_plugin_action(&plugin, action_id)
+            {
+                self.error = Some(format!("{err:#}"));
+                cx.notify();
+            }
         } else {
             self.error = Some(format!(
-                "Plugin action '{plugin_id}:{action_id}' is not connected yet."
+                "Plugin action '{plugin_id}:{action_id}' is not available."
             ));
             cx.notify();
         }
@@ -1107,6 +1146,27 @@ impl WorkspaceView {
                     .count()
             });
         self.extensions.sync_agent_deck_badge(needs_input as u32);
+        if ui.connected
+            && ui.inventory_ready
+            && let (Some(host_id), Some(epoch), Some(endpoint), Some(inventory)) = (
+                ui.host_id
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+                ui.epoch
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+                ui.endpoint.clone(),
+                ui.inventory.as_ref(),
+            )
+        {
+            let label = self
+                .destination
+                .as_ref()
+                .map_or("Local", Destination::label)
+                .to_owned();
+            self.windows
+                .publish_hub_inventory(host_id, epoch, label, endpoint, inventory);
+        }
         self.sync_creation(&ui, window, cx);
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             self.naming = None;
