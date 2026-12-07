@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "corvid.agent-deck",
   "name": "Agent Deck",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "publisher": "corvid",
   "trust": "bundled",
   "kind": ["ui-surface"],
