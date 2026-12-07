@@ -43,6 +43,7 @@ pub(super) enum Command {
     CloseWindow,
     Quit,
     Settings,
+    Plugins,
     Plugin {
         plugin_id: String,
         action_id: String,
@@ -65,6 +66,7 @@ impl Command {
             Self::CloseWindow => "Close window",
             Self::Quit => "Quit Corvid Desktop",
             Self::Settings => "Settings",
+            Self::Plugins => "Plugins",
             Self::Plugin { title, .. } => title.as_str(),
             Self::Reconnect => "Reconnect",
             Self::OpenTerminal => "Open terminal",
@@ -160,6 +162,7 @@ impl WorkspaceView {
             CloseWindow,
             Quit,
             Settings,
+            Plugins,
         ];
         if self.session.as_ref().is_some_and(|s| s.ui().ssh_offline) {
             items.push(Reconnect);
@@ -332,6 +335,7 @@ impl WorkspaceView {
             CloseWindow => self.windows.close_window(window, cx),
             Quit => self.windows.quit(cx),
             Settings => self.open_management(management::Page::Connections, window, cx),
+            Plugins => self.open_plugins(window, cx),
             Plugin {
                 plugin_id,
                 action_id,

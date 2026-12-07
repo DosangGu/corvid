@@ -10,7 +10,6 @@ pub(super) enum Page {
     Appearance,
     Terminal,
     Shortcuts,
-    Plugins,
     About,
 }
 
@@ -161,7 +160,6 @@ impl WorkspaceView {
             (Page::Appearance, "Appearance"),
             (Page::Terminal, "Terminal"),
             (Page::Shortcuts, "Shortcuts"),
-            (Page::Plugins, "Plugins"),
             (Page::About, "About & updates"),
         ];
         let content = match self.management_page {
@@ -169,7 +167,6 @@ impl WorkspaceView {
             Page::Appearance => self.appearance_settings(cx),
             Page::Terminal => self.terminal_settings(cx),
             Page::Shortcuts => shortcuts(),
-            Page::Plugins => self.plugins_settings(ui.as_ref(), cx),
             Page::About => settings_page("About & updates").child(self.update_menu(cx)),
         };
         let theme = cx.global::<Appearance>().palette();
@@ -451,72 +448,6 @@ fn description(text: impl Into<SharedString>) -> Div {
         .text_size(ui_px(13.))
         .text_color(rgb(MUTED))
         .child(text.into())
-}
-
-impl WorkspaceView {
-    fn plugins_settings(&self, ui: Option<&Ui>, cx: &mut Context<Self>) -> Div {
-        let connected = ui.is_some_and(|ui| ui.connected && !ui.direct_mode);
-        let theme = cx.global::<Appearance>().palette();
-        let entries = self.extensions.settings_entries().iter().map(|entry| {
-            let trust = match entry.trust {
-                corvid_extension_host::PluginTrust::Bundled => "Bundled",
-                corvid_extension_host::PluginTrust::User => "User",
-            };
-            let plugin_id = entry.plugin_id.clone();
-            let action_id = entry.action_id.clone();
-            div()
-                .flex()
-                .flex_col()
-                .gap(ui_px(8.))
-                .p(ui_px(12.))
-                .rounded(px(6.))
-                .bg(rgb(theme.panel))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_px(8.))
-                        .child(div().text_size(ui_px(14.)).child(entry.plugin_name.clone()))
-                        .child(
-                            div()
-                                .text_size(ui_px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(trust),
-                        ),
-                )
-                .child(description(entry.description.clone()))
-                .when(connected, |card| {
-                    card.child(
-                        button(
-                            format!("open-plugin-{}", entry.plugin_id),
-                            entry.open_label.clone(),
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.invoke_plugin_action(&plugin_id, &action_id, window, cx);
-                            },
-                        )),
-                    )
-                })
-        });
-        settings_page("Plugins")
-            .child(description(
-                "Installed plugins extend Corvid Desktop with toolbar items, commands, and separate surface windows.",
-            ))
-            .children(entries)
-            .when(!connected, |page| {
-                page.child(description(
-                    "Connect to a daemon terminal to open plugin surfaces.",
-                ))
-            })
-            .child(description(
-                "Questions and approvals are answered in the terminal.",
-            ))
-    }
 }
 
 fn shortcuts() -> Div {
