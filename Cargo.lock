@@ -1383,6 +1383,7 @@ name = "corvid-desktop"
 version = "0.14.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-process",
  "cc",
  "clap",
@@ -1393,6 +1394,7 @@ dependencies = [
  "corvid-core",
  "corvid-daemon",
  "corvid-extension-host",
+ "corvid-hub",
  "corvid-presentation",
  "corvid-protocol",
  "corvid-tui",

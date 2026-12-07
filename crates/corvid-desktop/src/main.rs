@@ -187,6 +187,9 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         if let Err(error) = app_windows.listen_for_deck(cx) {
             eprintln!("Could not listen for Agent Deck: {error:#}");
         }
+        if let Err(error) = app_windows.start_plugin_services(cx) {
+            eprintln!("Could not start plugin services: {error:#}");
+        }
         cx.activate(true);
     });
 
