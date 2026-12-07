@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
@@ -8,7 +9,14 @@ use corvid_client::ControlEndpoint;
 use corvid_client::view_state::ViewStore;
 use corvid_client::view_state::windows::{WindowRegistry, WindowState};
 use corvid_companion::monitor::Scope;
-use corvid_extension_host::ExtensionHostSettings;
+use corvid_extension_host::{
+    DiscoveredPlugin, ExtensionHostEvent, ExtensionHostSettings, ExtensionRegistry,
+    ExtensionServer, ExtensionServerHandle, PluginSupervisor,
+};
+use corvid_hub::{
+    HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord, HubAttentionKey, HubHandle,
+    HubServer,
+};
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -16,7 +24,7 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::terminal_session::Destination;
+use crate::terminal_session::{Destination, Inventory};
 use crate::workspace_view::{Lifetime, WorkspaceView};
 
 pub struct WindowLaunch {
@@ -45,6 +53,18 @@ struct Inner {
     failed_replacement: RefCell<Option<std::path::PathBuf>>,
     ready_to_quit: Cell<bool>,
     closing: RefCell<Vec<watch::Receiver<()>>>,
+    plugins: RefCell<Option<PluginServices>>,
+}
+
+struct PluginServices {
+    hub_handle: HubHandle,
+    hub_stop: Option<async_channel::Sender<()>>,
+    hub_runtime_dir: PathBuf,
+    extension_handle: ExtensionServerHandle,
+    extension_stop: Option<async_channel::Sender<()>>,
+    extension_runtime_dir: PathBuf,
+    supervisor: PluginSupervisor,
+    host_endpoints: HashMap<Uuid, ControlEndpoint>,
 }
 
 type StorageOperation = Box<dyn FnOnce(&WindowRegistry) + Send>;
@@ -106,6 +126,7 @@ impl DesktopWindows {
             failed_replacement: RefCell::default(),
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
+            plugins: RefCell::new(None),
         })))
     }
 
@@ -127,6 +148,195 @@ impl DesktopWindows {
         })
         .detach();
         Ok(())
+    }
+
+    pub fn start_plugin_services(&self, cx: &mut App) -> Result<()> {
+        if self.0.plugins.borrow().is_some() {
+            return Ok(());
+        }
+        let hub_runtime_dir = corvid_protocol::paths::hub_runtime(None)?.prepare()?;
+        let ext_runtime_dir = corvid_protocol::paths::extension_runtime(None)?.prepare()?;
+
+        let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
+        let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
+        let hub_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (hub_server, hub_handle) = HubServer::new(&hub_runtime_dir, hub_id, epoch, actions)?;
+        let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
+        corvid_async::task::worker("corvid-hub-server", move |runtime| {
+            if let Err(error) = runtime.block_on(hub_server.run(hub_stop_rx, None)) {
+                eprintln!("Corvid Hub server stopped: {error:#}");
+            }
+        })?;
+
+        let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
+        let mut supervisor = PluginSupervisor::default();
+        for (plugin_id, error) in supervisor.spawn_background_services(
+            &registry,
+            &ext_runtime_dir,
+            Some(&hub_runtime_dir),
+        ) {
+            eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
+        }
+        let (ext_server, extension_handle, ext_events) =
+            ExtensionServer::new(&ext_runtime_dir, registry, hub_id, epoch)?;
+        let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
+        corvid_async::task::worker("corvid-ext-server", move |runtime| {
+            if let Err(error) = runtime.block_on(ext_server.run(ext_stop_rx, None)) {
+                eprintln!("Corvid Extension server stopped: {error:#}");
+            }
+        })?;
+
+        *self.0.plugins.borrow_mut() = Some(PluginServices {
+            hub_handle,
+            hub_stop: Some(hub_stop),
+            hub_runtime_dir,
+            extension_handle,
+            extension_stop: Some(extension_stop),
+            extension_runtime_dir: ext_runtime_dir,
+            supervisor,
+            host_endpoints: HashMap::new(),
+        });
+
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = ext_events.recv().await {
+                cx.update(|cx| windows.handle_extension_event(event, cx));
+            }
+        })
+        .detach();
+
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            while let Some((host_id, remote_epoch, run_id)) = focus_rx.recv().await {
+                cx.update(|cx| windows.route_plugin_focus(host_id, remote_epoch, run_id, cx));
+            }
+        })
+        .detach();
+
+        Ok(())
+    }
+
+    pub fn publish_hub_inventory(
+        &self,
+        host_id: Uuid,
+        epoch: Uuid,
+        label: String,
+        endpoint: ControlEndpoint,
+        inventory: &Inventory,
+    ) {
+        let mut guard = self.0.plugins.borrow_mut();
+        let Some(services) = guard.as_mut() else {
+            return;
+        };
+        services.host_endpoints.insert(host_id, endpoint);
+        services.hub_handle.upsert_host_snapshot(
+            host_id,
+            label,
+            inventory_to_hub_snapshot(host_id, epoch, inventory),
+        );
+    }
+
+    pub fn invoke_external_plugin_action(
+        &self,
+        plugin: &DiscoveredPlugin,
+        action_id: &str,
+    ) -> Result<()> {
+        let mut guard = self.0.plugins.borrow_mut();
+        let services = guard
+            .as_mut()
+            .context("Desktop plugin services are unavailable")?;
+        if !services.extension_handle.is_connected(&plugin.manifest.id) {
+            services.supervisor.spawn_plugin(
+                plugin,
+                &services.extension_runtime_dir,
+                Some(&services.hub_runtime_dir),
+            )?;
+            if !services.extension_handle.is_connected(&plugin.manifest.id) {
+                return Ok(());
+            }
+        }
+        services
+            .extension_handle
+            .invoke_action(&plugin.manifest.id, action_id.to_owned())
+    }
+
+    fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
+        match event {
+            ExtensionHostEvent::ToolbarUpserted(item) => {
+                let handles: Vec<_> = self
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
+                for handle in handles {
+                    let item = item.clone();
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.apply_plugin_toolbar_upsert(item, cx);
+                    });
+                }
+            }
+            ExtensionHostEvent::ToolbarRemoved { plugin_id, item_id } => {
+                let handles: Vec<_> = self
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
+                for handle in handles {
+                    let plugin_id = plugin_id.clone();
+                    let item_id = item_id.clone();
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.apply_plugin_toolbar_remove(&plugin_id, &item_id, cx);
+                    });
+                }
+            }
+            ExtensionHostEvent::FocusRequested {
+                host_id,
+                remote_epoch,
+                agent_run_id: Some(run_id),
+                ..
+            } => {
+                self.route_plugin_focus(host_id, remote_epoch, run_id, cx);
+            }
+            ExtensionHostEvent::FocusRequested { .. }
+            | ExtensionHostEvent::PluginConnected { .. }
+            | ExtensionHostEvent::PluginDisconnected { .. } => {}
+        }
+    }
+
+    fn route_plugin_focus(
+        &self,
+        host_id: Uuid,
+        remote_epoch: Uuid,
+        agent_run_id: Uuid,
+        cx: &mut App,
+    ) {
+        let endpoint = self
+            .0
+            .plugins
+            .borrow()
+            .as_ref()
+            .and_then(|services| services.host_endpoints.get(&host_id).cloned());
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        let (result, _) = oneshot::channel();
+        self.route_deck_focus(
+            endpoint,
+            FocusRequest {
+                run: corvid_protocol::wire::PresentedRunKey {
+                    host_id: host_id.to_string(),
+                    remote_epoch: remote_epoch.to_string(),
+                    agent_run_id: agent_run_id.to_string(),
+                },
+                result: result.into(),
+            },
+            cx,
+        );
     }
 
     fn route_deck_focus(&self, endpoint: ControlEndpoint, request: FocusRequest, cx: &mut App) {
@@ -514,6 +724,12 @@ impl DesktopWindows {
 
     pub fn start_shutdown(&self) -> Vec<watch::Receiver<()>> {
         self.0.quitting.set(true);
+        if let Some(mut services) = self.0.plugins.borrow_mut().take() {
+            services.extension_handle.retire_all();
+            services.hub_stop.take();
+            services.extension_stop.take();
+            services.supervisor.shutdown_all();
+        }
         let mut pending = self.0.closing.borrow().clone();
         pending.extend(
             self.0
@@ -750,6 +966,89 @@ async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint,
     }
 }
 
+struct DesktopHubActions {
+    focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
+}
+
+impl HubActionHandler for DesktopHubActions {
+    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+        self.focus_tx
+            .try_send((key.host_id, key.epoch, key.agent_run_id))
+            .map_err(|_| ("Busy".to_owned(), "Desktop focus queue is full".to_owned()))
+    }
+
+    fn acknowledge_attention(
+        &self,
+        _key: HubAttentionKey,
+    ) -> std::result::Result<(), (String, String)> {
+        Err((
+            "Unsupported".to_owned(),
+            "Attention acknowledgement is handled in the terminal".to_owned(),
+        ))
+    }
+}
+
+fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) -> HostSnapshot {
+    let mut agents = BTreeMap::new();
+    for agent in &inventory.agents {
+        if agent.parent_run_id.is_some() {
+            continue;
+        }
+        let Ok(agent_run_id) = Uuid::parse_str(&agent.agent_run_id) else {
+            continue;
+        };
+        let Ok(terminal_id) = Uuid::parse_str(&agent.terminal_id) else {
+            continue;
+        };
+        let Some(loc) = &agent.location else {
+            continue;
+        };
+        let (Ok(workspace_id), Ok(tab_id), Ok(pane_id)) = (
+            Uuid::parse_str(&loc.workspace_id),
+            Uuid::parse_str(&loc.tab_id),
+            Uuid::parse_str(&loc.pane_id),
+        ) else {
+            continue;
+        };
+        let program_status = inventory
+            .terminals
+            .iter()
+            .find(|t| t.terminal_id == agent.terminal_id)
+            .and_then(|t| t.program_status.clone());
+        let key = HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id,
+        };
+        agents.insert(
+            key,
+            HubAgentRecord {
+                key,
+                terminal_id,
+                workspace_id,
+                tab_id,
+                pane_id,
+                provider: agent.provider,
+                provider_id: agent.provider_id.clone(),
+                badge: agent.badge,
+                pending_requests: agent.pending_requests,
+                unverified_requests: agent.unverified_requests,
+                terminal_available: agent.terminal_available,
+                session_title: None,
+                program_status,
+                last_observed_unix_ms: agent.prompt_observed_unix_ms,
+                response_observed_unix_ms: agent.response_observed_unix_ms,
+            },
+        );
+    }
+    HostSnapshot {
+        epoch,
+        sequence: 0,
+        agents,
+        attention: BTreeMap::new(),
+    }
+}
+
 #[cfg(test)]
 mod startup_plan_tests {
     use super::*;
@@ -850,5 +1149,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    #[test]
+    fn converts_desktop_inventory_into_hub_snapshot() {
+        let host_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let terminal_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let tab_id = Uuid::new_v4();
+        let pane_id = Uuid::new_v4();
+
+        let inventory = Inventory {
+            workspaces: Vec::new(),
+            terminals: vec![corvid_protocol::wire::TerminalState {
+                terminal_id: terminal_id.to_string(),
+                ..Default::default()
+            }],
+            agents: vec![corvid_protocol::wire::AgentInfo {
+                agent_run_id: run_id.to_string(),
+                terminal_id: terminal_id.to_string(),
+                provider: corvid_protocol::wire::AgentProvider::Terminal as i32,
+                provider_id: Some("aider".into()),
+                badge: corvid_protocol::wire::AgentBadge::NeedsInput as i32,
+                pending_requests: 1,
+                terminal_available: true,
+                location: Some(corvid_protocol::wire::ViewSelection {
+                    workspace_id: workspace_id.to_string(),
+                    tab_id: tab_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                }),
+                ..Default::default()
+            }],
+            clients: Vec::new(),
+        };
+
+        let snapshot = inventory_to_hub_snapshot(host_id, epoch, &inventory);
+        assert_eq!(snapshot.epoch, epoch);
+        assert_eq!(snapshot.agents.len(), 1);
+        let record = snapshot.agents.values().next().unwrap();
+        assert_eq!(record.provider_id.as_deref(), Some("aider"));
+        assert_eq!(record.pending_requests, 1);
     }
 }

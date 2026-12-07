@@ -2,9 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use compio::io::util::Splittable;
-use compio::net::UnixStream;
 use compio::time::timeout;
-use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubAcknowledgeAttention, HubFocusAgent, HubTopic, ListHubAgents, ListHubAttention,
@@ -19,20 +17,19 @@ use uuid::Uuid;
 use crate::state::{
     HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubEvent,
 };
+use crate::transport::{self, ClientStream};
 use crate::wire;
 
 pub struct HubClient {
     session: Session,
-    reader: CompioFrameReader<UnixStream>,
-    writer: CompioFrameWriter<UnixStream>,
+    reader: CompioFrameReader<ClientStream>,
+    writer: CompioFrameWriter<ClientStream>,
     next_id: u64,
 }
 
 impl HubClient {
     pub async fn connect(runtime_dir: &Path, client_name: &str) -> Result<Self> {
-        let stream = RuntimeDir::open(runtime_dir)?
-            .connect_compio(SocketRole::Hub)
-            .await?;
+        let stream = transport::connect(runtime_dir).await?;
         let (read, write) = stream.split();
         let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
         let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
@@ -187,7 +184,7 @@ impl HubClient {
 
 pub struct HubEventStream {
     session: Session,
-    reader: CompioFrameReader<UnixStream>,
+    reader: CompioFrameReader<ClientStream>,
 }
 
 impl HubEventStream {

@@ -20,6 +20,7 @@ harness = false
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 corvid-async.workspace = true
+async-channel.workspace = true
 async-process.workspace = true
 anyhow.workspace = true
 compio.workspace = true
@@ -28,6 +29,7 @@ corvid-client.workspace = true
 corvid-companion.workspace = true
 corvid-core.workspace = true
 corvid-extension-host.workspace = true
+corvid-hub.workspace = true
 corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
 corvid-tui.workspace = true

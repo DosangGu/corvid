@@ -3,6 +3,7 @@ mod attach_args;
 mod companion;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod daemon_bootstrap;
+mod hub_cli;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
 mod retirement;
@@ -100,6 +101,8 @@ enum Command {
     },
     /// Check for or install a GitHub release.
     Update(update::Options),
+    /// Query or subscribe to the local Corvid Hub (JSON/NDJSON plugin bridge).
+    Hub(hub_cli::Options),
     /// Run or use the local controller companion.
     Companion(companion::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -292,6 +295,7 @@ pub fn run() -> ExitCode {
             corvid_update::macos::publish_managed(&root, &app)
         }
         Some(Command::Update(options)) => update::run(options),
+        Some(Command::Hub(options)) => hub_cli::run(options),
         Some(Command::Companion(companion)) => companion::dispatch(companion, daemon_runtime),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(Command::Linux(command)) => linux::execute(command, daemon_runtime, started),

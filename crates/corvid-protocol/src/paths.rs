@@ -1,6 +1,6 @@
 //! State and local endpoint locations shared by Corvid entry points.
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 use std::ffi::OsStr;
 #[cfg(any(test, target_os = "macos"))]
 use std::io;
@@ -16,6 +16,8 @@ use uuid::Uuid;
 mod tests;
 
 pub(crate) const RUNTIME_DIR: &str = "CORVID_RUNTIME_DIR";
+pub const HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
+pub const EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
 const VIEW_STATE_DIR: &str = "CORVID_VIEW_STATE_DIR";
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 const COMPANION_SOCKET_NAME: &str = "corvid-companion";
@@ -60,8 +62,8 @@ impl RuntimePath {
         &self.path
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    fn join(mut self, name: impl AsRef<OsStr>) -> Self {
+    #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+    pub fn join(mut self, name: impl AsRef<OsStr>) -> Self {
         self.path.push(name.as_ref());
         self
     }
@@ -285,6 +287,26 @@ pub fn state_directory(role: StateRole, explicit: Option<PathBuf>) -> Result<Pat
 /// Explicit selection precedes the environment, then the platform default.
 pub fn daemon_runtime(explicit: Option<PathBuf>) -> Result<DaemonRuntime> {
     Native::runtime(&System, explicit)
+}
+
+pub fn hub_runtime(explicit: Option<PathBuf>) -> Result<RuntimePath> {
+    scoped_runtime(&System, explicit, HUB_RUNTIME_DIR, "hub")
+}
+
+pub fn extension_runtime(explicit: Option<PathBuf>) -> Result<RuntimePath> {
+    scoped_runtime(&System, explicit, EXTENSION_RUNTIME_DIR, "ext")
+}
+
+fn scoped_runtime(
+    inputs: &impl PathInputs,
+    explicit: Option<PathBuf>,
+    env_var: &str,
+    subdir: &str,
+) -> Result<RuntimePath> {
+    if let Some(path) = explicit.or_else(|| inputs.nonempty(env_var)) {
+        return Ok(RuntimePath::direct(path));
+    }
+    Ok(Native::default_runtime(inputs)?.join(subdir))
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]

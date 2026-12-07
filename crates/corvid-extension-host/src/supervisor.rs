@@ -1,0 +1,205 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::discovery::DiscoveredPlugin;
+use crate::host::ExtensionRegistry;
+use crate::manifest::PluginKind;
+
+pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
+pub const ENV_PLUGIN_VERSION: &str = "CORVID_PLUGIN_VERSION";
+pub const ENV_EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
+pub const ENV_HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
+
+const MAX_CONSECUTIVE_CRASHES: u32 = 5;
+
+#[derive(Default)]
+pub struct PluginSupervisor {
+    children: HashMap<String, Child>,
+    crash_counts: HashMap<String, u32>,
+}
+
+impl PluginSupervisor {
+    pub fn spawn_plugin(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        extension_runtime_dir: &Path,
+        hub_runtime_dir: Option<&Path>,
+    ) -> Result<()> {
+        let plugin_id = &plugin.manifest.id;
+        if let Some(child) = self.children.get_mut(plugin_id) {
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(status)) => {
+                    self.children.remove(plugin_id);
+                    if !status.success() {
+                        let count = self.crash_counts.entry(plugin_id.clone()).or_insert(0);
+                        *count = count.saturating_add(1);
+                    } else {
+                        self.crash_counts.remove(plugin_id);
+                    }
+                }
+                Err(err) => {
+                    self.children.remove(plugin_id);
+                    return Err(err).context("checking plugin process state");
+                }
+            }
+        }
+
+        if self.crash_counts.get(plugin_id).copied().unwrap_or(0) >= MAX_CONSECUTIVE_CRASHES {
+            bail!(
+                "plugin '{plugin_id}' exceeded {MAX_CONSECUTIVE_CRASHES} consecutive crashes and is paused"
+            );
+        }
+
+        let executable = plugin
+            .executable
+            .as_ref()
+            .with_context(|| format!("plugin '{plugin_id}' has no executable entrypoint"))?;
+
+        let mut command = Command::new(executable);
+        if !plugin.root_dir.as_os_str().is_empty() {
+            command.current_dir(&plugin.root_dir);
+        }
+        command
+            .args(&plugin.manifest.entrypoint.args)
+            .env(ENV_PLUGIN_ID, &plugin.manifest.id)
+            .env(ENV_PLUGIN_VERSION, &plugin.manifest.version)
+            .env(ENV_EXTENSION_RUNTIME_DIR, extension_runtime_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        if let Some(hub_dir) = hub_runtime_dir {
+            command.env(ENV_HUB_RUNTIME_DIR, hub_dir);
+        }
+
+        let child = command
+            .spawn()
+            .with_context(|| format!("spawning plugin '{plugin_id}'"))?;
+        self.children.insert(plugin_id.clone(), child);
+        Ok(())
+    }
+
+    pub fn spawn_background_services(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_runtime_dir: &Path,
+        hub_runtime_dir: Option<&Path>,
+    ) -> Vec<(String, anyhow::Error)> {
+        let mut errors = Vec::new();
+        for plugin in registry.plugins() {
+            if plugin.executable.is_some()
+                && plugin
+                    .manifest
+                    .kind
+                    .contains(&PluginKind::BackgroundService)
+                && let Err(err) = self.spawn_plugin(plugin, extension_runtime_dir, hub_runtime_dir)
+            {
+                errors.push((plugin.manifest.id.clone(), err));
+            }
+        }
+        errors
+    }
+
+    pub fn is_running(&mut self, plugin_id: &str) -> bool {
+        let Some(child) = self.children.get_mut(plugin_id) else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                self.children.remove(plugin_id);
+                false
+            }
+        }
+    }
+
+    pub fn shutdown_all(&mut self) {
+        for (_, mut child) in self.children.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for PluginSupervisor {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::discovery::discover_in_dirs;
+
+    #[test]
+    fn spawns_plugin_with_env_vars_and_shuts_down() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("dummy");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let marker = plugin_dir.join("env.txt");
+        let script = plugin_dir.join("run.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$CORVID_PLUGIN_ID\" \"$CORVID_PLUGIN_VERSION\" \"$CORVID_EXTENSION_RUNTIME_DIR\" \"$CORVID_HUB_RUNTIME_DIR\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.dummy",
+                "name": "Dummy",
+                "version": "0.2.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.13.0",
+                "entrypoint": { "unix": "run.sh" },
+                "permissions": ["read.agents"]
+            }"#,
+        )
+        .unwrap();
+
+        let registry = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let ext_dir = dir.path().join("ext");
+        let hub_dir = dir.path().join("hub");
+        let mut supervisor = PluginSupervisor::default();
+        let errs = supervisor.spawn_background_services(&registry, &ext_dir, Some(&hub_dir));
+        assert!(errs.is_empty());
+        assert!(supervisor.is_running("community.dummy"));
+
+        for _ in 0..40 {
+            if marker.is_file() && std::fs::metadata(&marker).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            recorded.trim(),
+            format!(
+                "community.dummy|0.2.0|{}|{}",
+                ext_dir.display(),
+                hub_dir.display()
+            )
+        );
+
+        supervisor.shutdown_all();
+        assert!(!supervisor.is_running("community.dummy"));
+    }
+}
