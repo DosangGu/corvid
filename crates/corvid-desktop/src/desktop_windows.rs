@@ -966,6 +966,89 @@ async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint,
     }
 }
 
+struct DesktopHubActions {
+    focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
+}
+
+impl HubActionHandler for DesktopHubActions {
+    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+        self.focus_tx
+            .try_send((key.host_id, key.epoch, key.agent_run_id))
+            .map_err(|_| ("Busy".to_owned(), "Desktop focus queue is full".to_owned()))
+    }
+
+    fn acknowledge_attention(
+        &self,
+        _key: HubAttentionKey,
+    ) -> std::result::Result<(), (String, String)> {
+        Err((
+            "Unsupported".to_owned(),
+            "Attention acknowledgement is handled in the terminal".to_owned(),
+        ))
+    }
+}
+
+fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) -> HostSnapshot {
+    let mut agents = BTreeMap::new();
+    for agent in &inventory.agents {
+        if agent.parent_run_id.is_some() {
+            continue;
+        }
+        let Ok(agent_run_id) = Uuid::parse_str(&agent.agent_run_id) else {
+            continue;
+        };
+        let Ok(terminal_id) = Uuid::parse_str(&agent.terminal_id) else {
+            continue;
+        };
+        let Some(loc) = &agent.location else {
+            continue;
+        };
+        let (Ok(workspace_id), Ok(tab_id), Ok(pane_id)) = (
+            Uuid::parse_str(&loc.workspace_id),
+            Uuid::parse_str(&loc.tab_id),
+            Uuid::parse_str(&loc.pane_id),
+        ) else {
+            continue;
+        };
+        let program_status = inventory
+            .terminals
+            .iter()
+            .find(|t| t.terminal_id == agent.terminal_id)
+            .and_then(|t| t.program_status.clone());
+        let key = HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id,
+        };
+        agents.insert(
+            key,
+            HubAgentRecord {
+                key,
+                terminal_id,
+                workspace_id,
+                tab_id,
+                pane_id,
+                provider: agent.provider,
+                provider_id: agent.provider_id.clone(),
+                badge: agent.badge,
+                pending_requests: agent.pending_requests,
+                unverified_requests: agent.unverified_requests,
+                terminal_available: agent.terminal_available,
+                session_title: None,
+                program_status,
+                last_observed_unix_ms: agent.prompt_observed_unix_ms,
+                response_observed_unix_ms: agent.response_observed_unix_ms,
+            },
+        );
+    }
+    HostSnapshot {
+        epoch,
+        sequence: 0,
+        agents,
+        attention: BTreeMap::new(),
+    }
+}
+
 #[cfg(test)]
 mod startup_plan_tests {
     use super::*;
@@ -1108,88 +1191,5 @@ mod tests {
         let record = snapshot.agents.values().next().unwrap();
         assert_eq!(record.provider_id.as_deref(), Some("aider"));
         assert_eq!(record.pending_requests, 1);
-    }
-}
-
-struct DesktopHubActions {
-    focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
-}
-
-impl HubActionHandler for DesktopHubActions {
-    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
-        self.focus_tx
-            .try_send((key.host_id, key.epoch, key.agent_run_id))
-            .map_err(|_| ("Busy".to_owned(), "Desktop focus queue is full".to_owned()))
-    }
-
-    fn acknowledge_attention(
-        &self,
-        _key: HubAttentionKey,
-    ) -> std::result::Result<(), (String, String)> {
-        Err((
-            "Unsupported".to_owned(),
-            "Attention acknowledgement is handled in the terminal".to_owned(),
-        ))
-    }
-}
-
-fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) -> HostSnapshot {
-    let mut agents = BTreeMap::new();
-    for agent in &inventory.agents {
-        if agent.parent_run_id.is_some() {
-            continue;
-        }
-        let Ok(agent_run_id) = Uuid::parse_str(&agent.agent_run_id) else {
-            continue;
-        };
-        let Ok(terminal_id) = Uuid::parse_str(&agent.terminal_id) else {
-            continue;
-        };
-        let Some(loc) = &agent.location else {
-            continue;
-        };
-        let (Ok(workspace_id), Ok(tab_id), Ok(pane_id)) = (
-            Uuid::parse_str(&loc.workspace_id),
-            Uuid::parse_str(&loc.tab_id),
-            Uuid::parse_str(&loc.pane_id),
-        ) else {
-            continue;
-        };
-        let program_status = inventory
-            .terminals
-            .iter()
-            .find(|t| t.terminal_id == agent.terminal_id)
-            .and_then(|t| t.program_status.clone());
-        let key = HubAgentKey {
-            host_id,
-            epoch,
-            agent_run_id,
-        };
-        agents.insert(
-            key,
-            HubAgentRecord {
-                key,
-                terminal_id,
-                workspace_id,
-                tab_id,
-                pane_id,
-                provider: agent.provider,
-                provider_id: agent.provider_id.clone(),
-                badge: agent.badge,
-                pending_requests: agent.pending_requests,
-                unverified_requests: agent.unverified_requests,
-                terminal_available: agent.terminal_available,
-                session_title: None,
-                program_status,
-                last_observed_unix_ms: agent.prompt_observed_unix_ms,
-                response_observed_unix_ms: agent.response_observed_unix_ms,
-            },
-        );
-    }
-    HostSnapshot {
-        epoch,
-        sequence: 0,
-        agents,
-        attention: BTreeMap::new(),
     }
 }
