@@ -6,10 +6,11 @@ Start each independent task in a dedicated branch and Git worktree based on the
 latest `origin/main`. Make and validate the task's changes in that worktree,
 preserving unrelated work in other worktrees.
 
-- Do not commit or push task changes directly to `main` or directly to an
-  existing `feature/*` integration branch.
+- Do not commit or push task changes directly to `main`, an existing
+  `feature/*` integration branch, or an existing `release/*` maintenance branch.
 - Push the task branch and open one PR per coherent unit of work against `main`
-  (or against `feature/<name>` for a multi-PR feature sub-task).
+  (or against `feature/<name>` for a multi-PR feature sub-task, or against
+  `release/<major>.<minor>` for a patch release task).
 - Follow the PR's CI checks through completion and fix failures before declaring
   it ready for review. Report any checks that remain pending or blocked explicitly.
 - Hand off the PR URL with validation results and any limitations, and leave the
@@ -48,6 +49,55 @@ and CI triggers apply predictably.
 ruleset, which blocks force-pushes, requires PRs with resolved review threads
 and a passing `PR basics` status check, allows `merge` and `squash` merges, and
 permits creating and deleting `feature/*` branches.
+
+### Release Maintenance Branches (`release/<major>.<minor>`)
+
+Minor and major releases (`vX.Y.0`) are cut directly from `main`. Use an
+on-demand `release/<major>.<minor>` maintenance branch (for example
+`release/0.14`) only when patching the latest released minor line after `main`
+has already moved on with newer work. Reserve the `release/` prefix exclusively
+for these maintenance branches so branch protection and CI triggers apply
+predictably. Only the latest released minor line receives patches; once the next
+minor release ships, retire the previous `release/<major>.<minor>` branch.
+
+1. Create `release/<major>.<minor>` from the released tag (for example
+   `v0.14.0`; repository admin privileges are required because the
+   `release-branches` ruleset restricts branch creation) and push it to
+   `origin`.
+2. Land fix PRs in dedicated task branches and Git worktrees targeting
+   `origin/release/<major>.<minor>` (prefer fixing on `main` first and
+   cherry-picking when practical, or target `release/<major>.<minor>` directly
+   for urgent hotfixes). Matching `main`-equivalent PR CI workflows run
+   automatically; merge with **squash merge** (or a **merge commit**).
+3. Open a release preparation PR targeting `release/<major>.<minor>` (for
+   example `chore: prepare Corvid v0.14.1`) that updates `Cargo.toml`,
+   `Cargo.lock`, and `deploy/release-notes.md`, which triggers **Checks /
+   Release**.
+4. After merging the preparation PR, tag the merged commit `vX.Y.Z` on
+   `release/<major>.<minor>` and push the tag. **Publish Corvid Release**
+   qualifies the tag, publishes the GitHub Release (with SemVer-guarded
+   `--latest`), and publishes crates to crates.io.
+5. Back-merge `release/<major>.<minor>` into `main` via a **dedicated
+   back-merge branch cut from `origin/main`** (for example
+   `chore/backmerge-release-0.14` running `git merge --no-ff
+   origin/release/0.14`). Resolve any `Cargo.toml`, `Cargo.lock`, and
+   `deploy/release-notes.md` conflicts on that branch (keep `main`'s newer
+   version and release notes if `main` has already moved to a newer minor;
+   otherwise adopt the patch version while keeping `main`'s newer crates and
+   lockfile via `cargo update --workspace`). Merge the back-merge PR into `main`
+   using a **merge commit** (never squash merge) so Git preserves
+   `release/<major>.<minor>` as an ancestor of `main`.
+   - **Never** merge `main` into `release/<major>.<minor>`.
+   - **Never** rebase or force-push `release/<major>.<minor>`.
+6. TODO comments added on `release/<major>.<minor>` sync via the [TODO to Issue
+   workflow](../../.github/workflows/todo-to-issue.yml) when the release branch
+   is back-merged into `main`.
+
+`refs/heads/release/**` is protected by the `release-branches` repository
+ruleset, which blocks creation by non-admins, deletion, and force-pushes;
+requires PRs with at least one approving review, code owner review, resolved
+review threads, and a passing `PR basics` status check; and allows `merge` and
+`squash` merges.
 
 ## Commit and Pull Request Conventions
 

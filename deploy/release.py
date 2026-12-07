@@ -11,13 +11,24 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "DosangGu/corvid"
+SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?$"
+)
+
+
+def parse_version(version):
+    """Parse a SemVer string into (major, minor, patch, prerelease)."""
+    match = SEMVER_RE.fullmatch(version)
+    if match is None:
+        raise ValueError("Invalid workspace release version")
+    major, minor, patch, prerelease = match.groups()
+    return (int(major), int(minor), int(patch), prerelease)
 
 
 def validate():
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     version = workspace["package"]["version"]
-    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?", version):
-        raise ValueError("Invalid workspace release version")
+    parse_version(version)
     ref = os.environ.get("GITHUB_REF", "")
     if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
         raise ValueError("Tag and workspace version differ")
@@ -31,6 +42,40 @@ def validate():
 
 def gh(*arguments, **kwargs):
     return subprocess.run(["gh", *arguments, "--repo", REPOSITORY], text=True, **kwargs)
+
+
+def published_stable_versions():
+    """Return (major, minor, patch) tuples for all published non-prerelease GitHub releases."""
+    result = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{REPOSITORY}/releases?per_page=100"],
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    pages = json.loads(result.stdout)
+    releases = [item for page in pages for item in page] if pages and isinstance(pages[0], list) else pages
+    versions = []
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        tag_name = release.get("tag_name", "")
+        if not tag_name.startswith("v"):
+            continue
+        try:
+            major, minor, patch, prerelease = parse_version(tag_name[1:])
+        except ValueError:
+            continue
+        if prerelease is None:
+            versions.append((major, minor, patch))
+    return versions
+
+
+def should_mark_latest(version, published_versions):
+    """Return True if version is a stable release >= all published stable releases."""
+    major, minor, patch, prerelease = parse_version(version)
+    if prerelease is not None:
+        return False
+    return all((major, minor, patch) >= existing for existing in published_versions)
 
 
 def publish(directory):
@@ -63,9 +108,15 @@ def publish(directory):
     expected = {Path(path).name: Path(path).stat().st_size for path in files}
     if actual != expected:
         raise ValueError("Draft asset inventory does not match the release")
-    options = ["--title", tag, "--draft=false", "--prerelease=" + str("-" in version).lower()]
-    if "-" not in version:
-        options.append("--latest")
+    is_prerelease = parse_version(version)[3] is not None
+    is_latest = False if is_prerelease else should_mark_latest(version, published_stable_versions())
+    options = [
+        "--title",
+        tag,
+        "--draft=false",
+        f"--prerelease={str(is_prerelease).lower()}",
+        f"--latest={str(is_latest).lower()}",
+    ]
     gh("release", "edit", tag, *options, check=True)
 
 

@@ -258,7 +258,7 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 | --- | --- |
 | Any PR | **Checks / Basics** validates formatting, whitespace, and workspace version consistency. |
 | PR changes component or packaging inputs | Matching workflows run the [component or packaging checks](../contributing/ci-and-validation.md#pull-requests). |
-| PR to `main` updates `deploy/release-notes.md` | **Checks / Release** fails fast if the `main` base commit already failed in **Release check**; otherwise it builds the five release targets and runs live runtime and installer tests. |
+| PR to `main` or `release/**` updates `deploy/release-notes.md` | **Checks / Release** fails fast if a `main`-targeted PR's base commit already failed in **Release check**; otherwise it builds the five release targets and runs live runtime and installer tests. |
 | Manual **Run workflow** on **Checks / Release** | The same release qualification runs for the selected ref (and updates the **Release check** environment when run on `main`). |
 | Scheduled `main` check (4x daily) | **Checks / Release** runs if `main` has a new commit since the last **Release check** deployment and updates the **Release check** environment. |
 | Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release** (updating the **Release check** environment), then publishes the GitHub release and Cargo source packages to crates.io. |
@@ -279,9 +279,12 @@ check `corvid --version` on Linux, Windows, and macOS.
 Publication builds the actual release binaries and installers from the tag
 and validates their version, source revision, checksums, and asset inventory.
 The publication job creates a draft, uploads and verifies the asset inventory,
-and publishes the release. Only the publication job receives repository write
-permission. Re-running publication may repair an unpublished draft and refuses
-to overwrite an already published release.
+and publishes the release. `deploy/release.py publish` marks a stable GitHub
+Release as `Latest` only when no higher SemVer stable release is already
+published, so patch releases on an older minor line never overwrite `Latest`.
+Only the publication job receives repository write permission. Re-running
+publication may repair an unpublished draft and refuses to overwrite an already
+published release.
 
 ### Publish TUI source packages to crates.io
 

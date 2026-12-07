@@ -2,7 +2,7 @@ name: Checks / Desktop
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - '.github/workflows/checks-desktop.yml'
       - '.github/actions/apt-install/**'
