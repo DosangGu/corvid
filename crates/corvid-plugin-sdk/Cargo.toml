@@ -1,0 +1,32 @@
+[package]
+name = "corvid-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Out-of-process plugin SDK (sync and runtime-agnostic async) for Corvid"
+publish = ["crates-io"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+compio.workspace = true
+corvid-async.workspace = true
+corvid-extension-host.workspace = true
+corvid-hub.workspace = true
+corvid-protocol = { workspace = true, features = ["compio"] }
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
