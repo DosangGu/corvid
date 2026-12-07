@@ -130,6 +130,24 @@ impl ExtensionServerHandle {
         f(&mut inner.registry)
     }
 
+    pub fn replace_registry(&self, registry: ExtensionRegistry) {
+        let retire_txs: Vec<async_channel::Sender<OutboundCommand>> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.registry = registry;
+            inner
+                .peers
+                .iter()
+                .filter(|(plugin_id, _)| !inner.registry.is_enabled(plugin_id))
+                .map(|(_, peer)| peer.tx.clone())
+                .collect()
+        };
+        for tx in retire_txs {
+            let _ = tx.try_send(OutboundCommand::Retire {
+                controller_id: None,
+            });
+        }
+    }
+
     pub fn registry_snapshot(&self) -> Vec<ToolbarItemState> {
         self.inner.lock().unwrap().registry.toolbar_items().to_vec()
     }

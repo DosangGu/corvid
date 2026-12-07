@@ -90,7 +90,8 @@ impl PluginSupervisor {
     ) -> Vec<(String, anyhow::Error)> {
         let mut errors = Vec::new();
         for plugin in registry.plugins() {
-            if plugin.executable.is_some()
+            if registry.is_enabled(&plugin.manifest.id)
+                && plugin.executable.is_some()
                 && plugin
                     .manifest
                     .kind
@@ -101,6 +102,32 @@ impl PluginSupervisor {
             }
         }
         errors
+    }
+
+    pub fn stop_plugin(&mut self, plugin_id: &str) {
+        if let Some(mut child) = self.children.remove(plugin_id) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.crash_counts.remove(plugin_id);
+    }
+
+    pub fn reconcile(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_runtime_dir: &Path,
+        hub_runtime_dir: Option<&Path>,
+    ) -> Vec<(String, anyhow::Error)> {
+        let to_stop: Vec<String> = self
+            .children
+            .keys()
+            .filter(|id| !registry.is_enabled(id))
+            .cloned()
+            .collect();
+        for id in to_stop {
+            self.stop_plugin(&id);
+        }
+        self.spawn_background_services(registry, extension_runtime_dir, hub_runtime_dir)
     }
 
     pub fn is_running(&mut self, plugin_id: &str) -> bool {
