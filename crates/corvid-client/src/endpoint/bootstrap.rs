@@ -23,6 +23,9 @@ if ($env:OS -ne 'Windows_NT') { exit 70 }
 [Console]::WriteLine('Windows')
 "#;
 const MAX_RESPONSE: usize = 64;
+const MAX_PLUGIN_STDOUT: usize = 512 * 1024;
+const MAX_PLUGIN_STDIN: usize = 64 * 1024 * 1024;
+const PLUGIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BINARY: usize = 32 * 1024 * 1024;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -207,6 +210,57 @@ impl RemoteHost {
         Ok(())
     }
 
+    pub async fn probe_plugin_host(
+        &self,
+    ) -> Result<(HostPlatform, DaemonInstallation, &'static str)> {
+        let platform = self.probe_platform().await?;
+        let daemon = self
+            .probe_daemon(platform)
+            .await?
+            .context("Corvid is not installed on this remote host")?;
+        let target = self.probe_daemon_target(platform).await?;
+        Ok((platform, daemon, target))
+    }
+
+    pub async fn run_plugin_command(
+        &self,
+        platform: HostPlatform,
+        daemon: DaemonInstallation,
+        args: &[&str],
+        stdin_payload: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        validate_plugin_command_args(args)?;
+        if let Some(bytes) = stdin_payload {
+            ensure!(
+                bytes.len() <= MAX_PLUGIN_STDIN,
+                "plugin archive exceeds maximum transfer size"
+            );
+        }
+        let arguments = format!("plugin {}", args.join(" "));
+        let payload = stdin_payload.map(|bytes| (&[][..], bytes));
+        let output = super::native::command_output(
+            self.remote_command(&daemon_command(platform, daemon, &arguments))?,
+            payload,
+            MAX_PLUGIN_STDOUT + 1,
+            PLUGIN_COMMAND_TIMEOUT,
+            "remote plugin command timed out",
+        )
+        .await?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.diagnostic);
+            let message = detail.trim();
+            if message.is_empty() {
+                return Err(bootstrap_failure(output.status.code(), &output.diagnostic).into());
+            }
+            anyhow::bail!("{message}");
+        }
+        ensure!(
+            output.stdout.len() <= MAX_PLUGIN_STDOUT,
+            "remote plugin response is too large"
+        );
+        Ok(output.stdout)
+    }
+
     async fn bootstrap(&self, command: &str, payload: Option<(&[u8], &[u8])>) -> Result<Vec<u8>> {
         let output = super::native::command_output(
             self.remote_command(command)?,
@@ -225,6 +279,24 @@ impl RemoteHost {
         );
         Ok(output.stdout)
     }
+}
+
+fn validate_plugin_command_args(args: &[&str]) -> Result<()> {
+    ensure!(
+        !args.is_empty() && args.len() <= 12,
+        "invalid plugin command args"
+    );
+    for arg in args {
+        ensure!(
+            !arg.is_empty()
+                && arg.len() <= 128
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            "unsafe remote plugin argument '{arg}'"
+        );
+    }
+    Ok(())
 }
 
 fn validate_semver(version: &str) -> Result<()> {
@@ -1001,5 +1073,25 @@ mod tests {
         std::fs::write(&managed, b"existing").unwrap();
         assert_status(&invoke(&script, &archive), 74);
         assert_eq!(std::fs::read(&managed).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn validates_remote_plugin_command_arguments() {
+        assert!(validate_plugin_command_args(&["list", "--json"]).is_ok());
+        assert!(
+            validate_plugin_command_args(&[
+                "install-stdin",
+                "--sha256",
+                &"a".repeat(64),
+                "--id",
+                "community.sample",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(validate_plugin_command_args(&[]).is_err());
+        assert!(validate_plugin_command_args(&["list", "; rm -rf /"]).is_err());
+        assert!(validate_plugin_command_args(&["list", "$(whoami)"]).is_err());
+        assert!(validate_plugin_command_args(&["list", "bad\narg"]).is_err());
     }
 }

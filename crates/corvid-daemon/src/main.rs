@@ -1,4 +1,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod plugin_cli;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod cli {
     use std::path::PathBuf;
     use std::process::ExitCode;
@@ -58,6 +61,9 @@ mod cli {
         },
         /// Relay the interactive writer protocol over stdio.
         TerminalRelay,
+        /// Manage plugins on this host (hidden helper for remote Desktop).
+        #[command(hide = true)]
+        Plugin(super::plugin_cli::Options),
     }
 
     pub fn main() -> ExitCode {
@@ -146,6 +152,7 @@ mod cli {
                 let runtime = corvid_client::runtime_path(runtime)?;
                 compio::runtime::Runtime::new()?.block_on(corvid_client::compio_relay_tui(&runtime))
             }
+            Some(Command::Plugin(options)) => super::plugin_cli::run(options),
         }
     }
 }

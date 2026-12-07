@@ -24,6 +24,7 @@ anyhow.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
 corvid-companion.workspace = true
+corvid-extension-host = { workspace = true, default-features = false }
 corvid-plugin-sdk.workspace = true
 corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
 corvid-update.workspace = true
@@ -50,6 +51,7 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 corvid-daemon.workspace = true
 portable-pty.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
 
