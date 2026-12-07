@@ -7,6 +7,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Daemon Guide](guides/daemon.md) — Local Linux/Windows daemon usage, session restoration, systemd setup, and SSH notifications
 - [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, terminal preferences, and WezTerm pairing
 - [Corvid Agent Deck](guides/agent-deck.md) — Built-in Agents window, layouts, slot queue, tray/menu-bar items, and notifications
+- [Corvid Plugins & SDK](guides/plugins.md) — Out-of-process `plugin.json` manifests, `corvid-plugin-sdk` (sync + runtime-agnostic async), and `corvid hub --json` CLI bridge
 - [Provider Hooks and Observers](guides/providers.md) — Claude Code, Codex CLI, and Antigravity CLI hook setup and Corvid Collector
 - [Release Distribution, Installation, and Updates](guides/release-and-install.md) — Installers, Cargo install, macOS DMG, Windows Setup, updates, and publishing
 

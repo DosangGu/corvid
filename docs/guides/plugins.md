@@ -1,0 +1,68 @@
+# Corvid Plugins & `corvid-plugin-sdk`
+
+Corvid supports out-of-process plugins that extend Desktop with toolbar items, Settings entries, command palette actions, and independent surface windows while keeping `corvidd` as the sole authority over PTYs, terminal state, and input leases.
+
+## Security Boundary
+
+Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
+
+1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
+2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `OpenPluginSurface` / `RetirePlugin`, and request `FocusDesktopTarget`.
+
+Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema.
+
+## Plugin Manifest (`plugin.json`)
+
+Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.json` (or `%APPDATA%\corvid\plugins\<plugin-name>\plugin.json` on Windows):
+
+```json
+{
+  "schema_version": 1,
+  "id": "community.needs-input-badge",
+  "name": "Needs Input Badge",
+  "version": "0.1.0",
+  "publisher": "community",
+  "trust": "user",
+  "kind": ["background-service"],
+  "min_corvid_version": "0.14.0",
+  "entrypoint": {
+    "unix": "needs-input-badge",
+    "windows": "needs-input-badge.exe",
+    "args": []
+  },
+  "permissions": ["read.agents", "ui.toolbar"]
+}
+```
+
+- `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on toolbar/settings/command activation).
+- Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
+
+## Spawn Environment Variables
+
+When `PluginSupervisor` launches a plugin, it injects:
+
+- `CORVID_PLUGIN_ID`
+- `CORVID_PLUGIN_VERSION`
+- `CORVID_EXTENSION_RUNTIME_DIR`
+- `CORVID_HUB_RUNTIME_DIR`
+
+## Rust SDK (`corvid-plugin-sdk`)
+
+`crates/corvid-plugin-sdk` hides internal `prost` / `compio` details behind `serde`-serializable domain DTOs and an internal I/O worker + `async-channel`, exposing **both synchronous methods and runtime-agnostic `*_async` methods** (safe inside `tokio`, `compio`, `smol`, or `gpui`):
+
+- `HostClient::connect_from_env(&[...])`
+- `HubClient::connect_default("my-plugin")`
+- See `crates/corvid-plugin-sdk/examples/needs_input_badge.rs` for a complete example.
+
+## Language-Agnostic CLI Bridge (`corvid hub`)
+
+Non-Rust plugins (Python, Node/Bun, Go, Shell) can consume the exact same Hub DTOs over JSON/NDJSON:
+
+```bash
+corvid hub hosts --json
+corvid hub agents --json
+corvid hub attention --json
+corvid hub events --topics hosts,agents,attention --json
+corvid hub focus --host <UUID> --epoch <UUID> --run <UUID>
+corvid hub ack --host <UUID> --epoch <UUID> --run <UUID> --attention <ID>
+```

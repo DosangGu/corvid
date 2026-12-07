@@ -1533,6 +1533,7 @@ dependencies = [
  "corvid-companion",
  "corvid-core",
  "corvid-daemon",
+ "corvid-plugin-sdk",
  "corvid-protocol",
  "corvid-update",
  "crossterm",
