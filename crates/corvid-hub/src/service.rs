@@ -4,10 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use compio::io::util::Splittable;
-use compio::net::UnixStream;
 use compio::runtime::spawn;
 use compio::time::timeout;
-use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList, HubTopic, Pong,
@@ -20,6 +18,7 @@ use uuid::Uuid;
 
 use crate::extract::HostSnapshot;
 use crate::state::{HostConnectionState, HubAgentKey, HubAttentionKey, HubEvent, HubState};
+use crate::transport::{self, HubRuntime, ServerStream};
 use crate::wire;
 
 const MAX_PEERS: usize = 32;
@@ -202,7 +201,7 @@ fn event_topic(event: &HubEvent) -> i32 {
 }
 
 pub struct HubServer {
-    runtime: RuntimeDir,
+    runtime: HubRuntime,
     hub_id: Uuid,
     epoch: Uuid,
     actions: Arc<dyn HubActionHandler>,
@@ -216,7 +215,7 @@ impl HubServer {
         epoch: Uuid,
         actions: Arc<dyn HubActionHandler>,
     ) -> Result<(Self, HubHandle)> {
-        let runtime = RuntimeDir::create(runtime_dir)?;
+        let runtime = HubRuntime::create_all(runtime_dir)?;
         let handle = HubHandle::new();
         let server = Self {
             runtime,
@@ -233,41 +232,33 @@ impl HubServer {
         stop: async_channel::Receiver<()>,
         ready: Option<async_channel::Sender<()>>,
     ) -> Result<()> {
-        let instance = self.runtime.lock_instance()?;
-        let listener = instance.bind_compio(SocketRole::Hub).await?;
-        if let Some(tx) = ready {
-            let _ = tx.try_send(());
-        }
         let active_peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        loop {
-            let stream = corvid_async::select! {
-                _ = stop.recv() => break,
-                accepted = listener.accept() => accepted?,
-            };
-            let Some(stream) = stream else {
-                break;
-            };
+        let handle = self.handle;
+        let actions = self.actions;
+        let hub_id = self.hub_id.to_string();
+        let epoch = self.epoch.to_string();
+        transport::accept_loop(&self.runtime, stop, ready, |stream| {
             if active_peers.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PEERS {
-                continue;
+                return;
             }
             let peers = Arc::clone(&active_peers);
             peers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let handle = self.handle.clone();
-            let actions = Arc::clone(&self.actions);
-            let hub_id = self.hub_id.to_string();
-            let epoch = self.epoch.to_string();
+            let handle = handle.clone();
+            let actions = Arc::clone(&actions);
+            let hub_id = hub_id.clone();
+            let epoch = epoch.clone();
             spawn(async move {
                 let _ = serve_peer(stream, &hub_id, &epoch, handle, actions).await;
                 peers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             })
             .detach();
-        }
-        Ok(())
+        })
+        .await
     }
 }
 
 async fn serve_peer(
-    stream: UnixStream,
+    stream: ServerStream,
     hub_id: &str,
     epoch: &str,
     handle: HubHandle,

@@ -1,6 +1,5 @@
-#![cfg(unix)]
-
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
@@ -62,6 +61,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
     std::fs::create_dir(&runtime).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let actions = Arc::new(RecordingActions::default());

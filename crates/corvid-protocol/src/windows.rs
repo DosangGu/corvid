@@ -25,6 +25,8 @@ pub enum DaemonPipe {
     Collector,
     Upgrade,
     TerminalHost,
+    Hub,
+    Extension,
 }
 
 impl DaemonPipe {
@@ -36,6 +38,8 @@ impl DaemonPipe {
             Self::Collector => "corvid-daemon-v1-collector",
             Self::Upgrade => "corvid-daemon-v1-upgrade",
             Self::TerminalHost => "corvid-terminal-host-v1",
+            Self::Hub => "corvid-hub-v1",
+            Self::Extension => "corvid-extension-host-v1",
         }
     }
 
