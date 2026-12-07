@@ -42,6 +42,7 @@ impl HubDeckSession {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -59,6 +60,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("run");
         std::fs::create_dir(&runtime).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let (server, handle) = HubServer::new(
@@ -124,5 +126,42 @@ mod tests {
 
         drop(stop_tx);
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn sdk_hub_client_dogfoods_agent_deck_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("sdk-run");
+        std::fs::create_dir(&runtime).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (server, handle) = HubServer::new(
+            &runtime,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Arc::new(UnavailableActions),
+        )
+        .unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let server_thread = std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(server.run(stop_rx, Some(ready_tx)))
+        });
+        ready_rx.recv_blocking().unwrap();
+
+        let host_id = Uuid::new_v4();
+        handle.set_host_connection(host_id, "dogfood".into(), HostConnectionState::Ready);
+
+        let sdk = corvid_plugin_sdk::HubClient::connect(&runtime, "corvid-agent-deck").unwrap();
+        let sub = sdk
+            .subscribe(&[corvid_plugin_sdk::HubTopic::Hosts], true)
+            .unwrap();
+        assert_eq!(sub.initial_events().len(), 1);
+
+        drop(stop_tx);
+        server_thread.join().unwrap().unwrap();
     }
 }

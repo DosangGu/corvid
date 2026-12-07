@@ -1257,6 +1257,7 @@ dependencies = [
  "corvid-client",
  "corvid-companion",
  "corvid-hub",
+ "corvid-plugin-sdk",
  "corvid-presentation",
  "corvid-protocol",
  "corvid-update",
@@ -1427,6 +1428,8 @@ name = "corvid-extension-host"
 version = "0.14.0"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "compio",
  "corvid-agent-deck",
  "corvid-async",
  "corvid-client",
@@ -1457,6 +1460,24 @@ dependencies = [
 [[package]]
 name = "corvid-package-desktop"
 version = "0.14.0"
+
+[[package]]
+name = "corvid-plugin-sdk"
+version = "0.14.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "compio",
+ "corvid-async",
+ "corvid-extension-host",
+ "corvid-hub",
+ "corvid-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
 
 [[package]]
 name = "corvid-presentation"
