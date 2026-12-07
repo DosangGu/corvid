@@ -2,7 +2,7 @@ name: Checks / Core and daemon
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - '.github/workflows/checks-daemon.yml'
       - '.github/actions/apt-install/**'

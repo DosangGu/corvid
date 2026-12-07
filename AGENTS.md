@@ -46,9 +46,15 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
   (never rebase or force-push), and merge `feature/<name>` into `main` via a
   merge commit before cleanup. See
   [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
-- Never commit or push directly to `main` or directly to an existing
-  `feature/*` branch. Leave PRs open for review unless the user requests a
-  merge, and clean up local build artifacts, temporary files, and dedicated
+- For on-demand patch releases after `main` has moved on, create a
+  `release/<major>.<minor>` maintenance branch from the released tag (only the
+  latest released minor line receives patches; minor and major releases continue
+  from `main`), land fix and release-prep PRs against `release/<major>.<minor>`,
+  and back-merge into `main` via a dedicated back-merge PR using a merge commit.
+  See [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
+- Never commit or push directly to `main`, an existing `feature/*` branch, or an
+  existing `release/*` branch. Leave PRs open for review unless the user requests
+  a merge, and clean up local build artifacts, temporary files, and dedicated
   worktrees after completion.
 - Keep changes focused on the current task's objective; defer out-of-scope
   discoveries with `TODO: <unique, specific title>` comments.

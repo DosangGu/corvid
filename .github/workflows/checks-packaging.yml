@@ -2,7 +2,7 @@ name: Checks / Packaging
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - '.github/workflows/checks-packaging.yml'
       - '.gitattributes'
@@ -27,6 +27,7 @@ on:
       - 'tests/ui/macos/macos_dock_fixture.swift'
       - 'deploy/*package*.py'
       - 'deploy/release.py'
+      - 'deploy/test_release.py'
       - 'deploy/systemd/**'
       - 'deploy/test_icons.py'
       - 'deploy/test_install.py'
@@ -56,6 +57,7 @@ jobs:
           python3 deploy/test_icons.py
           python3 deploy/test_package.py
           python3 deploy/test_macos_package.py
+          python3 deploy/test_release.py
       - name: Check installer shell syntax
         run: |
           for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh; do

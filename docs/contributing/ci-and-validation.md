@@ -2,13 +2,14 @@
 
 ## Pull requests
 
-**Checks / Basics** runs automatically on PRs targeting `main` or `feature/**`
-and verifies whitespace, Rust formatting, Python script syntax and undefined
-names (`pyflakes3`), and workspace version consistency. Component workflows and
-**Checks / Release** run automatically only when the target branch is `main`
-(including the final `feature/<name>` → `main` PR) and, for component workflows,
-also require a path match for their source, shared dependencies, or build
-inputs. A documentation-only PR to `main` runs Basics.
+**Checks / Basics** runs automatically on PRs targeting `main`, `feature/**`,
+or `release/**` and verifies whitespace, Rust formatting, Python script syntax
+and undefined names (`pyflakes3`), and workspace version consistency. Component
+workflows and **Checks / Release** run automatically when the target branch is
+`main` (including the final `feature/<name>` → `main` PR) or `release/**` and,
+for component workflows, also require a path match for their source, shared
+dependencies, or build inputs. A documentation-only PR to `main` or
+`release/**` runs Basics.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
@@ -51,18 +52,18 @@ Record the job link, runner label, and queue duration in [issue #399](https://gi
 
 ## Release qualification
 
-Update `deploy/release-notes.md` in the version preparation PR to `main` to
-trigger **Checks / Release**. The same workflow also runs on `main` four times
-daily (every 6 hours) and can be dispatched manually to validate packaging or
-runtime changes. Runs on `main` and `v*` tag runs of **Publish Corvid Release**
-(which reuses **Checks / Release**) record their overall outcome in the
-**Release check** GitHub Environment after their qualification jobs complete. Scheduled runs check outside that environment
-whether `Release check` already
-recorded the same commit or has an active run for it, and skip re-running when
-it matches so the environment status is not overwritten. Pull request runs fail
-fast if the PR's `main` base commit already failed in the `Release check`
-environment (unless the PR modifies `.github/workflows/checks-release.yml`). It
-builds and tests release packages for Linux and Windows x64 and ARM64 and for
+Update `deploy/release-notes.md` in the version preparation PR to `main` or
+`release/**` to trigger **Checks / Release**. The same workflow also runs on
+`main` four times daily (every 6 hours) and can be dispatched manually to
+validate packaging or runtime changes. Runs on `main` and `v*` tag runs of
+**Publish Corvid Release** (which reuses **Checks / Release**) record their
+overall outcome in the **Release check** GitHub Environment after their
+qualification jobs complete. Scheduled runs check outside that environment
+whether `Release check` already recorded the same commit or has an active run
+for it, and skip re-running when it matches so the environment status is not
+overwritten. Pull request runs targeting `main` fail fast if the PR's `main`
+base commit already failed in the `Release check` environment (unless the PR
+modifies `.github/workflows/checks-release.yml`). It builds and tests release packages for Linux and Windows x64 and ARM64 and for
 Apple Silicon macOS, and verifies Cargo source packages on Linux, Windows, and
 macOS.
 
