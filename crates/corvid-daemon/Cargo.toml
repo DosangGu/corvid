@@ -28,6 +28,7 @@ base64.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
 corvid-core.workspace = true
+corvid-extension-host = { workspace = true, default-features = false }
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio"] }
 corvid-vt.workspace = true
 dunce.workspace = true

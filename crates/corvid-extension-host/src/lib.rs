@@ -1,27 +1,54 @@
+pub mod catalog;
 pub mod discovery;
+#[cfg(feature = "host-runtime")]
 pub mod host;
+pub mod installer;
 pub mod manifest;
 pub mod permissions;
+#[cfg(feature = "host-runtime")]
 pub mod server;
+pub mod state;
+#[cfg(feature = "host-runtime")]
 pub mod supervisor;
+#[cfg(feature = "host-runtime")]
 pub mod surface;
 
-pub use discovery::{DiscoveredPlugin, default_plugin_dirs, discover_in_dirs};
+pub use catalog::{
+    CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, GitHubRelease,
+    PreparedPluginPackage, RegistryIndex, ReleaseAsset, current_plugin_target,
+    download_and_verify_release, fetch_github_release, fetch_registry, select_release_asset,
+    validate_github_repo,
+};
+pub use discovery::{
+    DiscoveredPlugin, ENV_PLUGINS_DIR, default_plugin_dirs, discover_in_dirs,
+    primary_user_plugins_dir,
+};
+#[cfg(feature = "host-runtime")]
 pub use host::{CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState};
+pub use installer::{
+    ArchiveFormat, MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES, MAX_PLUGIN_ARCHIVE_BYTES,
+    PluginInventoryRecord, detect_archive_format, inspect_archive_manifest,
+    install_verified_archive, list_installed_plugins, parse_sha256sums, sha256_hex,
+    uninstall_plugin, validate_sha256_hex,
+};
 pub use manifest::{
     CommandContribution, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginContributions, PluginEntrypoint,
-    PluginKind, PluginManifest, PluginTrust, SCHEMA_VERSION, SettingsContribution,
+    PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SettingsContribution,
     ToolbarContribution,
 };
 pub use permissions::PluginPermission;
+#[cfg(feature = "host-runtime")]
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionServer, ExtensionServerHandle,
     ExtensionServerStream, connect_extension,
 };
+pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
+#[cfg(feature = "host-runtime")]
 pub use supervisor::{
     ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
     PluginSupervisor,
 };
+#[cfg(feature = "host-runtime")]
 pub use surface::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
     ExtensionHostSettings, FocusRequest, PluginSurfaceJob, builtin_agent_deck_manifest,

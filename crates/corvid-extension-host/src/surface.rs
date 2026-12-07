@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::manifest::{
     CommandContribution, PluginContributions, PluginEntrypoint, PluginKind, PluginManifest,
-    PluginTrust, SCHEMA_VERSION, SettingsContribution, ToolbarContribution,
+    PluginScope, PluginTrust, SCHEMA_VERSION, SettingsContribution, ToolbarContribution,
 };
 use crate::permissions::PluginPermission;
 
@@ -27,6 +27,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
         publisher: "corvid".into(),
         trust: PluginTrust::Bundled,
         kind: vec![PluginKind::UiSurface],
+        scope: BTreeSet::from([PluginScope::Local]),
         min_corvid_version: "0.13.0".into(),
         entrypoint: PluginEntrypoint {
             unix: Some("corvid-agent-deck".into()),

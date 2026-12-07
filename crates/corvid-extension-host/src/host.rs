@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
-use crate::discovery::{DiscoveredPlugin, default_plugin_dirs, discover_in_dirs};
+use crate::discovery::{
+    DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
+};
 use crate::manifest::PluginTrust;
 use crate::permissions::PluginPermission;
+use crate::state::PluginStoreState;
 use crate::surface::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
     builtin_agent_deck_manifest,
@@ -40,9 +44,10 @@ pub struct CommandEntryState {
     pub action_id: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ExtensionRegistry {
     plugins: Vec<DiscoveredPlugin>,
+    disabled: BTreeSet<String>,
     toolbar_items: Vec<ToolbarItemState>,
     settings_entries: Vec<SettingsEntryState>,
     command_entries: Vec<CommandEntryState>,
@@ -65,16 +70,31 @@ impl ExtensionRegistry {
                 },
             );
         }
-        Self::from_discovered(plugins)
+        let disabled = primary_user_plugins_dir()
+            .ok()
+            .and_then(|dir| PluginStoreState::load(&dir).ok())
+            .map(|state| state.disabled)
+            .unwrap_or_default();
+        Self::from_discovered_with_disabled(plugins, disabled)
     }
 
     pub fn from_discovered(plugins: Vec<DiscoveredPlugin>) -> Self {
+        Self::from_discovered_with_disabled(plugins, BTreeSet::new())
+    }
+
+    pub fn from_discovered_with_disabled(
+        plugins: Vec<DiscoveredPlugin>,
+        disabled: BTreeSet<String>,
+    ) -> Self {
         let mut toolbar_items = Vec::new();
         let mut settings_entries = Vec::new();
         let mut command_entries = Vec::new();
 
         for plugin in &plugins {
             let manifest = &plugin.manifest;
+            if manifest.trust != PluginTrust::Bundled && disabled.contains(&manifest.id) {
+                continue;
+            }
             for item in &manifest.contributions.toolbar {
                 toolbar_items.push(ToolbarItemState {
                     plugin_id: manifest.id.clone(),
@@ -111,6 +131,7 @@ impl ExtensionRegistry {
 
         Self {
             plugins,
+            disabled,
             toolbar_items,
             settings_entries,
             command_entries,
@@ -119,6 +140,14 @@ impl ExtensionRegistry {
 
     pub fn plugins(&self) -> &[DiscoveredPlugin] {
         &self.plugins
+    }
+
+    pub fn is_enabled(&self, plugin_id: &str) -> bool {
+        self.plugins.iter().any(|plugin| {
+            plugin.manifest.id == plugin_id
+                && (plugin.manifest.trust == PluginTrust::Bundled
+                    || !self.disabled.contains(plugin_id))
+        })
     }
 
     pub fn has_permission(&self, plugin_id: &str, permission: PluginPermission) -> bool {
@@ -199,6 +228,10 @@ impl ExtensionRegistry {
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
             .with_context(|| format!("unknown plugin '{plugin_id}'"))?;
+        ensure!(
+            plugin.manifest.trust == PluginTrust::Bundled || !self.disabled.contains(plugin_id),
+            "plugin '{plugin_id}' is disabled"
+        );
         ensure!(
             plugin.manifest.permissions.contains(&permission),
             "plugin '{plugin_id}' lacks required permission '{}'",

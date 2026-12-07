@@ -6,6 +6,7 @@ mod host_watch;
 mod management;
 mod naming;
 mod navigation;
+mod plugins_window;
 mod switcher;
 mod tab_bar;
 mod title;
@@ -358,6 +359,9 @@ pub struct WorkspaceView {
     alias: String,
     setup_focus: FocusHandle,
     management_focus: FocusHandle,
+    plugins_focus: FocusHandle,
+    plugins_search_focus: FocusHandle,
+    plugins_repo_focus: FocusHandle,
     alias_focus: FocusHandle,
     hosts: std::io::Result<Vec<SshAlias>>,
     host_scan: Option<Task<()>>,
@@ -389,6 +393,8 @@ pub struct WorkspaceView {
     terminal_window: WindowHandle<Self>,
     management_window: Option<WindowHandle<management::ManagementView>>,
     management_page: management::Page,
+    plugins_window: Option<WindowHandle<plugins_window::PluginsView>>,
+    plugins_state: plugins_window::PluginsState,
     zoom_pane: bool,
     navigation: Option<navigation::Overlay>,
     leader: bool,
@@ -450,6 +456,9 @@ impl WorkspaceView {
             },
             setup_focus,
             management_focus: cx.focus_handle(),
+            plugins_focus: cx.focus_handle(),
+            plugins_search_focus: cx.focus_handle(),
+            plugins_repo_focus: cx.focus_handle(),
             alias_focus: cx.focus_handle(),
             hosts: Ok(Vec::new()),
             host_scan: None,
@@ -483,6 +492,8 @@ impl WorkspaceView {
             terminal_window: window.window_handle().downcast().expect("workspace window"),
             management_window: None,
             management_page: management::Page::Connections,
+            plugins_window: None,
+            plugins_state: plugins_window::PluginsState::default(),
             zoom_pane: false,
             navigation: None,
             leader: false,
@@ -1067,6 +1078,15 @@ impl WorkspaceView {
         if self.extensions.upsert_toolbar_item(item).is_ok() {
             cx.notify();
         }
+    }
+
+    pub(crate) fn apply_plugin_registry_reload(
+        &mut self,
+        registry: corvid_extension_host::ExtensionRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        self.extensions = registry;
+        cx.notify();
     }
 
     pub(crate) fn apply_plugin_toolbar_remove(

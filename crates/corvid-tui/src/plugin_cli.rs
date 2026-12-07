@@ -1,0 +1,278 @@
+use std::io::Read;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use corvid_extension_host::{
+    MAX_PLUGIN_ARCHIVE_BYTES, PluginInventoryRecord, PluginStoreState, current_plugin_target,
+    default_plugin_dirs, download_and_verify_release, install_verified_archive,
+    list_installed_plugins, primary_user_plugins_dir, uninstall_plugin, validate_sha256_hex,
+};
+use corvid_protocol::valid_plugin_id;
+
+#[derive(Args)]
+pub struct Options {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List installed plugins (bundled and user).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify SHA-256, and install a plugin from GitHub Releases.
+    Install {
+        /// GitHub repository in owner/repo format.
+        repo: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a SHA-256 verified plugin archive read from stdin.
+    #[command(hide = true)]
+    InstallStdin {
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall a user-installed plugin.
+    Remove {
+        plugin_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a user-installed plugin.
+    Enable {
+        plugin_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a user-installed plugin.
+    Disable {
+        plugin_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn run(options: Options) -> Result<u32> {
+    match options.command {
+        Command::List { json } => {
+            let records = list_plugins()?;
+            if json {
+                println!("{}", serde_json::to_string(&records)?);
+            } else {
+                print_records(&records);
+            }
+            Ok(0)
+        }
+        Command::Install {
+            repo,
+            version,
+            yes,
+            json,
+        } => {
+            let target = current_plugin_target()?;
+            let prepared = download_and_verify_release(&repo, version.as_deref(), target)?;
+            if !yes {
+                eprintln!(
+                    "Plugin '{}' ({}) v{} from {}",
+                    prepared.manifest.name,
+                    prepared.manifest.id,
+                    prepared.manifest.version,
+                    prepared.repo
+                );
+                eprintln!("SHA-256: {}", prepared.sha256);
+                let perms: Vec<&str> = prepared
+                    .manifest
+                    .permissions
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect();
+                eprintln!("Permissions: {}", perms.join(", "));
+                eprint!("Install this plugin? [y/N]: ");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    bail!("plugin installation cancelled");
+                }
+            }
+            let user_dir = primary_user_plugins_dir()?;
+            let record = install_verified_archive(
+                &prepared.archive_bytes,
+                &prepared.sha256,
+                &user_dir,
+                Some(&prepared.manifest.id),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!(
+                    "Installed {} ({}) v{}",
+                    record.name, record.id, record.version
+                );
+            }
+            Ok(0)
+        }
+        Command::InstallStdin { sha256, id, json } => {
+            validate_sha256_hex(&sha256.to_ascii_lowercase())?;
+            if let Some(plugin_id) = id.as_deref() {
+                ensure!(
+                    valid_plugin_id(plugin_id),
+                    "invalid plugin id '{plugin_id}'"
+                );
+            }
+            let mut archive_bytes = Vec::new();
+            let mut limited = std::io::stdin()
+                .lock()
+                .take((MAX_PLUGIN_ARCHIVE_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut archive_bytes)
+                .context("reading plugin archive from stdin")?;
+            ensure!(
+                archive_bytes.len() <= MAX_PLUGIN_ARCHIVE_BYTES,
+                "plugin archive exceeds {} bytes",
+                MAX_PLUGIN_ARCHIVE_BYTES
+            );
+            let user_dir = primary_user_plugins_dir()?;
+            let record =
+                install_verified_archive(&archive_bytes, &sha256, &user_dir, id.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("Installed {} v{}", record.id, record.version);
+            }
+            Ok(0)
+        }
+        Command::Remove { plugin_id, json } => {
+            let user_dir = primary_user_plugins_dir()?;
+            let removed = uninstall_plugin(&user_dir, &plugin_id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "id": plugin_id, "removed": removed })
+                );
+            } else if removed {
+                println!("Removed plugin {plugin_id}");
+            } else {
+                println!("Plugin {plugin_id} was not installed");
+            }
+            Ok(0)
+        }
+        Command::Enable { plugin_id, json } => set_enabled(&plugin_id, true, json),
+        Command::Disable { plugin_id, json } => set_enabled(&plugin_id, false, json),
+    }
+}
+
+fn list_plugins() -> Result<Vec<PluginInventoryRecord>> {
+    let exe = std::env::current_exe().ok();
+    let (bundled, _) = default_plugin_dirs(exe.as_deref());
+    let user_dir = primary_user_plugins_dir()?;
+    list_installed_plugins(&bundled, &user_dir)
+}
+
+fn set_enabled(plugin_id: &str, enabled: bool, json: bool) -> Result<u32> {
+    ensure!(
+        valid_plugin_id(plugin_id),
+        "invalid plugin id '{plugin_id}'"
+    );
+    let user_dir = primary_user_plugins_dir()?;
+    let mut state = PluginStoreState::load(&user_dir)?;
+    state.set_enabled(plugin_id, enabled);
+    state.save(&user_dir)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "id": plugin_id, "enabled": enabled })
+        );
+    } else {
+        println!(
+            "Plugin {plugin_id} {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+    Ok(0)
+}
+
+fn print_records(records: &[PluginInventoryRecord]) {
+    if records.is_empty() {
+        println!("No plugins installed.");
+        return;
+    }
+    for record in records {
+        let status = if record.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        println!(
+            "{}\t{}\t{}\t{}",
+            record.id, record.version, status, record.name
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use corvid_extension_host::{PluginScope, sha256_hex};
+
+    use super::*;
+
+    #[test]
+    fn install_remove_and_toggle_state_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{
+            "schema_version": 1,
+            "id": "community.cli-test",
+            "name": "CLI Test",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local", "remote"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "cli-bin", "windows": "cli-bin.exe" },
+            "permissions": ["read.hosts"]
+        }"#;
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(Cursor::new(&mut tar_buf));
+            for (name, data) in [
+                ("plugin.json", manifest.as_bytes()),
+                ("cli-bin", b"#!/bin/sh\n"),
+                ("cli-bin.exe", b"MZ"),
+            ] {
+                let mut hdr = tar::Header::new_ustar();
+                hdr.set_entry_type(tar::EntryType::Regular);
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                builder.append_data(&mut hdr, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let sha = sha256_hex(&tar_buf);
+        let record =
+            install_verified_archive(&tar_buf, &sha, dir.path(), Some("community.cli-test"))
+                .unwrap();
+        assert!(record.scope.contains(&PluginScope::Remote));
+
+        let mut state = PluginStoreState::load(dir.path()).unwrap();
+        state.set_enabled("community.cli-test", false);
+        state.save(dir.path()).unwrap();
+        let listed = list_installed_plugins(&[], dir.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].enabled);
+
+        assert!(uninstall_plugin(dir.path(), "community.cli-test").unwrap());
+    }
+}

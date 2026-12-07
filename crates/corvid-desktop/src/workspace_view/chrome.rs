@@ -19,6 +19,7 @@ pub(super) enum MenuAction {
     SplitDown,
     Zoom,
     Settings,
+    Plugins,
     UpgradeDaemon,
     RestartPane,
     RestartAllOutdatedPanes,
@@ -82,6 +83,7 @@ impl WorkspaceView {
                 "",
             ),
             (MenuAction::Settings, "Settings…", ""),
+            (MenuAction::Plugins, "Plugins…", ""),
         ];
         if ui.as_ref().is_some_and(|ui| {
             !ui.direct_mode && ui.restore_supported && !ui.changing && ui.selected.is_some()
@@ -195,6 +197,7 @@ impl WorkspaceView {
             MenuAction::SplitDown => self.create(Target::SplitAxis(SplitAxis::Vertical as i32)),
             MenuAction::Zoom => self.zoom_pane = !self.zoom_pane,
             MenuAction::Settings => self.open_management(management::Page::Connections, window, cx),
+            MenuAction::Plugins => self.open_plugins(window, cx),
             MenuAction::UpgradeDaemon => {
                 if let Some(session) = &self.session {
                     session.upgrade_daemon();

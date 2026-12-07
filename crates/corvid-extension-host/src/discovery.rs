@@ -1,13 +1,43 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
+
 use crate::manifest::{MAX_PLUGINS, PluginEntrypoint, PluginManifest, PluginTrust};
+
+pub const ENV_PLUGINS_DIR: &str = "CORVID_PLUGINS_DIR";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
     pub manifest: PluginManifest,
     pub root_dir: PathBuf,
     pub executable: Option<PathBuf>,
+}
+
+pub fn primary_user_plugins_dir() -> Result<PathBuf> {
+    if let Some(override_dir) = std::env::var_os(ENV_PLUGINS_DIR).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_dir));
+    }
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .context("APPDATA is not set")?;
+        Ok(PathBuf::from(appdata).join("corvid").join("plugins"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("corvid").join("plugins"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("corvid")
+            .join("plugins"))
+    }
 }
 
 pub fn default_plugin_dirs(current_exe: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -20,24 +50,8 @@ pub fn default_plugin_dirs(current_exe: Option<&Path>) -> (Vec<PathBuf>, Vec<Pat
     }
 
     let mut user = Vec::new();
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            user.push(PathBuf::from(appdata).join("corvid").join("plugins"));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            user.push(PathBuf::from(xdg).join("corvid").join("plugins"));
-        } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            user.push(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("corvid")
-                    .join("plugins"),
-            );
-        }
+    if let Ok(primary) = primary_user_plugins_dir() {
+        user.push(primary);
     }
 
     (bundled, user)
