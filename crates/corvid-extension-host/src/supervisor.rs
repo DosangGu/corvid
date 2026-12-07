@@ -130,12 +130,11 @@ impl Drop for PluginSupervisor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::discovery::discover_in_dirs;
 
-    #[cfg(unix)]
     #[test]
     fn spawns_plugin_with_env_vars_and_shuts_down() {
         use std::os::unix::fs::PermissionsExt;
