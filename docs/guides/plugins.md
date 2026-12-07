@@ -35,7 +35,27 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 ```
 
 - `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on toolbar/settings/command activation).
+- Optional `"scope"` supports `["local"]`, `["remote"]`, or `["local", "remote"]` to indicate whether the plugin is intended for local Desktop hosts, remote SSH/WSL daemon hosts, or both.
 - Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
+
+## Installing & Managing Plugins (Desktop & CLI)
+
+### Top-Level `Corvid Plugins` Window
+Open `⋯ → Plugins…` (or `Ctrl+]` → `Plugins`) to manage plugins independently from `Settings…`:
+
+- **Target Host Selector**: Switch between `Local` and connected `SSH` / `WSL` hosts.
+- **Installed**: View Bundled/User plugins, scope, and permissions; enable, disable, or remove user plugins with live hot reload (no Desktop restart required).
+- **Browse**: Search the curated `registry.json` index or enter any GitHub `owner/repo` directly, review the requested permissions and SHA-256 fingerprint, and install.
+- **Remote SSH/WSL Installs**: Desktop downloads and verifies the target OS/arch release archive + `SHA256SUMS` locally, then streams the verified archive over SSH/WSL stdin to `corvid plugin install-stdin --sha256 <hex>` so remote hosts do not need outbound internet access.
+
+### CLI (`corvid plugin`)
+```bash
+corvid plugin list [--json]
+corvid plugin install <owner/repo> [--version <tag>] [--yes] [--json]
+corvid plugin enable <plugin-id> [--json]
+corvid plugin disable <plugin-id> [--json]
+corvid plugin remove <plugin-id> [--json]
+```
 
 ## Spawn Environment Variables
 

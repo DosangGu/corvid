@@ -261,6 +261,34 @@ impl DesktopWindows {
             .invoke_action(&plugin.manifest.id, action_id.to_owned())
     }
 
+    pub fn reload_plugins(&self, cx: &mut App) -> Result<ExtensionRegistry> {
+        let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
+        if let Some(services) = self.0.plugins.borrow_mut().as_mut() {
+            services.extension_handle.replace_registry(registry.clone());
+            for (plugin_id, error) in services.supervisor.reconcile(
+                &registry,
+                &services.extension_runtime_dir,
+                Some(&services.hub_runtime_dir),
+            ) {
+                eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
+            }
+        }
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        for handle in handles {
+            let updated = registry.clone();
+            let _ = handle.update(cx, |view, _, cx| {
+                view.apply_plugin_registry_reload(updated, cx);
+            });
+        }
+        Ok(registry)
+    }
+
     fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
         match event {
             ExtensionHostEvent::ToolbarUpserted(item) => {
