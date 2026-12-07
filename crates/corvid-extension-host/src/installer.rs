@@ -367,7 +367,7 @@ fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
         let Some(name) = entry.enclosed_name() else {
             bail!("plugin archive contains unsafe zip entry path");
         };
-        let Some(rel) = sanitize_relative_path(name)? else {
+        let Some(rel) = sanitize_relative_path(&name)? else {
             continue;
         };
         if entry.is_dir() {
