@@ -679,12 +679,6 @@ mod tests {
         std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
 
         let runtime = dir.path().join("ext-run");
-        std::fs::create_dir(&runtime).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
 
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(
             &[dir.path().join("plugins")],
