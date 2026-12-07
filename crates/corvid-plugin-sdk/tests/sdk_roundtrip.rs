@@ -35,15 +35,6 @@ impl HubActionHandler for RecordingActions {
     }
 }
 
-fn prepare_runtime_dir(path: &std::path::Path) {
-    std::fs::create_dir_all(path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-}
-
 fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid) -> HubAgentRecord {
     HubAgentRecord {
         key: HubAgentKey {
@@ -72,7 +63,6 @@ fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid) -> HubAgentRecord {
 fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("hub-run");
-    prepare_runtime_dir(&runtime);
 
     let actions = Arc::new(RecordingActions::default());
     let (server, handle) = HubServer::new(
@@ -231,7 +221,6 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     .unwrap();
 
     let runtime = dir.path().join("ext-run");
-    prepare_runtime_dir(&runtime);
 
     let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
     let host_id = Uuid::new_v4();

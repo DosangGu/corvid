@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use corvid_hub::{
@@ -60,9 +58,6 @@ fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid, provider_id: &str) -> 
 async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_input() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
-    std::fs::create_dir(&runtime).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let actions = Arc::new(RecordingActions::default());
     let hub_id = Uuid::new_v4();
