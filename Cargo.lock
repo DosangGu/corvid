@@ -1438,11 +1438,16 @@ dependencies = [
  "corvid-companion",
  "corvid-presentation",
  "corvid-protocol",
+ "flate2",
+ "hex",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
+ "tar",
  "tempfile",
  "uuid",
+ "zip",
 ]
 
 [[package]]

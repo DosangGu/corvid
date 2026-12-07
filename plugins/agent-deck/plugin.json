@@ -6,6 +6,7 @@
   "publisher": "corvid",
   "trust": "bundled",
   "kind": ["ui-surface"],
+  "scope": ["local"],
   "min_corvid_version": "0.13.0",
   "entrypoint": {
     "unix": "corvid-agent-deck",

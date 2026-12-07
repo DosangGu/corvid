@@ -1,0 +1,559 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use corvid_protocol::valid_plugin_id;
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::discovery::discover_in_dirs;
+use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
+use crate::permissions::PluginPermission;
+use crate::state::PluginStoreState;
+
+pub const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_FILES: usize = 512;
+pub const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
+const BUNDLED_AGENT_DECK_ID: &str = "corvid.agent-deck";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    TarGz,
+    Zip,
+    Tar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInventoryRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub trust: PluginTrust,
+    pub kind: Vec<PluginKind>,
+    #[serde(default)]
+    pub scope: BTreeSet<PluginScope>,
+    #[serde(default)]
+    pub permissions: BTreeSet<PluginPermission>,
+    pub enabled: bool,
+    pub executable_present: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn validate_sha256_hex(sha256: &str) -> Result<()> {
+    ensure!(
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid SHA-256 digest"
+    );
+    Ok(())
+}
+
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Result<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let filename = rest.trim_start().trim_start_matches('*');
+        if filename == asset_name {
+            let normalized = hash.to_ascii_lowercase();
+            validate_sha256_hex(&normalized)?;
+            return Ok(normalized);
+        }
+    }
+    bail!("SHA256SUMS does not contain an entry for '{asset_name}'")
+}
+
+pub fn detect_archive_format(bytes: &[u8]) -> Result<ArchiveFormat> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(ArchiveFormat::TarGz);
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return Ok(ArchiveFormat::Zip);
+    }
+    if bytes.len() >= 265 && &bytes[257..262] == b"ustar" {
+        return Ok(ArchiveFormat::Tar);
+    }
+    bail!("unsupported plugin archive format (expected .tar.gz, .tar, or .zip)")
+}
+
+pub fn inspect_archive_manifest(
+    archive_bytes: &[u8],
+    expected_sha256: &str,
+    require_current_entrypoint: bool,
+) -> Result<PluginManifest> {
+    verify_archive_bytes(archive_bytes, expected_sha256)?;
+    let staging = tempfile::tempdir()?;
+    let root = extract_archive_to_dir(archive_bytes, staging.path())?;
+    let manifest = PluginManifest::load_from_file(&root.join("plugin.json"), PluginTrust::User)?;
+    if require_current_entrypoint {
+        ensure!(
+            resolve_current_entrypoint(&root, &manifest).is_some(),
+            "plugin '{}' does not include an executable entrypoint for this platform",
+            manifest.id
+        );
+    }
+    Ok(manifest)
+}
+
+pub fn install_verified_archive(
+    archive_bytes: &[u8],
+    expected_sha256: &str,
+    user_plugins_dir: &Path,
+    expected_plugin_id: Option<&str>,
+) -> Result<PluginInventoryRecord> {
+    verify_archive_bytes(archive_bytes, expected_sha256)?;
+    fs::create_dir_all(user_plugins_dir).with_context(|| {
+        format!(
+            "failed to create plugins directory {}",
+            user_plugins_dir.display()
+        )
+    })?;
+
+    let staging = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(user_plugins_dir)?;
+    let extracted_root = extract_archive_to_dir(archive_bytes, staging.path())?;
+    let manifest =
+        PluginManifest::load_from_file(&extracted_root.join("plugin.json"), PluginTrust::User)?;
+
+    ensure!(
+        manifest.id != BUNDLED_AGENT_DECK_ID,
+        "cannot overwrite bundled plugin '{}'",
+        manifest.id
+    );
+    if let Some(expected_id) = expected_plugin_id {
+        ensure!(
+            manifest.id == expected_id,
+            "archive plugin id '{}' does not match expected '{}'",
+            manifest.id,
+            expected_id
+        );
+    }
+
+    let executable_rel =
+        resolve_current_entrypoint(&extracted_root, &manifest).with_context(|| {
+            format!(
+                "plugin '{}' does not include an executable entrypoint for this platform",
+                manifest.id
+            )
+        })?;
+    #[cfg(unix)]
+    ensure_unix_executable(&extracted_root.join(&executable_rel))?;
+    #[cfg(not(unix))]
+    let _ = executable_rel;
+
+    let install_dir = user_plugins_dir.join(&manifest.id);
+    if install_dir.symlink_metadata().is_ok() {
+        let meta = fs::symlink_metadata(&install_dir)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to replace symlinked plugin directory {}",
+            install_dir.display()
+        );
+    }
+
+    let backup_dir = if install_dir.exists() {
+        let backup = user_plugins_dir.join(format!(".backup-{}", manifest.id));
+        if backup.exists() {
+            fs::remove_dir_all(&backup)?;
+        }
+        fs::rename(&install_dir, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    let move_result = fs::rename(&extracted_root, &install_dir);
+    if let Err(err) = move_result {
+        if let Some(backup) = backup_dir {
+            let _ = fs::rename(&backup, &install_dir);
+        }
+        return Err(err).context("moving staged plugin into plugins directory");
+    }
+    if let Some(backup) = backup_dir {
+        let _ = fs::remove_dir_all(backup);
+    }
+
+    let mut state = PluginStoreState::load(user_plugins_dir)?;
+    state.set_enabled(&manifest.id, true);
+    state.save(user_plugins_dir)?;
+
+    Ok(PluginInventoryRecord {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        publisher: manifest.publisher.clone(),
+        trust: manifest.trust,
+        kind: manifest.kind.clone(),
+        scope: manifest.scope.clone(),
+        permissions: manifest.permissions.clone(),
+        enabled: true,
+        executable_present: true,
+        description: manifest
+            .contributions
+            .settings
+            .as_ref()
+            .map(|s| s.description.clone()),
+    })
+}
+
+pub fn uninstall_plugin(user_plugins_dir: &Path, plugin_id: &str) -> Result<bool> {
+    ensure!(
+        valid_plugin_id(plugin_id),
+        "invalid plugin id '{plugin_id}'"
+    );
+    ensure!(
+        plugin_id != BUNDLED_AGENT_DECK_ID,
+        "cannot uninstall bundled plugin '{plugin_id}'"
+    );
+    let target = user_plugins_dir.join(plugin_id);
+    if target.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(&target)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "refusing to remove non-directory plugin path {}",
+        target.display()
+    );
+    fs::remove_dir_all(&target)?;
+
+    let mut state = PluginStoreState::load(user_plugins_dir)?;
+    if state.set_enabled(plugin_id, true) {
+        state.save(user_plugins_dir)?;
+    }
+    Ok(true)
+}
+
+pub fn list_installed_plugins(
+    bundled_dirs: &[PathBuf],
+    user_plugins_dir: &Path,
+) -> Result<Vec<PluginInventoryRecord>> {
+    let state = PluginStoreState::load(user_plugins_dir)?;
+    let discovered = discover_in_dirs(bundled_dirs, &[user_plugins_dir.to_path_buf()]);
+    Ok(discovered
+        .into_iter()
+        .map(|plugin| {
+            let enabled = plugin.manifest.trust == PluginTrust::Bundled
+                || state.is_enabled(&plugin.manifest.id);
+            PluginInventoryRecord {
+                id: plugin.manifest.id,
+                name: plugin.manifest.name,
+                version: plugin.manifest.version,
+                publisher: plugin.manifest.publisher,
+                trust: plugin.manifest.trust,
+                kind: plugin.manifest.kind,
+                scope: plugin.manifest.scope,
+                permissions: plugin.manifest.permissions,
+                enabled,
+                executable_present: plugin.executable.is_some(),
+                description: plugin
+                    .manifest
+                    .contributions
+                    .settings
+                    .map(|s| s.description),
+            }
+        })
+        .collect())
+}
+
+fn verify_archive_bytes(archive_bytes: &[u8], expected_sha256: &str) -> Result<()> {
+    ensure!(
+        !archive_bytes.is_empty() && archive_bytes.len() <= MAX_PLUGIN_ARCHIVE_BYTES,
+        "plugin archive is empty or exceeds {} bytes",
+        MAX_PLUGIN_ARCHIVE_BYTES
+    );
+    let normalized = expected_sha256.to_ascii_lowercase();
+    validate_sha256_hex(&normalized)?;
+    ensure!(
+        sha256_hex(archive_bytes) == normalized,
+        "plugin archive SHA-256 mismatch"
+    );
+    Ok(())
+}
+
+fn extract_archive_to_dir(archive_bytes: &[u8], dest: &Path) -> Result<PathBuf> {
+    let format = detect_archive_format(archive_bytes)?;
+    match format {
+        ArchiveFormat::TarGz => {
+            let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+            extract_tar_stream(decoder, dest)?;
+        }
+        ArchiveFormat::Tar => {
+            extract_tar_stream(Cursor::new(archive_bytes), dest)?;
+        }
+        ArchiveFormat::Zip => {
+            extract_zip_stream(archive_bytes, dest)?;
+        }
+    }
+    locate_plugin_root(dest)
+}
+
+fn extract_tar_stream<R: Read>(reader: R, dest: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
+        let rel_path = sanitize_relative_path(&entry.path()?)?;
+        if entry_type.is_dir() {
+            if let Some(rel) = rel_path {
+                fs::create_dir_all(dest.join(rel))?;
+            }
+            continue;
+        }
+        ensure!(
+            entry_type.is_file(),
+            "plugin archive contains unsupported non-regular entry"
+        );
+        let Some(rel) = rel_path else {
+            bail!("plugin archive contains invalid empty file path");
+        };
+        file_count = file_count.saturating_add(1);
+        ensure!(
+            file_count <= MAX_ARCHIVE_FILES,
+            "plugin archive exceeds maximum of {MAX_ARCHIVE_FILES} files"
+        );
+        let size = entry.header().size()?;
+        total_bytes = total_bytes.saturating_add(size);
+        ensure!(
+            total_bytes <= MAX_EXTRACTED_BYTES,
+            "plugin archive extracted size exceeds {MAX_EXTRACTED_BYTES} bytes"
+        );
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = fs::File::create(&out_path)?;
+        let mut limited = (&mut entry).take(size.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)?;
+        ensure!(copied == size, "plugin tar entry size mismatch");
+    }
+    Ok(())
+}
+
+fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        ensure!(
+            !entry.is_symlink(),
+            "plugin archive contains unsupported symlink entry"
+        );
+        let Some(name) = entry.enclosed_name() else {
+            bail!("plugin archive contains unsafe zip entry path");
+        };
+        let Some(rel) = sanitize_relative_path(name)? else {
+            continue;
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(dest.join(rel))?;
+            continue;
+        }
+        file_count = file_count.saturating_add(1);
+        ensure!(
+            file_count <= MAX_ARCHIVE_FILES,
+            "plugin archive exceeds maximum of {MAX_ARCHIVE_FILES} files"
+        );
+        let size = entry.size();
+        total_bytes = total_bytes.saturating_add(size);
+        ensure!(
+            total_bytes <= MAX_EXTRACTED_BYTES,
+            "plugin archive extracted size exceeds {MAX_EXTRACTED_BYTES} bytes"
+        );
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = fs::File::create(&out_path)?;
+        let mut limited = (&mut entry).take(MAX_EXTRACTED_BYTES.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)?;
+        ensure!(copied == size, "plugin zip entry size mismatch");
+    }
+    Ok(())
+}
+
+fn sanitize_relative_path(path: &Path) -> Result<Option<PathBuf>> {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe path in plugin archive: {}", path.display());
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
+}
+
+fn locate_plugin_root(extracted: &Path) -> Result<PathBuf> {
+    if extracted.join("plugin.json").is_file() {
+        return Ok(extracted.to_path_buf());
+    }
+    let mut top_dirs = Vec::new();
+    for entry in fs::read_dir(extracted)? {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            top_dirs.push(entry.path());
+        }
+    }
+    if top_dirs.len() == 1 && top_dirs[0].join("plugin.json").is_file() {
+        return Ok(top_dirs.remove(0));
+    }
+    bail!("plugin archive does not contain plugin.json at its root")
+}
+
+fn resolve_current_entrypoint(root: &Path, manifest: &PluginManifest) -> Option<PathBuf> {
+    let relative = if cfg!(windows) {
+        manifest.entrypoint.windows.as_deref()
+    } else if cfg!(target_os = "macos") {
+        manifest
+            .entrypoint
+            .macos_app
+            .as_deref()
+            .or(manifest.entrypoint.unix.as_deref())
+    } else {
+        manifest.entrypoint.unix.as_deref()
+    }?;
+    let path = root.join(relative);
+    path.is_file().then(|| PathBuf::from(relative))
+}
+
+#[cfg(unix)]
+fn ensure_unix_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut perms = fs::metadata(path)?.permissions();
+    let mode = perms.mode();
+    if mode & 0o111 == 0 {
+        perms.set_mode(mode | 0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    fn sample_manifest_json(id: &str) -> String {
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "{id}",
+                "name": "Sample Plugin",
+                "version": "1.2.3",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["local", "remote"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": {{
+                    "unix": "sample-bin",
+                    "windows": "sample-bin.exe"
+                }},
+                "permissions": ["read.hosts", "read.agents"]
+            }}"#
+        )
+    }
+
+    fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for (name, bytes) in entries {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, name, *bytes).unwrap();
+        }
+        let gz = builder.into_inner().unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn parses_sha256sums_and_installs_lists_and_uninstalls_tar_gz() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest_json("community.sample");
+        let archive = build_tar_gz(&[
+            ("sample/plugin.json", manifest.as_bytes()),
+            ("sample/sample-bin", b"#!/bin/sh\nexit 0\n"),
+            ("sample/sample-bin.exe", b"MZ"),
+        ]);
+        let sha = sha256_hex(&archive);
+        let sums = format!("{sha}  sample-linux.tar.gz\n");
+        assert_eq!(parse_sha256sums(&sums, "sample-linux.tar.gz").unwrap(), sha);
+
+        let record =
+            install_verified_archive(&archive, &sha, dir.path(), Some("community.sample")).unwrap();
+        assert_eq!(record.id, "community.sample");
+        assert_eq!(record.version, "1.2.3");
+        assert!(record.enabled);
+        assert!(record.scope.contains(&PluginScope::Remote));
+
+        let listed = list_installed_plugins(&[], dir.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "community.sample");
+
+        assert!(uninstall_plugin(dir.path(), "community.sample").unwrap());
+        assert!(list_installed_plugins(&[], dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_sha_mismatch_and_zip_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_tar_gz(&[(
+            "plugin.json",
+            sample_manifest_json("community.bad").as_bytes(),
+        )]);
+        let wrong_sha = "0".repeat(64);
+        assert!(install_verified_archive(&archive, &wrong_sha, dir.path(), None).is_err());
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            writer
+                .start_file("../evil", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let zip_sha = sha256_hex(&zip_bytes);
+        assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
+    }
+}

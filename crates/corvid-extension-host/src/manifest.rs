@@ -25,6 +25,13 @@ pub enum PluginKind {
     BackgroundService,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginScope {
+    Local,
+    Remote,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginEntrypoint {
     #[serde(default)]
@@ -81,6 +88,8 @@ pub struct PluginManifest {
     pub publisher: String,
     pub trust: PluginTrust,
     pub kind: Vec<PluginKind>,
+    #[serde(default)]
+    pub scope: BTreeSet<PluginScope>,
     pub min_corvid_version: String,
     pub entrypoint: PluginEntrypoint,
     #[serde(default)]
