@@ -56,11 +56,8 @@ impl Peer {
             output.status.success(),
             "cannot check the running Agent Deck version"
         );
-        let found = std::str::from_utf8(&output.stdout)?
-            .trim()
-            .strip_prefix("corvid-agent-deck ")
-            .context("unexpected Agent Deck version response")?;
-        if Version::parse(found)?.cmp_precedence(current).is_ge() {
+        let found = crate::parse_version_response(std::str::from_utf8(&output.stdout)?)?;
+        if found.cmp_precedence(current).is_ge() {
             return Ok(None);
         }
         let handle = self.handle.as_ref().map_err(|error| {

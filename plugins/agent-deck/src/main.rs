@@ -19,7 +19,11 @@ use corvid_companion::monitor::{self, Scope};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Corvid Agent Deck agent status display")]
+#[command(
+    name = "corvid-agent-deck",
+    version,
+    about = "Corvid Agent Deck agent status display"
+)]
 struct Options {
     /// Existing companion configuration; Desktop supplies its verified host scope.
     #[arg(long)]
@@ -175,4 +179,22 @@ fn main() -> Result<()> {
         preferences,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Options;
+
+    #[test]
+    fn version_output_uses_binary_name_and_parses() {
+        let rendered = Options::command().render_version();
+        assert_eq!(
+            rendered.trim(),
+            format!("corvid-agent-deck {}", env!("CARGO_PKG_VERSION"))
+        );
+        let parsed = corvid_agent_deck::parse_version_response(&rendered).unwrap();
+        assert_eq!(parsed.to_string(), env!("CARGO_PKG_VERSION"));
+    }
 }

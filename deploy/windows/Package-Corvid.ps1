@@ -56,7 +56,7 @@ try {
         throw 'Supply revision-matched Linux and Windows daemon directories for both x64 and ARM64. Only native runtimes can be built here.'
     }
     $packages = @('-p', 'corvid-desktop', '-p', 'corvid-update')
-    if (!$WithoutAgentDeck) { $packages += @('-p', 'corvid-agent-deck') }
+    if (!$WithoutAgentDeck) { $packages += @('-p', 'corvid-agent-deck-ui') }
     cargo build --locked --release --target $target @packages
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
     $output = Join-Path $metadata.target_directory 'windows-dist'
