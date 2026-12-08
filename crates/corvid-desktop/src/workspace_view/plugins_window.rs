@@ -1,14 +1,19 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use super::*;
 use anyhow::Context as _;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost};
 use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, PluginInventoryRecord, PluginScope, PluginStoreState,
-    PluginTrust, PreparedPluginPackage, RegistryIndex, builtin_agent_deck_manifest,
-    current_plugin_target, default_plugin_dirs, download_and_verify_release, fetch_registry,
-    install_verified_archive, list_installed_plugins, primary_user_plugins_dir, uninstall_plugin,
-    validate_github_repo,
+    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER, PluginInventoryRecord,
+    PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage, RegistryIndex,
+    builtin_agent_deck_manifest, current_plugin_target, default_plugin_dirs,
+    download_and_verify_release, ensure_first_party_github_repo, fetch_registry,
+    install_verified_archive, is_first_party_github_owner, list_installed_plugins,
+    parse_github_repo, primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
 };
 use gpui::{Bounds, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size};
+
+const MAX_SEARCH_INPUT_BYTES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PluginPage {
@@ -60,15 +65,19 @@ pub(super) struct PluginsState {
     installed: Vec<PluginInventoryRecord>,
     installed_loading: bool,
     installed_error: Option<String>,
+    expanded_plugins: HashSet<String>,
     catalog: Option<RegistryIndex>,
     catalog_loading: bool,
     catalog_error: Option<String>,
+    github_results: Vec<CatalogPluginEntry>,
+    github_searching: bool,
+    github_search_error: Option<String>,
     search_query: String,
-    repo_input: String,
     status_message: Option<String>,
     busy: bool,
     installed_task: Option<Task<()>>,
     catalog_task: Option<Task<()>>,
+    github_search_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
 }
 
@@ -81,15 +90,19 @@ impl Default for PluginsState {
             installed: Vec::new(),
             installed_loading: false,
             installed_error: None,
+            expanded_plugins: HashSet::new(),
             catalog: None,
             catalog_loading: false,
             catalog_error: None,
+            github_results: Vec::new(),
+            github_searching: false,
+            github_search_error: None,
             search_query: String::new(),
-            repo_input: String::new(),
             status_message: None,
             busy: false,
             installed_task: None,
             catalog_task: None,
+            github_search_task: None,
             action_task: None,
         }
     }
@@ -114,7 +127,7 @@ impl Render for PluginsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(cx.global::<Appearance>().rem_size());
         self.owner
-            .update(cx, |owner, cx| owner.plugins_ui(cx))
+            .update(cx, |owner, cx| owner.plugins_ui(window, cx))
             .unwrap_or_else(|_| div().id("plugins-unavailable"))
     }
 }
@@ -148,10 +161,10 @@ impl WorkspaceView {
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(780.), px(600.)),
+                    size(px(800.), px(600.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(600.), px(440.))),
+                window_min_size: Some(size(px(620.), px(440.))),
                 ..Default::default()
             };
             let plugins_owner = owner.clone();
@@ -299,6 +312,40 @@ impl WorkspaceView {
             });
         }));
         cx.notify();
+    }
+
+    fn search_github_catalog(&mut self, query: String, cx: &mut Context<Self>) {
+        self.plugins_state.github_searching = true;
+        self.plugins_state.github_search_error = None;
+        self.plugins_state.github_search_task = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { search_github_plugins(&query) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.plugins_state.github_searching = false;
+                match result {
+                    Ok(entries) => {
+                        view.plugins_state.github_results = entries;
+                        view.plugins_state.github_search_error = None;
+                    }
+                    Err(error) => {
+                        view.plugins_state.github_search_error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn submit_browse_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.plugins_state.search_query.trim().to_owned();
+        if parse_github_repo(&query).is_ok() {
+            self.install_plugin_from_repo(query, window, cx);
+        } else {
+            self.search_github_catalog(query, cx);
+        }
     }
 
     fn toggle_plugin_enabled(&mut self, plugin_id: String, enable: bool, cx: &mut Context<Self>) {
@@ -485,8 +532,15 @@ impl WorkspaceView {
         if self.plugins_state.busy {
             return;
         }
-        let repo = repo.trim().to_owned();
-        if let Err(error) = validate_github_repo(&repo) {
+        let parsed = match parse_github_repo(&repo) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.plugins_state.catalog_error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(error) = ensure_first_party_github_repo(&parsed) {
             self.plugins_state.catalog_error = Some(format!("{error:#}"));
             cx.notify();
             return;
@@ -514,16 +568,20 @@ impl WorkspaceView {
             },
         };
 
+        let slug = parsed.slug();
+        let tag = parsed.tag;
         self.plugins_state.busy = true;
         self.plugins_state.catalog_error = None;
-        self.plugins_state.status_message = Some(format!("Downloading & verifying {repo}…"));
+        self.plugins_state.status_message = Some(format!("Downloading & verifying {slug}…"));
         let window_handle = window.window_handle();
 
         self.plugins_state.action_task = Some(cx.spawn(async move |view, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(async move { download_and_verify_release(&repo, None, &target_triple) })
-                .await;
+            let prepared =
+                cx.background_executor()
+                    .spawn(async move {
+                        download_and_verify_release(&slug, tag.as_deref(), &target_triple)
+                    })
+                    .await;
 
             let package = match prepared {
                 Ok(package) => package,
@@ -702,56 +760,52 @@ impl WorkspaceView {
             return;
         }
 
-        let editing_search = self.plugins_search_focus.is_focused(window);
-        let editing_repo = self.plugins_repo_focus.is_focused(window);
-        if !editing_search && !editing_repo {
+        if !self.plugins_search_focus.is_focused(window) {
             return;
         }
 
         cx.stop_propagation();
-        let target_buf = if editing_repo {
-            &mut self.plugins_state.repo_input
-        } else {
-            &mut self.plugins_state.search_query
-        };
-
-        if key.key == "enter" && editing_repo {
-            let repo = self.plugins_state.repo_input.clone();
-            self.install_plugin_from_repo(repo, window, cx);
+        let buf = &mut self.plugins_state.search_query;
+        if key.key == "enter" {
+            self.submit_browse_input(window, cx);
             return;
         } else if key.key == "backspace" {
-            target_buf.pop();
+            buf.pop();
         } else if ((cfg!(target_os = "macos") && key.modifiers.platform) || key.modifiers.control)
             && shortcuts::key(key) == "v"
         {
             if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let cleaned = sanitize_paste_text(&value);
-                if target_buf.len() + cleaned.len() <= 128 {
-                    target_buf.push_str(&cleaned);
+                if buf.len() + cleaned.len() <= MAX_SEARCH_INPUT_BYTES {
+                    buf.push_str(&cleaned);
                 }
             }
         } else if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform {
             let value = key.key_char.as_deref().unwrap_or(&key.key);
             if value.len() == 1
-                && target_buf.len() < 128
+                && buf.len() < MAX_SEARCH_INPUT_BYTES
                 && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
             {
-                target_buf.push_str(value);
+                buf.push_str(value);
             }
         }
         cx.notify();
     }
 
-    fn plugins_ui(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn plugins_ui(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.global::<Appearance>().palette();
         let targets = self.available_plugin_targets();
+        let installed_count = self.plugins_state.installed.len();
         let pages = [
-            (PluginPage::Installed, "Installed"),
-            (PluginPage::Browse, "Browse"),
+            (
+                PluginPage::Installed,
+                format!("Installed ({installed_count})"),
+            ),
+            (PluginPage::Browse, "Browse".to_owned()),
         ];
         let content = match self.plugins_state.page {
             PluginPage::Installed => self.plugins_installed_panel(cx),
-            PluginPage::Browse => self.plugins_browse_panel(cx),
+            PluginPage::Browse => self.plugins_browse_panel(window, cx),
         };
 
         div()
@@ -761,61 +815,25 @@ impl WorkspaceView {
             .tab_group()
             .capture_key_down(cx.listener(Self::plugins_key_down))
             .flex()
-            .flex_col()
             .size_full()
             .bg(rgb(theme.background))
             .text_color(rgb(theme.text))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_none()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(ui_px(8.))
-                    .px(ui_px(16.))
-                    .py(ui_px(10.))
+                    .w(ui_px(196.))
+                    .p(ui_px(12.))
+                    .gap(ui_px(10.))
                     .bg(rgb(theme.panel))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .text_size(ui_px(13.))
-                            .text_color(rgb(MUTED))
-                            .child("Target host:"),
-                    )
-                    .children(targets.into_iter().map(|target| {
-                        let selected = self.plugins_state.target == target;
-                        let label = target.label();
-                        let id = format!("plugin-host-{}", target.id_suffix());
-                        button(id, label, selected).on_click(cx.listener(move |view, _, _, cx| {
-                            view.select_plugin_target(target.clone(), cx);
-                        }))
-                    }))
-                    .child(
-                        button("refresh-plugin-hosts", "Refresh", false).on_click(cx.listener(
-                            |view, _, _, cx| {
-                                view.refresh_hosts(cx);
-                                #[cfg(windows)]
-                                view.refresh_wsl(cx);
-                                view.refresh_installed_plugins(true, cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
+                    .border_r_1()
+                    .border_color(rgb(theme.border))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .flex_none()
-                            .w(ui_px(164.))
-                            .p(ui_px(12.))
-                            .gap(ui_px(6.))
-                            .bg(rgb(theme.panel))
+                            .gap(ui_px(4.))
                             .children(pages.into_iter().map(|(page, label)| {
                                 button(
                                     format!("plugin-tab-{label}"),
@@ -831,29 +849,88 @@ impl WorkspaceView {
                                 ))
                             })),
                     )
+                    .child(div().h(px(1.)).bg(rgb(theme.border)))
                     .child(
                         div()
-                            .id("plugins-body")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(ui_px(4.))
+                            .child(
+                                div()
+                                    .text_size(ui_px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child("TARGET HOST"),
+                            )
+                            .child(button("refresh-plugin-hosts", "↻", false).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.refresh_hosts(cx);
+                                    #[cfg(windows)]
+                                    view.refresh_wsl(cx);
+                                    view.refresh_installed_plugins(true, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("plugin-host-list")
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .p(ui_px(20.))
-                            .gap(ui_px(14.))
-                            .when_some(self.plugins_state.status_message.clone(), |body, msg| {
-                                body.child(
-                                    div()
-                                        .p(ui_px(10.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(theme.panel))
-                                        .text_size(ui_px(13.))
-                                        .child(msg),
-                                )
-                            })
-                            .child(content),
+                            .gap(ui_px(4.))
+                            .children(targets.into_iter().map(|target| {
+                                let selected = self.plugins_state.target == target;
+                                let label = target.label();
+                                let id = format!("plugin-host-{}", target.id_suffix());
+                                div()
+                                    .id(id)
+                                    .focusable()
+                                    .tab_index(0)
+                                    .px(ui_px(10.))
+                                    .py(ui_px(6.))
+                                    .rounded_md()
+                                    .truncate()
+                                    .bg(rgb(if selected {
+                                        theme.active_surface
+                                    } else {
+                                        theme.panel
+                                    }))
+                                    .text_color(rgb(if selected {
+                                        theme.text
+                                    } else {
+                                        theme.muted
+                                    }))
+                                    .text_size(ui_px(13.))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(theme.active_surface))
+                                            .text_color(rgb(theme.text))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.select_plugin_target(target.clone(), cx);
+                                    }))
+                            })),
                     ),
+            )
+            .child(
+                div()
+                    .id("plugins-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(ui_px(24.))
+                    .gap(ui_px(16.))
+                    .when_some(self.plugins_state.status_message.clone(), |body, msg| {
+                        body.child(notice_banner(msg, theme.panel, theme.accent, theme.text))
+                    })
+                    .child(content),
             )
     }
 
@@ -873,56 +950,54 @@ impl WorkspaceView {
                 .map(|(_, _, triple)| triple.clone()),
         };
 
+        let subtitle = match target_triple {
+            Some(triple) => format!("{} · {}", self.plugins_state.target.label(), triple),
+            None => self.plugins_state.target.label(),
+        };
+
         let mut panel = div().flex().flex_col().gap(ui_px(12.)).child(
             div()
                 .flex()
-                .items_center()
+                .items_baseline()
                 .justify_between()
-                .child(div().text_size(ui_px(18.)).child(format!(
-                    "Installed on {}",
-                    self.plugins_state.target.label()
-                )))
-                .when_some(target_triple, |hdr, triple| {
-                    hdr.child(
-                        div()
-                            .text_size(ui_px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(triple),
-                    )
-                }),
+                .gap(ui_px(12.))
+                .child(div().text_size(ui_px(20.)).child("Installed"))
+                .child(
+                    div()
+                        .text_size(ui_px(12.))
+                        .text_color(rgb(theme.muted))
+                        .child(subtitle),
+                ),
         );
 
         if self.plugins_state.installed_loading {
             return panel.child(
                 div()
                     .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("Loading installed plugins…"),
             );
         }
 
         if let Some(error) = &self.plugins_state.installed_error {
-            panel = panel.child(
-                div()
-                    .p(ui_px(10.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme.panel))
-                    .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
-                    .child(error.clone()),
-            );
+            panel = panel.child(notice_banner(
+                error.clone(),
+                theme.panel,
+                theme.attention,
+                theme.text,
+            ));
         }
 
         if self.plugins_state.installed.is_empty() {
             return panel.child(
                 div()
                     .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("No plugins installed on this host. Switch to Browse to install one."),
             );
         }
 
-        let open_actions: std::collections::HashMap<String, (String, String)> = self
+        let open_actions: HashMap<String, (String, String)> = self
             .extensions
             .settings_entries()
             .iter()
@@ -935,154 +1010,228 @@ impl WorkspaceView {
             .collect();
 
         panel.children(self.plugins_state.installed.iter().map(|record| {
-            let trust = match record.trust {
-                PluginTrust::Bundled => "Bundled",
-                PluginTrust::User => "User",
-            };
-            let scope_label = format_scope(&record.scope);
-            let perms: String = record
-                .permissions
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let status = if record.enabled {
-                "Enabled"
-            } else {
-                "Disabled"
-            };
             let plugin_id = record.id.clone();
             let plugin_name = record.name.clone();
             let enabled = record.enabled;
             let open_entry = open_actions.get(&record.id).cloned();
+            let has_open = local_connected && enabled && open_entry.is_some();
+            let has_user_actions = record.trust == PluginTrust::User;
+            let expanded = self.plugins_state.expanded_plugins.contains(&record.id);
 
-            div()
+            let badge_text = if record.trust == PluginTrust::Bundled {
+                Some("Built-in")
+            } else if !enabled {
+                Some("Disabled")
+            } else {
+                None
+            };
+
+            let scope_label = format_scope(&record.scope);
+            let perms = if record.permissions.is_empty() {
+                "none".to_owned()
+            } else {
+                record
+                    .permissions
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+
+            let mut card = div()
                 .flex()
                 .flex_col()
                 .gap(ui_px(8.))
-                .p(ui_px(12.))
-                .rounded(px(6.))
+                .p(ui_px(14.))
+                .rounded(px(8.))
                 .bg(rgb(theme.panel))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(ui_px(8.))
+                        .gap(ui_px(12.))
                         .child(
                             div()
-                                .text_size(ui_px(14.))
-                                .child(format!("{} v{}", record.name, record.version)),
+                                .flex()
+                                .items_baseline()
+                                .gap(ui_px(8.))
+                                .min_w_0()
+                                .child(div().text_size(ui_px(14.)).child(record.name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(ui_px(12.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!("v{}", record.version)),
+                                )
+                                .when_some(badge_text, |row, label| {
+                                    row.child(pill_badge(
+                                        label,
+                                        theme.active_surface,
+                                        theme.muted,
+                                    ))
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_size(ui_px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(format!("{trust} · {scope_label} · {status}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(ui_px(12.))
-                        .text_color(rgb(MUTED))
-                        .child(format!("{} · by {}", record.id, record.publisher)),
-                )
-                .when_some(record.description.clone(), |card, desc| {
-                    card.child(
-                        div()
-                            .text_size(ui_px(13.))
-                            .text_color(rgb(MUTED))
-                            .child(desc),
-                    )
-                })
-                .when(!perms.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_size(ui_px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(format!("Permissions: {perms}")),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(ui_px(8.))
-                        .when(local_connected && enabled, |row| {
-                            if let Some((open_label, action_id)) = open_entry {
-                                let open_id = plugin_id.clone();
-                                row.child(
-                                    button(format!("open-plugin-{open_id}"), open_label, true)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.invoke_plugin_action(
-                                                &open_id,
-                                                &action_id,
-                                                corvid_extension_host::ActionOrigin::Settings,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            } else {
-                                row
-                            }
-                        })
-                        .when(record.trust == PluginTrust::User, |row| {
-                            let toggle_id = plugin_id.clone();
-                            let remove_id = plugin_id.clone();
-                            let remove_name = plugin_name.clone();
+                        .when(has_open || has_user_actions, |row| {
                             row.child(
-                                button(
-                                    format!("toggle-plugin-{toggle_id}"),
-                                    if enabled { "Disable" } else { "Enable" },
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.toggle_plugin_enabled(toggle_id.clone(), !enabled, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                button(format!("remove-plugin-{remove_id}"), "Remove", false)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.confirm_remove_plugin(
-                                            remove_id.clone(),
-                                            remove_name.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(ui_px(6.))
+                                    .when(has_open, |actions| {
+                                        if let Some((open_label, action_id)) = open_entry {
+                                            let open_id = plugin_id.clone();
+                                            actions.child(
+                                                button(
+                                                    format!("open-plugin-{open_id}"),
+                                                    open_label,
+                                                    true,
+                                                )
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    view.invoke_plugin_action(
+                                                        &open_id,
+                                                        &action_id,
+                                                        corvid_extension_host::ActionOrigin::Settings,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        } else {
+                                            actions
+                                        }
+                                    })
+                                    .when(has_user_actions, |actions| {
+                                        let toggle_id = plugin_id.clone();
+                                        let remove_id = plugin_id.clone();
+                                        let remove_name = plugin_name.clone();
+                                        actions
+                                            .child(
+                                                button(
+                                                    format!("toggle-plugin-{toggle_id}"),
+                                                    if enabled { "Disable" } else { "Enable" },
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.toggle_plugin_enabled(
+                                                        toggle_id.clone(),
+                                                        !enabled,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                button(
+                                                    format!("remove-plugin-{remove_id}"),
+                                                    "Remove",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    view.confirm_remove_plugin(
+                                                        remove_id.clone(),
+                                                        remove_name.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                    }),
                             )
                         }),
-                )
+                );
+
+            if let Some(desc) = &record.description {
+                card = card.child(
+                    div()
+                        .text_size(ui_px(13.))
+                        .text_color(rgb(theme.muted))
+                        .child(desc.clone()),
+                );
+            }
+
+            let details_id = plugin_id.clone();
+            card = card.child(
+                div()
+                    .id(format!("details-toggle-{plugin_id}"))
+                    .text_size(ui_px(12.))
+                    .text_color(rgb(theme.muted))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(theme.text)))
+                    .child(if expanded {
+                        "Hide details ▾"
+                    } else {
+                        "Details ▸"
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.plugins_state.expanded_plugins.remove(&details_id) {
+                            view.plugins_state.expanded_plugins.insert(details_id.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+
+            if expanded {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(ui_px(4.))
+                        .pt(ui_px(4.))
+                        .border_t_1()
+                        .border_color(rgb(theme.border))
+                        .text_size(ui_px(12.))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("ID: {} · Publisher: {} · Scope: {}", record.id, record.publisher, scope_label))
+                        .child(format!("Permissions: {perms}")),
+                );
+            }
+
+            card
         }))
     }
 
-    fn plugins_browse_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn plugins_browse_panel(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Appearance>().palette();
-        let query = self.plugins_state.search_query.to_ascii_lowercase();
-        let installed_versions: std::collections::HashMap<&str, &str> = self
+        let raw_query = self.plugins_state.search_query.trim();
+        let parsed_repo = parse_github_repo(raw_query).ok();
+        let has_parsed_repo = parsed_repo.is_some();
+        let is_first_party_repo = parsed_repo
+            .as_ref()
+            .is_some_and(|p| is_first_party_github_owner(&p.owner));
+        let query_lower = raw_query.to_ascii_lowercase();
+        let installed_versions: HashMap<&str, &str> = self
             .plugins_state
             .installed
             .iter()
             .map(|r| (r.id.as_str(), r.version.as_str()))
             .collect();
 
+        let search_focused = self.plugins_search_focus.is_focused(window);
+        let primary_label = if self.plugins_state.busy {
+            "Installing…"
+        } else if self.plugins_state.github_searching {
+            "Searching…"
+        } else if is_first_party_repo {
+            "Install"
+        } else {
+            "Search"
+        };
+
         let mut panel = div()
             .flex()
             .flex_col()
-            .gap(ui_px(12.))
+            .gap(ui_px(14.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(ui_px(18.)).child("Browse Plugins"))
+                    .child(div().text_size(ui_px(20.)).child("Browse"))
                     .child(
-                        button("refresh-plugin-catalog", "Refresh catalog", false).on_click(
+                        button("refresh-plugin-catalog", "Refresh", false).on_click(
                             cx.listener(|view, _, _, cx| view.refresh_plugin_catalog(cx)),
                         ),
                     ),
@@ -1090,126 +1239,206 @@ impl WorkspaceView {
             .child(
                 div()
                     .flex()
-                    .gap(ui_px(8.))
                     .items_center()
+                    .gap(ui_px(8.))
                     .child(
                         div()
-                            .id("plugin-repo-input")
-                            .track_focus(&self.plugins_repo_focus)
+                            .id("plugin-search-input")
+                            .track_focus(&self.plugins_search_focus)
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .p(ui_px(8.))
+                            .px(ui_px(10.))
+                            .py(ui_px(8.))
                             .rounded_md()
                             .bg(rgb(theme.panel))
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_size(ui_px(13.))
-                            .child(if self.plugins_state.repo_input.is_empty() {
-                                "GitHub owner/repo (e.g. DosangGu/corvid-sample-plugin)".into()
+                            .border_color(rgb(if search_focused {
+                                theme.accent
                             } else {
-                                self.plugins_state.repo_input.clone()
+                                theme.border
+                            }))
+                            .text_size(ui_px(13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(
+                                        if self.plugins_state.search_query.is_empty() {
+                                            theme.muted
+                                        } else {
+                                            theme.text
+                                        },
+                                    ))
+                                    .child(if self.plugins_state.search_query.is_empty() {
+                                        "Search first-party plugins or paste DosangGu/<repo> URL…"
+                                            .to_owned()
+                                    } else {
+                                        self.plugins_state.search_query.clone()
+                                    }),
+                            )
+                            .when(!self.plugins_state.search_query.is_empty(), |input| {
+                                input.child(
+                                    div()
+                                        .id("clear-plugin-search")
+                                        .px(ui_px(6.))
+                                        .text_color(rgb(theme.muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(rgb(theme.text)))
+                                        .child("×")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.plugins_state.search_query.clear();
+                                            view.plugins_state.catalog_error = None;
+                                            view.plugins_state.github_search_error = None;
+                                            window.focus(&view.plugins_search_focus, cx);
+                                            cx.notify();
+                                        })),
+                                )
                             })
                             .on_click(cx.listener(|view, _, window, cx| {
-                                window.focus(&view.plugins_repo_focus, cx);
+                                window.focus(&view.plugins_search_focus, cx);
                             })),
                     )
                     .child(
-                        button(
-                            "install-direct-repo",
-                            if self.plugins_state.busy {
-                                "Working…"
-                            } else {
-                                "Install"
+                        button("browse-submit", primary_label, true).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.submit_browse_input(window, cx);
                             },
-                            true,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            let repo = view.plugins_state.repo_input.clone();
-                            view.install_plugin_from_repo(repo, window, cx);
-                        })),
+                        )),
                     ),
-            )
-            .child(
-                div()
-                    .id("plugin-search-input")
-                    .track_focus(&self.plugins_search_focus)
-                    .p(ui_px(8.))
-                    .rounded_md()
-                    .bg(rgb(theme.panel))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(ui_px(13.))
-                    .child(if self.plugins_state.search_query.is_empty() {
-                        "Filter catalog plugins…".into()
-                    } else {
-                        self.plugins_state.search_query.clone()
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        window.focus(&view.plugins_search_focus, cx);
-                    })),
             );
 
-        if let Some(error) = &self.plugins_state.catalog_error {
-            panel = panel.child(
-                div()
-                    .p(ui_px(10.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme.panel))
-                    .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
-                    .child(error.clone()),
-            );
+        if let Some(error) = self
+            .plugins_state
+            .catalog_error
+            .as_ref()
+            .or(self.plugins_state.github_search_error.as_ref())
+        {
+            panel = panel.child(notice_banner(
+                error.clone(),
+                theme.panel,
+                theme.attention,
+                theme.text,
+            ));
         }
 
-        if self.plugins_state.catalog_loading {
+        if let Some(parsed) = parsed_repo {
+            if is_first_party_github_owner(&parsed.owner) {
+                let slug = parsed.slug();
+                let install_target = raw_query.to_owned();
+                let tag_note = parsed
+                    .tag
+                    .as_ref()
+                    .map_or_else(|| "latest release".to_owned(), |t| format!("tag {t}"));
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(ui_px(12.))
+                        .p(ui_px(14.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.panel))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(ui_px(4.))
+                                .child(div().text_size(ui_px(14.)).child(slug))
+                                .child(
+                                    div()
+                                        .text_size(ui_px(12.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!(
+                                            "Direct GitHub Release install ({tag_note}) · SHA-256 verified"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            button("install-parsed-repo", "Install", true).on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.install_plugin_from_repo(
+                                        install_target.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+            } else {
+                panel = panel.child(notice_banner(
+                    format!(
+                        "Third-party repository '{}' is disabled. Only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are currently allowed.",
+                        parsed.slug()
+                    ),
+                    theme.panel,
+                    theme.attention,
+                    theme.text,
+                ));
+            }
+        }
+
+        if self.plugins_state.catalog_loading || self.plugins_state.github_searching {
             return panel.child(
                 div()
                     .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
-                    .child("Fetching plugin catalog…"),
+                    .text_color(rgb(theme.muted))
+                    .child("Searching plugins…"),
             );
         }
 
-        let Some(index) = &self.plugins_state.catalog else {
-            return panel.child(
-                div()
-                    .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
-                    .child("Catalog unavailable. You can still install any plugin directly via GitHub owner/repo above."),
-            );
-        };
+        let mut combined: Vec<&CatalogPluginEntry> = Vec::new();
+        let mut seen_repos: HashSet<String> = HashSet::new();
+        if let Some(index) = &self.plugins_state.catalog {
+            for entry in &index.plugins {
+                if seen_repos.insert(entry.repo.to_ascii_lowercase()) {
+                    combined.push(entry);
+                }
+            }
+        }
+        for entry in &self.plugins_state.github_results {
+            if seen_repos.insert(entry.repo.to_ascii_lowercase()) {
+                combined.push(entry);
+            }
+        }
 
-        let filtered: Vec<&CatalogPluginEntry> = index
-            .plugins
-            .iter()
+        let filtered: Vec<&CatalogPluginEntry> = combined
+            .into_iter()
             .filter(|entry| {
-                query.is_empty()
-                    || entry.name.to_ascii_lowercase().contains(&query)
-                    || entry.id.to_ascii_lowercase().contains(&query)
-                    || entry.description.to_ascii_lowercase().contains(&query)
-                    || entry.repo.to_ascii_lowercase().contains(&query)
+                query_lower.is_empty()
+                    || entry.name.to_ascii_lowercase().contains(&query_lower)
+                    || entry.id.to_ascii_lowercase().contains(&query_lower)
+                    || entry
+                        .description
+                        .to_ascii_lowercase()
+                        .contains(&query_lower)
+                    || entry.repo.to_ascii_lowercase().contains(&query_lower)
             })
             .collect();
 
-        if filtered.is_empty() {
+        if filtered.is_empty() && !has_parsed_repo {
+            let empty_hint = if query_lower.is_empty() {
+                "No official plugins published yet. Paste a DosangGu/<repo> GitHub URL above, or click \"Search\" to check first-party plugins tagged corvid-plugin."
+            } else {
+                "No first-party catalog matches. Click \"Search\" to search DosangGu repositories tagged corvid-plugin, or paste a DosangGu/<repo> GitHub URL."
+            };
             return panel.child(
                 div()
                     .text_size(ui_px(13.))
-                    .text_color(rgb(MUTED))
-                    .child("No matching plugins in the catalog."),
+                    .text_color(rgb(theme.muted))
+                    .child(empty_hint),
             );
         }
 
         panel.children(filtered.into_iter().map(|entry| {
             let repo = entry.repo.clone();
             let scope_label = format_scope(&entry.scope);
-            let perms: String = entry
-                .permissions
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
             let installed_ver = installed_versions.get(entry.id.as_str()).copied();
             let action_label = match (installed_ver, entry.latest_version.as_deref()) {
                 (Some(cur), Some(latest)) if cur != latest => format!("Update ({latest})"),
@@ -1221,48 +1450,69 @@ impl WorkspaceView {
                 .flex()
                 .flex_col()
                 .gap(ui_px(8.))
-                .p(ui_px(12.))
-                .rounded(px(6.))
+                .p(ui_px(14.))
+                .rounded(px(8.))
                 .bg(rgb(theme.panel))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(ui_px(8.))
-                        .child(div().text_size(ui_px(14.)).child(entry.name.clone()))
+                        .gap(ui_px(12.))
                         .child(
                             div()
-                                .text_size(ui_px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(format!("{} · {scope_label}", entry.repo)),
+                                .flex()
+                                .items_baseline()
+                                .gap(ui_px(8.))
+                                .min_w_0()
+                                .child(div().text_size(ui_px(14.)).child(entry.name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(ui_px(12.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!("{} · {scope_label}", entry.repo)),
+                                ),
+                        )
+                        .child(
+                            button(format!("install-catalog-{}", entry.id), action_label, true)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.install_plugin_from_repo(repo.clone(), window, cx);
+                                })),
                         ),
                 )
                 .child(
                     div()
                         .text_size(ui_px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(entry.description.clone()),
                 )
-                .when(!perms.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_size(ui_px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(format!("Requested permissions: {perms}")),
-                    )
-                })
-                .child(div().flex().child(
-                    button(format!("install-catalog-{}", entry.id), action_label, true).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            view.install_plugin_from_repo(repo.clone(), window, cx);
-                        }),
-                    ),
-                ))
         }))
     }
+}
+
+fn notice_banner(message: String, bg: u32, border: u32, text: u32) -> Div {
+    div()
+        .p(ui_px(10.))
+        .rounded(px(6.))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .text_size(ui_px(13.))
+        .text_color(rgb(text))
+        .child(message)
+}
+
+fn pill_badge(label: &'static str, bg: u32, text: u32) -> Div {
+    div()
+        .px(ui_px(6.))
+        .py(ui_px(2.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .text_size(ui_px(11.))
+        .text_color(rgb(text))
+        .child(label)
 }
 
 fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
@@ -1292,7 +1542,7 @@ fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
     Ok(records)
 }
 
-fn format_scope(scope: &std::collections::BTreeSet<PluginScope>) -> String {
+fn format_scope(scope: &BTreeSet<PluginScope>) -> String {
     if scope.is_empty() {
         return "Local / Remote".to_owned();
     }
@@ -1339,8 +1589,6 @@ fn sanitize_paste_text(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use corvid_extension_host::{PluginManifest, PluginPermission, PluginScope};
 
     use super::*;
@@ -1348,8 +1596,8 @@ mod tests {
     #[test]
     fn sanitize_paste_text_strips_whitespace_and_control_chars() {
         assert_eq!(
-            sanitize_paste_text("  DosangGu/corvid-sample\n\r\t "),
-            "DosangGu/corvid-sample"
+            sanitize_paste_text("  https://github.com/DosangGu/corvid-sample\n\r\t "),
+            "https://github.com/DosangGu/corvid-sample"
         );
         assert_eq!(sanitize_paste_text("a\x00b\nc"), "abc");
     }

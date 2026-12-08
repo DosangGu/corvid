@@ -14,9 +14,11 @@ pub mod supervisor;
 pub mod surface;
 
 pub use catalog::{
-    CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, GitHubRelease,
-    PreparedPluginPackage, RegistryIndex, ReleaseAsset, current_plugin_target,
-    download_and_verify_release, fetch_github_release, fetch_registry, select_release_asset,
+    CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
+    GitHubRelease, ParsedGitHubRepo, PreparedPluginPackage, RegistryIndex, ReleaseAsset,
+    current_plugin_target, download_and_verify_release, ensure_first_party_github_repo,
+    ensure_first_party_registry_url, fetch_github_release, fetch_registry,
+    is_first_party_github_owner, parse_github_repo, search_github_plugins, select_release_asset,
     validate_github_repo,
 };
 pub use discovery::{
