@@ -73,14 +73,18 @@ pub(super) async fn verify_managed_upgrade(
 async fn verify_installed_version(executable: &Path, previous_version: &str) -> Result<()> {
     use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 
-    let output = corvid_async::time::timeout(
-        COMMAND_TIMEOUT,
-        async_process::Command::new(executable)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await??;
+    let mut command = async_process::Command::new(executable);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use async_process::windows::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let output = corvid_async::time::timeout(COMMAND_TIMEOUT, command.output()).await??;
     let response = std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']);
     let version = response
         .strip_prefix("corvid ")
