@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_extension_host::{
-    ExtensionRegistry, ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginScope,
-    PluginStoreState, PluginSupervisor, default_plugin_dirs, primary_user_plugins_dir,
+    ExecutableFingerprint, ExtensionRegistry, ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS,
+    PluginManifest, PluginScope, PluginStoreState, PluginSupervisor, default_plugin_dirs,
+    executable_fingerprint, primary_user_plugins_dir, resolve_entrypoint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::COMMAND_TIMEOUT;
@@ -15,6 +16,7 @@ use crate::identity::Identity;
 use crate::workspaces::Workspaces;
 
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const FINGERPRINT_HASH_LIMIT_BYTES: u64 = 256 * 1024;
 
 pub(crate) struct DaemonPlugins {
     stop_tx: async_channel::Sender<()>,
@@ -250,8 +252,7 @@ struct StoreFingerprint {
 struct PluginFingerprint {
     dir_name: String,
     manifest_bytes: Option<Vec<u8>>,
-    bin_len: Option<u64>,
-    bin_mtime_nanos: Option<u128>,
+    executable_fp: Option<ExecutableFingerprint>,
 }
 
 fn store_fingerprint(
@@ -289,36 +290,16 @@ fn store_fingerprint(
                 .filter(|m| m.is_file() && m.len() <= MAX_MANIFEST_BYTES)
                 .and_then(|_| std::fs::read(&manifest_path).ok());
 
-            let (bin_len, bin_mtime_nanos) = manifest_bytes
+            let executable_fp = manifest_bytes
                 .as_deref()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .and_then(|val| {
-                    let ep = val.get("entrypoint")?;
-                    #[cfg(windows)]
-                    let rel = ep.get("windows").and_then(|v| v.as_str());
-                    #[cfg(target_os = "macos")]
-                    let rel = ep
-                        .get("macos_app")
-                        .or_else(|| ep.get("unix"))
-                        .and_then(|v| v.as_str());
-                    #[cfg(not(any(windows, target_os = "macos")))]
-                    let rel = ep.get("unix").and_then(|v| v.as_str());
-                    let path = child.join(rel?);
-                    let meta = std::fs::metadata(path).ok()?;
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos());
-                    Some((Some(meta.len()), mtime))
-                })
-                .unwrap_or((None, None));
+                .and_then(|bytes| serde_json::from_slice::<PluginManifest>(bytes).ok())
+                .and_then(|manifest| resolve_entrypoint(&child, &manifest.entrypoint))
+                .and_then(|path| executable_fingerprint(&path, FINGERPRINT_HASH_LIMIT_BYTES));
 
             entries.push(PluginFingerprint {
                 dir_name,
                 manifest_bytes,
-                bin_len,
-                bin_mtime_nanos,
+                executable_fp,
             });
         }
     }
@@ -484,6 +465,117 @@ mod tests {
         );
 
         let _ = mpsc::channel::<()>(1);
+        workspaces.shutdown().await?;
+        drop(workspaces);
+        let _ = saver.finish().await;
+        Ok(())
+    }
+
+    #[compio::test]
+    async fn daemon_plugins_restarts_worker_when_binary_replaced_in_place() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime_path = dir.path().join("runtime");
+        let state_path = dir.path().join("state");
+        let plugins_dir = dir.path().join("plugins");
+        let plugin_dir = plugins_dir.join("remote-worker");
+        std::fs::create_dir_all(&runtime_path)?;
+        std::fs::create_dir_all(&plugin_dir)?;
+
+        let marker = dir.path().join("build-marker.txt");
+        let script = plugin_dir.join("run.sh");
+        let write_script = |build_tag: &str| -> Result<()> {
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s|%s\\n' \"$$\" \"{build_tag}\" > \"{}\"\nsleep 30\n",
+                    marker.display()
+                ),
+            )?;
+            let mut perms = std::fs::metadata(&script)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms)?;
+            Ok(())
+        };
+
+        write_script("build-1")?;
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.remote-worker",
+                "name": "Remote Worker",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["remote"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "run.sh" },
+                "permissions": ["read.agents"]
+            }"#,
+        )?;
+
+        let state = RuntimeDir::create_all(&state_path)?;
+        let identity = Identity::load(&state)?;
+        let lock = state.lock_storage()?;
+        let (_metadata, updates, saver) = metadata::start(state, lock)?;
+        let workspaces = Arc::new(Workspaces::new(updates));
+
+        let plugins = DaemonPlugins::start_with_dirs(
+            &runtime_path,
+            &identity,
+            Arc::clone(&workspaces),
+            Vec::new(),
+            vec![plugins_dir.clone()],
+            Some(plugins_dir.clone()),
+            Duration::from_millis(80),
+        )
+        .await?;
+
+        let mut first_pid = None;
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(&marker)
+                && let Some((pid_str, tag)) = content.trim().split_once('|')
+                && tag == "build-1"
+                && let Ok(pid) = pid_str.parse::<i32>()
+            {
+                first_pid = Some(pid);
+                break;
+            }
+            crate::executor::time::sleep(Duration::from_millis(25)).await;
+        }
+        let first_pid = first_pid.expect("initial build-1 worker should spawn");
+
+        // Replace binary in-place at the same path and manifest version without restarting corvidd.
+        write_script("build-2")?;
+
+        let mut second_pid = None;
+        for _ in 0..60 {
+            if let Ok(content) = std::fs::read_to_string(&marker)
+                && let Some((pid_str, tag)) = content.trim().split_once('|')
+                && tag == "build-2"
+                && let Ok(pid) = pid_str.parse::<i32>()
+            {
+                second_pid = Some(pid);
+                break;
+            }
+            crate::executor::time::sleep(Duration::from_millis(30)).await;
+        }
+        let second_pid = second_pid.expect("reconcile loop should restart worker with build-2");
+        assert_ne!(second_pid, first_pid);
+        assert_ne!(
+            unsafe { nix::libc::kill(first_pid, 0) },
+            0,
+            "previous build-1 worker should have been stopped"
+        );
+
+        plugins.shutdown().await;
+        assert_ne!(
+            unsafe { nix::libc::kill(second_pid, 0) },
+            0,
+            "shutdown should stop build-2 worker"
+        );
+
         workspaces.shutdown().await?;
         drop(workspaces);
         let _ = saver.finish().await;

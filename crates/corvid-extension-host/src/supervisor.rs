@@ -1,11 +1,15 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
+use crate::installer::MAX_PLUGIN_ARCHIVE_BYTES;
 use crate::manifest::{PluginKind, PluginScope};
 
 pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
@@ -15,11 +19,88 @@ pub const ENV_HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
 
 const MAX_CONSECUTIVE_CRASHES: u32 = 5;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutableFingerprint {
+    len: u64,
+    mtime_nanos: Option<u128>,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    inode: u64,
+    sha256: Option<[u8; 32]>,
+}
+
+pub fn executable_fingerprint(path: &Path, max_hash_bytes: u64) -> Option<ExecutableFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    let (ctime_secs, ctime_nsec, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime(), meta.ctime_nsec(), meta.ino())
+    };
+    let sha256 = if meta.is_file() && len <= max_hash_bytes {
+        hash_file_sha256(path).ok()
+    } else {
+        None
+    };
+    Some(ExecutableFingerprint {
+        len,
+        mtime_nanos,
+        #[cfg(unix)]
+        ctime_secs,
+        #[cfg(unix)]
+        ctime_nsec,
+        #[cfg(unix)]
+        inode,
+        sha256,
+    })
+}
+
+fn hash_file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpawnedMeta {
+    version: String,
+    executable: PathBuf,
+    args: Vec<String>,
+    fingerprint: Option<ExecutableFingerprint>,
+}
+
+impl SpawnedMeta {
+    fn capture(plugin: &DiscoveredPlugin, executable: &Path) -> Self {
+        Self {
+            version: plugin.manifest.version.clone(),
+            executable: executable.to_path_buf(),
+            args: plugin.manifest.entrypoint.args.clone(),
+            fingerprint: executable_fingerprint(executable, MAX_PLUGIN_ARCHIVE_BYTES as u64),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PluginSupervisor {
     children: HashMap<String, Child>,
     crash_counts: HashMap<String, u32>,
-    spawned_meta: HashMap<String, (String, PathBuf)>,
+    spawned_meta: HashMap<String, SpawnedMeta>,
     scope_filter: Option<PluginScope>,
 }
 
@@ -87,14 +168,12 @@ impl PluginSupervisor {
             command.env(ENV_HUB_RUNTIME_DIR, hub_dir);
         }
 
+        let meta = SpawnedMeta::capture(plugin, executable);
         let child = command
             .spawn()
             .with_context(|| format!("spawning plugin '{plugin_id}'"))?;
         self.children.insert(plugin_id.clone(), child);
-        self.spawned_meta.insert(
-            plugin_id.clone(),
-            (plugin.manifest.version.clone(), executable.clone()),
-        );
+        self.spawned_meta.insert(plugin_id.clone(), meta);
         Ok(())
     }
 
@@ -157,9 +236,10 @@ impl PluginSupervisor {
                 let Some(exec) = plugin.executable.as_ref() else {
                     return true;
                 };
+                let current = SpawnedMeta::capture(plugin, exec);
                 self.spawned_meta
                     .get(*id)
-                    .is_some_and(|(ver, path)| ver != &plugin.manifest.version || path != exec)
+                    .is_some_and(|spawned| spawned != &current)
             })
             .cloned()
             .collect();
@@ -404,6 +484,108 @@ mod tests {
         }
         assert!(remote_marker.exists());
         assert!(!local_marker.exists());
+        supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("dummy");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let marker = plugin_dir.join("marker.txt");
+        let script = plugin_dir.join("run.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|build-1\\n' \"$$\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.dummy",
+                "name": "Dummy",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "run.sh" },
+                "permissions": ["read.agents"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg_v1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let mut supervisor = PluginSupervisor::default();
+        assert!(
+            supervisor
+                .reconcile(&reg_v1, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+
+        let mut first_pid = None;
+        for _ in 0..40 {
+            if let Ok(content) = std::fs::read_to_string(&marker)
+                && let Some((pid_str, tag)) = content.trim().split_once('|')
+                && tag == "build-1"
+            {
+                first_pid = pid_str.parse::<u32>().ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let first_pid = first_pid.expect("initial build should write marker");
+
+        // Replace the entrypoint in-place at the exact same path and manifest version.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|build-2\\n' \"$$\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let reg_v2 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        assert!(
+            supervisor
+                .reconcile(&reg_v2, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+
+        let mut second_pid = None;
+        for _ in 0..40 {
+            if let Ok(content) = std::fs::read_to_string(&marker)
+                && let Some((pid_str, tag)) = content.trim().split_once('|')
+                && tag == "build-2"
+            {
+                second_pid = pid_str.parse::<u32>().ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let second_pid = second_pid.expect("reconcile should restart with new build");
+        assert_ne!(second_pid, first_pid);
         supervisor.shutdown_all();
     }
 }

@@ -55,7 +55,7 @@ pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
     ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
-    PluginSupervisor,
+    ExecutableFingerprint, PluginSupervisor, executable_fingerprint,
 };
 #[cfg(feature = "host-runtime")]
 pub use surface::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};
