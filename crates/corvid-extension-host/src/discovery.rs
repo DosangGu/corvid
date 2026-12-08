@@ -98,7 +98,7 @@ fn scan_root(
         if !seen_ids.insert(manifest.id.clone()) {
             continue;
         }
-        let executable = resolve_executable(&plugin_dir, &manifest.entrypoint);
+        let executable = resolve_entrypoint(&plugin_dir, &manifest.entrypoint);
         out.push(DiscoveredPlugin {
             manifest,
             root_dir: plugin_dir,
@@ -107,19 +107,57 @@ fn scan_root(
     }
 }
 
-fn resolve_executable(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Option<PathBuf> {
-    let relative = if cfg!(windows) {
-        entrypoint.windows.as_deref()
-    } else if cfg!(target_os = "macos") {
-        entrypoint
-            .macos_app
-            .as_deref()
-            .or(entrypoint.unix.as_deref())
-    } else {
-        entrypoint.unix.as_deref()
-    }?;
-    let candidate = root_dir.join(relative);
+pub fn resolve_entrypoint(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let candidate = root_dir.join(entrypoint.windows.as_deref()?);
+        return candidate.is_file().then_some(candidate);
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(macos_app) = entrypoint.macos_app.as_deref()
+            && let Some(resolved) =
+                resolve_macos_app_executable(root_dir, macos_app, entrypoint.unix.as_deref())
+        {
+            return Some(resolved);
+        }
+        let candidate = root_dir.join(entrypoint.unix.as_deref()?);
+        return candidate.is_file().then_some(candidate);
+    }
+    let candidate = root_dir.join(entrypoint.unix.as_deref()?);
     candidate.is_file().then_some(candidate)
+}
+
+fn resolve_macos_app_executable(
+    root_dir: &Path,
+    macos_app: &str,
+    unix_fallback: Option<&str>,
+) -> Option<PathBuf> {
+    let candidate = root_dir.join(macos_app);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if !candidate.is_dir() {
+        return None;
+    }
+    let macos_dir = candidate.join("Contents").join("MacOS");
+    if !macos_dir.is_dir() {
+        return None;
+    }
+    if let Some(name) = unix_fallback.and_then(|raw| Path::new(raw).file_name()) {
+        let preferred = macos_dir.join(name);
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+    }
+    let mut files = std::fs::read_dir(&macos_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file());
+    let first = files.next()?;
+    if files.next().is_none() {
+        return Some(first);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -164,5 +202,31 @@ mod tests {
         assert_eq!(found[0].manifest.trust, PluginTrust::Bundled);
         assert_eq!(found[1].manifest.id, "community.extra");
         assert_eq!(found[1].manifest.trust, PluginTrust::User);
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_directory_executables() {
+        let root = tempfile::tempdir().unwrap();
+        let macos_dir = root
+            .path()
+            .join("Corvid Agent Deck.app")
+            .join("Contents")
+            .join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        let binary = macos_dir.join("corvid-agent-deck");
+        std::fs::write(&binary, b"bin").unwrap();
+
+        assert_eq!(
+            resolve_macos_app_executable(
+                root.path(),
+                "Corvid Agent Deck.app",
+                Some("corvid-agent-deck"),
+            ),
+            Some(binary.clone())
+        );
+        assert_eq!(
+            resolve_macos_app_executable(root.path(), "Corvid Agent Deck.app", None),
+            Some(binary)
+        );
     }
 }

@@ -141,44 +141,57 @@ pub fn select_release_asset(
     release: &GitHubRelease,
     target_triple: &str,
 ) -> Result<(ReleaseAsset, ReleaseAsset)> {
-    let checksums = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == "SHA256SUMS")
-        .cloned()
-        .context("release is missing required SHA256SUMS asset")?;
-
     let expected_suffixes = [
         format!("-{target_triple}.tar.gz"),
         format!("-{target_triple}.zip"),
         format!("-{target_triple}.tar"),
     ];
+    let mut selected = None;
     for suffix in &expected_suffixes {
         if let Some(asset) = release
             .assets
             .iter()
             .find(|asset| asset.name.ends_with(suffix))
         {
-            return Ok((asset.clone(), checksums));
+            selected = Some(asset.clone());
+            break;
         }
     }
 
     // Fallback for musl/gnu alias on Linux x86_64 / aarch64.
-    if let Some(gnu_triple) = target_triple.strip_suffix("-musl") {
+    if selected.is_none()
+        && let Some(gnu_triple) = target_triple.strip_suffix("-musl")
+    {
         let gnu_suffix = format!("-{gnu_triple}-gnu.tar.gz");
-        if let Some(asset) = release
+        selected = release
             .assets
             .iter()
             .find(|asset| asset.name.ends_with(&gnu_suffix))
-        {
-            return Ok((asset.clone(), checksums));
-        }
+            .cloned();
     }
 
-    bail!(
-        "release '{}' has no plugin asset matching target '{target_triple}'",
-        release.tag_name
-    )
+    let asset = selected.with_context(|| {
+        format!(
+            "release '{}' has no plugin asset matching target '{target_triple}'",
+            release.tag_name
+        )
+    })?;
+
+    let per_asset_sha = format!("{}.sha256", asset.name);
+    let checksums = release
+        .assets
+        .iter()
+        .find(|candidate| candidate.name == "SHA256SUMS")
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|candidate| candidate.name == per_asset_sha)
+        })
+        .cloned()
+        .with_context(|| format!("release is missing SHA256SUMS or '{per_asset_sha}' asset"))?;
+
+    Ok((asset, checksums))
 }
 
 pub fn download_and_verify_release(
@@ -230,6 +243,9 @@ fn download_https_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
+    }
+    if url.starts_with("https://api.github.com/") {
+        cmd.args(["--header", "Accept: application/vnd.github+json"]);
     }
     let output = cmd
         .args([
@@ -299,5 +315,28 @@ mod tests {
         let (asset, sums) = select_release_asset(&release, "x86_64-unknown-linux-musl").unwrap();
         assert_eq!(asset.name, "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz");
         assert_eq!(sums.name, "SHA256SUMS");
+
+        let per_asset_release = GitHubRelease {
+            tag_name: "v0.1.0".into(),
+            assets: vec![
+                ReleaseAsset {
+                    name: "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz".into(),
+                    browser_download_url: "https://example.com/linux.tar.gz".into(),
+                    size: 1024,
+                },
+                ReleaseAsset {
+                    name: "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256".into(),
+                    browser_download_url: "https://example.com/linux.tar.gz.sha256".into(),
+                    size: 65,
+                },
+            ],
+        };
+        let (asset, sums) =
+            select_release_asset(&per_asset_release, "x86_64-unknown-linux-musl").unwrap();
+        assert_eq!(asset.name, "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz");
+        assert_eq!(
+            sums.name,
+            "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"
+        );
     }
 }

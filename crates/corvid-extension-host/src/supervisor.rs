@@ -60,6 +60,11 @@ impl PluginSupervisor {
             .with_context(|| format!("plugin '{plugin_id}' has no executable entrypoint"))?;
 
         let mut command = Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         if !plugin.root_dir.as_os_str().is_empty() {
             command.current_dir(&plugin.root_dir);
         }
