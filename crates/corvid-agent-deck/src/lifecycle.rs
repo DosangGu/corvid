@@ -159,9 +159,6 @@ async fn version(executable: &Path) -> Result<Version> {
         output.status.success(),
         "cannot check running Agent Deck version"
     );
-    let text = std::str::from_utf8(&output.stdout)?.trim();
-    let version = text
-        .strip_prefix("corvid-agent-deck ")
-        .context("unexpected Agent Deck version response")?;
-    Ok(Version::parse(version)?)
+    let text = std::str::from_utf8(&output.stdout)?;
+    crate::parse_version_response(text)
 }
