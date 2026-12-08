@@ -170,7 +170,8 @@ impl DesktopWindows {
         })?;
 
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
-        let mut supervisor = PluginSupervisor::default();
+        let mut supervisor =
+            PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
         for (plugin_id, error) in supervisor.spawn_background_services(
             &registry,
             &ext_runtime_dir,

@@ -407,6 +407,12 @@ impl Workspaces {
             .await
     }
 
+    pub(crate) async fn subscribe_sequence(&self) -> corvid_async::watch::Receiver<u64> {
+        self.registry
+            .request(|registry| registry.publication.subscribe_sequence())
+            .await
+    }
+
     pub(crate) async fn runtime_status(&self) -> bool {
         self.registry
             .request(|registry| {

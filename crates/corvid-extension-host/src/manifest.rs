@@ -99,6 +99,10 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    pub fn supports_scope(&self, scope: PluginScope) -> bool {
+        self.scope.is_empty() || self.scope.contains(&scope)
+    }
+
     pub fn load_from_file(path: &Path, expected_trust: PluginTrust) -> Result<Self> {
         let meta = std::fs::metadata(path)
             .with_context(|| format!("failed to stat manifest {}", path.display()))?;
@@ -345,5 +349,24 @@ pub(crate) mod tests {
         let p3 = dir.path().join("missing-perm.json");
         std::fs::write(&p3, missing_perm).unwrap();
         assert!(PluginManifest::load_from_file(&p3, PluginTrust::User).is_err());
+    }
+
+    #[test]
+    fn supports_scope_checks_local_remote_and_unspecified() {
+        let mut manifest: PluginManifest = serde_json::from_str(sample_agent_deck_json()).unwrap();
+        assert!(manifest.supports_scope(PluginScope::Local));
+        assert!(manifest.supports_scope(PluginScope::Remote));
+
+        manifest.scope = BTreeSet::from([PluginScope::Local]);
+        assert!(manifest.supports_scope(PluginScope::Local));
+        assert!(!manifest.supports_scope(PluginScope::Remote));
+
+        manifest.scope = BTreeSet::from([PluginScope::Remote]);
+        assert!(!manifest.supports_scope(PluginScope::Local));
+        assert!(manifest.supports_scope(PluginScope::Remote));
+
+        manifest.scope = BTreeSet::from([PluginScope::Local, PluginScope::Remote]);
+        assert!(manifest.supports_scope(PluginScope::Local));
+        assert!(manifest.supports_scope(PluginScope::Remote));
     }
 }

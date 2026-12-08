@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::snapshot::SynchronizedSnapshot;
+use corvid_protocol::wire::SnapshotEntity;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
 use uuid::Uuid;
@@ -23,10 +24,20 @@ pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapsho
     let host_id = parse_id(&cache.session().host_id)?;
     let epoch = parse_id(&cache.session().server_epoch)?;
     let snapshot = cache.snapshot();
+    extract_host_snapshot_from_entities(host_id, epoch, snapshot.sequence(), snapshot.entities())
+}
+
+pub fn extract_host_snapshot_from_entities<'a>(
+    host_id: Uuid,
+    epoch: Uuid,
+    sequence: u64,
+    entities: impl IntoIterator<Item = &'a SnapshotEntity>,
+) -> Result<HostSnapshot, ProtocolFault> {
+    let entities: Vec<&'a SnapshotEntity> = entities.into_iter().collect();
     let mut pane_titles: BTreeMap<Uuid, String> = BTreeMap::new();
     let mut program_statuses = BTreeMap::new();
 
-    for entry in snapshot.entities() {
+    for entry in &entities {
         match &entry.body {
             Some(Body::Workspace(workspace)) => {
                 for tab in &workspace.tabs {
@@ -55,7 +66,7 @@ pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapsho
     }
 
     let mut agents = BTreeMap::new();
-    for entry in snapshot.entities() {
+    for entry in &entities {
         if let Some(Body::Agent(agent)) = &entry.body
             && agent.parent_run_id.is_none()
         {
@@ -105,7 +116,7 @@ pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapsho
     }
 
     let mut attention = BTreeMap::new();
-    for entry in snapshot.entities() {
+    for entry in entities {
         if let Some(Body::Attention(alert)) = &entry.body {
             if attention.len() >= MAX_ATTENTION_PER_HOST {
                 break;
@@ -145,7 +156,7 @@ pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapsho
 
     Ok(HostSnapshot {
         epoch,
-        sequence: snapshot.sequence(),
+        sequence,
         agents,
         attention,
     })

@@ -26,12 +26,25 @@ pub(crate) enum Group {
 pub(crate) type Projection = (Group, Vec<SnapshotEntity>);
 type Entities = BTreeMap<EntityKey, Arc<SnapshotEntity>>;
 
-#[derive(Default)]
 pub(crate) struct Publication {
     sequence: u64,
     exhausted: bool,
     groups: BTreeMap<Group, Entities>,
     watchers: Vec<Subscriber>,
+    sequence_tx: watch::Sender<u64>,
+}
+
+impl Default for Publication {
+    fn default() -> Self {
+        let (sequence_tx, _) = watch::channel(0);
+        Self {
+            sequence: 0,
+            exhausted: false,
+            groups: BTreeMap::new(),
+            watchers: Vec::new(),
+            sequence_tx,
+        }
+    }
 }
 
 pub(crate) struct Capture {
@@ -101,6 +114,7 @@ impl Publication {
             return;
         };
         self.sequence = sequence;
+        self.sequence_tx.send_replace(sequence);
         self.watchers
             .retain(|subscriber| !subscriber.sender.is_closed());
         if self.watchers.is_empty() {
@@ -150,6 +164,10 @@ impl Publication {
         if !next.is_empty() {
             self.groups.insert(group, next);
         }
+    }
+
+    pub(crate) fn subscribe_sequence(&self) -> watch::Receiver<u64> {
+        self.sequence_tx.subscribe()
     }
 
     pub(crate) fn capture(&mut self, watch: bool) -> Result<Capture, ProtocolFault> {

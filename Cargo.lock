@@ -1352,6 +1352,7 @@ name = "corvid-daemon"
 version = "0.15.2"
 dependencies = [
  "anyhow",
+ "async-channel",
  "base64 0.23.1",
  "clap",
  "compio",
@@ -1359,6 +1360,7 @@ dependencies = [
  "corvid-client",
  "corvid-core",
  "corvid-extension-host",
+ "corvid-hub",
  "corvid-protocol",
  "corvid-update",
  "corvid-vt",

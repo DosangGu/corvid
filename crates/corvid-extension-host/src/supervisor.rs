@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
-use crate::manifest::PluginKind;
+use crate::manifest::{PluginKind, PluginScope};
 
 pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
 pub const ENV_PLUGIN_VERSION: &str = "CORVID_PLUGIN_VERSION";
@@ -20,9 +20,15 @@ pub struct PluginSupervisor {
     children: HashMap<String, Child>,
     crash_counts: HashMap<String, u32>,
     spawned_meta: HashMap<String, (String, PathBuf)>,
+    scope_filter: Option<PluginScope>,
 }
 
 impl PluginSupervisor {
+    pub fn with_scope(scope: PluginScope) -> Self {
+        let mut supervisor = Self::default();
+        supervisor.scope_filter = Some(scope);
+        supervisor
+    }
     pub fn spawn_plugin(
         &mut self,
         plugin: &DiscoveredPlugin,
@@ -101,6 +107,9 @@ impl PluginSupervisor {
         let mut errors = Vec::new();
         for plugin in registry.plugins() {
             if registry.is_enabled(&plugin.manifest.id)
+                && self
+                    .scope_filter
+                    .is_none_or(|scope| plugin.manifest.supports_scope(scope))
                 && plugin.executable.is_some()
                 && plugin
                     .manifest
@@ -139,6 +148,12 @@ impl PluginSupervisor {
                 let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == **id) else {
                     return true;
                 };
+                if !self
+                    .scope_filter
+                    .is_none_or(|scope| plugin.manifest.supports_scope(scope))
+                {
+                    return true;
+                }
                 let Some(exec) = plugin.executable.as_ref() else {
                     return true;
                 };
@@ -323,6 +338,72 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "0.2.0");
+        supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_plugin = |folder: &str, id: &str, scope_json: &str| -> PathBuf {
+            let pdir = dir.path().join("plugins").join(folder);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let marker = pdir.join("ran.txt");
+            let script = pdir.join("run.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho ok > \"{}\"\nsleep 30\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "{id}",
+                        "name": "{id}",
+                        "version": "0.1.0",
+                        "publisher": "community",
+                        "trust": "user",
+                        "kind": ["background-service"],
+                        "scope": {scope_json},
+                        "min_corvid_version": "0.14.0",
+                        "entrypoint": {{ "unix": "run.sh" }},
+                        "permissions": ["read.agents"]
+                    }}"#
+                ),
+            )
+            .unwrap();
+            marker
+        };
+
+        let remote_marker = make_plugin("remote-svc", "community.remote", r#"["remote"]"#);
+        let local_marker = make_plugin("local-svc", "community.local", r#"["local"]"#);
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let mut supervisor = PluginSupervisor::with_scope(PluginScope::Remote);
+        assert!(
+            supervisor
+                .spawn_background_services(&reg, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+        assert!(supervisor.is_running("community.remote"));
+        assert!(!supervisor.is_running("community.local"));
+        for _ in 0..40 {
+            if remote_marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(remote_marker.exists());
+        assert!(!local_marker.exists());
         supervisor.shutdown_all();
     }
 }

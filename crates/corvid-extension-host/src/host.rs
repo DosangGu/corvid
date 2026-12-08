@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
-use crate::discovery::{
-    DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
-};
-use crate::manifest::PluginTrust;
-use crate::permissions::PluginPermission;
-use crate::state::PluginStoreState;
-use crate::surface::{
+use crate::builtin::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
     builtin_agent_deck_manifest,
 };
+use crate::discovery::{
+    DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
+};
+use crate::manifest::{PluginScope, PluginTrust};
+use crate::permissions::PluginPermission;
+use crate::state::PluginStoreState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionOrigin {
@@ -81,6 +81,43 @@ impl ExtensionRegistry {
         let disabled = primary_user_plugins_dir()
             .ok()
             .and_then(|dir| PluginStoreState::load(&dir).ok())
+            .map(|state| state.disabled)
+            .unwrap_or_default();
+        Self::from_discovered_with_disabled(plugins, disabled)
+    }
+
+    pub fn discover_for_scope(current_exe: Option<&Path>, scope: PluginScope) -> Self {
+        let (bundled, user) = default_plugin_dirs(current_exe);
+        let state_dir = primary_user_plugins_dir().ok();
+        Self::discover_in_dirs_for_scope(&bundled, &user, state_dir.as_deref(), scope)
+    }
+
+    pub fn discover_in_dirs_for_scope(
+        bundled_dirs: &[PathBuf],
+        user_dirs: &[PathBuf],
+        state_dir: Option<&Path>,
+        scope: PluginScope,
+    ) -> Self {
+        let mut plugins: Vec<DiscoveredPlugin> = discover_in_dirs(bundled_dirs, user_dirs)
+            .into_iter()
+            .filter(|plugin| plugin.manifest.supports_scope(scope))
+            .collect();
+        if scope == PluginScope::Local
+            && !plugins
+                .iter()
+                .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
+        {
+            plugins.insert(
+                0,
+                DiscoveredPlugin {
+                    manifest: builtin_agent_deck_manifest(),
+                    root_dir: PathBuf::new(),
+                    executable: None,
+                },
+            );
+        }
+        let disabled = state_dir
+            .and_then(|dir| PluginStoreState::load(dir).ok())
             .map(|state| state.disabled)
             .unwrap_or_default();
         Self::from_discovered_with_disabled(plugins, disabled)
@@ -436,5 +473,59 @@ mod tests {
                 .authorize_action("community.toolbar-only", ActionOrigin::Toolbar)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn discover_in_dirs_for_scope_filters_plugins_and_respects_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_plugin = |folder: &str, id: &str, scope_json: &str| {
+            let plugin_dir = dir.path().join(folder);
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            std::fs::write(
+                plugin_dir.join("plugin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "{id}",
+                        "name": "{id}",
+                        "version": "0.1.0",
+                        "publisher": "community",
+                        "trust": "user",
+                        "kind": ["background-service"],
+                        "scope": {scope_json},
+                        "min_corvid_version": "0.14.0",
+                        "entrypoint": {{ "unix": "bin" }},
+                        "permissions": ["read.agents"]
+                    }}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write_plugin("local-only", "community.local", r#"["local"]"#);
+        write_plugin("remote-only", "community.remote", r#"["remote"]"#);
+        write_plugin("both", "community.both", r#"[]"#);
+
+        let mut state = PluginStoreState::default();
+        state.set_enabled("community.both", false);
+        state.save(dir.path()).unwrap();
+
+        let remote_reg = ExtensionRegistry::discover_in_dirs_for_scope(
+            &[],
+            &[dir.path().to_path_buf()],
+            Some(dir.path()),
+            PluginScope::Remote,
+        );
+        let ids: Vec<&str> = remote_reg
+            .plugins()
+            .iter()
+            .map(|p| p.manifest.id.as_str())
+            .collect();
+        assert!(!ids.contains(&AGENT_DECK_PLUGIN_ID));
+        assert!(!ids.contains(&"community.local"));
+        assert!(ids.contains(&"community.remote"));
+        assert!(ids.contains(&"community.both"));
+        assert!(remote_reg.is_enabled("community.remote"));
+        assert!(!remote_reg.is_enabled("community.both"));
     }
 }
