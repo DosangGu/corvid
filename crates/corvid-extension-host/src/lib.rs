@@ -21,7 +21,7 @@ pub use catalog::{
 };
 pub use discovery::{
     DiscoveredPlugin, ENV_PLUGINS_DIR, default_plugin_dirs, discover_in_dirs,
-    primary_user_plugins_dir,
+    primary_user_plugins_dir, resolve_entrypoint,
 };
 #[cfg(feature = "host-runtime")]
 pub use host::{CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState};

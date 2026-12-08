@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::discovery::discover_in_dirs;
+use crate::discovery::{discover_in_dirs, resolve_entrypoint};
 use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
 use crate::state::PluginStoreState;
@@ -60,11 +60,17 @@ pub fn validate_sha256_hex(sha256: &str) -> Result<()> {
 }
 
 pub fn parse_sha256sums(text: &str, asset_name: &str) -> Result<String> {
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    let non_empty: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if non_empty.len() == 1 && !non_empty[0].contains(char::is_whitespace) {
+        let normalized = non_empty[0].to_ascii_lowercase();
+        validate_sha256_hex(&normalized)?;
+        return Ok(normalized);
+    }
+    for line in non_empty {
         let mut parts = line.splitn(2, char::is_whitespace);
         let Some(hash) = parts.next() else {
             continue;
@@ -106,7 +112,7 @@ pub fn inspect_archive_manifest(
     let manifest = PluginManifest::load_from_file(&root.join("plugin.json"), PluginTrust::User)?;
     if require_current_entrypoint {
         ensure!(
-            resolve_current_entrypoint(&root, &manifest).is_some(),
+            resolve_entrypoint(&root, &manifest.entrypoint).is_some(),
             "plugin '{}' does not include an executable entrypoint for this platform",
             manifest.id
         );
@@ -149,17 +155,17 @@ pub fn install_verified_archive(
         );
     }
 
-    let executable_rel =
-        resolve_current_entrypoint(&extracted_root, &manifest).with_context(|| {
+    let executable_path =
+        resolve_entrypoint(&extracted_root, &manifest.entrypoint).with_context(|| {
             format!(
                 "plugin '{}' does not include an executable entrypoint for this platform",
                 manifest.id
             )
         })?;
     #[cfg(unix)]
-    ensure_unix_executable(&extracted_root.join(&executable_rel))?;
+    ensure_unix_executable(&executable_path)?;
     #[cfg(not(unix))]
-    let _ = executable_rel;
+    let _ = executable_path;
 
     let install_dir = user_plugins_dir.join(&manifest.id);
     if install_dir.symlink_metadata().is_ok() {
@@ -182,12 +188,16 @@ pub fn install_verified_archive(
         None
     };
 
+    let is_staging_root = extracted_root == staging.path();
     let move_result = fs::rename(&extracted_root, &install_dir);
     if let Err(err) = move_result {
         if let Some(backup) = backup_dir {
             let _ = fs::rename(&backup, &install_dir);
         }
         return Err(err).context("moving staged plugin into plugins directory");
+    }
+    if is_staging_root {
+        let _ = staging.keep();
     }
     if let Some(backup) = backup_dir {
         let _ = fs::remove_dir_all(backup);
@@ -430,22 +440,6 @@ fn locate_plugin_root(extracted: &Path) -> Result<PathBuf> {
         return Ok(top_dirs.remove(0));
     }
     bail!("plugin archive does not contain plugin.json at its root")
-}
-
-fn resolve_current_entrypoint(root: &Path, manifest: &PluginManifest) -> Option<PathBuf> {
-    let relative = if cfg!(windows) {
-        manifest.entrypoint.windows.as_deref()
-    } else if cfg!(target_os = "macos") {
-        manifest
-            .entrypoint
-            .macos_app
-            .as_deref()
-            .or(manifest.entrypoint.unix.as_deref())
-    } else {
-        manifest.entrypoint.unix.as_deref()
-    }?;
-    let path = root.join(relative);
-    path.is_file().then(|| PathBuf::from(relative))
 }
 
 #[cfg(unix)]
