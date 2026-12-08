@@ -1,4 +1,3 @@
-- Fix `unexpected Agent Deck version response` during Windows and Linux Agent Deck version checks by restoring the `corvid-agent-deck` `--version` binary name, accepting `0.15.0` `corvid-agent-deck-ui` responses during upgrades, and building `-p corvid-agent-deck-ui` in `Package-Corvid.ps1`. [#756](https://github.com/DosangGu/corvid/pull/756)
-- Redesign the **Corvid Plugins** window with a scrollable left `TARGET HOST` sidebar, collapsible plugin details, unified Browse search/GitHub URL input, and curated `plugins/registry.json` catalog while restricting plugin repositories and registries to first-party `DosangGu/*` sources. [#757](https://github.com/DosangGu/corvid/pull/757)
+- Suppress transient Windows console window flashes when sending OS notifications via PowerShell and verifying installed daemon versions (`CREATE_NO_WINDOW`, `-WindowStyle Hidden`, and null stdio). [#759](https://github.com/DosangGu/corvid/pull/759)
 
-[Distribution guide](https://github.com/DosangGu/corvid/blob/v0.15.1/docs/guides/release-and-install.md) · [Full changelog](https://github.com/DosangGu/corvid/compare/v0.15.0...v0.15.1)
+[Distribution guide](https://github.com/DosangGu/corvid/blob/v0.15.2/docs/guides/release-and-install.md) · [Full changelog](https://github.com/DosangGu/corvid/compare/v0.15.1...v0.15.2)
