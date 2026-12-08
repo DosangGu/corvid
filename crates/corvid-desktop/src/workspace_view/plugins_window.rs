@@ -125,7 +125,7 @@ impl WorkspaceView {
         self.refresh_hosts(cx);
         #[cfg(windows)]
         self.refresh_wsl(cx);
-        self.refresh_installed_plugins(cx);
+        self.refresh_installed_plugins(true, cx);
         if self.plugins_state.catalog.is_none() && !self.plugins_state.catalog_loading {
             self.refresh_plugin_catalog(cx);
         }
@@ -207,13 +207,15 @@ impl WorkspaceView {
         self.plugins_state.installed.clear();
         self.plugins_state.installed_error = None;
         self.plugins_state.status_message = None;
-        self.refresh_installed_plugins(cx);
+        self.refresh_installed_plugins(true, cx);
         cx.notify();
     }
 
-    fn refresh_installed_plugins(&mut self, cx: &mut Context<Self>) {
+    fn refresh_installed_plugins(&mut self, clear_status: bool, cx: &mut Context<Self>) {
         let target = self.plugins_state.target.clone();
-        self.plugins_state.status_message = None;
+        if clear_status {
+            self.plugins_state.status_message = None;
+        }
 
         let Some(remote) = target.to_remote_host() else {
             self.plugins_state.installed_loading = false;
@@ -320,7 +322,7 @@ impl WorkspaceView {
                         plugin_id,
                         if enable { "enabled" } else { "disabled" }
                     ));
-                    self.refresh_installed_plugins(cx);
+                    self.refresh_installed_plugins(false, cx);
                 }
                 Err(error) => {
                     self.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -362,7 +364,7 @@ impl WorkspaceView {
                             "Updated plugin on {}.",
                             view.plugins_state.target.label()
                         ));
-                        view.refresh_installed_plugins(cx);
+                        view.refresh_installed_plugins(false, cx);
                     }
                     Err(error) => {
                         view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -411,7 +413,7 @@ impl WorkspaceView {
                             let _ = view.windows.reload_plugins(cx);
                             view.plugins_state.status_message =
                                 Some(format!("Removed {plugin_id}."));
-                            view.refresh_installed_plugins(cx);
+                            view.refresh_installed_plugins(false, cx);
                         }
                         Err(error) => {
                             view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -463,7 +465,7 @@ impl WorkspaceView {
                             "Removed {plugin_id} from {}.",
                             view.plugins_state.target.label()
                         ));
-                        view.refresh_installed_plugins(cx);
+                        view.refresh_installed_plugins(false, cx);
                     }
                     Err(error) => {
                         view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -621,7 +623,7 @@ impl WorkspaceView {
                                 target.label()
                             ));
                             view.plugins_state.page = PluginPage::Installed;
-                            view.refresh_installed_plugins(cx);
+                            view.refresh_installed_plugins(false, cx);
                         }
                         Err(error) => {
                             view.plugins_state.status_message = None;
@@ -654,7 +656,7 @@ impl WorkspaceView {
                                 record.name, record.version
                             ));
                             view.plugins_state.page = PluginPage::Installed;
-                            view.refresh_installed_plugins(cx);
+                            view.refresh_installed_plugins(false, cx);
                         }
                         Err(error) => {
                             view.plugins_state.status_message = None;
@@ -719,11 +721,13 @@ impl WorkspaceView {
             return;
         } else if key.key == "backspace" {
             target_buf.pop();
-        } else if key.modifiers.control && shortcuts::key(key) == "v" {
+        } else if ((cfg!(target_os = "macos") && key.modifiers.platform) || key.modifiers.control)
+            && shortcuts::key(key) == "v"
+        {
             if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let value = value.trim();
-                if target_buf.len() + value.len() <= 128 {
-                    target_buf.push_str(value);
+                let cleaned = sanitize_paste_text(&value);
+                if target_buf.len() + cleaned.len() <= 128 {
+                    target_buf.push_str(&cleaned);
                 }
             }
         } else if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform {
@@ -793,7 +797,7 @@ impl WorkspaceView {
                                 view.refresh_hosts(cx);
                                 #[cfg(windows)]
                                 view.refresh_wsl(cx);
-                                view.refresh_installed_plugins(cx);
+                                view.refresh_installed_plugins(true, cx);
                             },
                         )),
                     ),
@@ -1327,4 +1331,71 @@ fn format_install_confirmation(
         package.sha256,
         perms,
     )
+}
+
+fn sanitize_paste_text(raw: &str) -> String {
+    raw.trim().chars().filter(|ch| !ch.is_control()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use corvid_extension_host::{PluginManifest, PluginPermission, PluginScope};
+
+    use super::*;
+
+    #[test]
+    fn sanitize_paste_text_strips_whitespace_and_control_chars() {
+        assert_eq!(
+            sanitize_paste_text("  DosangGu/corvid-sample\n\r\t "),
+            "DosangGu/corvid-sample"
+        );
+        assert_eq!(sanitize_paste_text("a\x00b\nc"), "abc");
+    }
+
+    #[test]
+    fn format_scope_renders_expected_labels() {
+        assert_eq!(format_scope(&BTreeSet::new()), "Local / Remote");
+        assert_eq!(format_scope(&BTreeSet::from([PluginScope::Local])), "Local");
+        assert_eq!(
+            format_scope(&BTreeSet::from([PluginScope::Local, PluginScope::Remote])),
+            "Local / Remote"
+        );
+    }
+
+    #[test]
+    fn format_install_confirmation_includes_host_sha_and_permissions() {
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "id": "community.sample",
+                "name": "Sample",
+                "version": "1.0.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["remote"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "sample" },
+                "permissions": ["read.agents", "ui.toolbar"]
+            }"#,
+        )
+        .unwrap();
+        let pkg = PreparedPluginPackage {
+            repo: "DosangGu/sample".into(),
+            tag_name: "v1.0.0".into(),
+            asset_name: "sample.tar.gz".into(),
+            sha256: "a".repeat(64),
+            archive_bytes: Vec::new(),
+            manifest,
+        };
+        assert_eq!(pkg.manifest.permissions.len(), 2);
+        let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
+        assert!(text.contains("Target host: Local"));
+        assert!(text.contains("DosangGu/sample (v1.0.0)"));
+        assert!(text.contains("read.agents, ui.toolbar"));
+        assert!(text.contains(&"a".repeat(64)));
+        let _ = PluginPermission::ReadAgents;
+    }
 }
