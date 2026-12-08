@@ -438,6 +438,7 @@ impl WorkspaceView {
                 .and_then(|saved| Destination::from_saved(saved.target).ok())
         });
         let extension_host = windows.settings();
+        let extensions = windows.current_extensions();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
         let mut view = Self {
@@ -483,9 +484,7 @@ impl WorkspaceView {
             events: None,
             error: None,
             extension_host,
-            extensions: corvid_extension_host::ExtensionRegistry::discover_default(
-                std::env::current_exe().ok().as_deref(),
-            ),
+            extensions,
             switcher_open: false,
             switcher: switcher::Picker::default(),
             dismissed_legacy_hosts: std::collections::HashSet::new(),
@@ -1086,6 +1085,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.extensions = registry;
+        self.sync_agent_deck_badge_from_session();
         cx.notify();
     }
 
@@ -1108,11 +1108,12 @@ impl WorkspaceView {
         &mut self,
         plugin_id: &str,
         action_id: &str,
+        origin: corvid_extension_host::ActionOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_overlay(window, cx);
-        if let Err(err) = self.extensions.authorize_surface(plugin_id) {
+        if let Err(err) = self.extensions.authorize_action(plugin_id, origin) {
             self.error = Some(err.to_string());
             cx.notify();
             return;
@@ -1120,6 +1121,11 @@ impl WorkspaceView {
         if plugin_id == corvid_extension_host::AGENT_DECK_PLUGIN_ID
             && action_id == corvid_extension_host::AGENT_DECK_OPEN_ACTION
         {
+            if let Err(err) = self.extensions.authorize_surface(plugin_id) {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
             if let Some(session) = &self.session {
                 session.open_plugin_surface(plugin_id.to_owned(), self.extension_host.clone());
             }
@@ -1145,7 +1151,7 @@ impl WorkspaceView {
         }
     }
 
-    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_agent_deck_badge_from_session(&mut self) {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
             self.extensions.sync_agent_deck_badge(0);
             return;
@@ -1166,6 +1172,13 @@ impl WorkspaceView {
                     .count()
             });
         self.extensions.sync_agent_deck_badge(needs_input as u32);
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_agent_deck_badge_from_session();
+        let Some(ui) = self.session.as_ref().map(Session::ui) else {
+            return;
+        };
         if ui.connected
             && ui.inventory_ready
             && let (Some(host_id), Some(epoch), Some(endpoint), Some(inventory)) = (
