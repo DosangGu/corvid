@@ -24,7 +24,7 @@ enum Command {
     },
     /// Download, verify SHA-256, and install a plugin from GitHub Releases.
     Install {
-        /// GitHub repository (owner/repo) or GitHub release URL.
+        /// First-party GitHub repository (DosangGu/<repo> or GitHub URL).
         repo: String,
         #[arg(long)]
         version: Option<String>,

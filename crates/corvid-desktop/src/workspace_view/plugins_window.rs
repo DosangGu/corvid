@@ -4,11 +4,12 @@ use super::*;
 use anyhow::Context as _;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost};
 use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, PluginInventoryRecord, PluginScope, PluginStoreState,
-    PluginTrust, PreparedPluginPackage, RegistryIndex, builtin_agent_deck_manifest,
-    current_plugin_target, default_plugin_dirs, download_and_verify_release, fetch_registry,
-    install_verified_archive, list_installed_plugins, parse_github_repo, primary_user_plugins_dir,
-    search_github_plugins, uninstall_plugin,
+    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER, PluginInventoryRecord,
+    PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage, RegistryIndex,
+    builtin_agent_deck_manifest, current_plugin_target, default_plugin_dirs,
+    download_and_verify_release, ensure_first_party_github_repo, fetch_registry,
+    install_verified_archive, is_first_party_github_owner, list_installed_plugins,
+    parse_github_repo, primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
 };
 use gpui::{Bounds, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size};
 
@@ -539,6 +540,11 @@ impl WorkspaceView {
                 return;
             }
         };
+        if let Err(error) = ensure_first_party_github_repo(&parsed) {
+            self.plugins_state.catalog_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
 
         let target = self.plugins_state.target.clone();
         let target_triple = match &target {
@@ -1192,6 +1198,9 @@ impl WorkspaceView {
         let raw_query = self.plugins_state.search_query.trim();
         let parsed_repo = parse_github_repo(raw_query).ok();
         let has_parsed_repo = parsed_repo.is_some();
+        let is_first_party_repo = parsed_repo
+            .as_ref()
+            .is_some_and(|p| is_first_party_github_owner(&p.owner));
         let query_lower = raw_query.to_ascii_lowercase();
         let installed_versions: HashMap<&str, &str> = self
             .plugins_state
@@ -1205,101 +1214,102 @@ impl WorkspaceView {
             "Installing…"
         } else if self.plugins_state.github_searching {
             "Searching…"
-        } else if parsed_repo.is_some() {
+        } else if is_first_party_repo {
             "Install"
         } else {
-            "Search GitHub"
+            "Search"
         };
 
-        let mut panel =
-            div()
-                .flex()
-                .flex_col()
-                .gap(ui_px(14.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(ui_px(20.)).child("Browse"))
-                        .child(button("refresh-plugin-catalog", "Refresh", false).on_click(
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(ui_px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(ui_px(20.)).child("Browse"))
+                    .child(
+                        button("refresh-plugin-catalog", "Refresh", false).on_click(
                             cx.listener(|view, _, _, cx| view.refresh_plugin_catalog(cx)),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_px(8.))
-                        .child(
-                            div()
-                                .id("plugin-search-input")
-                                .track_focus(&self.plugins_search_focus)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .flex_1()
-                                .min_w_0()
-                                .px(ui_px(10.))
-                                .py(ui_px(8.))
-                                .rounded_md()
-                                .bg(rgb(theme.panel))
-                                .border_1()
-                                .border_color(rgb(if search_focused {
-                                    theme.accent
-                                } else {
-                                    theme.border
-                                }))
-                                .text_size(ui_px(13.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(rgb(
-                                            if self.plugins_state.search_query.is_empty() {
-                                                theme.muted
-                                            } else {
-                                                theme.text
-                                            },
-                                        ))
-                                        .child(if self.plugins_state.search_query.is_empty() {
-                                            "Search plugins or paste GitHub owner/repo or URL…"
-                                                .to_owned()
-                                        } else {
-                                            self.plugins_state.search_query.clone()
-                                        }),
-                                )
-                                .when(!self.plugins_state.search_query.is_empty(), |input| {
-                                    input.child(
-                                        div()
-                                            .id("clear-plugin-search")
-                                            .px(ui_px(6.))
-                                            .text_color(rgb(theme.muted))
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(rgb(theme.text)))
-                                            .child("×")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.plugins_state.search_query.clear();
-                                                view.plugins_state.catalog_error = None;
-                                                view.plugins_state.github_search_error = None;
-                                                window.focus(&view.plugins_search_focus, cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    window.focus(&view.plugins_search_focus, cx);
-                                })),
-                        )
-                        .child(
-                            button("browse-submit", primary_label, true).on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.submit_browse_input(window, cx);
-                                },
-                            )),
                         ),
-                );
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui_px(8.))
+                    .child(
+                        div()
+                            .id("plugin-search-input")
+                            .track_focus(&self.plugins_search_focus)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_1()
+                            .min_w_0()
+                            .px(ui_px(10.))
+                            .py(ui_px(8.))
+                            .rounded_md()
+                            .bg(rgb(theme.panel))
+                            .border_1()
+                            .border_color(rgb(if search_focused {
+                                theme.accent
+                            } else {
+                                theme.border
+                            }))
+                            .text_size(ui_px(13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(
+                                        if self.plugins_state.search_query.is_empty() {
+                                            theme.muted
+                                        } else {
+                                            theme.text
+                                        },
+                                    ))
+                                    .child(if self.plugins_state.search_query.is_empty() {
+                                        "Search first-party plugins or paste DosangGu/<repo> URL…"
+                                            .to_owned()
+                                    } else {
+                                        self.plugins_state.search_query.clone()
+                                    }),
+                            )
+                            .when(!self.plugins_state.search_query.is_empty(), |input| {
+                                input.child(
+                                    div()
+                                        .id("clear-plugin-search")
+                                        .px(ui_px(6.))
+                                        .text_color(rgb(theme.muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(rgb(theme.text)))
+                                        .child("×")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.plugins_state.search_query.clear();
+                                            view.plugins_state.catalog_error = None;
+                                            view.plugins_state.github_search_error = None;
+                                            window.focus(&view.plugins_search_focus, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                window.focus(&view.plugins_search_focus, cx);
+                            })),
+                    )
+                    .child(
+                        button("browse-submit", primary_label, true).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.submit_browse_input(window, cx);
+                            },
+                        )),
+                    ),
+            );
 
         if let Some(error) = self
             .plugins_state
@@ -1316,46 +1326,62 @@ impl WorkspaceView {
         }
 
         if let Some(parsed) = parsed_repo {
-            let slug = parsed.slug();
-            let install_target = raw_query.to_owned();
-            let tag_note = parsed
-                .tag
-                .as_ref()
-                .map_or_else(|| "latest release".to_owned(), |t| format!("tag {t}"));
-            panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(ui_px(12.))
-                    .p(ui_px(14.))
-                    .rounded(px(8.))
-                    .bg(rgb(theme.panel))
-                    .border_1()
-                    .border_color(rgb(theme.accent))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(ui_px(4.))
-                            .child(div().text_size(ui_px(14.)).child(slug))
-                            .child(
-                                div()
-                                    .text_size(ui_px(12.))
-                                    .text_color(rgb(theme.muted))
-                                    .child(format!(
-                                        "Direct GitHub Release install ({tag_note}) · SHA-256 verified"
-                                    )),
-                            ),
-                    )
-                    .child(
-                        button("install-parsed-repo", "Install", true).on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.install_plugin_from_repo(install_target.clone(), window, cx);
-                            },
-                        )),
+            if is_first_party_github_owner(&parsed.owner) {
+                let slug = parsed.slug();
+                let install_target = raw_query.to_owned();
+                let tag_note = parsed
+                    .tag
+                    .as_ref()
+                    .map_or_else(|| "latest release".to_owned(), |t| format!("tag {t}"));
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(ui_px(12.))
+                        .p(ui_px(14.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.panel))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(ui_px(4.))
+                                .child(div().text_size(ui_px(14.)).child(slug))
+                                .child(
+                                    div()
+                                        .text_size(ui_px(12.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!(
+                                            "Direct GitHub Release install ({tag_note}) · SHA-256 verified"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            button("install-parsed-repo", "Install", true).on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.install_plugin_from_repo(
+                                        install_target.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+            } else {
+                panel = panel.child(notice_banner(
+                    format!(
+                        "Third-party repository '{}' is disabled. Only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are currently allowed.",
+                        parsed.slug()
                     ),
-            );
+                    theme.panel,
+                    theme.attention,
+                    theme.text,
+                ));
+            }
         }
 
         if self.plugins_state.catalog_loading || self.plugins_state.github_searching {
@@ -1398,9 +1424,9 @@ impl WorkspaceView {
 
         if filtered.is_empty() && !has_parsed_repo {
             let empty_hint = if query_lower.is_empty() {
-                "No curated plugins in registry yet. Paste any GitHub owner/repo or URL above, or click \"Search GitHub\" to find community plugins tagged `corvid-plugin`."
+                "No official plugins published yet. Paste a DosangGu/<repo> GitHub URL above, or click \"Search\" to check first-party plugins tagged corvid-plugin."
             } else {
-                "No local catalog matches. Click \"Search GitHub\" to search repositories tagged `corvid-plugin`, or paste a full GitHub URL."
+                "No first-party catalog matches. Click \"Search\" to search DosangGu repositories tagged corvid-plugin, or paste a DosangGu/<repo> GitHub URL."
             };
             return panel.child(
                 div()

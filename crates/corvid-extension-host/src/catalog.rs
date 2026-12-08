@@ -11,6 +11,34 @@ use crate::permissions::PluginPermission;
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json";
 pub const ENV_REGISTRY_URL: &str = "CORVID_PLUGIN_REGISTRY_URL";
+pub const FIRST_PARTY_GITHUB_OWNER: &str = "DosangGu";
+
+pub fn is_first_party_github_owner(owner: &str) -> bool {
+    owner.eq_ignore_ascii_case(FIRST_PARTY_GITHUB_OWNER)
+}
+
+pub fn ensure_first_party_github_repo(parsed: &ParsedGitHubRepo) -> Result<()> {
+    ensure!(
+        is_first_party_github_owner(&parsed.owner),
+        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are allowed; third-party repositories are currently disabled"
+    );
+    Ok(())
+}
+
+pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://raw.githubusercontent.com/")
+        .context(
+            "only first-party (DosangGu/*) plugin registries are allowed; third-party registries are currently disabled",
+        )?;
+    let owner = rest.split('/').next().unwrap_or("");
+    ensure!(
+        is_first_party_github_owner(owner),
+        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin registries are allowed; third-party registries are currently disabled"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedGitHubRepo {
@@ -186,19 +214,25 @@ pub fn fetch_registry(url_override: Option<&str>) -> Result<RegistryIndex> {
     let url = url_override
         .or(env_url.as_deref())
         .unwrap_or(DEFAULT_REGISTRY_URL);
+    ensure_first_party_registry_url(url)?;
     let bytes = download_https_bytes(url, MAX_REGISTRY_BYTES)?;
-    let index: RegistryIndex = serde_json::from_slice(&bytes)
+    let mut index: RegistryIndex = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid plugin registry JSON from {url}"))?;
     ensure!(
         index.schema_version == 1,
         "unsupported plugin registry schema_version {}",
         index.schema_version
     );
+    index.plugins.retain(|entry| {
+        parse_github_repo(&entry.repo)
+            .is_ok_and(|parsed| is_first_party_github_owner(&parsed.owner))
+    });
     Ok(index)
 }
 
 pub fn fetch_github_release(repo: &str, tag: Option<&str>) -> Result<GitHubRelease> {
     let parsed = parse_github_repo(repo)?;
+    ensure_first_party_github_repo(&parsed)?;
     let effective_tag = tag.or(parsed.tag.as_deref());
     let url = match effective_tag {
         Some(tag) => {
@@ -262,9 +296,12 @@ pub fn search_github_plugins(query: &str) -> Result<Vec<CatalogPluginEntry>> {
         .take(5)
         .collect();
     let q = if terms.is_empty() {
-        "topic:corvid-plugin".to_owned()
+        format!("user:{FIRST_PARTY_GITHUB_OWNER}+topic:corvid-plugin")
     } else {
-        format!("topic:corvid-plugin+{}", terms.join("+"))
+        format!(
+            "user:{FIRST_PARTY_GITHUB_OWNER}+topic:corvid-plugin+{}",
+            terms.join("+")
+        )
     };
     let url = format!("https://api.github.com/search/repositories?q={q}&sort=stars&per_page=10");
     let bytes = download_https_bytes(&url, MAX_RELEASE_JSON_BYTES)?;
@@ -273,6 +310,7 @@ pub fn search_github_plugins(query: &str) -> Result<Vec<CatalogPluginEntry>> {
     Ok(response
         .items
         .into_iter()
+        .filter(|item| is_first_party_github_owner(&item.owner.login))
         .map(|item| CatalogPluginEntry {
             id: item.full_name.clone(),
             name: item.name,
@@ -524,5 +562,45 @@ mod tests {
             sums.name,
             "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"
         );
+    }
+
+    #[test]
+    fn enforces_first_party_github_repos_and_registries() {
+        assert!(is_first_party_github_owner("DosangGu"));
+        assert!(is_first_party_github_owner("dosanggu"));
+        assert!(!is_first_party_github_owner("thirdparty"));
+
+        let fp = parse_github_repo("DosangGu/sample").unwrap();
+        assert!(ensure_first_party_github_repo(&fp).is_ok());
+
+        let tp = parse_github_repo("thirdparty/sample").unwrap();
+        assert!(ensure_first_party_github_repo(&tp).is_err());
+
+        assert!(ensure_first_party_registry_url(DEFAULT_REGISTRY_URL).is_ok());
+        assert!(
+            ensure_first_party_registry_url(
+                "https://raw.githubusercontent.com/dosanggu/corvid/main/plugins/registry.json"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_first_party_registry_url(
+                "https://raw.githubusercontent.com/evil/corvid/main/plugins/registry.json"
+            )
+            .is_err()
+        );
+        assert!(ensure_first_party_registry_url("https://evil.com/registry.json").is_err());
+        assert!(
+            ensure_first_party_registry_url(
+                "http://raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json"
+            )
+            .is_err()
+        );
+
+        let release_err = fetch_github_release("thirdparty/plugin", None).unwrap_err();
+        assert!(release_err.to_string().contains("first-party"));
+
+        let registry_err = fetch_registry(Some("https://evil.com/registry.json")).unwrap_err();
+        assert!(registry_err.to_string().contains("first-party"));
     }
 }
