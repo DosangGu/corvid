@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +19,7 @@ const MAX_CONSECUTIVE_CRASHES: u32 = 5;
 pub struct PluginSupervisor {
     children: HashMap<String, Child>,
     crash_counts: HashMap<String, u32>,
+    spawned_meta: HashMap<String, (String, PathBuf)>,
 }
 
 impl PluginSupervisor {
@@ -84,6 +85,10 @@ impl PluginSupervisor {
             .spawn()
             .with_context(|| format!("spawning plugin '{plugin_id}'"))?;
         self.children.insert(plugin_id.clone(), child);
+        self.spawned_meta.insert(
+            plugin_id.clone(),
+            (plugin.manifest.version.clone(), executable.clone()),
+        );
         Ok(())
     }
 
@@ -115,6 +120,7 @@ impl PluginSupervisor {
             let _ = child.wait();
         }
         self.crash_counts.remove(plugin_id);
+        self.spawned_meta.remove(plugin_id);
     }
 
     pub fn reconcile(
@@ -126,7 +132,20 @@ impl PluginSupervisor {
         let to_stop: Vec<String> = self
             .children
             .keys()
-            .filter(|id| !registry.is_enabled(id))
+            .filter(|id| {
+                if !registry.is_enabled(id) {
+                    return true;
+                }
+                let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == **id) else {
+                    return true;
+                };
+                let Some(exec) = plugin.executable.as_ref() else {
+                    return true;
+                };
+                self.spawned_meta
+                    .get(*id)
+                    .is_some_and(|(ver, path)| ver != &plugin.manifest.version || path != exec)
+            })
             .cloned()
             .collect();
         for id in to_stop {
@@ -143,6 +162,7 @@ impl PluginSupervisor {
             Ok(None) => true,
             _ => {
                 self.children.remove(plugin_id);
+                self.spawned_meta.remove(plugin_id);
                 false
             }
         }
@@ -153,6 +173,7 @@ impl PluginSupervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.spawned_meta.clear();
     }
 }
 
@@ -233,5 +254,75 @@ mod tests {
 
         supervisor.shutdown_all();
         assert!(!supervisor.is_running("community.dummy"));
+    }
+
+    #[test]
+    fn reconcile_restarts_running_plugin_when_version_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("dummy");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let marker = plugin_dir.join("ver.txt");
+        let script = plugin_dir.join("run.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CORVID_PLUGIN_VERSION\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manifest_v1 = r#"{
+            "schema_version": 1,
+            "id": "community.dummy",
+            "name": "Dummy",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "run.sh" },
+            "permissions": ["read.agents"]
+        }"#;
+        std::fs::write(plugin_dir.join("plugin.json"), manifest_v1).unwrap();
+
+        let reg_v1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let mut supervisor = PluginSupervisor::default();
+        assert!(
+            supervisor
+                .reconcile(&reg_v1, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+        assert!(supervisor.is_running("community.dummy"));
+
+        // Upgrade version on disk and reconcile.
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            manifest_v1.replace("0.1.0", "0.2.0"),
+        )
+        .unwrap();
+        let reg_v2 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        assert!(
+            supervisor
+                .reconcile(&reg_v2, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+        for _ in 0..40 {
+            if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "0.2.0") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "0.2.0");
+        supervisor.shutdown_all();
     }
 }

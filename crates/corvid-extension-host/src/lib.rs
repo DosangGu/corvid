@@ -24,7 +24,9 @@ pub use discovery::{
     primary_user_plugins_dir, resolve_entrypoint,
 };
 #[cfg(feature = "host-runtime")]
-pub use host::{CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState};
+pub use host::{
+    ActionOrigin, CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState,
+};
 pub use installer::{
     ArchiveFormat, MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES, MAX_PLUGIN_ARCHIVE_BYTES,
     PluginInventoryRecord, detect_archive_format, inspect_archive_manifest,
