@@ -124,7 +124,7 @@ impl PluginSupervisor {
         supervisor
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_backoff_for_tests(&mut self, base: Duration) {
         self.backoff_base = Some(base);
     }
