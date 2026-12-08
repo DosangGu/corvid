@@ -382,7 +382,13 @@ impl WorkspaceView {
                         .when(highlighted, |btn| btn.text_color(rgb(NAVIGATION_HIGHLIGHT)))
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
-                                view.invoke_plugin_action(&plugin_id, &action_id, window, cx);
+                                view.invoke_plugin_action(
+                                    &plugin_id,
+                                    &action_id,
+                                    corvid_extension_host::ActionOrigin::Toolbar,
+                                    window,
+                                    cx,
+                                );
                             },
                         ))
                     }))

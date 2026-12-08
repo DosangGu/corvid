@@ -340,7 +340,13 @@ impl WorkspaceView {
                 plugin_id,
                 action_id,
                 ..
-            } => self.invoke_plugin_action(&plugin_id, &action_id, window, cx),
+            } => self.invoke_plugin_action(
+                &plugin_id,
+                &action_id,
+                corvid_extension_host::ActionOrigin::Command,
+                window,
+                cx,
+            ),
             Reconnect => self.reconnect_ssh(window, cx),
             OpenTerminal => self.switch_to(
                 self.destination.clone().unwrap_or(Destination::Local),

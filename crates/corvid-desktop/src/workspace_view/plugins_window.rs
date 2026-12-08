@@ -1013,7 +1013,11 @@ impl WorkspaceView {
                                     button(format!("open-plugin-{open_id}"), open_label, true)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.invoke_plugin_action(
-                                                &open_id, &action_id, window, cx,
+                                                &open_id,
+                                                &action_id,
+                                                corvid_extension_host::ActionOrigin::Settings,
+                                                window,
+                                                cx,
                                             );
                                         })),
                                 )

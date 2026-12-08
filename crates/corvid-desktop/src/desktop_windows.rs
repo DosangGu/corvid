@@ -237,6 +237,13 @@ impl DesktopWindows {
         );
     }
 
+    pub fn current_extensions(&self) -> ExtensionRegistry {
+        if let Some(services) = self.0.plugins.borrow().as_ref() {
+            return services.extension_handle.registry_clone();
+        }
+        ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref())
+    }
+
     pub fn invoke_external_plugin_action(
         &self,
         plugin: &DiscoveredPlugin,
@@ -246,33 +253,33 @@ impl DesktopWindows {
         let services = guard
             .as_mut()
             .context("Desktop plugin services are unavailable")?;
-        if !services.extension_handle.is_connected(&plugin.manifest.id) {
+        let delivered = services
+            .extension_handle
+            .invoke_or_queue_action(&plugin.manifest.id, action_id.to_owned())?;
+        if !delivered {
             services.supervisor.spawn_plugin(
                 plugin,
                 &services.extension_runtime_dir,
                 Some(&services.hub_runtime_dir),
             )?;
-            if !services.extension_handle.is_connected(&plugin.manifest.id) {
-                return Ok(());
-            }
         }
-        services
-            .extension_handle
-            .invoke_action(&plugin.manifest.id, action_id.to_owned())
+        Ok(())
     }
 
     pub fn reload_plugins(&self, cx: &mut App) -> Result<ExtensionRegistry> {
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
         if let Some(services) = self.0.plugins.borrow_mut().as_mut() {
-            services.extension_handle.replace_registry(registry.clone());
+            services.extension_handle.replace_registry(registry);
+            let live_registry = services.extension_handle.registry_clone();
             for (plugin_id, error) in services.supervisor.reconcile(
-                &registry,
+                &live_registry,
                 &services.extension_runtime_dir,
                 Some(&services.hub_runtime_dir),
             ) {
                 eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
             }
         }
+        let live = self.current_extensions();
         let handles: Vec<_> = self
             .0
             .entries
@@ -280,13 +287,18 @@ impl DesktopWindows {
             .values()
             .map(|entry| entry.handle)
             .collect();
-        for handle in handles {
-            let updated = registry.clone();
-            let _ = handle.update(cx, |view, _, cx| {
-                view.apply_plugin_registry_reload(updated, cx);
+        if !handles.is_empty() {
+            let updated = live.clone();
+            cx.defer(move |cx| {
+                for handle in handles {
+                    let registry = updated.clone();
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.apply_plugin_registry_reload(registry, cx);
+                    });
+                }
             });
         }
-        Ok(registry)
+        Ok(live)
     }
 
     fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
