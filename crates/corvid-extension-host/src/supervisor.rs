@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,7 @@ use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
 use crate::installer::MAX_PLUGIN_ARCHIVE_BYTES;
 use crate::manifest::{PluginKind, PluginScope};
+use crate::permissions::PluginPermission;
 
 pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
 pub const ENV_PLUGIN_VERSION: &str = "CORVID_PLUGIN_VERSION";
@@ -18,6 +19,9 @@ pub const ENV_EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
 pub const ENV_HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
 
 const MAX_CONSECUTIVE_CRASHES: u32 = 5;
+const INITIAL_CRASH_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_CRASH_BACKOFF: Duration = Duration::from_secs(16);
+const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutableFingerprint {
@@ -82,6 +86,7 @@ struct SpawnedMeta {
     version: String,
     executable: PathBuf,
     args: Vec<String>,
+    permissions: BTreeSet<PluginPermission>,
     fingerprint: Option<ExecutableFingerprint>,
 }
 
@@ -91,17 +96,25 @@ impl SpawnedMeta {
             version: plugin.manifest.version.clone(),
             executable: executable.to_path_buf(),
             args: plugin.manifest.entrypoint.args.clone(),
+            permissions: plugin.manifest.permissions.clone(),
             fingerprint: executable_fingerprint(executable, MAX_PLUGIN_ARCHIVE_BYTES as u64),
         }
     }
 }
 
+struct CrashState {
+    consecutive_crashes: u32,
+    next_retry_at: Instant,
+    paused_reported: bool,
+}
+
 #[derive(Default)]
 pub struct PluginSupervisor {
     children: HashMap<String, Child>,
-    crash_counts: HashMap<String, u32>,
+    crash_states: HashMap<String, CrashState>,
     spawned_meta: HashMap<String, SpawnedMeta>,
     scope_filter: Option<PluginScope>,
+    backoff_base: Option<Duration>,
 }
 
 impl PluginSupervisor {
@@ -110,6 +123,18 @@ impl PluginSupervisor {
         supervisor.scope_filter = Some(scope);
         supervisor
     }
+
+    #[cfg(test)]
+    fn set_backoff_for_tests(&mut self, base: Duration) {
+        self.backoff_base = Some(base);
+    }
+
+    fn backoff_for(&self, consecutive_crashes: u32) -> Duration {
+        let base = self.backoff_base.unwrap_or(INITIAL_CRASH_BACKOFF);
+        let shift = consecutive_crashes.saturating_sub(1).min(4);
+        base.saturating_mul(1u32 << shift).min(MAX_CRASH_BACKOFF)
+    }
+
     pub fn spawn_plugin(
         &mut self,
         plugin: &DiscoveredPlugin,
@@ -123,10 +148,21 @@ impl PluginSupervisor {
                 Ok(Some(status)) => {
                     self.children.remove(plugin_id);
                     if !status.success() {
-                        let count = self.crash_counts.entry(plugin_id.clone()).or_insert(0);
-                        *count = count.saturating_add(1);
+                        let next_count = self
+                            .crash_states
+                            .get(plugin_id)
+                            .map_or(1, |s| s.consecutive_crashes.saturating_add(1));
+                        let delay = self.backoff_for(next_count);
+                        self.crash_states.insert(
+                            plugin_id.clone(),
+                            CrashState {
+                                consecutive_crashes: next_count,
+                                next_retry_at: Instant::now() + delay,
+                                paused_reported: false,
+                            },
+                        );
                     } else {
-                        self.crash_counts.remove(plugin_id);
+                        self.crash_states.remove(plugin_id);
                     }
                 }
                 Err(err) => {
@@ -136,10 +172,19 @@ impl PluginSupervisor {
             }
         }
 
-        if self.crash_counts.get(plugin_id).copied().unwrap_or(0) >= MAX_CONSECUTIVE_CRASHES {
-            bail!(
-                "plugin '{plugin_id}' exceeded {MAX_CONSECUTIVE_CRASHES} consecutive crashes and is paused"
-            );
+        if let Some(state) = self.crash_states.get_mut(plugin_id) {
+            if state.consecutive_crashes >= MAX_CONSECUTIVE_CRASHES {
+                if !state.paused_reported {
+                    state.paused_reported = true;
+                    bail!(
+                        "plugin '{plugin_id}' exceeded {MAX_CONSECUTIVE_CRASHES} consecutive crashes and is paused"
+                    );
+                }
+                return Ok(());
+            }
+            if Instant::now() < state.next_retry_at {
+                return Ok(());
+            }
         }
 
         let executable = plugin
@@ -203,28 +248,32 @@ impl PluginSupervisor {
     }
 
     pub fn stop_plugin(&mut self, plugin_id: &str) {
+        self.stop_plugin_graceful(plugin_id, Duration::ZERO);
+    }
+
+    pub fn stop_plugin_graceful(&mut self, plugin_id: &str, grace: Duration) {
         if let Some(mut child) = self.children.remove(plugin_id) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_children(vec![&mut child], grace);
         }
-        self.crash_counts.remove(plugin_id);
+        self.crash_states.remove(plugin_id);
         self.spawned_meta.remove(plugin_id);
     }
 
-    pub fn reconcile(
-        &mut self,
-        registry: &ExtensionRegistry,
-        extension_runtime_dir: &Path,
-        hub_runtime_dir: Option<&Path>,
-    ) -> Vec<(String, anyhow::Error)> {
-        let to_stop: Vec<String> = self
+    pub fn changed_or_disabled_ids(&self, registry: &ExtensionRegistry) -> Vec<String> {
+        let candidate_ids: BTreeSet<String> = self
             .children
             .keys()
+            .chain(self.spawned_meta.keys())
+            .chain(self.crash_states.keys())
+            .cloned()
+            .collect();
+        candidate_ids
+            .into_iter()
             .filter(|id| {
                 if !registry.is_enabled(id) {
                     return true;
                 }
-                let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == **id) else {
+                let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == *id) else {
                     return true;
                 };
                 if !self
@@ -238,13 +287,43 @@ impl PluginSupervisor {
                 };
                 let current = SpawnedMeta::capture(plugin, exec);
                 self.spawned_meta
-                    .get(*id)
+                    .get(id)
                     .is_some_and(|spawned| spawned != &current)
             })
-            .cloned()
-            .collect();
+            .collect()
+    }
+
+    pub fn reconcile(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_runtime_dir: &Path,
+        hub_runtime_dir: Option<&Path>,
+    ) -> Vec<(String, anyhow::Error)> {
+        self.reconcile_with_grace(
+            registry,
+            extension_runtime_dir,
+            hub_runtime_dir,
+            &HashSet::new(),
+            Duration::ZERO,
+        )
+    }
+
+    pub fn reconcile_with_grace(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_runtime_dir: &Path,
+        hub_runtime_dir: Option<&Path>,
+        grace_ids: &HashSet<String>,
+        grace: Duration,
+    ) -> Vec<(String, anyhow::Error)> {
+        let to_stop = self.changed_or_disabled_ids(registry);
         for id in to_stop {
-            self.stop_plugin(&id);
+            let item_grace = if grace_ids.contains(&id) {
+                grace
+            } else {
+                Duration::ZERO
+            };
+            self.stop_plugin_graceful(&id, item_grace);
         }
         self.spawn_background_services(registry, extension_runtime_dir, hub_runtime_dir)
     }
@@ -257,18 +336,41 @@ impl PluginSupervisor {
             Ok(None) => true,
             _ => {
                 self.children.remove(plugin_id);
-                self.spawned_meta.remove(plugin_id);
                 false
             }
         }
     }
 
     pub fn shutdown_all(&mut self) {
-        for (_, mut child) in self.children.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.shutdown_all_graceful(Duration::ZERO);
+    }
+
+    pub fn shutdown_all_graceful(&mut self, grace: Duration) {
+        let mut children: Vec<Child> = self.children.drain().map(|(_, child)| child).collect();
         self.spawned_meta.clear();
+        self.crash_states.clear();
+        let refs: Vec<&mut Child> = children.iter_mut().collect();
+        terminate_children(refs, grace);
+    }
+}
+
+fn terminate_children(mut children: Vec<&mut Child>, grace: Duration) {
+    if children.is_empty() {
+        return;
+    }
+    if !grace.is_zero() {
+        let deadline = Instant::now() + grace;
+        loop {
+            children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            if children.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(GRACE_POLL_INTERVAL);
+        }
+    }
+    for child in children {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -585,6 +687,196 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         let second_pid = second_pid.expect("reconcile should restart with new build");
+        assert_ne!(second_pid, first_pid);
+        supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn reconcile_resets_paused_crash_state_when_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("crashy");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let marker = plugin_dir.join("marker.txt");
+        let script = plugin_dir.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.crashy",
+                "name": "Crashy",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "run.sh" },
+                "permissions": ["read.agents"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let mut supervisor = PluginSupervisor::default();
+        supervisor.set_backoff_for_tests(Duration::ZERO);
+
+        let mut paused_errors = 0;
+        for _ in 0..12 {
+            let errs = supervisor.spawn_background_services(&reg, &dir.path().join("ext"), None);
+            paused_errors += errs.len();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            paused_errors, 1,
+            "paused plugin should report its pause error once instead of spamming"
+        );
+        assert!(
+            supervisor
+                .spawn_background_services(&reg, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+
+        // Replace the crashing script with a healthy one at the same path/version.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho healthy > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let reg_fixed = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        assert!(
+            supervisor
+                .reconcile(&reg_fixed, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+        assert!(supervisor.is_running("community.crashy"));
+        for _ in 0..40 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "healthy");
+        supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn reconcile_restarts_running_plugin_when_permissions_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("perms");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let marker = plugin_dir.join("pid.txt");
+        let script = plugin_dir.join("run.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let manifest_with_perms = |perms_json: &str| {
+            format!(
+                r#"{{
+                    "schema_version": 1,
+                    "id": "community.perms",
+                    "name": "Perms",
+                    "version": "0.1.0",
+                    "publisher": "community",
+                    "trust": "user",
+                    "kind": ["background-service"],
+                    "min_corvid_version": "0.14.0",
+                    "entrypoint": {{ "unix": "run.sh" }},
+                    "permissions": {perms_json}
+                }}"#
+            )
+        };
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            manifest_with_perms(r#"["read.hosts", "read.agents"]"#),
+        )
+        .unwrap();
+
+        let reg_1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        let mut supervisor = PluginSupervisor::default();
+        assert!(
+            supervisor
+                .reconcile(&reg_1, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+
+        let mut first_pid = None;
+        for _ in 0..40 {
+            if let Ok(pid) = std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+            {
+                first_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let first_pid = first_pid.expect("initial plugin should write pid");
+
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            manifest_with_perms(r#"["read.hosts"]"#),
+        )
+        .unwrap();
+        let reg_2 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            &[dir.path().join("plugins")],
+        ));
+        assert!(
+            supervisor
+                .reconcile(&reg_2, &dir.path().join("ext"), None)
+                .is_empty()
+        );
+
+        let mut second_pid = None;
+        for _ in 0..40 {
+            if let Ok(pid) = std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+            {
+                second_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let second_pid = second_pid.expect("reconcile should restart after permission change");
         assert_ne!(second_pid, first_pid);
         supervisor.shutdown_all();
     }

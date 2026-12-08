@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -17,6 +18,7 @@ use crate::workspaces::Workspaces;
 
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const FINGERPRINT_HASH_LIMIT_BYTES: u64 = 256 * 1024;
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(crate) struct DaemonPlugins {
     stop_tx: async_channel::Sender<()>,
@@ -128,16 +130,40 @@ impl DaemonPlugins {
 
         let (stop_tx, stop_rx) = async_channel::bounded(1);
         let runtime_task = compio::runtime::spawn(async move {
-            let mut supervisor = PluginSupervisor::with_scope(PluginScope::Remote);
-            for (plugin_id, error) in supervisor.spawn_background_services(
-                &current_registry,
-                &ext_runtime_dir,
-                Some(&hub_runtime_dir),
-            ) {
+            let supervisor = Arc::new(Mutex::new(PluginSupervisor::with_scope(
+                PluginScope::Remote,
+            )));
+
+            let init_supervisor = Arc::clone(&supervisor);
+            let init_registry = current_registry.clone();
+            let init_ext_dir = ext_runtime_dir.clone();
+            let init_hub_dir = hub_runtime_dir.clone();
+            let init_bundled = bundled_dirs.clone();
+            let init_user = user_dirs.clone();
+            let init_state_dir = user_dir.clone();
+            let (init_errors, mut last_fingerprint) = crate::executor::blocking(move || {
+                let errors = init_supervisor.lock().unwrap().spawn_background_services(
+                    &init_registry,
+                    &init_ext_dir,
+                    Some(&init_hub_dir),
+                );
+                let fp = store_fingerprint(&init_bundled, &init_user, init_state_dir.as_deref());
+                (errors, fp)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("corvidd: failed initial remote plugin scan: {error:#}");
+                (
+                    Vec::new(),
+                    StoreFingerprint {
+                        state_bytes: None,
+                        entries: Vec::new(),
+                    },
+                )
+            });
+            for (plugin_id, error) in init_errors {
                 eprintln!("corvidd: could not start remote plugin '{plugin_id}': {error:#}");
             }
-            let mut last_fingerprint =
-                store_fingerprint(&bundled_dirs, &user_dirs, user_dir.as_deref());
 
             loop {
                 corvid_async::select! {
@@ -154,41 +180,98 @@ impl DaemonPlugins {
                         }
                     }
                     _ = crate::executor::time::sleep(reconcile_interval) => {
-                        let fp = store_fingerprint(&bundled_dirs, &user_dirs, user_dir.as_deref());
+                        let scan_bundled = bundled_dirs.clone();
+                        let scan_user = user_dirs.clone();
+                        let scan_state = user_dir.clone();
+                        let Ok(fp) = crate::executor::blocking(move || {
+                            store_fingerprint(&scan_bundled, &scan_user, scan_state.as_deref())
+                        })
+                        .await else {
+                            continue;
+                        };
                         if fp != last_fingerprint {
                             last_fingerprint = fp;
-                            let next_registry = ExtensionRegistry::discover_in_dirs_for_scope(
-                                &bundled_dirs,
-                                &user_dirs,
-                                user_dir.as_deref(),
-                                PluginScope::Remote,
-                            );
-                            ext_handle.replace_registry(next_registry.clone());
-                            for (plugin_id, error) in supervisor.reconcile(
-                                &next_registry,
-                                &ext_runtime_dir,
-                                Some(&hub_runtime_dir),
-                            ) {
-                                eprintln!(
-                                    "corvidd: could not reconcile remote plugin '{plugin_id}': {error:#}"
+                            let disc_bundled = bundled_dirs.clone();
+                            let disc_user = user_dirs.clone();
+                            let disc_state = user_dir.clone();
+                            let disc_sup = Arc::clone(&supervisor);
+                            let Ok((next_registry, changed_ids)) = crate::executor::blocking(move || {
+                                let reg = ExtensionRegistry::discover_in_dirs_for_scope(
+                                    &disc_bundled,
+                                    &disc_user,
+                                    disc_state.as_deref(),
+                                    PluginScope::Remote,
                                 );
+                                let changed = disc_sup.lock().unwrap().changed_or_disabled_ids(&reg);
+                                (reg, changed)
+                            })
+                            .await else {
+                                continue;
+                            };
+
+                            ext_handle.replace_registry(next_registry.clone());
+                            let mut grace_ids = HashSet::new();
+                            for id in changed_ids {
+                                if ext_handle.is_connected(&id) {
+                                    let _ = ext_handle.retire_plugin(&id, None);
+                                    grace_ids.insert(id);
+                                }
+                            }
+
+                            let rec_sup = Arc::clone(&supervisor);
+                            let rec_reg = next_registry.clone();
+                            let rec_ext = ext_runtime_dir.clone();
+                            let rec_hub = hub_runtime_dir.clone();
+                            if let Ok(errors) = crate::executor::blocking(move || {
+                                rec_sup.lock().unwrap().reconcile_with_grace(
+                                    &rec_reg,
+                                    &rec_ext,
+                                    Some(&rec_hub),
+                                    &grace_ids,
+                                    GRACEFUL_STOP_TIMEOUT,
+                                )
+                            })
+                            .await {
+                                for (plugin_id, error) in errors {
+                                    eprintln!(
+                                        "corvidd: could not reconcile remote plugin '{plugin_id}': {error:#}"
+                                    );
+                                }
                             }
                             current_registry = next_registry;
                         } else {
-                            for (plugin_id, error) in supervisor.spawn_background_services(
-                                &current_registry,
-                                &ext_runtime_dir,
-                                Some(&hub_runtime_dir),
-                            ) {
-                                eprintln!(
-                                    "corvidd: could not restart remote plugin '{plugin_id}': {error:#}"
-                                );
+                            let sp_sup = Arc::clone(&supervisor);
+                            let sp_reg = current_registry.clone();
+                            let sp_ext = ext_runtime_dir.clone();
+                            let sp_hub = hub_runtime_dir.clone();
+                            if let Ok(errors) = crate::executor::blocking(move || {
+                                sp_sup.lock().unwrap().spawn_background_services(
+                                    &sp_reg,
+                                    &sp_ext,
+                                    Some(&sp_hub),
+                                )
+                            })
+                            .await {
+                                for (plugin_id, error) in errors {
+                                    eprintln!(
+                                        "corvidd: could not restart remote plugin '{plugin_id}': {error:#}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-            supervisor.shutdown_all();
+            let notified = ext_handle.retire_all();
+            let grace = if notified.is_empty() {
+                Duration::ZERO
+            } else {
+                GRACEFUL_STOP_TIMEOUT
+            };
+            let _ = crate::executor::blocking(move || {
+                supervisor.lock().unwrap().shutdown_all_graceful(grace);
+            })
+            .await;
         });
 
         Ok(Self {
