@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ use crate::permissions::PluginPermission;
 const MAX_PEERS: usize = 32;
 const OUTBOUND_QUEUE_LIMIT: usize = 32;
 const EVENT_QUEUE_LIMIT: usize = 128;
+const MAX_PENDING_ACTIONS_PER_PLUGIN: usize = 8;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type ExtensionServerStream = compio::net::UnixStream;
@@ -116,6 +117,7 @@ struct PeerEntry {
 struct ServerInner {
     registry: ExtensionRegistry,
     peers: HashMap<String, PeerEntry>,
+    pending_actions: HashMap<String, Vec<String>>,
     events_tx: async_channel::Sender<ExtensionHostEvent>,
 }
 
@@ -130,9 +132,23 @@ impl ExtensionServerHandle {
         f(&mut inner.registry)
     }
 
-    pub fn replace_registry(&self, registry: ExtensionRegistry) {
+    pub fn registry_clone(&self) -> ExtensionRegistry {
+        self.inner.lock().unwrap().registry.clone()
+    }
+
+    pub fn replace_registry(&self, mut registry: ExtensionRegistry) {
         let retire_txs: Vec<async_channel::Sender<OutboundCommand>> = {
             let mut inner = self.inner.lock().unwrap();
+            let connected: HashSet<String> = inner
+                .peers
+                .iter()
+                .filter(|(_, peer)| !peer.tx.is_closed())
+                .map(|(id, _)| id.clone())
+                .collect();
+            registry.preserve_live_toolbar_items_from(&inner.registry, &connected);
+            inner
+                .pending_actions
+                .retain(|plugin_id, _| registry.is_enabled(plugin_id));
             inner.registry = registry;
             inner
                 .peers
@@ -146,6 +162,40 @@ impl ExtensionServerHandle {
                 controller_id: None,
             });
         }
+    }
+
+    pub fn invoke_or_queue_action(&self, plugin_id: &str, action_id: String) -> Result<bool> {
+        let tx = {
+            let mut inner = self.inner.lock().unwrap();
+            anyhow::ensure!(
+                inner.registry.is_enabled(plugin_id),
+                "plugin '{plugin_id}' is not enabled"
+            );
+            if let Some(peer) = inner
+                .peers
+                .get(plugin_id)
+                .filter(|peer| !peer.tx.is_closed())
+            {
+                Some(peer.tx.clone())
+            } else {
+                let queue = inner
+                    .pending_actions
+                    .entry(plugin_id.to_owned())
+                    .or_default();
+                if queue.len() >= MAX_PENDING_ACTIONS_PER_PLUGIN {
+                    queue.remove(0);
+                }
+                queue.push(action_id);
+                return Ok(false);
+            }
+        };
+        if let Some(tx) = tx {
+            tx.try_send(OutboundCommand::InvokeAction { action_id })
+                .map_err(|_| {
+                    anyhow::anyhow!("plugin '{plugin_id}' command queue is full or closed")
+                })?;
+        }
+        Ok(true)
     }
 
     pub fn registry_snapshot(&self) -> Vec<ToolbarItemState> {
@@ -235,6 +285,7 @@ impl ExtensionServer {
             inner: Arc::new(Mutex::new(ServerInner {
                 registry,
                 peers: HashMap::new(),
+                pending_actions: HashMap::new(),
                 events_tx,
             })),
         };
@@ -391,7 +442,15 @@ async fn serve_peer(
     let plugin_id = reg.plugin_id.clone();
     let generation = Uuid::new_v4();
     let (cmd_tx, cmd_rx) = async_channel::bounded(OUTBOUND_QUEUE_LIMIT);
-    let granted: Option<Vec<PluginPermission>> = {
+    enum RegistrationDecision {
+        Accepted {
+            granted: Vec<PluginPermission>,
+            pending_actions: Vec<String>,
+        },
+        Disabled,
+        Unknown,
+    }
+    let decision = {
         let mut inner = handle.inner.lock().unwrap();
         let manifest_perms = inner
             .registry
@@ -399,43 +458,73 @@ async fn serve_peer(
             .iter()
             .find(|p| p.manifest.id == plugin_id)
             .map(|p| p.manifest.permissions.clone());
-        manifest_perms.map(|manifest_perms| {
-            let granted: Vec<PluginPermission> = if reg.requested_permissions.is_empty() {
-                manifest_perms.iter().copied().collect()
-            } else {
-                manifest_perms
-                    .iter()
-                    .copied()
-                    .filter(|perm| reg.requested_permissions.iter().any(|r| r == perm.as_str()))
-                    .collect()
-            };
-            inner.peers.insert(
-                plugin_id.clone(),
-                PeerEntry {
-                    generation,
-                    tx: cmd_tx,
-                },
+        match manifest_perms {
+            None => RegistrationDecision::Unknown,
+            Some(_) if !inner.registry.is_enabled(&plugin_id) => RegistrationDecision::Disabled,
+            Some(manifest_perms) => {
+                let granted: Vec<PluginPermission> = if reg.requested_permissions.is_empty() {
+                    manifest_perms.iter().copied().collect()
+                } else {
+                    manifest_perms
+                        .iter()
+                        .copied()
+                        .filter(|perm| reg.requested_permissions.iter().any(|r| r == perm.as_str()))
+                        .collect()
+                };
+                inner.peers.insert(
+                    plugin_id.clone(),
+                    PeerEntry {
+                        generation,
+                        tx: cmd_tx.clone(),
+                    },
+                );
+                let pending_actions = inner.pending_actions.remove(&plugin_id).unwrap_or_default();
+                let _ = inner
+                    .events_tx
+                    .try_send(ExtensionHostEvent::PluginConnected {
+                        plugin_id: plugin_id.clone(),
+                        granted_permissions: granted.clone(),
+                    });
+                RegistrationDecision::Accepted {
+                    granted,
+                    pending_actions,
+                }
+            }
+        }
+    };
+    let (granted, pending_actions) = match decision {
+        RegistrationDecision::Accepted {
+            granted,
+            pending_actions,
+        } => (granted, pending_actions),
+        RegistrationDecision::Disabled => {
+            let fault = ProtocolFault::new(
+                "PluginDisabled",
+                &format!("plugin '{plugin_id}' is disabled"),
             );
-            let _ = inner
-                .events_tx
-                .try_send(ExtensionHostEvent::PluginConnected {
-                    plugin_id: plugin_id.clone(),
-                    granted_permissions: granted.clone(),
-                });
-            granted
-        })
+            send_reply(
+                &session,
+                &mut writer,
+                reg_req_id,
+                Body::Error(fault.into_wire()),
+            )
+            .await?;
+            return Ok(());
+        }
+        RegistrationDecision::Unknown => {
+            let fault =
+                ProtocolFault::new("UnknownPlugin", &format!("unknown plugin '{plugin_id}'"));
+            send_reply(
+                &session,
+                &mut writer,
+                reg_req_id,
+                Body::Error(fault.into_wire()),
+            )
+            .await?;
+            return Ok(());
+        }
     };
-    let Some(granted) = granted else {
-        let fault = ProtocolFault::new("UnknownPlugin", &format!("unknown plugin '{plugin_id}'"));
-        send_reply(
-            &session,
-            &mut writer,
-            reg_req_id,
-            Body::Error(fault.into_wire()),
-        )
-        .await?;
-        return Ok(());
-    };
+    let granted_set: BTreeSet<PluginPermission> = granted.iter().copied().collect();
 
     send_reply(
         &session,
@@ -447,6 +536,10 @@ async fn serve_peer(
         }),
     )
     .await?;
+
+    for action_id in pending_actions {
+        let _ = cmd_tx.try_send(OutboundCommand::InvokeAction { action_id });
+    }
 
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(8);
     let reader_task = spawn(async move {
@@ -480,7 +573,7 @@ async fn serve_peer(
                         continue;
                     }
                 };
-                let reply_body = handle_rpc(&handle, &plugin_id, body.clone());
+                let reply_body = handle_rpc(&handle, &plugin_id, &granted_set, body.clone());
                 send_reply(&session, &mut writer, request_id, reply_body).await?;
             }
             outbound = cmd_rx.recv() => {
@@ -532,10 +625,24 @@ async fn serve_peer(
     Ok(())
 }
 
-fn handle_rpc(handle: &ExtensionServerHandle, plugin_id: &str, body: Body) -> Body {
+fn handle_rpc(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    body: Body,
+) -> Body {
     match body {
         Body::Ping(_) => Body::Pong(Pong {}),
         Body::UpsertToolbarItem(item) => {
+            if !granted.contains(&PluginPermission::UiToolbar) {
+                return Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.toolbar permission",
+                    )
+                    .into_wire(),
+                );
+            }
             if item.plugin_id != plugin_id || !valid_toolbar_item(&item) {
                 return Body::Error(
                     ProtocolFault::new("InvalidArgument", "invalid toolbar item or plugin_id")
@@ -564,6 +671,15 @@ fn handle_rpc(handle: &ExtensionServerHandle, plugin_id: &str, body: Body) -> Bo
             }
         }
         Body::RemoveToolbarItem(rem) => {
+            if !granted.contains(&PluginPermission::UiToolbar) {
+                return Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.toolbar permission",
+                    )
+                    .into_wire(),
+                );
+            }
             if rem.plugin_id != plugin_id {
                 return Body::Error(
                     ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
@@ -591,6 +707,15 @@ fn handle_rpc(handle: &ExtensionServerHandle, plugin_id: &str, body: Body) -> Bo
             }
         }
         Body::FocusDesktopTarget(focus) => {
+            if !granted.contains(&PluginPermission::ActionFocus) {
+                return Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.focus permission",
+                    )
+                    .into_wire(),
+                );
+            }
             let Ok(host_id) = Uuid::parse_str(&focus.host_id) else {
                 return Body::Error(
                     ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
@@ -828,6 +953,95 @@ mod tests {
             events.recv().await.unwrap(),
             ExtensionHostEvent::PluginDisconnected { .. }
         ));
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn rejects_disabled_plugin_delivers_queued_actions_and_enforces_session_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("agent-deck");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
+        let runtime = dir.path().join("ext-run");
+
+        let plugins = discover_in_dirs(&[dir.path().join("plugins")], &[]);
+        let registry = ExtensionRegistry::from_discovered(plugins.clone());
+        let host_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (server, handle, _events) =
+            ExtensionServer::new(&runtime, registry, host_id, epoch).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        // Queue an action before the plugin connects.
+        assert!(
+            !handle
+                .invoke_or_queue_action("corvid.agent-deck", "open_surface".into())
+                .unwrap()
+        );
+
+        // Connect requesting ONLY action.focus (omitting ui.toolbar).
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "ext-hello".into(),
+            Some("corvid.agent-deck".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+        writer
+            .envelope(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.agent-deck".into(),
+                    plugin_version: "0.14.0".into(),
+                    requested_permissions: vec!["action.focus".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+
+        // Queued action should be pushed immediately after RegisterPlugin.
+        let pushed = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(
+            pushed.body,
+            Some(Body::InvokePluginAction(InvokePluginAction { action_id, .. })) if action_id == "open_surface"
+        ));
+
+        // UpsertToolbarItem must fail because ui.toolbar was not granted in this session.
+        writer
+            .envelope(&session.envelope(
+                Some("tb-denied".into()),
+                Body::UpsertToolbarItem(UpsertToolbarItem {
+                    plugin_id: "corvid.agent-deck".into(),
+                    item_id: "agents-button".into(),
+                    label: "Agents".into(),
+                    badge_count: 0,
+                    highlighted: false,
+                    action_id: "open_surface".into(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let denied = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(denied.body, Some(Body::Error(_))));
+
+        drop(writer);
+        drop(reader);
         drop(stop_tx);
         task.await.unwrap().unwrap();
     }

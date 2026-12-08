@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,14 @@ use crate::surface::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
     builtin_agent_deck_manifest,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionOrigin {
+    Toolbar,
+    Command,
+    Settings,
+    Surface,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolbarItemState {
@@ -151,10 +159,12 @@ impl ExtensionRegistry {
     }
 
     pub fn has_permission(&self, plugin_id: &str, permission: PluginPermission) -> bool {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.manifest.id == plugin_id)
-            .is_some_and(|plugin| plugin.manifest.permissions.contains(&permission))
+        self.is_enabled(plugin_id)
+            && self
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.id == plugin_id)
+                .is_some_and(|plugin| plugin.manifest.permissions.contains(&permission))
     }
 
     pub fn upsert_toolbar_item(&mut self, item: ToolbarItemState) -> Result<()> {
@@ -208,6 +218,40 @@ impl ExtensionRegistry {
 
     pub fn authorize_surface(&self, plugin_id: &str) -> Result<()> {
         self.require_permission(plugin_id, PluginPermission::UiSurface)
+    }
+
+    pub fn authorize_action(&self, plugin_id: &str, origin: ActionOrigin) -> Result<()> {
+        let required = match origin {
+            ActionOrigin::Toolbar => PluginPermission::UiToolbar,
+            ActionOrigin::Command => PluginPermission::UiCommands,
+            ActionOrigin::Settings => PluginPermission::UiSettings,
+            ActionOrigin::Surface => PluginPermission::UiSurface,
+        };
+        self.require_permission(plugin_id, required)
+    }
+
+    pub fn preserve_live_toolbar_items_from(
+        &mut self,
+        previous: &ExtensionRegistry,
+        connected_plugin_ids: &HashSet<String>,
+    ) {
+        for plugin_id in connected_plugin_ids {
+            if !self.has_permission(plugin_id, PluginPermission::UiToolbar) {
+                continue;
+            }
+            let live_items: Vec<ToolbarItemState> = previous
+                .toolbar_items
+                .iter()
+                .filter(|item| item.plugin_id == *plugin_id)
+                .cloned()
+                .collect();
+            if live_items.is_empty() {
+                continue;
+            }
+            self.toolbar_items
+                .retain(|item| item.plugin_id != *plugin_id);
+            self.toolbar_items.extend(live_items);
+        }
     }
 
     pub fn toolbar_items(&self) -> &[ToolbarItemState] {
@@ -340,5 +384,57 @@ mod tests {
         assert_eq!(registry.toolbar_items()[0].label, "Agents");
         assert_eq!(registry.toolbar_items()[0].badge_count, 0);
         assert!(!registry.toolbar_items()[0].highlighted);
+    }
+
+    #[test]
+    fn authorize_action_respects_origin_and_disabled_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("toolbar-only");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.toolbar-only",
+                "name": "Toolbar Only",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "bin" },
+                "permissions": ["read.agents", "ui.toolbar"],
+                "contributions": {
+                    "toolbar": [
+                        { "id": "badge", "default_label": "Badge", "position": "right", "action": "refresh" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plugins = discover_in_dirs(&[], &[dir.path().to_path_buf()]);
+        let registry = ExtensionRegistry::from_discovered(plugins.clone());
+        assert!(
+            registry
+                .authorize_action("community.toolbar-only", ActionOrigin::Toolbar)
+                .is_ok()
+        );
+        assert!(
+            registry
+                .authorize_action("community.toolbar-only", ActionOrigin::Surface)
+                .is_err()
+        );
+
+        let disabled = ExtensionRegistry::from_discovered_with_disabled(
+            plugins,
+            BTreeSet::from(["community.toolbar-only".to_owned()]),
+        );
+        assert!(!disabled.has_permission("community.toolbar-only", PluginPermission::UiToolbar));
+        assert!(
+            disabled
+                .authorize_action("community.toolbar-only", ActionOrigin::Toolbar)
+                .is_err()
+        );
     }
 }
