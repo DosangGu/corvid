@@ -68,6 +68,10 @@ async fn dispatch_os_notification(title: &str, body: &str) {
 
 #[cfg(windows)]
 async fn dispatch_os_notification(title: &str, body: &str) {
+    use std::process::Stdio;
+
+    use async_process::windows::CommandExt;
+
     let script = concat!(
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; ",
         "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(",
@@ -80,9 +84,20 @@ async fn dispatch_os_notification(title: &str, body: &str) {
     );
     let mut command = Command::new("powershell.exe");
     command
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
         .env("CORVID_NOTIFY_TITLE", title)
         .env("CORVID_NOTIFY_BODY", body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .kill_on_drop(true);
     let _ = timeout(NOTIFY_TIMEOUT, command.status()).await;
 }
