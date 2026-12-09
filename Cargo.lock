@@ -1277,6 +1277,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvid-ai-agents"
+version = "0.15.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "compio",
+ "corvid-core",
+ "corvid-extension-host",
+ "corvid-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "corvid-async"
 version = "0.15.3"
 dependencies = [

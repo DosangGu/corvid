@@ -297,6 +297,22 @@ pub struct ServiceEvent {
     pub sequence: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherItem {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherPresentation {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub leader_key: Option<String>,
+    pub items: Vec<LauncherItem>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     ActionInvoked {

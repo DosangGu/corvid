@@ -86,6 +86,20 @@ impl ProviderRegistry {
         registry
     }
 
+    pub(crate) fn launch_program(&self, id: &ProviderId) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|descriptor| &descriptor.id == id && descriptor.launchable)
+            .and_then(|descriptor| descriptor.command_names.first().map(String::as_str))
+    }
+
+    pub(crate) fn display_name(&self, id: &ProviderId) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|descriptor| &descriptor.id == id)
+            .map(|descriptor| descriptor.display_name.as_str())
+    }
+
     pub(crate) fn resolve_osc_app(&self, app: &str) -> (Provider, Option<ProviderId>) {
         let lower = app.trim().to_ascii_lowercase();
         if lower.is_empty() {

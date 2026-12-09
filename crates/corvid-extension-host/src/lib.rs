@@ -16,7 +16,8 @@ pub mod surface;
 
 pub use builtin::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
-    builtin_agent_deck_manifest,
+    AI_AGENTS_LAUNCH_ACTION, AI_AGENTS_PLUGIN_ID, AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID,
+    builtin_agent_deck_manifest, builtin_ai_agents_manifest,
 };
 pub use catalog::{
     CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
@@ -50,7 +51,7 @@ pub use permissions::PluginPermission;
 #[cfg(feature = "plugin-runtime")]
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionServer, ExtensionServerHandle,
-    ExtensionServerStream, connect_extension,
+    ExtensionServerStream, PluginLauncherItemState, PluginLauncherState, connect_extension,
 };
 pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]

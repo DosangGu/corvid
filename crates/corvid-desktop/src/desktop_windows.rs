@@ -19,8 +19,8 @@ use corvid_hub::{
 };
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
-    px, size,
+    App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
+    WindowOptions, px, size,
 };
 use uuid::Uuid;
 
@@ -54,6 +54,7 @@ struct Inner {
     ready_to_quit: Cell<bool>,
     closing: RefCell<Vec<watch::Receiver<()>>>,
     plugins: RefCell<Option<PluginServices>>,
+    last_action_window: Cell<Option<WindowId>>,
 }
 
 struct PluginServices {
@@ -127,6 +128,7 @@ impl DesktopWindows {
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
+            last_action_window: Cell::new(None),
         })))
     }
 
@@ -264,9 +266,11 @@ impl DesktopWindows {
 
     pub fn invoke_external_plugin_action(
         &self,
+        window_id: WindowId,
         plugin: &DiscoveredPlugin,
         action_id: &str,
     ) -> Result<()> {
+        self.0.last_action_window.set(Some(window_id));
         let mut guard = self.0.plugins.borrow_mut();
         let services = guard
             .as_mut()
@@ -359,6 +363,24 @@ impl DesktopWindows {
                 ..
             } => {
                 self.route_plugin_focus(host_id, remote_epoch, run_id, cx);
+            }
+            ExtensionHostEvent::LauncherPresented(launcher) => {
+                let target_id = self.0.last_action_window.get();
+                let handles: Vec<_> = self
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
+                let target = target_id
+                    .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
+                    .or_else(|| handles.into_iter().next());
+                if let Some(handle) = target {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        view.open_plugin_launcher(launcher, window, cx);
+                    });
+                }
             }
             ExtensionHostEvent::FocusRequested { .. }
             | ExtensionHostEvent::PluginConnected { .. }

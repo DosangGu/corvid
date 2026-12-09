@@ -7,10 +7,13 @@ use super::window_controls::{self, window_drag_region};
 #[cfg(target_os = "macos")]
 use crate::macos::window_drag_region;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum MenuAction {
     RestoreAgents,
-    LaunchAgent,
+    Plugin {
+        plugin_id: String,
+        action_id: String,
+    },
     NewWindow,
     Quit,
     Rename,
@@ -51,20 +54,45 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn menu_items(&self) -> Vec<(MenuAction, &'static str, &'static str)> {
+    fn menu_items(
+        &self,
+    ) -> Vec<(
+        MenuAction,
+        std::borrow::Cow<'static, str>,
+        std::borrow::Cow<'static, str>,
+    )> {
         let ui = self.session.as_ref().map(Session::ui);
         if self.menu_create {
             return if ui.as_ref().is_some_and(|ui| ui.can_write() && !ui.changing) {
                 let mut items = vec![
-                    (MenuAction::NewTab, "New tab", "Ctrl+] → t"),
-                    (MenuAction::SplitRight, "Split right", "Ctrl+] → p → r"),
-                    (MenuAction::SplitDown, "Split down", "Ctrl+] → p → d"),
+                    (MenuAction::NewTab, "New tab".into(), "Ctrl+] → t".into()),
+                    (
+                        MenuAction::SplitRight,
+                        "Split right".into(),
+                        "Ctrl+] → p → r".into(),
+                    ),
+                    (
+                        MenuAction::SplitDown,
+                        "Split down".into(),
+                        "Ctrl+] → p → d".into(),
+                    ),
                 ];
                 if ui
                     .as_ref()
                     .is_some_and(|ui| !ui.direct_mode && ui.create_view_agent_supported)
                 {
-                    items.push((MenuAction::LaunchAgent, "Launch agent…", "Ctrl+] → a"));
+                    for entry in self.extensions.leader_commands() {
+                        if let Some(key) = &entry.leader_key {
+                            items.push((
+                                MenuAction::Plugin {
+                                    plugin_id: entry.plugin_id.clone(),
+                                    action_id: entry.action_id.clone(),
+                                },
+                                format!("{}…", entry.title).into(),
+                                format!("Ctrl+] → {key}").into(),
+                            ));
+                        }
+                    }
                 }
                 items
             } else {
@@ -72,77 +100,97 @@ impl WorkspaceView {
             };
         }
         let mut items = vec![
-            (MenuAction::NewWindow, "New window", ""),
+            (MenuAction::NewWindow, "New window".into(), "".into()),
             (
                 MenuAction::Zoom,
                 if self.zoom_pane {
-                    "Restore split layout"
+                    "Restore split layout".into()
                 } else {
-                    "Expand active pane"
+                    "Expand active pane".into()
                 },
-                "",
+                "".into(),
             ),
-            (MenuAction::Settings, "Settings…", ""),
-            (MenuAction::Plugins, "Plugins…", ""),
+            (MenuAction::Settings, "Settings…".into(), "".into()),
+            (MenuAction::Plugins, "Plugins…".into(), "".into()),
         ];
         if ui.as_ref().is_some_and(|ui| {
             !ui.direct_mode && ui.restore_supported && !ui.changing && ui.selected.is_some()
         }) {
             items.push((
                 MenuAction::RestoreAgents,
-                "Restore workspace agent sessions",
-                "",
+                "Restore workspace agent sessions".into(),
+                "".into(),
             ));
         }
         if let Some(ui) = ui.filter(|ui| ui.connected && !ui.changing) {
             if ui.can_write() && ui.naming_supported && ui.inventory_ready {
-                items.push((MenuAction::Rename, "Rename tab…", "Ctrl+] → ."));
+                items.push((
+                    MenuAction::Rename,
+                    "Rename tab…".into(),
+                    "Ctrl+] → .".into(),
+                ));
             }
             if !ui.direct_mode && ui.daemon_upgrade_available.is_some() {
-                items.push((MenuAction::UpgradeDaemon, "Upgrade Corvid daemon…", ""));
+                items.push((
+                    MenuAction::UpgradeDaemon,
+                    "Upgrade Corvid daemon…".into(),
+                    "".into(),
+                ));
             }
             if ui.can_restart() {
                 let empty_dismissed = std::collections::HashSet::new();
                 if active_outdated_terminal(&ui, &empty_dismissed).is_some() {
-                    items.push((MenuAction::RestartPane, "Restart pane (upgrade host)…", ""));
+                    items.push((
+                        MenuAction::RestartPane,
+                        "Restart pane (upgrade host)…".into(),
+                        "".into(),
+                    ));
                 }
                 if let Some(selected) = ui.selected.as_ref()
                     && outdated_locations_in_workspace(&ui, &selected.workspace_id).len() > 1
                 {
                     items.push((
                         MenuAction::RestartAllOutdatedPanes,
-                        "Restart all legacy panes…",
-                        "",
+                        "Restart all legacy panes…".into(),
+                        "".into(),
                     ));
                 }
             }
             if !ui.direct_mode && ui.can_write() && ui.session_clients_supported {
                 items.push((
                     MenuAction::DisconnectOthers,
-                    "Disconnect other clients…",
-                    "",
+                    "Disconnect other clients…".into(),
+                    "".into(),
                 ));
             }
             if !ui.direct_mode {
-                items.push((MenuAction::Detach, "Detach · keep terminals running", ""));
+                items.push((
+                    MenuAction::Detach,
+                    "Detach · keep terminals running".into(),
+                    "".into(),
+                ));
             }
             if ui.can_close() {
                 items.extend([
-                    (MenuAction::ClosePane, "End this terminal…", ""),
-                    (MenuAction::CloseTab, "End this tab…", ""),
+                    (
+                        MenuAction::ClosePane,
+                        "End this terminal…".into(),
+                        "".into(),
+                    ),
+                    (MenuAction::CloseTab, "End this tab…".into(), "".into()),
                     (
                         MenuAction::CloseWorkspace,
                         if ui.direct_mode {
-                            "End direct session…"
+                            "End direct session…".into()
                         } else {
-                            "End this workspace…"
+                            "End this workspace…".into()
                         },
-                        "",
+                        "".into(),
                     ),
                 ]);
             }
         }
-        items.push((MenuAction::Quit, "Quit Corvid Desktop", ""));
+        items.push((MenuAction::Quit, "Quit Corvid Desktop".into(), "".into()));
         items
     }
 
@@ -158,8 +206,8 @@ impl WorkspaceView {
             "up" => self.menu_index = self.menu_index.saturating_sub(1),
             "down" => self.menu_index = (self.menu_index + 1).min(items.len().saturating_sub(1)),
             "enter" => {
-                if let Some((action, _, _)) = items.get(self.menu_index) {
-                    self.run_menu_action(*action, window, cx);
+                if let Some((action, _, _)) = items.get(self.menu_index).cloned() {
+                    self.run_menu_action(action, window, cx);
                 }
             }
             _ => {}
@@ -185,7 +233,16 @@ impl WorkspaceView {
                     self.restore_agents(selected, false, window, cx);
                 }
             }
-            MenuAction::LaunchAgent => self.show_agent_launcher(window, cx),
+            MenuAction::Plugin {
+                plugin_id,
+                action_id,
+            } => self.invoke_plugin_action(
+                &plugin_id,
+                &action_id,
+                corvid_extension_host::ActionOrigin::Command,
+                window,
+                cx,
+            ),
             MenuAction::NewWindow => self.new_window(cx),
             MenuAction::Quit => self.windows.quit(cx),
             MenuAction::Rename => self.open_naming(window, cx),
@@ -613,7 +670,7 @@ impl WorkspaceView {
                                 .child(shortcut),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.run_menu_action(action, window, cx)
+                            view.run_menu_action(action.clone(), window, cx)
                         }))
                 },
             ));

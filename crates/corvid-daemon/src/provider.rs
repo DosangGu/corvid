@@ -5,7 +5,7 @@ use corvid_core::agent::Provider;
 use corvid_protocol::wire::AgentProvider;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{agent_environment, installed_program};
+pub(crate) use unix::{agent_environment, installed_program, installed_program_by_name};
 
 pub(crate) fn from_wire(raw: i32) -> Option<Provider> {
     match AgentProvider::try_from(raw).ok()? {

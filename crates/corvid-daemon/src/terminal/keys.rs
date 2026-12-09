@@ -18,6 +18,7 @@ pub(crate) struct Keymap {
     pub(crate) command_history: bool,
     pub(crate) kitty_graphics: bool,
     pub(crate) kitty_dnd: bool,
+    pub(crate) agent_launcher: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,7 +91,9 @@ impl Keymap {
                     Cmd::Workspaces => Some(KeyCommand::Browse(Kind::Workspaces)),
                     Cmd::Tabs if self.tabs => Some(KeyCommand::Browse(Kind::Tabs)),
                     Cmd::Panes if self.panes => Some(KeyCommand::Browse(Kind::Panes)),
-                    Cmd::LaunchAgent if self.tabs => Some(KeyCommand::Browse(Kind::Agents)),
+                    Cmd::LaunchAgent if self.tabs && self.agent_launcher => {
+                        Some(KeyCommand::Browse(Kind::Agents))
+                    }
                     Cmd::PreviousTab if self.tabs => Some(KeyCommand::Tab(TabCommand::Previous)),
                     Cmd::NextTab if self.tabs => Some(KeyCommand::Tab(TabCommand::Next)),
                     Cmd::RenameTab if self.naming => Some(KeyCommand::BeginRename),

@@ -419,6 +419,7 @@ mod tests {
                 cwd: None,
                 provider: None,
                 if_empty: false,
+                ..Default::default()
             }),
         }
     }
