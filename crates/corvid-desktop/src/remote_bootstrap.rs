@@ -144,6 +144,20 @@ pub async fn upgrade_connected(
     Ok(true)
 }
 
+fn cached_daemon(host: &RemoteHost) -> Option<(HostPlatform, DaemonInstallation)> {
+    match host {
+        RemoteHost::Ssh(alias) => alias.daemon(),
+        RemoteHost::Wsl(distribution) => distribution
+            .daemon()
+            .map(|daemon| (HostPlatform::Linux, daemon)),
+    }
+}
+
+fn should_rediscover_daemon(error: &anyhow::Error, explicit: bool) -> bool {
+    has_fault(error, "RelayUnavailable")
+        || (explicit && (has_fault(error, "DaemonUnavailable") || needs_upgrade(error)))
+}
+
 async fn connect_daemon(
     host: RemoteHost,
     capabilities: Vec<String>,
@@ -152,6 +166,25 @@ async fn connect_daemon(
     prompts: &Prompts,
     progress: impl Fn(&str),
 ) -> Result<(RemoteHost, InteractiveConnection)> {
+    if cached_daemon(&host).is_some() {
+        match host.interactive(capabilities.clone()).await {
+            Ok(link) => return Ok((host, link)),
+            Err(error) => {
+                if client_too_old(&error) {
+                    if explicit {
+                        prompts
+                            .client_upgrade_required(host.name(), &format!("{error:#}"))
+                            .await;
+                    }
+                    return Err(error);
+                }
+                if !should_rediscover_daemon(&error, explicit) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     progress("Checking the execution host…");
     let platform = host.probe_platform().await?;
     progress("Checking the remote Corvid installation…");

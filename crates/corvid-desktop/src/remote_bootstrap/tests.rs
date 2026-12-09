@@ -10,6 +10,48 @@ fn compares_release_precedence_without_downgrading() {
     assert!(bundled_is_newer("not-a-version").is_err());
 }
 
+#[test]
+fn reconnect_rediscovers_daemon_only_for_missing_or_explicit_recoverable_faults() {
+    let relay_unavailable: anyhow::Error =
+        ProtocolFault::new("RelayUnavailable", "missing relay").into();
+    assert!(should_rediscover_daemon(&relay_unavailable, false));
+    assert!(should_rediscover_daemon(&relay_unavailable, true));
+
+    let daemon_unavailable: anyhow::Error =
+        ProtocolFault::new("DaemonUnavailable", "daemon stopped").into();
+    assert!(!should_rediscover_daemon(&daemon_unavailable, false));
+    assert!(should_rediscover_daemon(&daemon_unavailable, true));
+
+    let upgrade_required: anyhow::Error =
+        ProtocolFault::new("UpgradeRequired", "daemon too old").into();
+    assert!(!should_rediscover_daemon(&upgrade_required, false));
+    assert!(should_rediscover_daemon(&upgrade_required, true));
+
+    for code in ["Offline", "AuthenticationRequired", "HostKeyRequired"] {
+        let fault: anyhow::Error = ProtocolFault::new(code, "failed").into();
+        assert!(!should_rediscover_daemon(&fault, false));
+        assert!(!should_rediscover_daemon(&fault, true));
+    }
+
+    let client_too_old: anyhow::Error =
+        ProtocolFault::client_upgrade_required(Some("0.20.0"), "0.20.0").into();
+    assert!(!should_rediscover_daemon(&client_too_old, true));
+}
+
+#[test]
+fn cached_daemon_reflects_configured_ssh_alias() {
+    use corvid_client::SshAlias;
+
+    let alias = SshAlias::new("work-box".into()).unwrap();
+    assert_eq!(cached_daemon(&RemoteHost::Ssh(alias.clone())), None);
+
+    let cached = alias.with_daemon(HostPlatform::Linux, DaemonInstallation::Managed);
+    assert_eq!(
+        cached_daemon(&RemoteHost::Ssh(cached)),
+        Some((HostPlatform::Linux, DaemonInstallation::Managed))
+    );
+}
+
 // The fixture supplies an isolated managed installation, real daemon/relay, and
 // a local SSH command shim. It records upgrade dispatch instead of replacing
 // the daemon; daemon handoff itself is covered by the runtime lifecycle tests.
@@ -83,6 +125,22 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     result?;
     assert!(messages.is_empty());
     assert!(!queried.exists());
+
+    // Connecting with a cached daemon skips platform/daemon probes and emits no probe progress.
+    let (sender, _) = mpsc::unbounded_channel();
+    let prompts = Prompts(sender);
+    let progress = std::cell::RefCell::new(Vec::new());
+    let (_, link) = super::connect(
+        managed_host.clone(),
+        vec!["attach.v1".into(), "render.v1".into()],
+        false,
+        Some(host_id.as_str()),
+        &prompts,
+        |msg| progress.borrow_mut().push(msg.to_owned()),
+    )
+    .await?;
+    assert!(progress.borrow().is_empty());
+    drop(link);
 
     // Verify the saved host before querying or changing an installation.
     let (result, messages) = connect(true, Some(Uuid::new_v4().to_string()), true).await;

@@ -115,6 +115,7 @@ pub enum AttachTarget {
         epoch: String,
         terminal_id: String,
         writer_resume_token: Option<Uuid>,
+        endpoint: Option<ControlEndpoint>,
     },
     Pane(ViewSelection, bool),
     OpenPane {
@@ -1790,6 +1791,26 @@ impl Session {
     }
 }
 
+fn destination_with_cached_endpoint(
+    destination: &Destination,
+    cached_endpoint: Option<&ControlEndpoint>,
+) -> Destination {
+    match (destination, cached_endpoint) {
+        (Destination::Ssh(dest), Some(ControlEndpoint::Ssh(cached)))
+            if dest.as_str() == cached.as_str() =>
+        {
+            Destination::Ssh(cached.clone())
+        }
+        #[cfg(windows)]
+        (Destination::Wsl(dest), Some(ControlEndpoint::Wsl(cached)))
+            if dest.as_str() == cached.as_str() =>
+        {
+            Destination::Wsl(cached.clone())
+        }
+        _ => destination.clone(),
+    }
+}
+
 fn in_pane(ui: &Ui, pane: &str) -> bool {
     ui.selected
         .as_ref()
@@ -2004,6 +2025,7 @@ async fn run_reconnecting(
                         .clone()
                         .context("missing reconnect terminal")?,
                     writer_resume_token: requests.writer_resume_token,
+                    endpoint: ui.endpoint.clone(),
                 };
             } else if let Some(previous) = &ui.reconnect_target {
                 target = previous.clone();
@@ -2146,6 +2168,11 @@ async fn attach_session(
         } => automatic_epoch.as_deref(),
         _ => None,
     };
+    let cached_endpoint = match &target {
+        AttachTarget::Reconnect { endpoint, .. } => endpoint.as_ref(),
+        _ => None,
+    };
+    let connect_destination = destination_with_cached_endpoint(destination, cached_endpoint);
     let warmed = parked
         .take(
             destination,
@@ -2164,7 +2191,7 @@ async fn attach_session(
         )
     } else {
         prepare_destination(
-            destination,
+            &connect_destination,
             state_dir,
             capabilities.clone(),
             explicit,
@@ -2785,6 +2812,7 @@ async fn run(
                     };
                     match outcome {
                         Ok(true) => {
+                            shared.update_ui(|ui| ui.endpoint = None);
                             return Err(ProtocolFault::new(
                                 "DaemonUnavailable",
                                 "Reconnecting after daemon upgrade…",

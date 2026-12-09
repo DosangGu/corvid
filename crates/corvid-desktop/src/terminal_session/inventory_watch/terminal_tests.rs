@@ -103,6 +103,9 @@ async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> R
     })
     .await
     .context("timed out waiting for initial SSH screen frame")??;
+    let probes_after_initial = std::fs::read_to_string(root.join("probes"))?
+        .lines()
+        .count();
     let recovered = {
         // Keep the daemon-side transport open while the local SSH process exits.
         let _relay = StoppedRelay::stop(&root)?;
@@ -118,6 +121,12 @@ async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> R
     assert_eq!(recovered.terminal_id, original.terminal_id);
     assert_eq!(recovered.selected, original.selected);
     assert!(tabs_reordered(&recovered));
+    assert_eq!(
+        std::fs::read_to_string(root.join("probes"))?
+            .lines()
+            .count(),
+        probes_after_initial
+    );
 
     disconnect()?;
     let offline = wait_for_ssh_ui(&session, |ui| ui.ssh_offline).await?;
@@ -138,6 +147,12 @@ async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> R
     let recovered = wait_for_ssh_ui(&session, |ui| ui.connected && ui.inventory_ready).await?;
     assert_eq!(recovered.terminal_id, original.terminal_id);
     assert_eq!(recovered.selected, original.selected);
+    assert_eq!(
+        std::fs::read_to_string(root.join("probes"))?
+            .lines()
+            .count(),
+        probes_after_initial
+    );
     job.stop(false);
     job.join();
     windows.close(first_window)?;
