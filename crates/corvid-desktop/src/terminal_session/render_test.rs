@@ -644,3 +644,90 @@ fn pane_screens_cache_survives_view_switches_and_evicts_oldest_non_active() {
     assert!(snapshot.pane_screens.contains_key("pane-b"));
     assert!(!snapshot.pane_screens.contains_key("pane-a"));
 }
+
+#[test]
+fn reconnect_preserves_cached_screen_until_fresh_render_arrives() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let (actions, _) = mpsc::channel(1);
+    let grid = Grid::new(2, 24);
+    let (size, _) = watch::channel((0, 1, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+    let selected = ViewSelection {
+        workspace_id: "ws".into(),
+        tab_id: "tab-1".into(),
+        pane_id: "pane-a".into(),
+    };
+
+    assert!(!session.ui().keeps_terminal_view());
+
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    shared.publish_view({
+        let selected = selected.clone();
+        move |state| {
+            publish_attached_view(state, selected, "term-1".into(), false, 1, Some((8, 16)));
+        }
+    });
+    shared.apply_ansi(
+        "pane-a".into(),
+        &mut parser,
+        b"before-drop",
+        FrameModes::default(),
+    );
+    assert!(session.ui().keeps_terminal_view());
+    assert!(session.active_screen_ready("pane-a"));
+
+    // Disconnect into auto-reconnect: terminal view and cached screen stay available.
+    shared.update_ui(|ui| {
+        ui.connected = false;
+        ui.reconnecting = true;
+        ui.changing = true;
+        ui.message = "Reconnecting to the existing Corvid terminal…".into();
+    });
+    assert!(session.ui().keeps_terminal_view());
+    assert_eq!(
+        session.screen("pane-a", Screen::contents).as_deref(),
+        Some("before-drop")
+    );
+
+    // Reattach to the same pane & terminal_id: cached screen stays visible until fresh frame arrives.
+    shared.publish_view({
+        let selected = selected.clone();
+        move |state| {
+            publish_attached_view(state, selected, "term-1".into(), false, 1, Some((8, 16)));
+        }
+    });
+    assert!(!session.ui().reconnecting);
+    assert!(session.ui().connected);
+    assert!(!session.active_screen_ready("pane-a"));
+    assert_eq!(
+        session.screen("pane-a", Screen::contents).as_deref(),
+        Some("before-drop")
+    );
+
+    let mut fresh_parser = Decoder::new(grid.rows, grid.cols);
+    shared.apply_ansi(
+        "pane-a".into(),
+        &mut fresh_parser,
+        b"after-reconnect",
+        FrameModes::default(),
+    );
+    assert!(session.active_screen_ready("pane-a"));
+    assert_eq!(
+        session.screen("pane-a", Screen::contents).as_deref(),
+        Some("after-reconnect")
+    );
+
+    // Reconnecting to a different terminal_id clears stale cached screens.
+    shared.update_ui(|ui| {
+        ui.connected = false;
+        ui.reconnecting = true;
+    });
+    shared.publish_view(move |state| {
+        publish_attached_view(state, selected, "term-2".into(), false, 1, Some((8, 16)));
+    });
+    assert_eq!(session.screen("pane-a", Screen::contents), None);
+}

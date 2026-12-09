@@ -828,10 +828,13 @@ impl Render for WorkspaceView {
             && ui
                 .as_ref()
                 .is_some_and(|ui| ui.ssh_offline || ui.inventory_offline);
+        let keep_terminal = ui
+            .as_ref()
+            .is_some_and(|ui| ui.connected || (ui.reconnecting && self.terminal.is_some()));
         let content = if let Some((ui, inventory)) = ui.as_ref().zip(inventory) {
             self.terminal_layout(ui, inventory, preview_tab, cx)
                 .into_any_element()
-        } else if ui.as_ref().is_some_and(|ui| ui.connected) {
+        } else if keep_terminal {
             div()
                 .flex_1()
                 .min_h_0()
@@ -1055,6 +1058,7 @@ mod tests {
             tab_preview_supported: false,
             session_clients_supported: false,
             closed_view: false,
+            reconnecting: false,
             ssh_offline: false,
             reconnect_target: None,
             inventory_offline: false,
@@ -1078,6 +1082,17 @@ mod tests {
         assert_eq!(
             ui_status_message(&test_ui(false, true, "Direct terminal closed.")),
             Some("Direct terminal closed.".into())
+        );
+
+        let mut reconnecting = test_ui(
+            false,
+            false,
+            "Reconnecting to the existing Corvid terminal…",
+        );
+        reconnecting.reconnecting = true;
+        assert_eq!(
+            ui_status_message(&reconnecting),
+            Some("Reconnecting to the existing Corvid terminal…".into())
         );
     }
 
