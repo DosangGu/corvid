@@ -112,6 +112,14 @@ impl Active {
 }
 
 #[derive(Clone)]
+pub(crate) enum LaunchTarget {
+    CreateTab(String),
+    Split(Axis),
+    SplitPane(Uuid, Axis),
+    Open(Location),
+}
+
+#[derive(Clone)]
 pub(crate) enum Destination {
     Exact(Location),
     Open(Location, Option<Provider>),
@@ -119,6 +127,12 @@ pub(crate) enum Destination {
     CreateTab(String, Option<Provider>),
     Split(Axis, Option<Provider>),
     SplitPane(Uuid, Axis, Option<Provider>),
+    LaunchAgentId {
+        target: LaunchTarget,
+        provider: Provider,
+        program: String,
+        label: String,
+    },
     Tab(TabCommand),
 }
 
@@ -152,6 +166,7 @@ pub(crate) struct Workspaces {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
+    agent_launcher_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) struct Registry {
@@ -233,10 +248,19 @@ impl Workspaces {
             .await
     }
     pub(crate) fn new(metadata: MetadataUpdates) -> Self {
+        Self::new_with_providers(metadata, ProviderRegistry::load_default())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
+        Self::new_with_providers(metadata, providers)
+    }
+
+    fn new_with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
         let publication = Publication::seed(projection::layout(&metadata.layout()));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::with_providers(ProviderRegistry::load_default()),
+                agents: Agents::with_providers(providers),
                 metadata: metadata.clone(),
                 publication,
                 titles: Arc::default(),
@@ -258,7 +282,18 @@ impl Workspaces {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
+            agent_launcher_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    pub(crate) fn agent_launcher_enabled(&self) -> bool {
+        self.agent_launcher_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_agent_launcher_enabled(&self, enabled: bool) {
+        self.agent_launcher_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn enable_terminal_hosts(mut self, runtime: &Path) -> Result<Self> {
@@ -434,6 +469,8 @@ impl Workspaces {
             mpsc::Sender<Provider>,
         >,
     ) -> Result<Active, AttachFailure> {
+        target.keymap.agent_launcher =
+            target.keymap.agent_launcher && self.agent_launcher_enabled();
         let mut checked = None;
         let ReservedAttach {
             location,
@@ -1247,6 +1284,11 @@ impl Registry {
         host_version: Option<String>,
         host_outdated: bool,
     ) {
+        if let Some(attempt) = self.restores.get(&location.pane)
+            && attempt.is_failed()
+        {
+            self.restores.remove(&location.pane);
+        }
         self.terminals.insert(id, location);
         self.terminal_hosts
             .insert(id, (host_version.clone(), host_outdated));
@@ -1310,6 +1352,7 @@ impl Registry {
             self.agents
                 .record_program_status(id, location, status.as_ref());
         }
+        self.sync_user_var_session(id, location, &user_vars);
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
             .publish_program_status(location.pane, final_status.clone());
@@ -1427,6 +1470,7 @@ impl Registry {
         let context = display.execution_contexts.get(&location.pane).cloned();
         self.metadata
             .publish_user_vars(location.pane, user_vars.clone());
+        self.sync_user_var_session(id, location, &user_vars);
         let (host_version, host_outdated) =
             self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
@@ -1439,6 +1483,44 @@ impl Registry {
             host_version,
             host_outdated,
         )]);
+    }
+
+    fn sync_user_var_session(
+        &mut self,
+        id: Uuid,
+        location: Location,
+        user_vars: &[corvid_protocol::wire::UserVar],
+    ) {
+        let Some((session_id, explicit_provider)) = extract_session_user_vars(user_vars) else {
+            return;
+        };
+        match session_id {
+            None => {
+                self.agents.record_session_id(id, location, None, None);
+                self.metadata.observe_provider_session(location, None);
+            }
+            Some(session_id) => {
+                if !corvid_core::agent::valid_session_id(session_id) {
+                    return;
+                }
+                let provider_id = explicit_provider
+                    .filter(|raw| !raw.trim().is_empty())
+                    .and_then(|raw| self.agents.providers().resolve_osc_app(raw).1)
+                    .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
+                    .or_else(|| self.agents.provider_id_for_terminal(id));
+                let Some(provider_id) = provider_id else {
+                    return;
+                };
+                self.agents.record_session_id(
+                    id,
+                    location,
+                    Some(provider_id.clone()),
+                    Some(session_id.to_owned()),
+                );
+                self.metadata
+                    .observe_provider_session(location, Some((provider_id, session_id.to_owned())));
+            }
+        }
     }
 
     pub(crate) fn record_cwd(&self, terminal: Uuid, cwd: &Path, source: CwdSource) {
@@ -1463,10 +1545,12 @@ impl Registry {
             source,
         };
         if Arc::make_mut(&mut layout)
-            .record_cwd(location, observation)
+            .record_cwd(location, observation.clone())
             .is_ok()
         {
             self.metadata.update(Some(layout), std::iter::empty());
+            self.metadata
+                .refresh_saved_session_cwd(location, observation);
             self.metadata.publish_display(&self.titles);
         }
     }
@@ -2027,6 +2111,50 @@ fn resolve_switch(
                 })
                 .map(|pane| (pane, None)))
         }
+        Destination::LaunchAgentId {
+            target,
+            provider,
+            program,
+            label,
+        } => {
+            let mut launch = new_launch(Some(provider));
+            launch.provider_program = Some(program);
+            launch.provider_label = Some(label.clone());
+            let inherited = saved_directory(layout, old.location);
+            let layout = Arc::make_mut(layout);
+            let location = match target {
+                LaunchTarget::CreateTab(tab_label) => {
+                    let resolved_label = if tab_label.is_empty() {
+                        label
+                    } else {
+                        tab_label
+                    };
+                    layout.add_tab(old.location.workspace, resolved_label)
+                }
+                LaunchTarget::Split(axis) => layout.split_pane(old.location, axis),
+                LaunchTarget::SplitPane(pane, axis) => layout.split_pane(
+                    Location {
+                        pane,
+                        ..old.location
+                    },
+                    axis,
+                ),
+                LaunchTarget::Open(loc) => {
+                    if !layout.contains(loc) {
+                        return Err(target_gone().into());
+                    }
+                    let mut launch = launch;
+                    launch.if_empty = true;
+                    launch.cwd =
+                        CwdPaths::for_launch(layout, loc, &launch, None).resolved(checked)?;
+                    return Ok(Some((loc, Some(launch))));
+                }
+            }
+            .map_err(|_| invalid_layout())?;
+            let fallback = inherited.map(CwdFallback::Inherited);
+            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
+            Ok(Some((location, Some(launch))))
+        }
         Destination::Tab(command) => {
             Ok(select_tab(registry, layout, old, command).map(|location| (location, None)))
         }
@@ -2079,6 +2207,7 @@ fn new_launch(provider: Option<Provider>) -> Launch {
         cwd: None,
         provider,
         if_empty: false,
+        ..Default::default()
     }
 }
 
@@ -2423,6 +2552,26 @@ fn invalid_layout() -> ProtocolFault {
         "InvalidMessage",
         "invalid workspace label, tab label, or layout size",
     )
+}
+
+fn extract_session_user_vars(
+    vars: &[corvid_protocol::wire::UserVar],
+) -> Option<(Option<&str>, Option<&str>)> {
+    let mut primary_session = None;
+    let mut fallback_session = None;
+    let mut provider = None;
+    for var in vars {
+        if var.key.eq_ignore_ascii_case("corvid_session_id") {
+            primary_session = Some(var.value.trim());
+        } else if var.key.eq_ignore_ascii_case("agent_session_id") {
+            fallback_session = Some(var.value.trim());
+        } else if var.key.eq_ignore_ascii_case("corvid_provider_id") {
+            provider = Some(var.value.trim());
+        }
+    }
+    let session = primary_session.or(fallback_session)?;
+    let session = (!session.is_empty()).then_some(session);
+    Some((session, provider))
 }
 
 #[cfg(test)]

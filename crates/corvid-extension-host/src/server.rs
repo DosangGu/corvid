@@ -10,11 +10,15 @@ use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     InvokePluginAction, OpenPluginSurface, PluginRegistered, Pong, RetirePlugin,
+    ServiceCallRequest, ServiceEventBatch, ServiceEventItem, ServiceProviderChanged,
+    ServiceRegistered, ServiceResponse,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, FrameRole, PeerRole, ProtocolFault, Session, accept_hello,
-    valid_toolbar_item,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole,
+    MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, PeerRole,
+    ProtocolFault, Session, accept_hello, valid_plugin_launcher, valid_service_id,
+    valid_service_method, valid_service_topic, valid_toolbar_item,
 };
 use uuid::Uuid;
 
@@ -25,6 +29,8 @@ const MAX_PEERS: usize = 32;
 const OUTBOUND_QUEUE_LIMIT: usize = 32;
 const EVENT_QUEUE_LIMIT: usize = 128;
 const MAX_PENDING_ACTIONS_PER_PLUGIN: usize = 8;
+const MAX_PENDING_SERVICE_CALLS_PER_PEER: usize = 16;
+const MAX_SUBSCRIBERS_PER_SERVICE: usize = 32;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type ExtensionServerStream = compio::net::UnixStream;
@@ -73,6 +79,23 @@ pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStre
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherItemState {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherState {
+    pub plugin_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub leader_key: Option<String>,
+    pub items: Vec<PluginLauncherItemState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -93,6 +116,7 @@ pub enum ExtensionHostEvent {
         agent_run_id: Option<Uuid>,
         pane_id: Option<Uuid>,
     },
+    LauncherPresented(PluginLauncherState),
 }
 
 enum OutboundCommand {
@@ -108,17 +132,44 @@ enum OutboundCommand {
         controller_id: Option<String>,
         close_session: bool,
     },
+    ServiceCall(ServiceCallRequest),
+    ServiceCallReply {
+        request_id: Option<String>,
+        body: Box<Body>,
+    },
+    ServiceEvents(ServiceEventBatch),
+    ServiceProviderChanged(ServiceProviderChanged),
 }
+
+type OutboundPair = (async_channel::Sender<OutboundCommand>, OutboundCommand);
 
 struct PeerEntry {
     generation: Uuid,
     tx: async_channel::Sender<OutboundCommand>,
 }
 
+struct ServiceSubscription {
+    plugin_id: String,
+    generation: Uuid,
+    topics: BTreeSet<String>,
+}
+
+struct PendingServiceCall {
+    caller_plugin_id: String,
+    caller_generation: Uuid,
+    caller_request_id: Option<String>,
+    provider_plugin_id: String,
+    provider_generation: Uuid,
+}
+
 struct ServerInner {
     registry: ExtensionRegistry,
     peers: HashMap<String, PeerEntry>,
     pending_actions: HashMap<String, Vec<String>>,
+    service_providers: HashMap<String, (String, Uuid)>,
+    service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pending_service_calls: HashMap<String, PendingServiceCall>,
+    service_event_seq: u64,
     events_tx: async_channel::Sender<ExtensionHostEvent>,
 }
 
@@ -138,7 +189,10 @@ impl ExtensionServerHandle {
     }
 
     pub fn replace_registry(&self, mut registry: ExtensionRegistry) {
-        let retire_txs: Vec<async_channel::Sender<OutboundCommand>> = {
+        let (retire_txs, service_outbound): (
+            Vec<async_channel::Sender<OutboundCommand>>,
+            Vec<OutboundPair>,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
             let retired_ids: HashSet<String> = inner
                 .peers
@@ -147,18 +201,25 @@ impl ExtensionServerHandle {
                     if !registry.is_enabled(plugin_id) {
                         return true;
                     }
-                    let old_perms = inner
+                    let old_manifest = inner
                         .registry
                         .plugins()
                         .iter()
                         .find(|p| p.manifest.id == **plugin_id)
-                        .map(|p| &p.manifest.permissions);
-                    let new_perms = registry
+                        .map(|p| &p.manifest);
+                    let new_manifest = registry
                         .plugins()
                         .iter()
                         .find(|p| p.manifest.id == **plugin_id)
-                        .map(|p| &p.manifest.permissions);
-                    old_perms != new_perms
+                        .map(|p| &p.manifest);
+                    match (old_manifest, new_manifest) {
+                        (Some(old_m), Some(new_m)) => {
+                            old_m.permissions != new_m.permissions
+                                || old_m.provides != new_m.provides
+                                || old_m.requires != new_m.requires
+                        }
+                        _ => true,
+                    }
                 })
                 .cloned()
                 .collect();
@@ -173,12 +234,19 @@ impl ExtensionServerHandle {
                 .pending_actions
                 .retain(|plugin_id, _| registry.is_enabled(plugin_id));
             inner.registry = registry;
-            retired_ids
-                .into_iter()
-                .filter_map(|id| inner.peers.remove(&id))
-                .map(|peer| peer.tx)
-                .collect()
+            let mut retire_txs = Vec::new();
+            let mut outbound = Vec::new();
+            for id in retired_ids {
+                if let Some(peer) = inner.peers.remove(&id) {
+                    outbound.extend(cleanup_peer_services(&mut inner, &id, peer.generation));
+                    retire_txs.push(peer.tx);
+                }
+            }
+            (retire_txs, outbound)
         };
+        for (tx, cmd) in service_outbound {
+            let _ = tx.try_send(cmd);
+        }
         for tx in retire_txs {
             let _ = tx.try_send(OutboundCommand::Retire {
                 controller_id: None,
@@ -265,14 +333,23 @@ impl ExtensionServerHandle {
     }
 
     pub fn retire_all(&self) -> HashSet<String> {
-        let peers: Vec<(String, async_channel::Sender<OutboundCommand>)> = {
+        let (peers, service_outbound): (
+            Vec<(String, async_channel::Sender<OutboundCommand>)>,
+            Vec<OutboundPair>,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
-            inner
-                .peers
-                .drain()
-                .map(|(id, peer)| (id, peer.tx))
-                .collect()
+            let drained: Vec<(String, PeerEntry)> = inner.peers.drain().collect();
+            let mut outbound = Vec::new();
+            let mut peers = Vec::with_capacity(drained.len());
+            for (id, peer) in drained {
+                outbound.extend(cleanup_peer_services(&mut inner, &id, peer.generation));
+                peers.push((id, peer.tx));
+            }
+            (peers, outbound)
         };
+        for (tx, cmd) in service_outbound {
+            let _ = tx.try_send(cmd);
+        }
         let mut notified = HashSet::new();
         for (id, tx) in peers {
             if tx
@@ -286,6 +363,80 @@ impl ExtensionServerHandle {
             }
         }
         notified
+    }
+
+    fn complete_service_call(
+        &self,
+        provider_plugin_id: &str,
+        provider_generation: Uuid,
+        mut resp: ServiceResponse,
+    ) {
+        if resp.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES {
+            resp.ok = false;
+            resp.payload_json.clear();
+            resp.error_code = Some("InvalidArgument".to_owned());
+            resp.error_message = Some(format!(
+                "service response payload exceeds {MAX_SERVICE_PAYLOAD_BYTES} bytes"
+            ));
+        }
+        let outbound = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(existing) = inner.pending_service_calls.get(&resp.call_id) else {
+                return;
+            };
+            if existing.provider_plugin_id != provider_plugin_id
+                || existing.provider_generation != provider_generation
+            {
+                return;
+            }
+            let call = inner
+                .pending_service_calls
+                .remove(&resp.call_id)
+                .expect("checked above");
+            inner
+                .peers
+                .get(&call.caller_plugin_id)
+                .filter(|peer| peer.generation == call.caller_generation && !peer.tx.is_closed())
+                .map(|peer| {
+                    (
+                        peer.tx.clone(),
+                        OutboundCommand::ServiceCallReply {
+                            request_id: call.caller_request_id,
+                            body: Box::new(Body::ServiceResponse(resp)),
+                        },
+                    )
+                })
+        };
+        if let Some((tx, cmd)) = outbound {
+            let _ = tx.try_send(cmd);
+        }
+    }
+
+    fn expire_service_call(&self, call_id: &str) {
+        let outbound = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(call) = inner.pending_service_calls.remove(call_id) else {
+                return;
+            };
+            inner
+                .peers
+                .get(&call.caller_plugin_id)
+                .filter(|peer| peer.generation == call.caller_generation && !peer.tx.is_closed())
+                .map(|peer| {
+                    (
+                        peer.tx.clone(),
+                        OutboundCommand::ServiceCallReply {
+                            request_id: call.caller_request_id,
+                            body: Box::new(Body::Error(
+                                ProtocolFault::new("Timeout", "service call timed out").into_wire(),
+                            )),
+                        },
+                    )
+                })
+        };
+        if let Some((tx, cmd)) = outbound {
+            let _ = tx.try_send(cmd);
+        }
     }
 
     fn send_to(&self, plugin_id: &str, cmd: OutboundCommand) -> Result<()> {
@@ -327,6 +478,10 @@ impl ExtensionServer {
                 registry,
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
+                service_providers: HashMap::new(),
+                service_subscriptions: HashMap::new(),
+                pending_service_calls: HashMap::new(),
+                service_event_seq: 0,
                 events_tx,
             })),
         };
@@ -432,7 +587,11 @@ async fn serve_peer(
         PeerRole::Extension,
         host_id,
         epoch,
-        &[EXTENSION_HOST_CAPABILITY, DESKTOP_FOCUS_TARGET_CAPABILITY],
+        &[
+            EXTENSION_HOST_CAPABILITY,
+            EXTENSION_SERVICE_BUS_CAPABILITY,
+            DESKTOP_FOCUS_TARGET_CAPABILITY,
+        ],
     ) {
         Ok(accepted) => accepted,
         Err(fault) => {
@@ -487,6 +646,8 @@ async fn serve_peer(
         Accepted {
             granted: Vec<PluginPermission>,
             pending_actions: Vec<String>,
+            cleanup_outbound: Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)>,
+            replaced_peer_tx: Option<async_channel::Sender<OutboundCommand>>,
         },
         Disabled,
         Unknown,
@@ -512,13 +673,21 @@ async fn serve_peer(
                         .filter(|perm| reg.requested_permissions.iter().any(|r| r == perm.as_str()))
                         .collect()
                 };
-                inner.peers.insert(
+                let old_peer = inner.peers.insert(
                     plugin_id.clone(),
                     PeerEntry {
                         generation,
                         tx: cmd_tx.clone(),
                     },
                 );
+                let (cleanup_outbound, replaced_peer_tx) = if let Some(old) = old_peer {
+                    (
+                        cleanup_peer_services(&mut inner, &plugin_id, old.generation),
+                        Some(old.tx),
+                    )
+                } else {
+                    (Vec::new(), None)
+                };
                 let pending_actions = inner.pending_actions.remove(&plugin_id).unwrap_or_default();
                 let _ = inner
                     .events_tx
@@ -529,15 +698,19 @@ async fn serve_peer(
                 RegistrationDecision::Accepted {
                     granted,
                     pending_actions,
+                    cleanup_outbound,
+                    replaced_peer_tx,
                 }
             }
         }
     };
-    let (granted, pending_actions) = match decision {
+    let (granted, pending_actions, cleanup_outbound, replaced_peer_tx) = match decision {
         RegistrationDecision::Accepted {
             granted,
             pending_actions,
-        } => (granted, pending_actions),
+            cleanup_outbound,
+            replaced_peer_tx,
+        } => (granted, pending_actions, cleanup_outbound, replaced_peer_tx),
         RegistrationDecision::Disabled => {
             let fault = ProtocolFault::new(
                 "PluginDisabled",
@@ -566,6 +739,16 @@ async fn serve_peer(
         }
     };
     let granted_set: BTreeSet<PluginPermission> = granted.iter().copied().collect();
+
+    for (tx, cmd) in cleanup_outbound {
+        let _ = tx.try_send(cmd);
+    }
+    if let Some(old_tx) = replaced_peer_tx {
+        let _ = old_tx.try_send(OutboundCommand::Retire {
+            controller_id: None,
+            close_session: true,
+        });
+    }
 
     send_reply(
         &session,
@@ -607,6 +790,13 @@ async fn serve_peer(
                     session.validate_scope(&envelope)?;
                     continue;
                 }
+                if matches!(envelope.body, Some(Body::ServiceResponse(_))) {
+                    session.validate_scope(&envelope)?;
+                    if let Some(Body::ServiceResponse(resp)) = envelope.body {
+                        handle.complete_service_call(&plugin_id, generation, resp);
+                    }
+                    continue;
+                }
                 let request_id = envelope.request_id.clone();
                 let body = match session.validate_request(&envelope) {
                     Ok(body) => body,
@@ -615,13 +805,25 @@ async fn serve_peer(
                         continue;
                     }
                 };
-                let reply_body = handle_rpc(&handle, &plugin_id, &granted_set, body.clone());
-                send_reply(&session, &mut writer, request_id, reply_body).await?;
+                if let Some(reply_body) = handle_rpc(
+                    &handle,
+                    &plugin_id,
+                    generation,
+                    &granted_set,
+                    request_id.clone(),
+                    body.clone(),
+                ) {
+                    send_reply(&session, &mut writer, request_id, reply_body).await?;
+                }
             }
             outbound = cmd_rx.recv() => {
                 let Ok(cmd) = outbound else {
                     break;
                 };
+                if let OutboundCommand::ServiceCallReply { request_id, body } = cmd {
+                    send_reply(&session, &mut writer, request_id, *body).await?;
+                    continue;
+                }
                 let req_id = format!("ext-host-{next_server_req}");
                 next_server_req += 1;
                 let body = match cmd {
@@ -656,6 +858,12 @@ async fn serve_peer(
                         }
                         continue;
                     }
+                    OutboundCommand::ServiceCall(req) => Body::ServiceCallRequest(req),
+                    OutboundCommand::ServiceEvents(batch) => Body::ServiceEventBatch(batch),
+                    OutboundCommand::ServiceProviderChanged(changed) => {
+                        Body::ServiceProviderChanged(changed)
+                    }
+                    OutboundCommand::ServiceCallReply { .. } => unreachable!(),
                 };
                 send_reply(&session, &mut writer, Some(req_id), body).await?;
             }
@@ -667,43 +875,131 @@ async fn serve_peer(
         let _ = reader_task.await;
     }
 
-    let mut inner = handle.inner.lock().unwrap();
-    if inner
-        .peers
-        .get(&plugin_id)
-        .is_some_and(|peer| peer.generation == generation)
-    {
-        inner.peers.remove(&plugin_id);
-        let _ = inner
-            .events_tx
-            .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
+    let disconnect_outbound = {
+        let mut inner = handle.inner.lock().unwrap();
+        if inner
+            .peers
+            .get(&plugin_id)
+            .is_some_and(|peer| peer.generation == generation)
+        {
+            inner.peers.remove(&plugin_id);
+            let outbound = cleanup_peer_services(&mut inner, &plugin_id, generation);
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
+            outbound
+        } else {
+            Vec::new()
+        }
+    };
+    for (tx, cmd) in disconnect_outbound {
+        let _ = tx.try_send(cmd);
     }
     Ok(())
+}
+
+fn cleanup_peer_services(
+    inner: &mut ServerInner,
+    plugin_id: &str,
+    generation: Uuid,
+) -> Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)> {
+    let mut outbound = Vec::new();
+    let owned_services: Vec<String> = inner
+        .service_providers
+        .iter()
+        .filter(|(_, (owner_id, owner_gen))| owner_id == plugin_id && *owner_gen == generation)
+        .map(|(svc, _)| svc.clone())
+        .collect();
+    for svc in owned_services {
+        inner.service_providers.remove(&svc);
+        if let Some(subs) = inner.service_subscriptions.get(&svc) {
+            for sub in subs {
+                if sub.plugin_id == plugin_id && sub.generation == generation {
+                    continue;
+                }
+                if let Some(peer) = inner.peers.get(&sub.plugin_id)
+                    && peer.generation == sub.generation
+                    && !peer.tx.is_closed()
+                {
+                    outbound.push((
+                        peer.tx.clone(),
+                        OutboundCommand::ServiceProviderChanged(ServiceProviderChanged {
+                            service_id: svc.clone(),
+                            available: false,
+                            provider_plugin_id: None,
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    let failed_call_ids: Vec<String> = inner
+        .pending_service_calls
+        .iter()
+        .filter(|(_, call)| {
+            call.provider_plugin_id == plugin_id && call.provider_generation == generation
+        })
+        .map(|(call_id, _)| call_id.clone())
+        .collect();
+    for call_id in failed_call_ids {
+        if let Some(call) = inner.pending_service_calls.remove(&call_id)
+            && let Some(peer) = inner.peers.get(&call.caller_plugin_id)
+            && peer.generation == call.caller_generation
+            && !peer.tx.is_closed()
+        {
+            outbound.push((
+                peer.tx.clone(),
+                OutboundCommand::ServiceCallReply {
+                    request_id: call.caller_request_id,
+                    body: Box::new(Body::Error(
+                        ProtocolFault::new("ServiceUnavailable", "service provider disconnected")
+                            .into_wire(),
+                    )),
+                },
+            ));
+        }
+    }
+
+    inner.pending_service_calls.retain(|_, call| {
+        !(call.caller_plugin_id == plugin_id && call.caller_generation == generation)
+    });
+
+    for subs in inner.service_subscriptions.values_mut() {
+        subs.retain(|sub| !(sub.plugin_id == plugin_id && sub.generation == generation));
+    }
+    inner
+        .service_subscriptions
+        .retain(|_, subs| !subs.is_empty());
+
+    outbound
 }
 
 fn handle_rpc(
     handle: &ExtensionServerHandle,
     plugin_id: &str,
+    generation: Uuid,
     granted: &BTreeSet<PluginPermission>,
+    request_id: Option<String>,
     body: Body,
-) -> Body {
+) -> Option<Body> {
     match body {
-        Body::Ping(_) => Body::Pong(Pong {}),
+        Body::Ping(_) => Some(Body::Pong(Pong {})),
         Body::UpsertToolbarItem(item) => {
             if !granted.contains(&PluginPermission::UiToolbar) {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new(
                         "PermissionDenied",
                         "session was not granted ui.toolbar permission",
                     )
                     .into_wire(),
-                );
+                ));
             }
             if item.plugin_id != plugin_id || !valid_toolbar_item(&item) {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new("InvalidArgument", "invalid toolbar item or plugin_id")
                         .into_wire(),
-                );
+                ));
             }
             let state = ToolbarItemState {
                 plugin_id: item.plugin_id,
@@ -719,27 +1015,27 @@ fn handle_rpc(
                     let _ = inner
                         .events_tx
                         .try_send(ExtensionHostEvent::ToolbarUpserted(state));
-                    Body::Pong(Pong {})
+                    Some(Body::Pong(Pong {}))
                 }
-                Err(err) => Body::Error(
+                Err(err) => Some(Body::Error(
                     ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
-                ),
+                )),
             }
         }
         Body::RemoveToolbarItem(rem) => {
             if !granted.contains(&PluginPermission::UiToolbar) {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new(
                         "PermissionDenied",
                         "session was not granted ui.toolbar permission",
                     )
                     .into_wire(),
-                );
+                ));
             }
             if rem.plugin_id != plugin_id {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
-                );
+                ));
             }
             let mut inner = handle.inner.lock().unwrap();
             match inner
@@ -755,41 +1051,41 @@ fn handle_rpc(
                                 item_id: rem.item_id,
                             });
                     }
-                    Body::Pong(Pong {})
+                    Some(Body::Pong(Pong {}))
                 }
-                Err(err) => Body::Error(
+                Err(err) => Some(Body::Error(
                     ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
-                ),
+                )),
             }
         }
         Body::FocusDesktopTarget(focus) => {
             if !granted.contains(&PluginPermission::ActionFocus) {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new(
                         "PermissionDenied",
                         "session was not granted action.focus permission",
                     )
                     .into_wire(),
-                );
+                ));
             }
             let Ok(host_id) = Uuid::parse_str(&focus.host_id) else {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
-                );
+                ));
             };
             let Ok(remote_epoch) = Uuid::parse_str(&focus.remote_epoch) else {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new("InvalidArgument", "invalid remote_epoch").into_wire(),
-                );
+                ));
             };
             let agent_run_id = match focus.agent_run_id.as_deref() {
                 Some(raw) => match Uuid::parse_str(raw) {
                     Ok(id) => Some(id),
                     Err(_) => {
-                        return Body::Error(
+                        return Some(Body::Error(
                             ProtocolFault::new("InvalidArgument", "invalid agent_run_id")
                                 .into_wire(),
-                        );
+                        ));
                     }
                 },
                 None => None,
@@ -798,18 +1094,18 @@ fn handle_rpc(
                 Some(raw) => match Uuid::parse_str(raw) {
                     Ok(id) => Some(id),
                     Err(_) => {
-                        return Body::Error(
+                        return Some(Body::Error(
                             ProtocolFault::new("InvalidArgument", "invalid pane_id").into_wire(),
-                        );
+                        ));
                     }
                 },
                 None => None,
             };
             let inner = handle.inner.lock().unwrap();
             if let Err(err) = inner.registry.authorize_focus(plugin_id) {
-                return Body::Error(
+                return Some(Body::Error(
                     ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
-                );
+                ));
             }
             let _ = inner
                 .events_tx
@@ -820,12 +1116,452 @@ fn handle_rpc(
                     agent_run_id,
                     pane_id,
                 });
-            Body::Pong(Pong {})
+            Some(Body::Pong(Pong {}))
         }
-        _ => Body::Error(
+        Body::RegisterService(reg) => {
+            if !granted.contains(&PluginPermission::ServiceProvide) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.provide permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if reg.plugin_id != plugin_id
+                || reg.service_ids.is_empty()
+                || reg.service_ids.len() > MAX_SERVICES_PER_PLUGIN
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service registration")
+                        .into_wire(),
+                ));
+            }
+            let mut unique_services = BTreeSet::new();
+            for svc in &reg.service_ids {
+                if !valid_service_id(svc) || !unique_services.insert(svc.clone()) {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "InvalidArgument",
+                            &format!("invalid or duplicate service_id '{svc}'"),
+                        )
+                        .into_wire(),
+                    ));
+                }
+            }
+            let (registered, outbound): (
+                Vec<String>,
+                Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)>,
+            ) = {
+                let mut inner = handle.inner.lock().unwrap();
+                for svc in &unique_services {
+                    if !inner.registry.can_provide_service(plugin_id, svc) {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "PermissionDenied",
+                                &format!(
+                                    "plugin '{plugin_id}' is not authorized to provide '{svc}'"
+                                ),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                    if let Some((owner_id, owner_gen)) = inner.service_providers.get(svc)
+                        && (*owner_id != plugin_id || *owner_gen != generation)
+                        && inner
+                            .peers
+                            .get(owner_id)
+                            .is_some_and(|p| p.generation == *owner_gen && !p.tx.is_closed())
+                    {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "ServiceConflict",
+                                &format!("service '{svc}' is already provided by '{owner_id}'"),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                }
+                let mut registered = Vec::with_capacity(unique_services.len());
+                let mut outbound = Vec::new();
+                for svc in unique_services {
+                    inner
+                        .service_providers
+                        .insert(svc.clone(), (plugin_id.to_owned(), generation));
+                    registered.push(svc.clone());
+                    if let Some(subs) = inner.service_subscriptions.get(&svc) {
+                        for sub in subs {
+                            if sub.plugin_id == plugin_id && sub.generation == generation {
+                                continue;
+                            }
+                            if let Some(peer) = inner.peers.get(&sub.plugin_id)
+                                && peer.generation == sub.generation
+                                && !peer.tx.is_closed()
+                            {
+                                outbound.push((
+                                    peer.tx.clone(),
+                                    OutboundCommand::ServiceProviderChanged(
+                                        ServiceProviderChanged {
+                                            service_id: svc.clone(),
+                                            available: true,
+                                            provider_plugin_id: Some(plugin_id.to_owned()),
+                                        },
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                (registered, outbound)
+            };
+            for (tx, cmd) in outbound {
+                let _ = tx.try_send(cmd);
+            }
+            Some(Body::ServiceRegistered(ServiceRegistered {
+                plugin_id: plugin_id.to_owned(),
+                registered_service_ids: registered,
+            }))
+        }
+        Body::CallService(call) => {
+            if !granted.contains(&PluginPermission::ServiceConsume) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.consume permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&call.service_id)
+                || !valid_service_method(&call.method)
+                || call.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service call arguments")
+                        .into_wire(),
+                ));
+            }
+            let call_id = Uuid::new_v4().to_string();
+            let (provider_tx, req) = {
+                let mut inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .can_consume_service(plugin_id, &call.service_id)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not authorized to consume '{}'",
+                                call.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let in_flight = inner
+                    .pending_service_calls
+                    .values()
+                    .filter(|c| {
+                        c.caller_plugin_id == plugin_id && c.caller_generation == generation
+                    })
+                    .count();
+                if in_flight >= MAX_PENDING_SERVICE_CALLS_PER_PEER {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ResourceExhausted",
+                            "too many concurrent service calls in flight",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let Some((provider_id, provider_gen)) =
+                    inner.service_providers.get(&call.service_id).cloned()
+                else {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ServiceUnavailable",
+                            &format!("service '{}' has no active provider", call.service_id),
+                        )
+                        .into_wire(),
+                    ));
+                };
+                let Some(provider_tx) = inner
+                    .peers
+                    .get(&provider_id)
+                    .filter(|p| p.generation == provider_gen && !p.tx.is_closed())
+                    .map(|p| p.tx.clone())
+                else {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ServiceUnavailable",
+                            &format!("provider for '{}' is not connected", call.service_id),
+                        )
+                        .into_wire(),
+                    ));
+                };
+                inner.pending_service_calls.insert(
+                    call_id.clone(),
+                    PendingServiceCall {
+                        caller_plugin_id: plugin_id.to_owned(),
+                        caller_generation: generation,
+                        caller_request_id: request_id,
+                        provider_plugin_id: provider_id,
+                        provider_generation: provider_gen,
+                    },
+                );
+                let req = ServiceCallRequest {
+                    call_id: call_id.clone(),
+                    caller_plugin_id: plugin_id.to_owned(),
+                    service_id: call.service_id,
+                    method: call.method,
+                    payload_json: call.payload_json,
+                };
+                (provider_tx, req)
+            };
+            if provider_tx
+                .try_send(OutboundCommand::ServiceCall(req))
+                .is_err()
+            {
+                let mut inner = handle.inner.lock().unwrap();
+                inner.pending_service_calls.remove(&call_id);
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "ResourceExhausted",
+                        "service provider outbound queue is full",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let timeout_handle = handle.clone();
+            spawn(async move {
+                compio::time::sleep(COMMAND_TIMEOUT).await;
+                timeout_handle.expire_service_call(&call_id);
+            })
+            .detach();
+            None
+        }
+        Body::SubscribeService(sub) => {
+            if !granted.contains(&PluginPermission::ServiceConsume) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.consume permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&sub.service_id)
+                || sub.topics.len() > MAX_SERVICE_TOPICS_PER_SUB
+                || sub.topics.iter().any(|t| !valid_service_topic(t))
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service subscription")
+                        .into_wire(),
+                ));
+            }
+            let outbound = {
+                let mut inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .can_consume_service(plugin_id, &sub.service_id)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not authorized to subscribe to '{}'",
+                                sub.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let topics: BTreeSet<String> = sub.topics.into_iter().collect();
+                let active_provider =
+                    inner
+                        .service_providers
+                        .get(&sub.service_id)
+                        .and_then(|(prov_id, prov_gen)| {
+                            inner
+                                .peers
+                                .get(prov_id)
+                                .filter(|p| p.generation == *prov_gen && !p.tx.is_closed())
+                                .map(|_| prov_id.clone())
+                        });
+                let subs = inner
+                    .service_subscriptions
+                    .entry(sub.service_id.clone())
+                    .or_default();
+                if let Some(existing) = subs
+                    .iter_mut()
+                    .find(|s| s.plugin_id == plugin_id && s.generation == generation)
+                {
+                    existing.topics = topics;
+                } else {
+                    if subs.len() >= MAX_SUBSCRIBERS_PER_SERVICE {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "ResourceExhausted",
+                                "service subscriber limit reached",
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                    subs.push(ServiceSubscription {
+                        plugin_id: plugin_id.to_owned(),
+                        generation,
+                        topics,
+                    });
+                }
+                active_provider.and_then(|prov_id| {
+                    inner
+                        .peers
+                        .get(plugin_id)
+                        .filter(|p| p.generation == generation && !p.tx.is_closed())
+                        .map(|peer| {
+                            (
+                                peer.tx.clone(),
+                                OutboundCommand::ServiceProviderChanged(ServiceProviderChanged {
+                                    service_id: sub.service_id,
+                                    available: true,
+                                    provider_plugin_id: Some(prov_id),
+                                }),
+                            )
+                        })
+                })
+            };
+            if let Some((tx, cmd)) = outbound {
+                let _ = tx.try_send(cmd);
+            }
+            Some(Body::Pong(Pong {}))
+        }
+        Body::PublishServiceEvent(ev) => {
+            if !granted.contains(&PluginPermission::ServiceProvide) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.provide permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&ev.service_id)
+                || !valid_service_topic(&ev.topic)
+                || ev.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service event payload")
+                        .into_wire(),
+                ));
+            }
+            let (batch, targets): (
+                ServiceEventBatch,
+                Vec<async_channel::Sender<OutboundCommand>>,
+            ) = {
+                let mut inner = handle.inner.lock().unwrap();
+                let is_owner = inner.service_providers.get(&ev.service_id).is_some_and(
+                    |(owner_id, owner_gen)| owner_id == plugin_id && *owner_gen == generation,
+                );
+                if !is_owner {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not the registered provider for '{}'",
+                                ev.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                inner.service_event_seq = inner.service_event_seq.saturating_add(1);
+                let seq = inner.service_event_seq;
+                let batch = ServiceEventBatch {
+                    events: vec![ServiceEventItem {
+                        service_id: ev.service_id.clone(),
+                        topic: ev.topic.clone(),
+                        payload_json: ev.payload_json,
+                        sequence: seq,
+                    }],
+                };
+                let targets = inner
+                    .service_subscriptions
+                    .get(&ev.service_id)
+                    .map(|subs| {
+                        subs.iter()
+                            .filter(|s| s.topics.is_empty() || s.topics.contains(&ev.topic))
+                            .filter_map(|s| {
+                                inner
+                                    .peers
+                                    .get(&s.plugin_id)
+                                    .filter(|p| p.generation == s.generation && !p.tx.is_closed())
+                                    .map(|p| p.tx.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (batch, targets)
+            };
+            for tx in targets {
+                let _ = tx.try_send(OutboundCommand::ServiceEvents(batch.clone()));
+            }
+            Some(Body::Pong(Pong {}))
+        }
+        Body::PresentPluginLauncher(launcher) => {
+            if !granted.contains(&PluginPermission::ActionLaunchPane) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if launcher.plugin_id != plugin_id || !valid_plugin_launcher(&launcher) {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin launcher payload")
+                        .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let state = PluginLauncherState {
+                plugin_id: launcher.plugin_id,
+                title: launcher.title,
+                subtitle: launcher.subtitle,
+                leader_key: launcher.leader_key,
+                items: launcher
+                    .items
+                    .into_iter()
+                    .map(|item| PluginLauncherItemState {
+                        id: item.id,
+                        label: item.label,
+                        detail: item.detail,
+                        provider_id: item.provider_id,
+                    })
+                    .collect(),
+            };
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::LauncherPresented(state));
+            Some(Body::Pong(Pong {}))
+        }
+        _ => Some(Body::Error(
             ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
                 .into_wire(),
-        ),
+        )),
     }
 }
 
@@ -1188,6 +1924,417 @@ mod tests {
             "session should close after RetirePlugin on permission change"
         );
         assert!(!handle.is_connected("community.perm-plugin"));
+
+        drop(writer);
+        drop(reader);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn service_bus_routes_calls_events_permissions_and_hot_reload_notifications() {
+        use corvid_protocol::wire::{
+            CallService, PublishServiceEvent, RegisterService, SubscribeService,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+
+        let write_manifest = |folder: &str, json: &str| {
+            let p = plugins_dir.join(folder);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("plugin.json"), json).unwrap();
+        };
+        write_manifest(
+            "ai-agents",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "provides": ["ai.agents.v1"],
+                "permissions": ["service.provide"]
+            }"#,
+        );
+        write_manifest(
+            "consumer",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.consumer",
+                "name": "Consumer",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "requires": ["ai.agents.v1"],
+                "permissions": ["service.consume"]
+            }"#,
+        );
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, _handle, _events) =
+            ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let connect_plugin = |plugin_id: &str| {
+            let runtime = runtime.clone();
+            let plugin_id = plugin_id.to_owned();
+            async move {
+                let stream = connect_extension(&runtime).await.unwrap();
+                let (read, write) = stream.split();
+                let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let greeting = hello(
+                    format!("hello-{plugin_id}"),
+                    Some(plugin_id.clone()),
+                    vec![
+                        EXTENSION_HOST_CAPABILITY.into(),
+                        EXTENSION_SERVICE_BUS_CAPABILITY.into(),
+                    ],
+                );
+                writer.envelope(&greeting).await.unwrap();
+                let reply = reader.next_envelope().await.unwrap().unwrap();
+                let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+                writer
+                    .envelope(&session.envelope(
+                        Some("reg-1".into()),
+                        Body::RegisterPlugin(RegisterPlugin {
+                            plugin_id: plugin_id.clone(),
+                            plugin_version: "0.1.0".into(),
+                            requested_permissions: vec![],
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+                assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+                (session, writer, reader)
+            }
+        };
+
+        // 1. Consumer connects and subscribes before provider registers.
+        let (cons_session, mut cons_w, mut cons_r) = connect_plugin("corvid.consumer").await;
+        cons_w
+            .envelope(&cons_session.envelope(
+                Some("sub-1".into()),
+                Body::SubscribeService(SubscribeService {
+                    service_id: "ai.agents.v1".into(),
+                    topics: vec!["agents.updated".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            cons_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+
+        // 2. Provider connects and registers "ai.agents.v1".
+        let (prov_session, mut prov_w, mut prov_r) = connect_plugin("corvid.ai-agents").await;
+        prov_w
+            .envelope(&prov_session.envelope(
+                Some("svc-reg-1".into()),
+                Body::RegisterService(RegisterService {
+                    plugin_id: "corvid.ai-agents".into(),
+                    service_ids: vec!["ai.agents.v1".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prov_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ServiceRegistered(r)) if r.registered_service_ids == vec!["ai.agents.v1"]
+        ));
+
+        // Consumer receives ServiceProviderChanged { available: true }.
+        assert!(matches!(
+            cons_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ServiceProviderChanged(c))
+                if c.service_id == "ai.agents.v1"
+                    && c.available
+                    && c.provider_plugin_id.as_deref() == Some("corvid.ai-agents")
+        ));
+
+        // Unlisted service registration must be rejected.
+        prov_w
+            .envelope(&prov_session.envelope(
+                Some("svc-reg-bad".into()),
+                Body::RegisterService(RegisterService {
+                    plugin_id: "corvid.ai-agents".into(),
+                    service_ids: vec!["not.declared.v1".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prov_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        // 3. Consumer calls service -> Provider receives ServiceCallRequest and replies.
+        cons_w
+            .envelope(&cons_session.envelope(
+                Some("call-1".into()),
+                Body::CallService(CallService {
+                    service_id: "ai.agents.v1".into(),
+                    method: "list_providers".into(),
+                    payload_json: br#"{"include_custom":true}"#.to_vec(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let call_req = match prov_r.next_envelope().await.unwrap().unwrap().body {
+            Some(Body::ServiceCallRequest(req)) => req,
+            other => panic!("expected ServiceCallRequest, got {other:?}"),
+        };
+        assert_eq!(call_req.caller_plugin_id, "corvid.consumer");
+        assert_eq!(call_req.method, "list_providers");
+
+        // Spoofed ServiceResponse from consumer must be ignored; real provider response succeeds.
+        cons_w
+            .envelope(&cons_session.envelope(
+                None,
+                Body::ServiceResponse(ServiceResponse {
+                    call_id: call_req.call_id.clone(),
+                    ok: true,
+                    payload_json: b"spoofed".to_vec(),
+                    error_code: None,
+                    error_message: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        prov_w
+            .envelope(&prov_session.envelope(
+                None,
+                Body::ServiceResponse(ServiceResponse {
+                    call_id: call_req.call_id.clone(),
+                    ok: true,
+                    payload_json: br#"{"providers":["claude"]}"#.to_vec(),
+                    error_code: None,
+                    error_message: None,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let call_reply = cons_r.next_envelope().await.unwrap().unwrap();
+        assert_eq!(call_reply.request_id.as_deref(), Some("call-1"));
+        assert!(matches!(
+            call_reply.body,
+            Some(Body::ServiceResponse(r))
+                if r.ok && r.payload_json == br#"{"providers":["claude"]}"#
+        ));
+
+        // 4. Publish events: matching topic delivered, non-matching topic filtered out.
+        prov_w
+            .envelope(&prov_session.envelope(
+                Some("pub-ignored".into()),
+                Body::PublishServiceEvent(PublishServiceEvent {
+                    service_id: "ai.agents.v1".into(),
+                    topic: "other.topic".into(),
+                    payload_json: b"{}".to_vec(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prov_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        prov_w
+            .envelope(&prov_session.envelope(
+                Some("pub-ok".into()),
+                Body::PublishServiceEvent(PublishServiceEvent {
+                    service_id: "ai.agents.v1".into(),
+                    topic: "agents.updated".into(),
+                    payload_json: br#"{"count":3}"#.to_vec(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prov_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        let batch = cons_r.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(
+            batch.body,
+            Some(Body::ServiceEventBatch(b))
+                if b.events.len() == 1
+                    && b.events[0].topic == "agents.updated"
+                    && b.events[0].payload_json == br#"{"count":3}"#
+        ));
+
+        // 5. Hot-reload resilience: provider disconnects -> consumer gets available: false.
+        drop(prov_w);
+        drop(prov_r);
+        assert!(matches!(
+            cons_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ServiceProviderChanged(c))
+                if c.service_id == "ai.agents.v1" && !c.available && c.provider_plugin_id.is_none()
+        ));
+
+        // Provider reconnects & re-registers -> consumer gets available: true without reconnecting.
+        let (prov_session2, mut prov_w2, mut prov_r2) = connect_plugin("corvid.ai-agents").await;
+        prov_w2
+            .envelope(&prov_session2.envelope(
+                Some("svc-reg-2".into()),
+                Body::RegisterService(RegisterService {
+                    plugin_id: "corvid.ai-agents".into(),
+                    service_ids: vec!["ai.agents.v1".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prov_r2.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ServiceRegistered(_))
+        ));
+        assert!(matches!(
+            cons_r.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ServiceProviderChanged(c))
+                if c.service_id == "ai.agents.v1" && c.available
+        ));
+
+        drop(cons_w);
+        drop(cons_r);
+        drop(prov_w2);
+        drop(prov_r2);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn present_plugin_launcher_enforces_permission_and_validates_items() {
+        use corvid_protocol::wire::{PluginLauncherItem, PresentPluginLauncher};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let pdir = plugins_dir.join("launcher");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "permissions": ["action.launch_pane"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, _handle, events) =
+            ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "hello-launcher".into(),
+            Some("corvid.ai-agents".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+        writer
+            .envelope(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.ai-agents".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["action.launch_pane".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        let _ = reader.next_envelope().await.unwrap().unwrap();
+        let _ = events.recv().await.unwrap();
+
+        writer
+            .envelope(&session.envelope(
+                Some("launch-1".into()),
+                Body::PresentPluginLauncher(PresentPluginLauncher {
+                    plugin_id: "corvid.ai-agents".into(),
+                    title: "Launch agent".into(),
+                    subtitle: None,
+                    leader_key: Some("a".into()),
+                    items: vec![PluginLauncherItem {
+                        id: "claude".into(),
+                        label: "Claude Code".into(),
+                        detail: Some("claude".into()),
+                        provider_id: "claude".into(),
+                    }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ExtensionHostEvent::LauncherPresented(l) if l.items.len() == 1 && l.items[0].provider_id == "claude"
+        ));
+
+        // Invalid provider_id must be rejected.
+        writer
+            .envelope(&session.envelope(
+                Some("launch-bad".into()),
+                Body::PresentPluginLauncher(PresentPluginLauncher {
+                    plugin_id: "corvid.ai-agents".into(),
+                    title: "Launch agent".into(),
+                    subtitle: None,
+                    leader_key: Some("a".into()),
+                    items: vec![PluginLauncherItem {
+                        id: "bad".into(),
+                        label: "Bad".into(),
+                        detail: None,
+                        provider_id: "Bad/Id".into(),
+                    }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
 
         drop(writer);
         drop(reader);

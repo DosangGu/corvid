@@ -689,6 +689,7 @@ mod tests {
             workspace_ui: true,
             tabs: true,
             panes: true,
+            agent_launcher: true,
             ..Default::default()
         }
     }

@@ -1,19 +1,24 @@
 mod popover;
 
 use super::*;
-use corvid_core::agent::Provider;
 use corvid_core::layout::Axis;
 use corvid_core::navigation::{Direction, Rect, WorkspaceCommand};
 use corvid_core::shortcuts::dubeolsik_key;
+use corvid_extension_host::{PluginLauncherItemState, PluginLauncherState, PluginPermission};
 use corvid_protocol::wire::reorder_tab::Placement;
-use corvid_protocol::wire::{AgentProvider, SplitPane, TabStep};
+use corvid_protocol::wire::{SplitPane, TabStep};
 
 pub(super) enum Overlay {
     Commands {
         query: String,
         index: usize,
     },
-    Agents {
+    PluginLauncher {
+        plugin_id: String,
+        title: String,
+        subtitle: Option<String>,
+        leader_key: Option<String>,
+        items: Vec<PluginLauncherItemState>,
         index: usize,
     },
     Tabs {
@@ -48,6 +53,7 @@ pub(super) enum Command {
         plugin_id: String,
         action_id: String,
         title: String,
+        leader_key: Option<String>,
     },
     Reconnect,
     OpenTerminal,
@@ -55,6 +61,17 @@ pub(super) enum Command {
     PreviousPrompt,
     CopyLastOutput,
     Zoom,
+}
+
+#[derive(Clone)]
+pub(super) enum LeaderEntry {
+    Core(WorkspaceCommand),
+    Plugin {
+        plugin_id: String,
+        action_id: String,
+        title: String,
+        key: String,
+    },
 }
 
 impl Command {
@@ -81,6 +98,10 @@ impl Command {
     pub(super) fn shortcut(&self) -> Option<String> {
         match self {
             Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
+            Self::Plugin {
+                leader_key: Some(key),
+                ..
+            } => Some(format!("Ctrl+] {key}")),
             _ => None,
         }
     }
@@ -123,32 +144,47 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn leader_commands(&self) -> Vec<WorkspaceCommand> {
-        let mut items = vec![WorkspaceCommand::Workspaces];
+    pub(super) fn leader_entries(&self) -> Vec<LeaderEntry> {
+        let mut items = vec![LeaderEntry::Core(WorkspaceCommand::Workspaces)];
         if self.navigation_target().is_some() {
-            items.extend([WorkspaceCommand::Tabs, WorkspaceCommand::Panes]);
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.ui().create_view_agent_supported)
-            {
-                items.push(WorkspaceCommand::LaunchAgent);
+            items.extend([
+                LeaderEntry::Core(WorkspaceCommand::Tabs),
+                LeaderEntry::Core(WorkspaceCommand::Panes),
+            ]);
+            if self.session.as_ref().is_some_and(|session| {
+                !session.ui().direct_mode
+                    && session.ui().connected
+                    && session.ui().create_view_agent_supported
+            }) {
+                for entry in self.extensions.leader_commands() {
+                    if let Some(key) = &entry.leader_key {
+                        items.push(LeaderEntry::Plugin {
+                            plugin_id: entry.plugin_id.clone(),
+                            action_id: entry.action_id.clone(),
+                            title: entry.title.clone(),
+                            key: key.clone(),
+                        });
+                    }
+                }
             }
             if self.session.as_ref().is_some_and(|session| {
                 session.ui().naming_supported && session.ui().inventory_ready
             }) {
-                items.push(WorkspaceCommand::RenameTab);
+                items.push(LeaderEntry::Core(WorkspaceCommand::RenameTab));
             }
-            items.extend([WorkspaceCommand::PreviousTab, WorkspaceCommand::NextTab]);
+            items.extend([
+                LeaderEntry::Core(WorkspaceCommand::PreviousTab),
+                LeaderEntry::Core(WorkspaceCommand::NextTab),
+            ]);
         }
-        items.push(WorkspaceCommand::Commands);
+        items.push(LeaderEntry::Core(WorkspaceCommand::Commands));
         if self.terminal.is_some()
             && self
                 .session
                 .as_ref()
                 .is_none_or(|session| !session.ui().direct_mode)
         {
-            items.push(WorkspaceCommand::Detach);
+            items.push(LeaderEntry::Core(WorkspaceCommand::Detach));
         }
         items
     }
@@ -183,6 +219,7 @@ impl WorkspaceView {
                             plugin_id: entry.plugin_id.clone(),
                             action_id: entry.action_id.clone(),
                             title: entry.title.clone(),
+                            leader_key: entry.leader_key.clone(),
                         }),
                 );
             }
@@ -202,10 +239,6 @@ impl WorkspaceView {
             }
         }
         if self.navigation_target().is_some() {
-            let agent_launch = self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.ui().create_view_agent_supported);
             items.extend(
                 WorkspaceCommand::ALL
                     .into_iter()
@@ -217,7 +250,7 @@ impl WorkspaceView {
                                 | WorkspaceCommand::PreviousTab
                                 | WorkspaceCommand::NextTab
                                 | WorkspaceCommand::RenameTab
-                        ) || (agent_launch && matches!(action, WorkspaceCommand::LaunchAgent))
+                        )
                     })
                     .map(Workspace),
             );
@@ -225,27 +258,66 @@ impl WorkspaceView {
         matching(items, query, |item| item.label())
     }
 
-    pub(super) fn show_agent_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_command(
-            Command::Workspace(WorkspaceCommand::LaunchAgent),
+    pub(crate) fn open_plugin_launcher(
+        &mut self,
+        launcher: PluginLauncherState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.navigation_target().is_none() {
+            return;
+        }
+        if !self
+            .extensions
+            .has_permission(&launcher.plugin_id, PluginPermission::ActionLaunchPane)
+        {
+            self.error = Some(format!(
+                "Plugin '{}' lacks action.launch_pane permission.",
+                launcher.plugin_id
+            ));
+            cx.notify();
+            return;
+        }
+        if launcher.items.is_empty() {
+            self.error = Some(format!("{} has no launchable items.", launcher.title));
+            cx.notify();
+            return;
+        }
+        self.show_navigation(
+            Overlay::PluginLauncher {
+                plugin_id: launcher.plugin_id,
+                title: launcher.title,
+                subtitle: launcher.subtitle,
+                leader_key: launcher.leader_key,
+                items: launcher.items,
+                index: 0,
+            },
             window,
             cx,
         );
     }
 
-    pub(super) fn launch_agent(
+    pub(super) fn launch_agent_by_id(
         &mut self,
-        provider: Provider,
+        plugin_id: &str,
+        provider_id: &str,
         target: Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(wire) = wire_provider(provider) else {
+        if !self
+            .extensions
+            .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
+        {
+            self.error = Some(format!(
+                "Plugin '{plugin_id}' lacks action.launch_pane permission."
+            ));
+            cx.notify();
             return;
-        };
+        }
         self.error = None;
         self.dismiss_overlay(window, cx);
-        self.create_agent(target, wire);
+        self.create_agent_by_id(target, provider_id.to_owned());
     }
 
     pub(super) fn run_command(
@@ -277,16 +349,22 @@ impl WorkspaceView {
                 }
             }
             Workspace(WorkspaceCommand::LaunchAgent) => {
-                if self.navigation_target().is_some() {
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| session.ui().create_view_agent_supported)
-                    {
-                        self.show_navigation(Overlay::Agents { index: 0 }, window, cx);
-                    } else {
-                        self.error = Some("Launch agent requires a newer daemon.".into());
-                    }
+                if let Some(entry) = self
+                    .extensions
+                    .leader_commands()
+                    .into_iter()
+                    .find(|cmd| cmd.leader_key.as_deref() == Some("a"))
+                    .cloned()
+                {
+                    self.invoke_plugin_action(
+                        &entry.plugin_id,
+                        &entry.action_id,
+                        corvid_extension_host::ActionOrigin::Command,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.error = Some("No agent launcher plugin is enabled.".into());
                 }
             }
             Workspace(WorkspaceCommand::PreviousTab) => self.cycle_tab(true, window, cx),
@@ -429,8 +507,25 @@ impl WorkspaceView {
                 {
                     self.select(target, false, window, cx);
                 }
-            } else if let Some(command) = workspace_command(key) {
-                self.run_command(Command::Workspace(command), window, cx);
+            } else if let Some(entry) = leader_entry_for_key(key, &self.extensions) {
+                match entry {
+                    LeaderEntry::Core(command) => {
+                        self.run_command(Command::Workspace(command), window, cx);
+                    }
+                    LeaderEntry::Plugin {
+                        plugin_id,
+                        action_id,
+                        ..
+                    } => {
+                        self.invoke_plugin_action(
+                            &plugin_id,
+                            &action_id,
+                            corvid_extension_host::ActionOrigin::Command,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             }
             cx.notify();
             return;
@@ -441,7 +536,7 @@ impl WorkspaceView {
         if key.modifiers.modified()
             && matches!(
                 overlay,
-                Overlay::Tabs { .. } | Overlay::Panes(_) | Overlay::Agents { .. }
+                Overlay::Tabs { .. } | Overlay::Panes(_) | Overlay::PluginLauncher { .. }
             )
         {
             self.navigation = Some(overlay);
@@ -463,8 +558,17 @@ impl WorkspaceView {
                 }
                 self.navigation = Some(Overlay::Commands { query, index });
             }
-            Overlay::Agents { index } => {
-                self.agent_mode_key(name, index, window, cx);
+            Overlay::PluginLauncher {
+                plugin_id,
+                title,
+                subtitle,
+                leader_key,
+                items,
+                index,
+            } => {
+                self.plugin_launcher_mode_key(
+                    name, plugin_id, title, subtitle, leader_key, items, index, window, cx,
+                );
                 return;
             }
             Overlay::Tabs {
@@ -486,8 +590,25 @@ impl WorkspaceView {
             return;
         }
         self.set_leader(false, cx);
-        if let Some(command) = workspace_command_from_text(text) {
-            self.run_command(Command::Workspace(command), window, cx);
+        if let Some(entry) = leader_entry_from_text(text, &self.extensions) {
+            match entry {
+                LeaderEntry::Core(command) => {
+                    self.run_command(Command::Workspace(command), window, cx);
+                }
+                LeaderEntry::Plugin {
+                    plugin_id,
+                    action_id,
+                    ..
+                } => {
+                    self.invoke_plugin_action(
+                        &plugin_id,
+                        &action_id,
+                        corvid_extension_host::ActionOrigin::Command,
+                        window,
+                        cx,
+                    );
+                }
+            }
         }
         cx.notify();
     }
@@ -523,9 +644,26 @@ impl WorkspaceView {
                 shortcuts::cancel_ime_composition(window, cx);
                 self.pane_mode_key(shortcuts::ime_key(text), target, window, cx);
             }
-            Overlay::Agents { index } => {
+            Overlay::PluginLauncher {
+                plugin_id,
+                title,
+                subtitle,
+                leader_key,
+                items,
+                index,
+            } => {
                 shortcuts::cancel_ime_composition(window, cx);
-                self.agent_mode_key(shortcuts::ime_key(text), index, window, cx);
+                self.plugin_launcher_mode_key(
+                    shortcuts::ime_key(text),
+                    plugin_id,
+                    title,
+                    subtitle,
+                    leader_key,
+                    items,
+                    index,
+                    window,
+                    cx,
+                );
             }
             Overlay::Commands {
                 mut query,
@@ -541,30 +679,43 @@ impl WorkspaceView {
         }
     }
 
-    fn agent_mode_key(
+    #[expect(clippy::too_many_arguments)]
+    fn plugin_launcher_mode_key(
         &mut self,
         name: &str,
+        plugin_id: String,
+        title: String,
+        subtitle: Option<String>,
+        leader_key: Option<String>,
+        items: Vec<PluginLauncherItemState>,
         mut index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count = Provider::LAUNCHABLE.len();
+        let count = items.len();
         if count == 0 {
             cx.notify();
             return;
         }
         index = index.min(count - 1);
-        let provider = Provider::LAUNCHABLE[index];
+        let provider_id = items[index].provider_id.clone();
         match name {
             "up" | "k" => index = index.saturating_sub(1),
             "down" | "j" => index = (index + 1).min(count - 1),
             "enter" => {
-                self.launch_agent(provider, Target::TabLabel(String::new()), window, cx);
+                self.launch_agent_by_id(
+                    &plugin_id,
+                    &provider_id,
+                    Target::TabLabel(String::new()),
+                    window,
+                    cx,
+                );
                 return;
             }
             "r" => {
-                self.launch_agent(
-                    provider,
+                self.launch_agent_by_id(
+                    &plugin_id,
+                    &provider_id,
                     Target::SplitAxis(SplitAxis::Horizontal as i32),
                     window,
                     cx,
@@ -572,8 +723,9 @@ impl WorkspaceView {
                 return;
             }
             "d" => {
-                self.launch_agent(
-                    provider,
+                self.launch_agent_by_id(
+                    &plugin_id,
+                    &provider_id,
                     Target::SplitAxis(SplitAxis::Vertical as i32),
                     window,
                     cx,
@@ -582,7 +734,14 @@ impl WorkspaceView {
             }
             _ => {}
         }
-        self.navigation = Some(Overlay::Agents { index });
+        self.navigation = Some(Overlay::PluginLauncher {
+            plugin_id,
+            title,
+            subtitle,
+            leader_key,
+            items,
+            index,
+        });
         cx.notify();
     }
 
@@ -880,14 +1039,20 @@ fn matching<T>(
         .collect()
 }
 
-fn workspace_command_from_text(text: &str) -> Option<WorkspaceCommand> {
+fn leader_entry_from_text(
+    text: &str,
+    extensions: &corvid_extension_host::ExtensionRegistry,
+) -> Option<LeaderEntry> {
     let [suffix] = shortcuts::ime_key(text).as_bytes() else {
         return None;
     };
-    WorkspaceCommand::from_key(char::from(*suffix))
+    leader_entry_for_char(char::from(*suffix), extensions)
 }
 
-fn workspace_command(key: &gpui::Keystroke) -> Option<WorkspaceCommand> {
+fn leader_entry_for_key(
+    key: &gpui::Keystroke,
+    extensions: &corvid_extension_host::ExtensionRegistry,
+) -> Option<LeaderEntry> {
     let text = key_text(key)?;
     let name = match (dubeolsik_key(text), key.key.as_bytes()) {
         (Some(_), _) if key.modifiers.shift => return None,
@@ -898,7 +1063,30 @@ fn workspace_command(key: &gpui::Keystroke) -> Option<WorkspaceCommand> {
     let [suffix] = name.as_bytes() else {
         return None;
     };
-    WorkspaceCommand::from_key(char::from(*suffix))
+    leader_entry_for_char(char::from(*suffix), extensions)
+}
+
+fn leader_entry_for_char(
+    ch: char,
+    extensions: &corvid_extension_host::ExtensionRegistry,
+) -> Option<LeaderEntry> {
+    if let Some(cmd) =
+        WorkspaceCommand::from_key(ch).filter(|cmd| !matches!(cmd, WorkspaceCommand::LaunchAgent))
+    {
+        return Some(LeaderEntry::Core(cmd));
+    }
+    let mut key_buf = [0u8; 4];
+    let key_str = ch.encode_utf8(&mut key_buf);
+    extensions
+        .leader_commands()
+        .into_iter()
+        .find(|entry| entry.leader_key.as_deref() == Some(key_str))
+        .map(|entry| LeaderEntry::Plugin {
+            plugin_id: entry.plugin_id.clone(),
+            action_id: entry.action_id.clone(),
+            title: entry.title.clone(),
+            key: key_str.to_owned(),
+        })
 }
 
 fn key_text(key: &gpui::Keystroke) -> Option<&str> {
@@ -947,16 +1135,6 @@ fn pane_direction(key: &str) -> Option<Direction> {
     }
 }
 
-fn wire_provider(provider: Provider) -> Option<AgentProvider> {
-    match provider {
-        Provider::Claude => Some(AgentProvider::Claude),
-        Provider::Codex => Some(AgentProvider::Codex),
-        Provider::Antigravity => Some(AgentProvider::Antigravity),
-        #[allow(unreachable_patterns)]
-        _ => None,
-    }
-}
-
 fn pane_rects<'a>(tab: &'a TabState, index: usize, region: Rect, panes: &mut Vec<(&'a str, Rect)>) {
     match tab.nodes.get(index).and_then(|node| node.body.as_ref()) {
         Some(Node::PaneId(id)) => panes.push((id, region)),
@@ -986,42 +1164,77 @@ mod tests {
 
     #[test]
     fn leader_commands_match_korean_key_positions() {
+        let empty_ext = corvid_extension_host::ExtensionRegistry::from_discovered(Vec::new());
+        let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
+            corvid_extension_host::DiscoveredPlugin {
+                manifest: corvid_extension_host::builtin_ai_agents_manifest(),
+                root_dir: std::path::PathBuf::new(),
+                executable: None,
+            },
+        ]);
         for (stroke, command) in [
             ("w->ㅈ", WorkspaceCommand::Workspaces),
             ("ㅅ", WorkspaceCommand::Tabs),
             ("p->ᅦ", WorkspaceCommand::Panes),
-            ("a", WorkspaceCommand::LaunchAgent),
-            ("ㅁ", WorkspaceCommand::LaunchAgent),
             ("ㅇ", WorkspaceCommand::Detach),
             ("shift-/->?", WorkspaceCommand::Commands),
         ] {
-            assert_eq!(
-                workspace_command(&Keystroke::parse(stroke).unwrap()),
-                Some(command)
-            );
+            assert!(matches!(
+                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &empty_ext),
+                Some(LeaderEntry::Core(c)) if c == command
+            ));
+        }
+        // Without an agent-launcher plugin, 'a' / 'ㅁ' do not match.
+        assert!(leader_entry_for_key(&Keystroke::parse("a").unwrap(), &empty_ext).is_none());
+        assert!(leader_entry_for_key(&Keystroke::parse("ㅁ").unwrap(), &empty_ext).is_none());
+
+        // With corvid.ai-agents enabled, 'a' and Korean 'ㅁ' dynamically route to launch_agent.
+        for stroke in ["a", "ㅁ"] {
+            assert!(matches!(
+                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &with_ai_agents),
+                Some(LeaderEntry::Plugin { plugin_id, action_id, .. })
+                    if plugin_id == corvid_extension_host::AI_AGENTS_PLUGIN_ID
+                        && action_id == corvid_extension_host::AI_AGENTS_LAUNCH_ACTION
+            ));
         }
         for stroke in ["k->ㅏ", "c->ㅊ", "shift-t->ㅆ", "ctrl-ㅅ", "t->한글"] {
-            assert_eq!(workspace_command(&Keystroke::parse(stroke).unwrap()), None);
+            assert!(
+                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &with_ai_agents).is_none()
+            );
         }
     }
 
     #[test]
     fn leader_text_maps_korean_ime_jamo_to_commands() {
+        let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
+            corvid_extension_host::DiscoveredPlugin {
+                manifest: corvid_extension_host::builtin_ai_agents_manifest(),
+                root_dir: std::path::PathBuf::new(),
+                executable: None,
+            },
+        ]);
         for (text, command) in [
             ("ㅈ", WorkspaceCommand::Workspaces),
             ("ㅅ", WorkspaceCommand::Tabs),
             ("ㅔ", WorkspaceCommand::Panes),
-            ("ㅁ", WorkspaceCommand::LaunchAgent),
             ("ㅇ", WorkspaceCommand::Detach),
             (".", WorkspaceCommand::RenameTab),
             ("?", WorkspaceCommand::Commands),
             ("[", WorkspaceCommand::PreviousTab),
             ("]", WorkspaceCommand::NextTab),
         ] {
-            assert_eq!(workspace_command_from_text(text), Some(command));
+            assert!(matches!(
+                leader_entry_from_text(text, &with_ai_agents),
+                Some(LeaderEntry::Core(c)) if c == command
+            ));
         }
+        assert!(matches!(
+            leader_entry_from_text("ㅁ", &with_ai_agents),
+            Some(LeaderEntry::Plugin { plugin_id, .. })
+                if plugin_id == corvid_extension_host::AI_AGENTS_PLUGIN_ID
+        ));
         for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", ""] {
-            assert_eq!(workspace_command_from_text(text), None);
+            assert!(leader_entry_from_text(text, &with_ai_agents).is_none());
         }
     }
 

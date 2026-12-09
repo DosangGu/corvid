@@ -1,11 +1,26 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use corvid_core::agent::{Provider, ProviderDescriptor, ProviderId};
+use corvid_core::agent::{Provider, ProviderDescriptor, ProviderId, valid_session_id};
+use corvid_protocol::ProtocolFault;
 
 const MAX_MANIFEST_FILES: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAX_ALIASES: usize = 16;
+const SHELL_WRAPPERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+];
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderRegistry {
@@ -30,6 +45,7 @@ impl ProviderRegistry {
                     launchable: true,
                     icon_hint: None,
                     accent_color: None,
+                    resume_args: vec!["--resume".to_owned(), "{session_id}".to_owned()],
                 },
                 ProviderDescriptor {
                     id: ProviderId::from_provider(Provider::Codex),
@@ -39,6 +55,7 @@ impl ProviderRegistry {
                     launchable: true,
                     icon_hint: None,
                     accent_color: None,
+                    resume_args: vec!["resume".to_owned(), "{session_id}".to_owned()],
                 },
                 ProviderDescriptor {
                     id: ProviderId::from_provider(Provider::Antigravity),
@@ -48,6 +65,7 @@ impl ProviderRegistry {
                     launchable: true,
                     icon_hint: None,
                     accent_color: None,
+                    resume_args: Vec::new(),
                 },
             ],
         }
@@ -75,6 +93,81 @@ impl ProviderRegistry {
         paths.sort();
         for path in paths.into_iter().take(MAX_MANIFEST_FILES) {
             if let Some(descriptor) = load_manifest(&path)
+                && !registry
+                    .providers
+                    .iter()
+                    .any(|existing| existing.id == descriptor.id)
+            {
+                registry.providers.push(descriptor);
+            }
+        }
+        registry
+    }
+
+    pub(crate) fn launch_program(&self, id: &ProviderId) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|descriptor| &descriptor.id == id && descriptor.launchable)
+            .and_then(|descriptor| descriptor.command_names.first().map(String::as_str))
+    }
+
+    pub(crate) fn display_name(&self, id: &ProviderId) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|descriptor| &descriptor.id == id)
+            .map(|descriptor| descriptor.display_name.as_str())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn supports_resume(&self, id: &ProviderId) -> bool {
+        self.providers.iter().any(|descriptor| {
+            &descriptor.id == id
+                && !descriptor.command_names.is_empty()
+                && !descriptor.resume_args.is_empty()
+        })
+    }
+
+    pub(crate) fn resume_argv(
+        &self,
+        id: &ProviderId,
+        session_id: &str,
+    ) -> Result<(String, Vec<OsString>, String), ProtocolFault> {
+        if !valid_session_id(session_id) {
+            return Err(ProtocolFault::new(
+                "SessionUnverified",
+                "invalid saved session identifier",
+            ));
+        }
+        let Some(descriptor) = self
+            .providers
+            .iter()
+            .find(|descriptor| &descriptor.id == id)
+            .filter(|descriptor| {
+                !descriptor.command_names.is_empty() && !descriptor.resume_args.is_empty()
+            })
+        else {
+            return Err(ProtocolFault::new(
+                "ResumeUnsupported",
+                "provider does not support native resume; open a shell to continue",
+            ));
+        };
+        let argv = descriptor
+            .resume_args
+            .iter()
+            .map(|arg| OsString::from(arg.replace("{session_id}", session_id)))
+            .collect();
+        Ok((
+            descriptor.command_names[0].clone(),
+            argv,
+            descriptor.display_name.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_extra_descriptors(extra: Vec<ProviderDescriptor>) -> Self {
+        let mut registry = Self::builtin();
+        for descriptor in extra {
+            if valid_descriptor(&descriptor)
                 && !registry
                     .providers
                     .iter()
@@ -156,6 +249,12 @@ fn valid_descriptor(descriptor: &ProviderDescriptor) -> bool {
         && valid_bounded_text(&descriptor.display_name, 64)
         && valid_aliases(&descriptor.osc_app_names)
         && valid_aliases(&descriptor.command_names)
+        && valid_resume_args(&descriptor.resume_args)
+        && (descriptor.resume_args.is_empty()
+            || descriptor
+                .command_names
+                .iter()
+                .all(|cmd| is_safe_direct_command(cmd)))
         && descriptor
             .icon_hint
             .as_deref()
@@ -164,6 +263,18 @@ fn valid_descriptor(descriptor: &ProviderDescriptor) -> bool {
             .accent_color
             .as_deref()
             .is_none_or(|color| valid_bounded_text(color, 32))
+}
+
+fn valid_resume_args(args: &[String]) -> bool {
+    args.len() <= MAX_ALIASES
+        && args.iter().all(|arg| valid_bounded_text(arg, 64))
+        && (args.is_empty() || args.iter().any(|arg| arg.contains("{session_id}")))
+}
+
+fn is_safe_direct_command(cmd: &str) -> bool {
+    !cmd.contains('/')
+        && !cmd.contains('\\')
+        && !SHELL_WRAPPERS.contains(&cmd.to_ascii_lowercase().as_str())
 }
 
 fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
@@ -263,5 +374,96 @@ mod tests {
             "Claude Code"
         );
         assert!(!wire.iter().any(|d| d.id == "Bad/Id"));
+    }
+
+    #[test]
+    fn resolves_resume_argv_and_rejects_unsafe_specs() {
+        let registry = ProviderRegistry::builtin();
+        assert!(registry.supports_resume(&ProviderId::parse("claude").unwrap()));
+        assert!(registry.supports_resume(&ProviderId::parse("codex").unwrap()));
+        assert!(!registry.supports_resume(&ProviderId::parse("antigravity").unwrap()));
+
+        let (prog, argv, label) = registry
+            .resume_argv(&ProviderId::parse("claude").unwrap(), "ses_123")
+            .unwrap();
+        assert_eq!(prog, "claude");
+        assert_eq!(label, "Claude Code");
+        assert_eq!(
+            argv,
+            vec![OsString::from("--resume"), OsString::from("ses_123")]
+        );
+
+        let (prog, argv, _) = registry
+            .resume_argv(&ProviderId::parse("codex").unwrap(), "ses_456")
+            .unwrap();
+        assert_eq!(prog, "codex");
+        assert_eq!(
+            argv,
+            vec![OsString::from("resume"), OsString::from("ses_456")]
+        );
+
+        let err = registry
+            .resume_argv(&ProviderId::parse("antigravity").unwrap(), "agy_1")
+            .unwrap_err();
+        assert_eq!(err.code, "ResumeUnsupported");
+
+        let err = registry
+            .resume_argv(&ProviderId::parse("claude").unwrap(), "--flag-injection")
+            .unwrap_err();
+        assert_eq!(err.code, "SessionUnverified");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("01-custom.json"),
+            r#"{
+                "id": "custom-agent",
+                "display_name": "Custom Agent",
+                "osc_app_names": ["custom"],
+                "command_names": ["custom-cli"],
+                "launchable": true,
+                "resume_args": ["chat", "--id", "{session_id}"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("02-shell-wrapper.json"),
+            r#"{
+                "id": "bad-shell",
+                "display_name": "Bad Shell",
+                "osc_app_names": ["bad-shell"],
+                "command_names": ["sh"],
+                "launchable": true,
+                "resume_args": ["-c", "{session_id}"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("03-missing-placeholder.json"),
+            r#"{
+                "id": "bad-args",
+                "display_name": "Bad Args",
+                "osc_app_names": ["bad-args"],
+                "command_names": ["custom-cli"],
+                "launchable": true,
+                "resume_args": ["--resume"]
+            }"#,
+        )
+        .unwrap();
+
+        let custom = ProviderRegistry::load_from_dir(dir.path());
+        let (prog, argv, _) = custom
+            .resume_argv(&ProviderId::parse("custom-agent").unwrap(), "abc")
+            .unwrap();
+        assert_eq!(prog, "custom-cli");
+        assert_eq!(
+            argv,
+            vec![
+                OsString::from("chat"),
+                OsString::from("--id"),
+                OsString::from("abc"),
+            ]
+        );
+        assert!(!custom.supports_resume(&ProviderId::parse("bad-shell").unwrap()));
+        assert!(!custom.supports_resume(&ProviderId::parse("bad-args").unwrap()));
     }
 }

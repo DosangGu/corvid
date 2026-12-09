@@ -922,7 +922,7 @@ pub(super) async fn run(
                                 let _ = pane.writer.flush();
                             }
                         }
-                        Action::Create(target, _) => {
+                        Action::Create(target, _, _) => {
                             workspace.create(target)?;
                             workspace.publish_view(shared, true);
                         }

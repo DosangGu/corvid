@@ -45,11 +45,13 @@ const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Reply<T> = Result<T, ProtocolFault>;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) provider: Option<Provider>,
+    pub(crate) provider_program: Option<String>,
+    pub(crate) provider_label: Option<String>,
     pub(crate) if_empty: bool,
 }
 
@@ -214,6 +216,7 @@ pub(crate) struct Render {
 }
 
 enum Command {
+    Restore(Launch, oneshot::Sender<Reply<Uuid>>),
     Transfer(
         InputRoute,
         AttachSpec,
@@ -260,6 +263,14 @@ pub(crate) struct TerminalHandle {
 }
 
 impl TerminalHandle {
+    pub(crate) async fn restore(&self, launch: Launch) -> Reply<Uuid> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .try_send(Command::Restore(launch, send))
+            .map_err(|_| overloaded())?;
+        timeout_reply(receive).await
+    }
+
     pub(crate) fn start(scope: LaunchScope) -> (Self, Task) {
         Self::start_worker(scope, None)
     }
@@ -529,6 +540,45 @@ impl Worker {
         self.revoke_if_disconnected();
         let mode = self.input_mode();
         match command {
+            Command::Restore(launch, reply) => {
+                if !reply.is_closed() {
+                    let result = if self.terminal.is_some() || self.lease.is_some() {
+                        Err(ProtocolFault::new(
+                            "TerminalExists",
+                            "pane already has a terminal",
+                        ))
+                    } else {
+                        Running::spawn(
+                            launch,
+                            Viewport::new(112, 26).expect("valid restore size"),
+                            &self.scope,
+                        )
+                        .map(|terminal| {
+                            let id = terminal.id;
+                            self.terminal = Some(terminal);
+                            self.live.store(true, Ordering::Release);
+                            self.bump_screen_version();
+                            id
+                        })
+                        .map_err(|error| {
+                            let detail: String = error
+                                .to_string()
+                                .chars()
+                                .filter(|ch| !ch.is_control())
+                                .take(256)
+                                .collect();
+                            let msg = if detail.is_empty() {
+                                "could not launch the provider; check its installation on the daemon host"
+                                    .to_owned()
+                            } else {
+                                format!("could not launch the provider: {detail}")
+                            };
+                            ProtocolFault::new("TerminalStartFailed", &msg)
+                        })
+                    };
+                    let _ = reply.send(result);
+                }
+            }
             Command::Attach(spec, reply) if !reply.is_closed() => {
                 let _ = reply.send(self.attach(spec));
             }
@@ -1829,16 +1879,25 @@ impl TerminalProcess {
         scope: &LaunchScope,
         id: Uuid,
     ) -> Result<(Backend, Self, bool)> {
-        let shell = launch.provider.is_none() && launch.argv.is_empty();
-        let launcher = match launch.provider {
-            Some(provider) => Some(provider::installed_program(provider).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{} ({}) is not installed or not on the daemon PATH",
-                    provider.label(),
-                    provider::program(provider),
-                )
-            })?),
-            None => None,
+        let shell = launch.provider.is_none()
+            && launch.provider_program.is_none()
+            && launch.argv.is_empty();
+        let launcher = if let Some(program) = launch.provider_program.as_deref() {
+            let label = launch.provider_label.as_deref().unwrap_or(program);
+            Some(provider::installed_program_by_name(program).ok_or_else(|| {
+                anyhow::anyhow!("{label} ({program}) is not installed or not on the daemon PATH")
+            })?)
+        } else {
+            match launch.provider {
+                Some(provider) => Some(provider::installed_program(provider).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} ({}) is not installed or not on the daemon PATH",
+                        provider.label(),
+                        provider::program(provider),
+                    )
+                })?),
+                None => None,
+            }
         };
         let command = launch.into_command(launcher);
         let session = Backend::start(scope.host.as_ref(), id, command, viewport)?;
@@ -1862,9 +1921,11 @@ impl TerminalProcess {
 impl Launch {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn into_command(self, program: Option<PathBuf>) -> CommandBuilder {
+        let has_provider = self.provider.is_some() || self.provider_program.is_some();
         let mut argv = self.argv.into_iter();
         let program = program
             .map(PathBuf::into_os_string)
+            .or_else(|| self.provider_program.map(OsString::from))
             .or_else(|| {
                 self.provider
                     .map(|provider| OsString::from(provider::program(provider)))
@@ -1872,7 +1933,7 @@ impl Launch {
             .or_else(|| argv.next());
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
-            if self.provider.is_some() {
+            if has_provider {
                 for (key, value) in provider::agent_environment() {
                     command.env(key, value);
                 }
@@ -1900,8 +1961,21 @@ impl Launch {
     #[cfg(windows)]
     fn into_command(self) -> Result<CommandBuilder> {
         let mut argv = self.argv.into_iter();
-        let program = match (self.provider, argv.as_slice().is_empty()) {
-            (Some(provider), _) => {
+        let program = match (
+            self.provider_program.as_deref(),
+            self.provider,
+            argv.as_slice().is_empty(),
+        ) {
+            (Some(name), _, _) => std::env::var_os("PATH")
+                .as_ref()
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .filter(|directory| directory.is_absolute())
+                .map(|directory| directory.join(name))
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(|| anyhow::anyhow!("{name} is not on the daemon PATH"))?
+                .into_os_string(),
+            (None, Some(provider), _) => {
                 let name = crate::provider::program(provider);
                 std::env::var_os("PATH")
                     .as_ref()
@@ -1913,8 +1987,8 @@ impl Launch {
                     .ok_or_else(|| anyhow::anyhow!("{name} is not on the daemon PATH"))?
                     .into_os_string()
             }
-            (None, false) => argv.next().expect("first argument"),
-            (None, true) => {
+            (None, None, false) => argv.next().expect("first argument"),
+            (None, None, true) => {
                 let root = std::env::var_os("SystemRoot")
                     .ok_or_else(|| anyhow::anyhow!("SystemRoot is unavailable"))?;
                 PathBuf::from(root)

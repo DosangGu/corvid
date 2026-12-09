@@ -4,8 +4,9 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use corvid_extension_host::{
     MAX_PLUGIN_ARCHIVE_BYTES, PluginInventoryRecord, PluginStoreState, current_plugin_target,
-    default_plugin_dirs, download_and_verify_release, install_verified_archive,
-    list_installed_plugins, primary_user_plugins_dir, uninstall_plugin, validate_sha256_hex,
+    default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
+    install_verified_archive, list_installed_plugins, primary_user_plugins_dir, uninstall_plugin,
+    validate_sha256_hex,
 };
 use corvid_protocol::valid_plugin_id;
 
@@ -47,6 +48,8 @@ enum Command {
     Remove {
         plugin_id: String,
         #[arg(long)]
+        force: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Enable a user-installed plugin.
@@ -58,6 +61,8 @@ enum Command {
     /// Disable a user-installed plugin.
     Disable {
         plugin_id: String,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -152,7 +157,14 @@ pub fn run(options: Options) -> Result<u32> {
             }
             Ok(0)
         }
-        Command::Remove { plugin_id, json } => {
+        Command::Remove {
+            plugin_id,
+            force,
+            json,
+        } => {
+            if !force {
+                ensure_no_enabled_dependents(&plugin_id, "remove")?;
+            }
             let user_dir = primary_user_plugins_dir()?;
             let removed = uninstall_plugin(&user_dir, &plugin_id)?;
             if json {
@@ -167,8 +179,12 @@ pub fn run(options: Options) -> Result<u32> {
             }
             Ok(0)
         }
-        Command::Enable { plugin_id, json } => set_enabled(&plugin_id, true, json),
-        Command::Disable { plugin_id, json } => set_enabled(&plugin_id, false, json),
+        Command::Enable { plugin_id, json } => set_enabled(&plugin_id, true, false, json),
+        Command::Disable {
+            plugin_id,
+            force,
+            json,
+        } => set_enabled(&plugin_id, false, force, json),
     }
 }
 
@@ -179,11 +195,38 @@ fn list_plugins() -> Result<Vec<PluginInventoryRecord>> {
     list_installed_plugins(&bundled, &user_dir)
 }
 
-fn set_enabled(plugin_id: &str, enabled: bool, json: bool) -> Result<u32> {
+fn ensure_no_enabled_dependents_in(
+    records: &[PluginInventoryRecord],
+    plugin_id: &str,
+    action: &str,
+) -> Result<()> {
+    let dependents = enabled_dependents_of(records, plugin_id);
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    let summary: Vec<String> = dependents
+        .into_iter()
+        .map(|(dep_id, svcs)| format!("{dep_id} (requires {})", svcs.join(", ")))
+        .collect();
+    bail!(
+        "cannot {action} '{plugin_id}' while enabled dependents rely on it: {}; pass --force to override",
+        summary.join("; ")
+    )
+}
+
+fn ensure_no_enabled_dependents(plugin_id: &str, action: &str) -> Result<()> {
+    let records = list_plugins()?;
+    ensure_no_enabled_dependents_in(&records, plugin_id, action)
+}
+
+fn set_enabled(plugin_id: &str, enabled: bool, force: bool, json: bool) -> Result<u32> {
     ensure!(
         valid_plugin_id(plugin_id),
         "invalid plugin id '{plugin_id}'"
     );
+    if !enabled && !force {
+        ensure_no_enabled_dependents(plugin_id, "disable")?;
+    }
     let user_dir = primary_user_plugins_dir()?;
     let mut state = PluginStoreState::load(&user_dir)?;
     state.set_enabled(plugin_id, enabled);
@@ -274,5 +317,78 @@ mod tests {
         assert!(!listed[0].enabled);
 
         assert!(uninstall_plugin(dir.path(), "community.cli-test").unwrap());
+    }
+
+    #[test]
+    fn dependent_guardrail_blocks_without_force_and_allows_after_disabling_dependent() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_tar = |manifest: &str| {
+            let mut tar_buf = Vec::new();
+            {
+                let mut builder = tar::Builder::new(Cursor::new(&mut tar_buf));
+                for (name, data) in [
+                    ("plugin.json", manifest.as_bytes()),
+                    ("bin", b"#!/bin/sh\n"),
+                    ("bin.exe", b"MZ"),
+                ] {
+                    let mut hdr = tar::Header::new_ustar();
+                    hdr.set_entry_type(tar::EntryType::Regular);
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_mode(0o644);
+                    builder.append_data(&mut hdr, name, data).unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            tar_buf
+        };
+
+        let prov_tar = make_tar(
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin", "windows": "bin.exe" },
+                "provides": ["ai.agents.v1"],
+                "permissions": ["service.provide"]
+            }"#,
+        );
+        let cons_tar = make_tar(
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.consumer",
+                "name": "Consumer",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin", "windows": "bin.exe" },
+                "requires": ["ai.agents.v1"],
+                "permissions": ["service.consume"]
+            }"#,
+        );
+
+        install_verified_archive(&prov_tar, &sha256_hex(&prov_tar), dir.path(), None).unwrap();
+        install_verified_archive(&cons_tar, &sha256_hex(&cons_tar), dir.path(), None).unwrap();
+
+        let listed = list_installed_plugins(&[], dir.path()).unwrap();
+        let err = ensure_no_enabled_dependents_in(&listed, "corvid.ai-agents", "disable")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("corvid.consumer"));
+        assert!(err.contains("--force"));
+
+        let mut state = PluginStoreState::load(dir.path()).unwrap();
+        state.set_enabled("corvid.consumer", false);
+        state.save(dir.path()).unwrap();
+        let listed_after = list_installed_plugins(&[], dir.path()).unwrap();
+        assert!(
+            ensure_no_enabled_dependents_in(&listed_after, "corvid.ai-agents", "disable").is_ok()
+        );
     }
 }

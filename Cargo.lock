@@ -1253,9 +1253,11 @@ dependencies = [
  "compio",
  "corvid-agent-deck",
  "corvid-agent-deck-core",
+ "corvid-ai-agents",
  "corvid-async",
  "corvid-client",
  "corvid-companion",
+ "corvid-extension-host",
  "corvid-hub",
  "corvid-plugin-sdk",
  "corvid-presentation",
@@ -1274,6 +1276,24 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "x11rb 0.14.0",
+]
+
+[[package]]
+name = "corvid-ai-agents"
+version = "0.15.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "compio",
+ "corvid-core",
+ "corvid-extension-host",
+ "corvid-hub",
+ "corvid-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

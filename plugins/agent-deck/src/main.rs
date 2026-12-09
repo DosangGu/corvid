@@ -1,12 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ai_agents_client;
 mod app;
 mod background;
 mod catalog;
 mod delivery;
 mod hosts;
-#[cfg(unix)]
-mod hub_client;
 mod parent;
 mod platform;
 mod shell;
@@ -47,6 +46,9 @@ struct Options {
     /// Refresh a running instance in its existing scope, preserving visibility.
     #[arg(long, hide = true)]
     refresh_running: bool,
+    /// Optional ExtensionHost runtime directory for ai.agents.v1 Service Bus mode.
+    #[arg(long, hide = true)]
+    extension_runtime_dir: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {

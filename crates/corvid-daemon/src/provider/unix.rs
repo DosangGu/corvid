@@ -20,12 +20,16 @@ const ENV_MARKER_END: &str = "__CORVID_ENV_END__";
 const ENV_PROBE_SCRIPT: &str =
     "printf '\\n__CORVID_ENV_START__\\n'; env; printf '\\n__CORVID_ENV_END__\\n'";
 
-pub(crate) fn installed_program(provider: Provider) -> Option<PathBuf> {
-    let name = super::program(provider);
+pub(crate) fn installed_program_by_name(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
     find_on_path(name)
+}
+
+pub(crate) fn installed_program(provider: Provider) -> Option<PathBuf> {
+    let name = super::program(provider);
+    installed_program_by_name(name)
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {

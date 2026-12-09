@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "id": "corvid.ai-agents",
+  "name": "AI Agents",
+  "version": "0.15.3",
+  "publisher": "corvid",
+  "trust": "bundled",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.15.0",
+  "entrypoint": {
+    "unix": "corvid-ai-agents",
+    "windows": "corvid-ai-agents.exe",
+    "args": []
+  },
+  "provides": [
+    "ai.agents.v1",
+    "ai.sessions.v1"
+  ],
+  "requires": [],
+  "permissions": [
+    "read.hosts",
+    "read.agents",
+    "read.attention",
+    "service.provide",
+    "action.launch_pane",
+    "action.restore_session",
+    "ui.commands"
+  ],
+  "contributions": {
+    "commands": [
+      {
+        "id": "launch-agent",
+        "title": "Launch agent",
+        "action": "launch_agent",
+        "leader_key": "a"
+      }
+    ]
+  }
+}

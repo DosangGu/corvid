@@ -4,12 +4,13 @@ use super::*;
 use anyhow::Context as _;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost};
 use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER, PluginInventoryRecord,
-    PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage, RegistryIndex,
-    builtin_agent_deck_manifest, current_plugin_target, default_plugin_dirs,
-    download_and_verify_release, ensure_first_party_github_repo, fetch_registry,
-    install_verified_archive, is_first_party_github_owner, list_installed_plugins,
-    parse_github_repo, primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
+    AGENT_DECK_PLUGIN_ID, AI_AGENTS_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER,
+    PluginInventoryRecord, PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage,
+    RegistryIndex, builtin_agent_deck_manifest, builtin_ai_agents_manifest, current_plugin_target,
+    default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
+    ensure_first_party_github_repo, fetch_registry, install_verified_archive,
+    is_first_party_github_owner, list_installed_plugins, parse_github_repo,
+    primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
 };
 use gpui::{Bounds, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size};
 
@@ -348,11 +349,74 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_plugin_enabled(&mut self, plugin_id: String, enable: bool, cx: &mut Context<Self>) {
+    fn toggle_plugin_enabled(
+        &mut self,
+        plugin_id: String,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.plugins_state.busy {
             return;
         }
+        if !enable {
+            let dependents = enabled_dependents_of(&self.plugins_state.installed, &plugin_id);
+            if !dependents.is_empty() {
+                let target = self.plugins_state.target.clone();
+                let remote_info = self.plugins_state.remote_info.clone();
+                let deps_text: Vec<String> = dependents
+                    .into_iter()
+                    .map(|(dep_id, svcs)| format!("{dep_id} (requires {})", svcs.join(", ")))
+                    .collect();
+                let detail = format!(
+                    "Disabling '{}' on {} will stop dependent plugins that require its services:\n{}",
+                    plugin_id,
+                    target.label(),
+                    deps_text.join("\n")
+                );
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    "Disable plugin with dependents?",
+                    Some(&detail),
+                    &["Disable anyway", "Cancel"],
+                    cx,
+                );
+                self.plugins_state.action_task = Some(cx.spawn(async move |view, cx| {
+                    if answer.await != Ok(0) {
+                        return;
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        view.execute_toggle_plugin_enabled(
+                            plugin_id,
+                            false,
+                            true,
+                            target,
+                            remote_info,
+                            cx,
+                        );
+                    });
+                }));
+                return;
+            }
+        }
         let target = self.plugins_state.target.clone();
+        let remote_info = self.plugins_state.remote_info.clone();
+        self.execute_toggle_plugin_enabled(plugin_id, enable, false, target, remote_info, cx);
+    }
+
+    fn execute_toggle_plugin_enabled(
+        &mut self,
+        plugin_id: String,
+        enable: bool,
+        force: bool,
+        target: PluginTargetHost,
+        remote_info: Option<(
+            corvid_client::HostPlatform,
+            corvid_client::DaemonInstallation,
+            String,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(remote) = target.to_remote_host() else {
             let result = (|| -> anyhow::Result<()> {
                 let user_dir = primary_user_plugins_dir()?;
@@ -379,7 +443,7 @@ impl WorkspaceView {
             return;
         };
 
-        let Some((platform, daemon, _)) = self.plugins_state.remote_info.clone() else {
+        let Some((platform, daemon, _)) = remote_info else {
             self.plugins_state.installed_error = Some("Remote host is not ready.".into());
             cx.notify();
             return;
@@ -391,13 +455,13 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     compio::runtime::Runtime::new()?.block_on(async move {
+                        let args: Vec<&str> = if force && !enable {
+                            vec![verb, &plugin_id, "--force", "--json"]
+                        } else {
+                            vec![verb, &plugin_id, "--json"]
+                        };
                         remote
-                            .run_plugin_command(
-                                platform,
-                                daemon,
-                                &[verb, &plugin_id, "--json"],
-                                None,
-                            )
+                            .run_plugin_command(platform, daemon, &args, None)
                             .await?;
                         Ok::<_, anyhow::Error>(())
                     })
@@ -434,12 +498,28 @@ impl WorkspaceView {
             return;
         }
         let target = self.plugins_state.target.clone();
-        let detail = format!(
-            "Remove '{}' ({}) from {}?",
-            plugin_name,
-            plugin_id,
-            target.label()
-        );
+        let dependents = enabled_dependents_of(&self.plugins_state.installed, &plugin_id);
+        let has_dependents = !dependents.is_empty();
+        let detail = if has_dependents {
+            let deps_text: Vec<String> = dependents
+                .into_iter()
+                .map(|(dep_id, svcs)| format!("{dep_id} (requires {})", svcs.join(", ")))
+                .collect();
+            format!(
+                "Remove '{}' ({}) from {}?\n\nEnabled dependents rely on its services:\n{}",
+                plugin_name,
+                plugin_id,
+                target.label(),
+                deps_text.join("\n")
+            )
+        } else {
+            format!(
+                "Remove '{}' ({}) from {}?",
+                plugin_name,
+                plugin_id,
+                target.label()
+            )
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             "Remove plugin?",
@@ -492,13 +572,13 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     compio::runtime::Runtime::new()?.block_on(async move {
+                        let args: Vec<&str> = if has_dependents {
+                            vec!["remove", &remove_id, "--force", "--json"]
+                        } else {
+                            vec!["remove", &remove_id, "--json"]
+                        };
                         remote
-                            .run_plugin_command(
-                                platform,
-                                daemon,
-                                &["remove", &remove_id, "--json"],
-                                None,
-                            )
+                            .run_plugin_command(platform, daemon, &args, None)
                             .await?;
                         Ok::<_, anyhow::Error>(())
                     })
@@ -1115,10 +1195,11 @@ impl WorkspaceView {
                                                     if enabled { "Disable" } else { "Enable" },
                                                     false,
                                                 )
-                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                .on_click(cx.listener(move |view, _, window, cx| {
                                                     view.toggle_plugin_enabled(
                                                         toggle_id.clone(),
                                                         !enabled,
+                                                        window,
                                                         cx,
                                                     );
                                                 })),
@@ -1174,19 +1255,29 @@ impl WorkspaceView {
             );
 
             if expanded {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(ui_px(4.))
-                        .pt(ui_px(4.))
-                        .border_t_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(ui_px(12.))
-                        .text_color(rgb(theme.muted))
-                        .child(format!("ID: {} · Publisher: {} · Scope: {}", record.id, record.publisher, scope_label))
-                        .child(format!("Permissions: {perms}")),
-                );
+                let mut detail_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(ui_px(4.))
+                    .pt(ui_px(4.))
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(ui_px(12.))
+                    .text_color(rgb(theme.muted))
+                    .child(format!(
+                        "ID: {} · Publisher: {} · Scope: {}",
+                        record.id, record.publisher, scope_label
+                    ))
+                    .child(format!("Permissions: {perms}"));
+                if !record.provides.is_empty() {
+                    let provides: Vec<&str> = record.provides.iter().map(String::as_str).collect();
+                    detail_col = detail_col.child(format!("Provides: {}", provides.join(", ")));
+                }
+                if !record.requires.is_empty() {
+                    let requires: Vec<&str> = record.requires.iter().map(String::as_str).collect();
+                    detail_col = detail_col.child(format!("Requires: {}", requires.join(", ")));
+                }
+                card = card.child(detail_col);
             }
 
             card
@@ -1533,6 +1624,29 @@ fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
                 kind: manifest.kind,
                 scope: manifest.scope,
                 permissions: manifest.permissions,
+                provides: manifest.provides,
+                requires: manifest.requires,
+                enabled: true,
+                executable_present: true,
+                description: manifest.contributions.settings.map(|s| s.description),
+            },
+        );
+    }
+    if !records.iter().any(|r| r.id == AI_AGENTS_PLUGIN_ID) {
+        let manifest = builtin_ai_agents_manifest();
+        records.insert(
+            0,
+            PluginInventoryRecord {
+                id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
+                publisher: manifest.publisher,
+                trust: manifest.trust,
+                kind: manifest.kind,
+                scope: manifest.scope,
+                permissions: manifest.permissions,
+                provides: manifest.provides,
+                requires: manifest.requires,
                 enabled: true,
                 executable_present: true,
                 description: manifest.contributions.settings.map(|s| s.description),

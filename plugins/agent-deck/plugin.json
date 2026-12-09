@@ -7,17 +7,18 @@
   "trust": "bundled",
   "kind": ["ui-surface"],
   "scope": ["local"],
-  "min_corvid_version": "0.13.0",
+  "min_corvid_version": "0.15.0",
   "entrypoint": {
     "unix": "corvid-agent-deck",
     "windows": "corvid-agent-deck.exe",
     "macos_app": "Corvid Agent Deck.app",
     "args": []
   },
+  "requires": [
+    "ai.agents.v1"
+  ],
   "permissions": [
-    "read.hosts",
-    "read.agents",
-    "read.attention",
+    "service.consume",
     "action.focus",
     "action.ack_attention",
     "ui.toolbar",

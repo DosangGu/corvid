@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
-use corvid_protocol::{valid_item_id, valid_plugin_id};
+use corvid_protocol::{
+    MAX_SERVICES_PER_PLUGIN, valid_item_id, valid_leader_key, valid_plugin_id, valid_service_id,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::permissions::PluginPermission;
@@ -67,6 +69,8 @@ pub struct CommandContribution {
     pub title: String,
     #[serde(default)]
     pub action: Option<String>,
+    #[serde(default)]
+    pub leader_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,10 @@ pub struct PluginManifest {
     pub scope: BTreeSet<PluginScope>,
     pub min_corvid_version: String,
     pub entrypoint: PluginEntrypoint,
+    #[serde(default)]
+    pub provides: BTreeSet<String>,
+    #[serde(default)]
+    pub requires: BTreeSet<String>,
     #[serde(default)]
     pub permissions: BTreeSet<PluginPermission>,
     #[serde(default)]
@@ -147,7 +155,51 @@ impl PluginManifest {
         }
 
         self.validate_entrypoint()?;
+        self.validate_services()?;
         self.validate_contributions()?;
+        Ok(())
+    }
+
+    fn validate_services(&self) -> Result<()> {
+        ensure!(
+            self.provides.len() <= MAX_SERVICES_PER_PLUGIN,
+            "too many provided services"
+        );
+        if !self.provides.is_empty() {
+            ensure!(
+                self.permissions.contains(&PluginPermission::ServiceProvide),
+                "providing services requires service.provide permission"
+            );
+        }
+        for service in &self.provides {
+            ensure!(
+                valid_service_id(service),
+                "invalid provided service id '{}'",
+                service
+            );
+        }
+
+        ensure!(
+            self.requires.len() <= MAX_SERVICES_PER_PLUGIN,
+            "too many required services"
+        );
+        if !self.requires.is_empty() {
+            ensure!(
+                self.permissions.contains(&PluginPermission::ServiceConsume),
+                "requiring services requires service.consume permission"
+            );
+        }
+        for service in &self.requires {
+            ensure!(
+                valid_service_id(service),
+                "invalid required service id '{}'",
+                service
+            );
+        }
+
+        if let Some(overlap) = self.provides.intersection(&self.requires).next() {
+            anyhow::bail!("plugin cannot both provide and require '{overlap}'");
+        }
         Ok(())
     }
 
@@ -235,11 +287,24 @@ impl PluginManifest {
                 "command contributions require ui.commands permission"
             );
         }
+        let mut seen_leader_keys = BTreeSet::new();
         for cmd in &self.contributions.commands {
             ensure!(valid_item_id(&cmd.id), "invalid command id");
             ensure!(valid_bounded_text(&cmd.title, 64), "invalid command title");
             if let Some(action) = &cmd.action {
                 ensure!(valid_item_id(action), "invalid command action id");
+            }
+            if let Some(leader_key) = &cmd.leader_key {
+                ensure!(
+                    valid_leader_key(leader_key),
+                    "invalid or reserved command leader_key '{}'",
+                    leader_key
+                );
+                ensure!(
+                    seen_leader_keys.insert(leader_key.as_str()),
+                    "duplicate command leader_key '{}'",
+                    leader_key
+                );
             }
         }
         Ok(())
@@ -368,5 +433,120 @@ pub(crate) mod tests {
         manifest.scope = BTreeSet::from([PluginScope::Local, PluginScope::Remote]);
         assert!(manifest.supports_scope(PluginScope::Local));
         assert!(manifest.supports_scope(PluginScope::Remote));
+    }
+
+    #[test]
+    fn validates_provides_requires_leader_keys_and_phase4a_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            PluginManifest::load_from_file(&p, PluginTrust::User)
+        };
+
+        let valid_provider = r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "ai-agents" },
+            "provides": ["ai.agents.v1", "ai.sessions.v1"],
+            "permissions": ["service.provide", "action.launch_pane", "action.restore_session", "ui.commands"],
+            "contributions": {
+                "commands": [
+                    { "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" }
+                ]
+            }
+        }"#;
+        let parsed = write("valid-provider.json", valid_provider).unwrap();
+        assert!(parsed.provides.contains("ai.agents.v1"));
+        assert_eq!(
+            parsed.contributions.commands[0].leader_key.as_deref(),
+            Some("a")
+        );
+
+        // Missing service.provide permission.
+        assert!(
+            write(
+                "missing-provide-perm.json",
+                &valid_provider.replace(r#""service.provide", "#, ""),
+            )
+            .is_err()
+        );
+
+        // Missing service.consume permission.
+        let valid_consumer = r#"{
+            "schema_version": 1,
+            "id": "corvid.consumer",
+            "name": "Consumer",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "consumer" },
+            "requires": ["ai.agents.v1"],
+            "permissions": ["service.consume"]
+        }"#;
+        assert!(write("valid-consumer.json", valid_consumer).is_ok());
+        assert!(
+            write(
+                "missing-consume-perm.json",
+                &valid_consumer.replace(r#""service.consume""#, r#""read.hosts""#),
+            )
+            .is_err()
+        );
+
+        // Self-dependency rejected.
+        let self_dep = r#"{
+            "schema_version": 1,
+            "id": "corvid.self",
+            "name": "Self",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "self" },
+            "provides": ["ai.agents.v1"],
+            "requires": ["ai.agents.v1"],
+            "permissions": ["service.provide", "service.consume"]
+        }"#;
+        assert!(write("self-dep.json", self_dep).is_err());
+
+        // Reserved leader_key rejected.
+        assert!(
+            write(
+                "reserved-leader.json",
+                &valid_provider.replace(r#""leader_key": "a""#, r#""leader_key": "w""#),
+            )
+            .is_err()
+        );
+
+        // Duplicate leader_key in same manifest rejected.
+        let dup_leader = valid_provider.replace(
+            r#"{ "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" }"#,
+            r#"{ "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" },
+                    { "id": "other", "title": "Other", "action": "other", "leader_key": "a" }"#,
+        );
+        assert!(write("dup-leader.json", &dup_leader).is_err());
+
+        // Forbidden permissions remain rejected.
+        for forbidden in ["pty.write", "approve", "shell.exec"] {
+            assert!(
+                write(
+                    &format!("forbidden-{forbidden}.json"),
+                    &valid_consumer.replace(
+                        r#""service.consume""#,
+                        &format!(r#""service.consume", "{forbidden}""#)
+                    ),
+                )
+                .is_err()
+            );
+        }
     }
 }

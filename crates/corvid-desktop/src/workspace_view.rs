@@ -1134,10 +1134,11 @@ impl WorkspaceView {
             .find(|p| p.manifest.id == plugin_id)
             .cloned()
         {
-            if let Err(err) = self
-                .windows
-                .invoke_external_plugin_action(&plugin, action_id)
-            {
+            if let Err(err) = self.windows.invoke_external_plugin_action(
+                window.window_handle().window_id(),
+                &plugin,
+                action_id,
+            ) {
                 self.error = Some(format!("{err:#}"));
                 cx.notify();
             }
@@ -1454,9 +1455,9 @@ impl WorkspaceView {
         }
     }
 
-    fn create_agent(&self, target: Target, provider: corvid_protocol::wire::AgentProvider) {
+    fn create_agent_by_id(&self, target: Target, provider_id: String) {
         if let Some(session) = &self.session {
-            session.create_agent(target, provider);
+            session.create_agent_by_id(target, provider_id);
         }
     }
 

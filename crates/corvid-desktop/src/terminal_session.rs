@@ -1036,7 +1036,11 @@ enum Action {
     ReadHistory(HistoryRead),
     DisconnectOthers(u64),
     Select(ViewSelection, bool),
-    Create(Target, Option<corvid_protocol::wire::AgentProvider>),
+    Create(
+        Target,
+        Option<corvid_protocol::wire::AgentProvider>,
+        Option<String>,
+    ),
     Close(CloseView),
     RestartTerminal(ViewSelection),
     OpenPluginSurface {
@@ -1664,11 +1668,18 @@ impl Session {
     }
 
     pub fn create(&self, target: Target) {
-        self.change(Action::Create(target, None));
+        self.change(Action::Create(target, None, None));
     }
 
-    pub fn create_agent(&self, target: Target, provider: corvid_protocol::wire::AgentProvider) {
-        self.change(Action::Create(target, Some(provider)));
+    pub fn create_agent_by_id(&self, target: Target, provider_id: String) {
+        use corvid_protocol::wire::AgentProvider;
+        let legacy = match provider_id.as_str() {
+            "claude" => Some(AgentProvider::Claude),
+            "codex" => Some(AgentProvider::Codex),
+            "antigravity" => Some(AgentProvider::Antigravity),
+            _ => None,
+        };
+        self.change(Action::Create(target, legacy, Some(provider_id)));
     }
 
     pub fn view_revision(&self) -> u64 {
@@ -3360,7 +3371,9 @@ impl Client<'_> {
                 }
             }
             Action::Select(selection, open) => self.begin_select(selection, open, None).await?,
-            Action::Create(target, provider) => self.create(target, provider).await?,
+            Action::Create(target, provider, provider_id) => {
+                self.create(target, provider, provider_id).await?
+            }
             Action::Close(target) if target.workspace_id != self.selected.workspace_id => {
                 self.request(
                     Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
@@ -3548,7 +3561,7 @@ impl Client<'_> {
                 .await;
         }
         if open {
-            return self.create(Target::OpenPane(selection), None).await;
+            return self.create(Target::OpenPane(selection), None, None).await;
         }
         self.request(
             Body::SelectView(SelectView {
@@ -3566,6 +3579,7 @@ impl Client<'_> {
         &mut self,
         target: Target,
         provider: Option<corvid_protocol::wire::AgentProvider>,
+        provider_id: Option<String>,
     ) -> Result<()> {
         let target = if matches!(target, Target::TabLabel(_))
             && self.shared.snapshot().ui.naming_supported
@@ -3579,7 +3593,7 @@ impl Client<'_> {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
                 agent_provider: provider.map(|provider| provider as i32),
-                agent_provider_id: None,
+                agent_provider_id: provider_id,
             }),
             Operation::View,
         )

@@ -18,6 +18,7 @@ members = [
     "crates/corvid-vt",
     "deploy/cargo-desktop",
     "plugins/agent-deck",
+    "plugins/ai-agents",
 ]
 default-members = [
     "crates/corvid-tui",
@@ -32,6 +33,7 @@ default-members = [
     "crates/corvid-protocol",
     "crates/corvid-vt",
     "plugins/agent-deck",
+    "plugins/ai-agents",
 ]
 resolver = "3"
 
@@ -52,6 +54,7 @@ publish = false
 # Keep the registry versions of workspace crates in sync with the release version.
 corvid-agent-deck = { path = "crates/corvid-agent-deck", version = "=0.15.3" }
 corvid-agent-deck-core = { path = "crates/corvid-agent-deck-core", version = "=0.15.3" }
+corvid-ai-agents = { path = "plugins/ai-agents", version = "=0.15.3" }
 anyhow = "1.0"
 async-channel = "=2.5.0"
 async-io = "=2.6.0"
