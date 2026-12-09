@@ -1287,9 +1287,12 @@ impl Worker {
                     .session
                     .render(None, size, None)
                     .map_err(|_| terminal_fault())?;
-                let bytes = mouse.encode(terminal.session.rendered_wheel_encoding(), true);
-                if !bytes.is_empty() && !terminal.session.keys(bytes) {
-                    return Err(overloaded());
+                let (bytes, swallow) = encode_mouse_click(mouse, &terminal.session.rendered_meta());
+                if !bytes.is_empty() {
+                    if !terminal.session.keys(bytes) {
+                        return Err(overloaded());
+                    }
+                    lease.swallow_release = swallow;
                 }
             }
             Action::PasteBegin {
@@ -2044,6 +2047,7 @@ struct Lease {
     armed: bool,
     frozen: bool,
     switch_pending: bool,
+    swallow_release: Option<u8>,
     keymap: Keymap,
     viewport: TuiViewport,
     location: Location,
@@ -2189,6 +2193,7 @@ impl Lease {
             armed,
             frozen: false,
             switch_pending: false,
+            swallow_release: None,
             keymap,
             viewport,
             location,
@@ -2327,6 +2332,13 @@ impl Lease {
             }
             if let Some(mouse) = Mouse::parse(&bytes) {
                 self.input_sequence = sequence;
+                if self
+                    .swallow_release
+                    .take()
+                    .is_some_and(|code| mouse.is_release_of(code))
+                {
+                    return Ok(None);
+                }
                 if self.input_mode() == InputMode::Command {
                     return Ok(None);
                 }
@@ -2356,16 +2368,10 @@ impl Lease {
                     .find(|(_, rect)| rect.contains(mouse.x, mouse.y))
                 {
                     let relative = mouse.relative(view.body(*region));
-                    if *pane != self.location.pane && mouse.is_primary() {
-                        return Ok(Some(
-                            relative.map_or(KeyCommand::Tab(TabCommand::Pane(*pane)), |mouse| {
-                                KeyCommand::Click(*pane, mouse)
-                            }),
-                        ));
+                    if *pane != self.location.pane {
+                        return Ok(route_unfocused_pane_mouse(*pane, view.body(*region), mouse));
                     }
-                    if *pane == self.location.pane
-                        && let Some(relative) = relative
-                    {
+                    if let Some(relative) = relative {
                         let bytes = relative.encode(queue.rendered_wheel_encoding(), false);
                         if !bytes.is_empty() && !queue.keys(bytes) {
                             return Err(overloaded());
@@ -2374,6 +2380,7 @@ impl Lease {
                 }
                 return Ok(None);
             }
+            self.swallow_release = None;
             if self
                 .leader
                 .is_some_and(|started| started.elapsed() < LEADER_TIMEOUT)
@@ -3378,6 +3385,37 @@ fn bump_version(screen_version: &watch::Sender<u64>) {
     });
 }
 
+fn encode_mouse_click(
+    mouse: Mouse,
+    meta: &corvid_protocol::TerminalFrameMeta,
+) -> (Vec<u8>, Option<u8>) {
+    let x10 = matches!(
+        meta.mouse_tracking,
+        Some(corvid_protocol::wire::MouseTrackingMode::X10)
+    );
+    let complete_click = !x10;
+    let bytes = mouse.encode(meta.wheel_encoding, complete_click);
+    let swallow = (!bytes.is_empty() && complete_click).then_some(mouse.button_code());
+    (bytes, swallow)
+}
+
+fn route_unfocused_pane_mouse(
+    pane: Uuid,
+    body: corvid_core::navigation::Rect,
+    mouse: Mouse,
+) -> Option<KeyCommand> {
+    let relative = mouse.relative(body);
+    if let Some(relative) = relative
+        && mouse.is_button_press()
+    {
+        return Some(KeyCommand::Click(pane, relative));
+    }
+    if relative.is_none() && mouse.is_primary() {
+        return Some(KeyCommand::Tab(TabCommand::Pane(pane)));
+    }
+    None
+}
+
 fn stale_route() -> ProtocolFault {
     ProtocolFault::new("StaleRoute", "input belongs to a retired terminal route")
 }
@@ -3559,5 +3597,74 @@ mod kitty_placement_tests {
             }
             _ => panic!("expected TerminalImage"),
         }
+    }
+
+    #[test]
+    fn encode_mouse_click_respects_x10_and_sets_swallow_release() {
+        let mouse = Mouse::parse(b"\x1b[<2;4;3M").unwrap();
+        let mut meta = corvid_protocol::TerminalFrameMeta {
+            wheel_encoding: corvid_protocol::wire::WheelEncoding::Sgr,
+            mouse_tracking: Some(corvid_protocol::wire::MouseTrackingMode::Button),
+            ..Default::default()
+        };
+
+        let (bytes, swallow) = encode_mouse_click(mouse, &meta);
+        assert_eq!(bytes, b"\x1b[<2;4;3M\x1b[<2;4;3m");
+        assert_eq!(swallow, Some(2));
+
+        // Verify the swallow code matches the real release and ignores other buttons.
+        assert!(
+            Mouse::parse(b"\x1b[<2;4;3m")
+                .unwrap()
+                .is_release_of(swallow.unwrap())
+        );
+        assert!(
+            !Mouse::parse(b"\x1b[<0;4;3m")
+                .unwrap()
+                .is_release_of(swallow.unwrap())
+        );
+
+        // In X10 mode, only Press is sent and no release is swallowed.
+        meta.mouse_tracking = Some(corvid_protocol::wire::MouseTrackingMode::X10);
+        let (x10_bytes, x10_swallow) = encode_mouse_click(mouse, &meta);
+        assert_eq!(x10_bytes, b"\x1b[<2;4;3M");
+        assert_eq!(x10_swallow, None);
+    }
+
+    #[test]
+    fn route_unfocused_pane_mouse_handles_buttons_modifiers_and_header() {
+        let pane = Uuid::new_v4();
+        // Split pane body starts below the 1-row pane header (header is y=2, body is y=3..12).
+        let body = corvid_core::navigation::Rect {
+            x: 10,
+            y: 3,
+            width: 20,
+            height: 9,
+        };
+
+        // Body clicks: Left, Middle, Right, and Shift/Alt/Ctrl-modified all forward Click.
+        for code in [0u8, 1, 2, 4, 8, 16] {
+            let mouse = Mouse::parse(format!("\x1b[<{code};15;6M").as_bytes()).unwrap();
+            match route_unfocused_pane_mouse(pane, body, mouse) {
+                Some(KeyCommand::Click(target, rel)) => {
+                    assert_eq!(target, pane);
+                    assert_eq!((rel.x, rel.y), (4, 2));
+                }
+                _ => panic!("expected Click for code {code}"),
+            }
+        }
+
+        // Wheel on unfocused pane body is ignored.
+        let wheel = Mouse::parse(b"\x1b[<64;15;6M").unwrap();
+        assert!(route_unfocused_pane_mouse(pane, body, wheel).is_none());
+
+        // Header left click focuses pane without forwarding click; right click on header is ignored.
+        let header_left = Mouse::parse(b"\x1b[<0;15;3M").unwrap();
+        assert!(matches!(
+            route_unfocused_pane_mouse(pane, body, header_left),
+            Some(KeyCommand::Tab(TabCommand::Pane(id))) if id == pane
+        ));
+        let header_right = Mouse::parse(b"\x1b[<2;15;3M").unwrap();
+        assert!(route_unfocused_pane_mouse(pane, body, header_right).is_none());
     }
 }

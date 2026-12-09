@@ -612,6 +612,20 @@ impl Mouse {
         self.button == 0 && self.press
     }
 
+    pub(super) fn is_button_press(self) -> bool {
+        self.press && (self.button & (32 | 64)) == 0 && (self.button & 3) != 3
+    }
+
+    pub(super) fn button_code(self) -> u8 {
+        self.button & 3
+    }
+
+    pub(super) fn is_release_of(self, code: u8) -> bool {
+        !self.press
+            && (self.button & (32 | 64)) == 0
+            && ((self.button & 3) == code || (self.button & 3) == 3)
+    }
+
     pub(super) fn relative(self, rect: Rect) -> Option<Self> {
         rect.contains(self.x, self.y).then(|| Self {
             x: self.x - rect.x,
@@ -754,5 +768,36 @@ mod tests {
         let (next, cmd) = overlay.key(b"\x1b", &layout, location, keymap, reorder);
         assert!(next.is_none());
         assert!(cmd.is_none());
+    }
+
+    #[test]
+    fn mouse_button_press_and_release_matching() {
+        // Left, middle, right presses (with and without Shift/Alt/Ctrl modifiers).
+        for code in [0u8, 1, 2, 4, 8, 16, 28, 29, 30] {
+            let press = Mouse::parse(format!("\x1b[<{code};5;4M").as_bytes()).unwrap();
+            assert!(press.is_button_press(), "code {code} should be a press");
+            assert_eq!(press.button_code(), code & 3);
+
+            let release = Mouse::parse(format!("\x1b[<{code};5;4m").as_bytes()).unwrap();
+            assert!(!release.is_button_press());
+            assert!(release.is_release_of(press.button_code()));
+        }
+
+        // Legacy-style release code 3 matches any button.
+        let generic_release = Mouse::parse(b"\x1b[<3;5;4m").unwrap();
+        assert!(!generic_release.is_button_press());
+        assert!(generic_release.is_release_of(0));
+        assert!(generic_release.is_release_of(2));
+
+        // Release code 3 with press 'M' is not a button press.
+        assert!(!Mouse::parse(b"\x1b[<3;5;4M").unwrap().is_button_press());
+
+        // Motion (32+) and wheel (64+) are not button presses or releases.
+        assert!(!Mouse::parse(b"\x1b[<32;5;4M").unwrap().is_button_press());
+        assert!(!Mouse::parse(b"\x1b[<35;5;4M").unwrap().is_button_press());
+        assert!(!Mouse::parse(b"\x1b[<64;5;4M").unwrap().is_button_press());
+        assert!(!Mouse::parse(b"\x1b[<65;5;4M").unwrap().is_button_press());
+        assert!(!Mouse::parse(b"\x1b[<32;5;4m").unwrap().is_release_of(0));
+        assert!(!Mouse::parse(b"\x1b[<64;5;4m").unwrap().is_release_of(0));
     }
 }

@@ -115,6 +115,11 @@ impl Metrics {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(column: Pixels, row: Pixels, scale_factor: f32) -> Self {
+        Self::from_reference(column, row, px(0.), row).with_scale_factor(scale_factor)
+    }
+
     pub fn grid(self, bounds: Bounds<Pixels>) -> Grid {
         Grid::with_cell_size(
             (f32::from(bounds.size.height) / f32::from(self.row)) as u16,

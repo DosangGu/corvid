@@ -27,8 +27,8 @@ use corvid_protocol::wire::layout_node_state::Body as Node;
 use corvid_protocol::wire::{CloseView, SplitAxis, TabState, ViewSelection, WorkspaceState};
 use gpui::{
     App, AppContext, AsyncWindowContext, Context, Div, Entity, FocusHandle, IntoElement,
-    KeyDownEvent, PromptButton, PromptLevel, SharedString, Stateful, Task, Window, WindowHandle,
-    div, prelude::*, rgb,
+    KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, Task, Window,
+    WindowHandle, div, prelude::*, rgb,
 };
 
 use crate::appearance::{self, Appearance, ui_px};
@@ -38,7 +38,7 @@ use crate::ssh_hosts;
 use crate::terminal_session::{
     AttachTarget, Connection, Destination, Inventory, Job, ParkedConnections, Session, Ui,
 };
-use crate::terminal_view::{TerminalView, preview};
+use crate::terminal_view::{PendingPanePointer, TerminalView, preview};
 use corvid_async::{oneshot, watch};
 use corvid_client::view_state::{SavedView, ViewStore};
 
@@ -377,7 +377,7 @@ pub struct WorkspaceView {
     lookup_errors: HashMap<Destination, &'static str>,
     terminal: Option<Entity<TerminalView>>,
     selected: Option<ViewSelection>,
-    pending_pane_click: Option<(ViewSelection, (u16, u16), Instant)>,
+    pending_pane_pointer: Option<(ViewSelection, PendingPanePointer)>,
     tab_bar: tab_bar::TabBar,
     preferred_tabs: HashMap<String, String>,
     preferred_panes: HashMap<String, String>,
@@ -474,7 +474,7 @@ impl WorkspaceView {
             lookup_errors: HashMap::new(),
             terminal: None,
             selected: None,
-            pending_pane_click: None,
+            pending_pane_pointer: None,
             tab_bar: tab_bar::TabBar::default(),
             preferred_tabs: HashMap::new(),
             preferred_panes: HashMap::new(),
@@ -1266,18 +1266,18 @@ impl WorkspaceView {
             let pane = selected.pane_id.clone();
             self.naming = None;
             let session = self.session.clone().expect("connected session");
-            let click = self
-                .pending_pane_click
+            let pending = self
+                .pending_pane_pointer
                 .take()
-                .and_then(|(target, cell, time)| {
-                    (target == selected && time.elapsed() < Duration::from_secs(2)).then_some(cell)
+                .and_then(|(target, pending)| {
+                    (target == selected && !pending.is_expired()).then_some(pending)
                 });
             self.error = None;
             self.selected = Some(selected);
             let workspace = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
                 let mut view = TerminalView::new(session, pane, window, cx);
-                view.pending_pane_click(click);
+                view.set_pending_pane_pointer(pending);
                 view.set_leader_active(self.leader, cx);
                 view.set_leader_handler(Rc::new(move |text, window, cx| {
                     let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
@@ -1300,6 +1300,11 @@ impl WorkspaceView {
                     }
                 });
             }
+        } else if ui.connected
+            && !ui.changing
+            && let Some(terminal) = &self.terminal
+        {
+            terminal.update(cx, |view, cx| view.notify_pending_pane_pointer(cx));
         }
         cx.notify();
     }
@@ -1317,14 +1322,14 @@ impl WorkspaceView {
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.pending_pane_click = None;
+    ) -> bool {
+        self.pending_pane_pointer = None;
         if let Some(session) = &self.session
             && session.ui().connected
         {
             let ui = session.ui();
             if ui.changing {
-                return;
+                return false;
             }
             if ui.selected.as_ref() != Some(&target)
                 && let Some(inventory) = &ui.inventory
@@ -1345,16 +1350,17 @@ impl WorkspaceView {
                     window,
                     cx,
                 );
-                return;
+                return false;
             }
             session.select(target, open);
             self.focus_terminal(window, cx);
             cx.notify();
-            return;
+            return true;
         }
         if let Some(destination) = self.destination.clone() {
             self.switch_to(destination, AttachTarget::Pane(target, open), window, cx);
         }
+        false
     }
 
     fn open_pane(
@@ -1774,12 +1780,33 @@ impl WorkspaceView {
                             }))
                             .text_color(rgb(if active { theme.text } else { theme.muted }))
                             .text_size(ui_px(12.))
-                            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                            .when(ui.connected && ui.inventory_ready, |header| {
-                                header.children(program_status_line(
-                                    inventory.program_status(&target),
-                                    inventory.pending_input_at(&target),
-                                ))
+                            .child({
+                                let header_target = target.clone();
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .when(!preview_only && ui.connected && !active, |header| {
+                                        header.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |view, _, window, cx| {
+                                                view.select(
+                                                    header_target.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                                    .when(ui.connected && ui.inventory_ready, |header| {
+                                        header.children(program_status_line(
+                                            inventory.program_status(&target),
+                                            inventory.pending_input_at(&target),
+                                        ))
+                                    })
                             })
                             .when(
                                 !preview_only && ui.connected && ui.close_supported,
@@ -1817,34 +1844,46 @@ impl WorkspaceView {
                     .when_some(preview_session.clone(), |region, session| {
                         let target = target.clone();
                         let surface = Rc::new(std::cell::Cell::new(None));
-                        region.child(
-                            div()
-                                .id(SharedString::from(format!("preview-{pane}")))
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(preview(session, pane.clone(), Some(Rc::clone(&surface))))
-                                .when(ui.connected, |panel| {
-                                    panel.cursor_pointer().on_click(cx.listener(
-                                        move |view, event: &gpui::ClickEvent, window, cx| {
-                                            let cell = if event.modifiers().modified() {
-                                                None
-                                            } else {
-                                                event.mouse_position().zip(surface.get()).and_then(
-                                                    |(point, (bounds, metrics))| {
-                                                        bounds.contains(&point).then(|| {
-                                                            metrics.position(bounds, point)
-                                                        })
-                                                    },
-                                                )
-                                            };
-                                            view.select(target.clone(), false, window, cx);
-                                            view.pending_pane_click = cell
-                                                .map(|cell| (target.clone(), cell, Instant::now()));
+                        let mut panel = div()
+                            .id(SharedString::from(format!("preview-{pane}")))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(preview(session, pane.clone(), Some(Rc::clone(&surface))));
+                        if ui.connected {
+                            for button in
+                                [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+                            {
+                                let target = target.clone();
+                                let surface = Rc::clone(&surface);
+                                panel = panel.on_mouse_down(
+                                    button,
+                                    cx.listener(
+                                        move |view, event: &gpui::MouseDownEvent, window, cx| {
+                                            let pending =
+                                                surface.get().and_then(|(bounds, metrics)| {
+                                                    bounds.contains(&event.position).then(|| {
+                                                        PendingPanePointer {
+                                                            button,
+                                                            position: event.position,
+                                                            modifiers: event.modifiers,
+                                                            surface: (bounds, metrics),
+                                                            latest_position: None,
+                                                            released: None,
+                                                            started: Instant::now(),
+                                                        }
+                                                    })
+                                                });
+                                            if view.select(target.clone(), false, window, cx) {
+                                                view.pending_pane_pointer =
+                                                    pending.map(|p| (target.clone(), p));
+                                            }
                                         },
-                                    ))
-                                }),
-                        )
+                                    ),
+                                );
+                            }
+                        }
+                        region.child(panel)
                     })
                     .when(!active && preview_session.is_none(), |region| {
                         let restore_target = target.clone();
@@ -1898,7 +1937,7 @@ impl WorkspaceView {
                                     )
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
-                                            view.select(target.clone(), !live, window, cx)
+                                            view.select(target.clone(), !live, window, cx);
                                         },
                                     )),
                                 ),

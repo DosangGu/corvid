@@ -1599,39 +1599,8 @@ impl Session {
         self.queue_input(&snapshot, pane, bytes, false)
     }
 
-    pub fn send_pane_click(&self, pane: &str, cell: (u16, u16)) -> bool {
-        let snapshot = self.shared.snapshot();
-        let Some(WheelTarget::Mouse(encoding)) = snapshot.wheel_target(pane) else {
-            return false;
-        };
-        let Some(mut click) = mouse_report_with_pixels(
-            encoding,
-            snapshot.meta.sgr_pixels_mouse,
-            MouseEventReport {
-                button: MouseButtonCode::Left,
-                action: MouseAction::Press,
-                cell,
-                pixel: None,
-                modifiers: 0,
-            },
-        ) else {
-            return false;
-        };
-        let Some(release) = mouse_report_with_pixels(
-            encoding,
-            snapshot.meta.sgr_pixels_mouse,
-            MouseEventReport {
-                button: MouseButtonCode::Left,
-                action: MouseAction::Release,
-                cell,
-                pixel: None,
-                modifiers: 0,
-            },
-        ) else {
-            return false;
-        };
-        click.extend(release);
-        self.queue_input(&snapshot, pane, click, false)
+    pub fn is_changing(&self) -> bool {
+        self.changing(&self.shared.snapshot())
     }
 
     pub fn send(&self, pane: &str, bytes: Vec<u8>, paste: bool) -> bool {
