@@ -251,7 +251,7 @@ impl Workspaces {
         Self::new_with_providers(metadata, ProviderRegistry::load_default())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
         Self::new_with_providers(metadata, providers)
     }
