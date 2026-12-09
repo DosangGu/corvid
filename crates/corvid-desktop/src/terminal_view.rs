@@ -44,7 +44,7 @@ pub struct TerminalView {
     marked: String,
     leader_active: bool,
     leader_handler: Option<LeaderTextHandler>,
-    pending_pane_click: Option<(u16, u16)>,
+    pending_pane_pointer: Option<PendingPanePointer>,
     surface: Cell<Option<SurfaceGeometry>>,
     displayed: RefCell<Option<DisplayedScreen>>,
     link_hover: RefCell<Option<LinkHover>>,
@@ -494,6 +494,67 @@ fn autoscroll_delta(bounds: Bounds<Pixels>, row_height: Pixels, position: Point<
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct PendingPaneRelease {
+    pub(crate) position: Point<Pixels>,
+    pub(crate) modifiers: Modifiers,
+    pub(crate) inside: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingPanePointer {
+    pub(crate) button: MouseButton,
+    pub(crate) position: Point<Pixels>,
+    pub(crate) modifiers: Modifiers,
+    pub(crate) surface: SurfaceGeometry,
+    pub(crate) latest_position: Option<Point<Pixels>>,
+    pub(crate) released: Option<PendingPaneRelease>,
+    pub(crate) started: Instant,
+}
+
+impl PendingPanePointer {
+    pub(crate) fn is_expired(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs(2)
+    }
+
+    pub(crate) fn record_move(
+        &mut self,
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+        modifiers: Modifiers,
+        inside: bool,
+    ) {
+        if self.released.is_some() {
+            return;
+        }
+        if pressed_button == Some(self.button) {
+            self.latest_position = Some(position);
+        } else {
+            self.released = Some(PendingPaneRelease {
+                position,
+                modifiers,
+                inside,
+            });
+        }
+    }
+
+    pub(crate) fn record_release(
+        &mut self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        inside: bool,
+    ) {
+        if self.released.is_none() && self.button == button {
+            self.released = Some(PendingPaneRelease {
+                position,
+                modifiers,
+                inside,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct MouseCapture {
     route: (u64, WheelTarget),
     button: MouseButton,
@@ -694,7 +755,7 @@ impl TerminalView {
             marked: String::new(),
             leader_active: false,
             leader_handler: None,
-            pending_pane_click: None,
+            pending_pane_pointer: None,
             surface: Cell::new(None),
             displayed: RefCell::new(None),
             link_hover: RefCell::new(None),
@@ -725,8 +786,198 @@ impl TerminalView {
         }
     }
 
-    pub(crate) fn pending_pane_click(&mut self, cell: Option<(u16, u16)>) {
-        self.pending_pane_click = cell;
+    pub(crate) fn set_pending_pane_pointer(&mut self, pending: Option<PendingPanePointer>) {
+        self.pending_pane_pointer = pending;
+    }
+
+    pub(crate) fn notify_pending_pane_pointer(&self, cx: &mut Context<Self>) {
+        if self.pending_pane_pointer.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn try_dispatch_pending_pane_pointer(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = self.pending_pane_pointer else {
+            return false;
+        };
+        if pending.is_expired() {
+            self.pending_pane_pointer = None;
+            return false;
+        }
+        if !self.session.active_screen_ready(&self.pane) || self.session.is_changing() {
+            return false;
+        }
+        let (bounds, metrics) = self.surface.get().unwrap_or(pending.surface);
+        let press_cell = metrics.position(bounds, pending.position);
+        let press_pixel = hit_pixel(bounds, metrics, pending.position);
+
+        if let Some((route, code)) = mouse_forward_target(
+            self.history.is_some(),
+            pending.button,
+            pending.modifiers,
+            self.session.wheel_target(&self.pane),
+        ) {
+            if !self.session.send_mouse(
+                &self.pane,
+                route,
+                MouseEventReport {
+                    button: code,
+                    action: MouseAction::Press,
+                    cell: press_cell,
+                    pixel: Some(press_pixel),
+                    modifiers: mouse_modifiers(pending.modifiers),
+                },
+            ) {
+                return false;
+            }
+            self.pending_pane_pointer = None;
+            self.last_hover_cell = None;
+            self.clear_selection();
+            let tracking = self
+                .session
+                .mouse_tracking(&self.pane)
+                .map(|(_, mode)| mode);
+            if matches!(
+                tracking,
+                Some(corvid_protocol::wire::MouseTrackingMode::X10)
+            ) {
+                self.mouse_capture = None;
+                return true;
+            }
+            let sgr_pixels = self.session.sgr_pixels_mouse(&self.pane);
+            let drag_enabled = matches!(
+                tracking,
+                Some(
+                    corvid_protocol::wire::MouseTrackingMode::Button
+                        | corvid_protocol::wire::MouseTrackingMode::Any
+                )
+            );
+            if let Some(release) = pending.released {
+                let rel_cell = metrics.position(bounds, release.position);
+                let rel_pixel = hit_pixel(bounds, metrics, release.position);
+                let moved = if sgr_pixels {
+                    rel_pixel != press_pixel
+                } else {
+                    rel_cell != press_cell
+                };
+                if moved && drag_enabled {
+                    self.session.send_mouse(
+                        &self.pane,
+                        route,
+                        MouseEventReport {
+                            button: code,
+                            action: MouseAction::Drag,
+                            cell: rel_cell,
+                            pixel: Some(rel_pixel),
+                            modifiers: mouse_modifiers(release.modifiers),
+                        },
+                    );
+                }
+                self.session.send_mouse(
+                    &self.pane,
+                    route,
+                    MouseEventReport {
+                        button: code,
+                        action: MouseAction::Release,
+                        cell: rel_cell,
+                        pixel: Some(rel_pixel),
+                        modifiers: mouse_modifiers(release.modifiers),
+                    },
+                );
+                self.mouse_capture = None;
+                return true;
+            }
+            let mut cur_cell = press_cell;
+            let mut cur_pixel = press_pixel;
+            if let Some(pos) = pending.latest_position {
+                let move_cell = metrics.position(bounds, pos);
+                let move_pixel = hit_pixel(bounds, metrics, pos);
+                let moved = if sgr_pixels {
+                    move_pixel != press_pixel
+                } else {
+                    move_cell != press_cell
+                };
+                if moved {
+                    cur_cell = move_cell;
+                    cur_pixel = move_pixel;
+                    if drag_enabled {
+                        self.session.send_mouse(
+                            &self.pane,
+                            route,
+                            MouseEventReport {
+                                button: code,
+                                action: MouseAction::Drag,
+                                cell: cur_cell,
+                                pixel: Some(cur_pixel),
+                                modifiers: mouse_modifiers(pending.modifiers),
+                            },
+                        );
+                    }
+                }
+            }
+            self.mouse_capture = Some(MouseCapture {
+                route,
+                button: pending.button,
+                code,
+                cell: cur_cell,
+                pixel: cur_pixel,
+            });
+            return true;
+        }
+
+        self.pending_pane_pointer = None;
+        self.mouse_capture = None;
+        if pending.button != MouseButton::Left {
+            return false;
+        }
+        let displayed = self.displayed.borrow().clone().or_else(|| {
+            self.session
+                .screen_snapshot(&self.pane)
+                .map(|screen| DisplayedScreen {
+                    screen,
+                    history: false,
+                })
+        });
+        let Some(displayed) = displayed else {
+            return false;
+        };
+        let remote_host = self.session.remote_host_label();
+        let link = if link_modifier(pending.modifiers) {
+            hit_cell(bounds, metrics, pending.position).and_then(|cell| {
+                links::at(
+                    &displayed.screen,
+                    metrics.grid(bounds),
+                    displayed.history,
+                    remote_host.as_deref(),
+                    cell,
+                )
+                .map(|link| link.target)
+            })
+        } else {
+            None
+        };
+        let mut selection = Selection::live(displayed, press_cell, link);
+        if let Some(pos) = pending.latest_position {
+            selection.drag_to_live(metrics.position(bounds, pos), bounds.contains(&pos));
+        }
+        self.selection = Some(selection);
+        if let Some(release) = pending.released {
+            if let Some(selection) = self.selection.as_mut() {
+                selection.drag_to_live(
+                    metrics.position(bounds, release.position),
+                    release.inside && bounds.contains(&release.position),
+                );
+            }
+            let release_cell = (release.inside && link_modifier(release.modifiers))
+                .then(|| hit_cell(bounds, metrics, release.position))
+                .flatten();
+            self.end_selection(release_cell, cx);
+        } else {
+            let drag_pos = pending.latest_position.unwrap_or(pending.position);
+            self.drag_pointer = Some(drag_pos);
+            self.update_drag_autoscroll(drag_pos, cx);
+        }
+        true
     }
 
     pub(crate) fn set_leader_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -892,6 +1143,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_pane_pointer = None;
         self.cancel_link();
         self.cancel_pending_wheel();
         self.stop_autoscroll();
@@ -986,6 +1238,16 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_pane_pointer.as_mut() {
+            let (bounds, _) = self.surface.get().unwrap_or(pending.surface);
+            pending.record_move(
+                event.position,
+                event.pressed_button,
+                event.modifiers,
+                bounds.contains(&event.position),
+            );
+            return;
+        }
         let Some((bounds, metrics)) = self.surface.get() else {
             return;
         };
@@ -1147,6 +1409,12 @@ impl TerminalView {
         inside: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pending) = self.pending_pane_pointer.as_mut()
+            && pending.button == button
+        {
+            pending.record_release(button, event.position, event.modifiers, inside);
+            return;
+        }
         if self
             .mouse_capture
             .is_some_and(|capture| capture.button == button)
@@ -1957,19 +2225,17 @@ impl Render for TerminalView {
                 .send(&self.pane, corvid_protocol::dnd::encode_dnd_leave(), false);
         }
         let focused = self.focus.is_focused(window) && window.is_window_active();
-        if self.last_focus_active != Some(focused) {
+        if self.session.active_screen_ready(&self.pane)
+            && !self.session.is_changing()
+            && self.last_focus_active != Some(focused)
+        {
             self.last_focus_active = Some(focused);
             if self.session.focus_events(&self.pane) {
                 let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
                 self.session.send(&self.pane, seq.to_vec(), false);
             }
         }
-        if self.pending_pane_click.is_some()
-            && self.session.active_screen_ready(&self.pane)
-            && let Some(cell) = self.pending_pane_click.take()
-        {
-            self.session.send_pane_click(&self.pane, cell);
-        }
+        self.try_dispatch_pending_pane_pointer(cx);
         let palette = cx.global::<Appearance>().palette();
         let effective_bg = self
             .session
@@ -2916,5 +3182,93 @@ mod tests {
         assert!(!drop.dir_handles.contains_key(&7));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_pane_pointer_tracks_moves_releases_and_expiry() {
+        let bounds = Bounds::new(
+            gpui::point(gpui::px(10.0), gpui::px(20.0)),
+            gpui::size(gpui::px(200.0), gpui::px(100.0)),
+        );
+        let metrics = Metrics::for_test(gpui::px(8.0), gpui::px(16.0), 1.0);
+        let mut pending = PendingPanePointer {
+            button: MouseButton::Left,
+            position: gpui::point(gpui::px(18.0), gpui::px(36.0)),
+            modifiers: Modifiers::none(),
+            surface: (bounds, metrics),
+            latest_position: None,
+            released: None,
+            started: Instant::now(),
+        };
+        assert!(!pending.is_expired());
+
+        // Dragging while the same button is held updates latest_position.
+        let drag_pos = gpui::point(gpui::px(42.0), gpui::px(60.0));
+        pending.record_move(drag_pos, Some(MouseButton::Left), Modifiers::shift(), true);
+        assert_eq!(pending.latest_position, Some(drag_pos));
+        assert!(pending.released.is_none());
+
+        // Mismatched button release is ignored.
+        pending.record_release(
+            MouseButton::Right,
+            gpui::point(gpui::px(50.0), gpui::px(60.0)),
+            Modifiers::none(),
+            true,
+        );
+        assert!(pending.released.is_none());
+
+        // Matching release is recorded once; subsequent moves/releases are ignored.
+        let release_pos = gpui::point(gpui::px(58.0), gpui::px(68.0));
+        pending.record_release(MouseButton::Left, release_pos, Modifiers::alt(), true);
+        let release = pending.released.expect("release recorded");
+        assert_eq!(release.position, release_pos);
+        assert_eq!(release.modifiers, Modifiers::alt());
+        assert!(release.inside);
+
+        pending.record_move(
+            gpui::point(gpui::px(90.0), gpui::px(90.0)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+            true,
+        );
+        assert_eq!(pending.latest_position, Some(drag_pos));
+
+        // Move with pressed_button == None synthesizes release (e.g. released outside).
+        let mut outside = PendingPanePointer {
+            button: MouseButton::Middle,
+            position: gpui::point(gpui::px(18.0), gpui::px(36.0)),
+            modifiers: Modifiers::none(),
+            surface: (bounds, metrics),
+            latest_position: None,
+            released: None,
+            started: Instant::now() - Duration::from_secs(3),
+        };
+        assert!(outside.is_expired());
+        outside.record_move(
+            gpui::point(gpui::px(5.0), gpui::px(5.0)),
+            None,
+            Modifiers::control(),
+            false,
+        );
+        let synth = outside.released.expect("synthesized release");
+        assert_eq!(synth.modifiers, Modifiers::control());
+        assert!(!synth.inside);
+    }
+
+    #[test]
+    fn hit_pixel_scales_and_clamps_coordinates() {
+        let bounds = Bounds::new(
+            gpui::point(gpui::px(10.0), gpui::px(20.0)),
+            gpui::size(gpui::px(200.0), gpui::px(100.0)),
+        );
+        let metrics = Metrics::for_test(gpui::px(8.0), gpui::px(16.0), 2.0);
+        assert_eq!(
+            hit_pixel(bounds, metrics, gpui::point(gpui::px(10.0), gpui::px(20.0))),
+            (1, 1)
+        );
+        assert_eq!(
+            hit_pixel(bounds, metrics, gpui::point(gpui::px(25.5), gpui::px(30.0))),
+            (31, 20)
+        );
     }
 }

@@ -901,13 +901,51 @@ impl Render for WorkspaceView {
             self.terminal_placeholder(ui.as_ref(), cx)
                 .into_any_element()
         };
-        div()
+        let mut root = div()
             .id("corvid-workspace")
             .font(crate::desktop_font::with_symbols(".SystemUIFont"))
             .relative()
             .track_focus(&self.setup_focus)
             .capture_key_down(cx.listener(Self::key_down))
-            .flex()
+            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, _| {
+                if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
+                    pending.record_move(
+                        event.position,
+                        event.pressed_button,
+                        event.modifiers,
+                        pending.surface.0.contains(&event.position),
+                    );
+                }
+            }));
+        for button in [
+            gpui::MouseButton::Left,
+            gpui::MouseButton::Middle,
+            gpui::MouseButton::Right,
+        ] {
+            root = root
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |view, event: &gpui::MouseUpEvent, _, _| {
+                        if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
+                            pending.record_release(
+                                button,
+                                event.position,
+                                event.modifiers,
+                                pending.surface.0.contains(&event.position),
+                            );
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |view, event: &gpui::MouseUpEvent, _, _| {
+                        if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
+                            pending.record_release(button, event.position, event.modifiers, false);
+                        }
+                    }),
+                );
+        }
+        root.flex()
             .flex_col()
             .size_full()
             .bg(rgb(BACKGROUND))
