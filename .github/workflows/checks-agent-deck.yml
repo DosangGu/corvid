@@ -20,6 +20,7 @@ on:
       - 'crates/corvid-agent-deck/**'
       - 'crates/corvid-update/**'
       - 'plugins/agent-deck/**'
+      - 'plugins/ai-agents/**'
       - 'crates/corvid-agent-deck-core/**'
       - 'crates/corvid-presentation/**'
 
@@ -61,8 +62,8 @@ jobs:
             target/debug
           target-key: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-${{ hashFiles('Cargo.lock') }}
           target-restore-keys: checks-agent-deck-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-agent-deck.yml') }}-
-      - run: cargo clippy --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation --features corvid-agent-deck-ui/ui-tests --all-targets -- -D warnings
-      - run: cargo test --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation
+      - run: cargo clippy --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation -p corvid-ai-agents --features corvid-agent-deck-ui/ui-tests --all-targets -- -D warnings
+      - run: cargo test --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-agent-deck-core -p corvid-presentation -p corvid-ai-agents
       - uses: ./.github/actions/rust-cache/save
         if: success()
         with:

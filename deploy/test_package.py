@@ -40,7 +40,7 @@ class PackageTests(unittest.TestCase):
             self.runtimes[target] = directory
         self.build = self.root / "build"
         self.build.mkdir()
-        for name in ("corvid-desktop", "corvid-agent-deck", "corvid-launch",
+        for name in ("corvid-desktop", "corvid-agent-deck", "corvid-ai-agents", "corvid-launch",
                      "corvid-desktop-launch", "corvid-agent-deck-launch"):
             for suffix in ("", ".exe"):
                 (self.build / (name + suffix)).write_bytes(b"synthetic executable")
@@ -80,6 +80,12 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(json.loads(contents["package.json"])["target"], target)
                 self.assertEqual(contents["STIX-OFL.txt"],
                                  (package.ROOT / "assets/fonts/STIX-OFL.txt").read_bytes())
+                ai_agents_bin = f"plugins/ai-agents/corvid-ai-agents{'.exe' if target in package.WINDOWS_TARGETS else ''}"
+                self.assertEqual(contents[ai_agents_bin], b"synthetic executable")
+                self.assertEqual(contents["plugins/ai-agents/plugin.json"],
+                                 (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/agent-deck/plugin.json"],
+                                 (package.ROOT / "plugins/agent-deck/plugin.json").read_bytes())
                 for remote in package.RUNTIME_TARGETS:
                     manifest = json.loads(contents[f"daemon/{remote}/manifest.json"])
                     self.assertEqual(manifest["target"], remote)
