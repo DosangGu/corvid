@@ -172,4 +172,8 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
         self.writer.shutdown().await?;
         Ok(())
     }
+
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
 }

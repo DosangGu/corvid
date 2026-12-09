@@ -766,7 +766,7 @@ async fn serve_peer(
     }
 
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(8);
-    let reader_task = spawn(async move {
+    let reader_task = corvid_async::task::spawn(async move {
         while let Ok(Some(env)) = reader.next_envelope().await {
             if in_tx.send(Some(env)).await.is_err() {
                 return;
@@ -776,7 +776,6 @@ async fn serve_peer(
     });
 
     let mut next_server_req: u64 = 1;
-    let mut server_closed = false;
     loop {
         corvid_async::select! {
             incoming = in_rx.recv() => {
@@ -853,7 +852,6 @@ async fn serve_peer(
                         });
                         send_reply(&session, &mut writer, Some(req_id), body).await?;
                         if close_session {
-                            server_closed = true;
                             break;
                         }
                         continue;
@@ -869,11 +867,10 @@ async fn serve_peer(
             }
         }
     }
-    drop(writer);
     drop(in_rx);
-    if !server_closed {
-        let _ = reader_task.await;
-    }
+    reader_task.abort();
+    let _ = reader_task.await;
+    drop(writer);
 
     let disconnect_outbound = {
         let mut inner = handle.inner.lock().unwrap();
