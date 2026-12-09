@@ -259,7 +259,7 @@ impl DeckView {
 
     pub(super) fn expanded(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let colors = self.colors;
-        let mut content = column().flex_1().min_h_0().p(px(16.));
+        let mut content = column().w_full().flex_1().min_h_0().p(px(16.));
         if self.section == Section::Hosts {
             content = content.child(self.hosts(cx));
         } else if self.section == Section::Notifications {
@@ -423,12 +423,17 @@ impl DeckView {
         let width = f32::from(window.viewport_size().width) - 32.;
         let columns = ((width + 12.) / 164.).floor().clamp(1., 6.) as usize;
         let edge = ((width - 12. * (columns - 1) as f32) / columns as f32).clamp(100., 212.);
-        row().flex_wrap().gap(px(12.)).children(
-            self.mini_tiles()
-                .iter()
-                .enumerate()
-                .map(|(index, tile)| self.tile_card(*tile, index, edge, window, cx)),
-        )
+        row()
+            .w_full()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(12.))
+            .children(
+                self.mini_tiles()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tile)| self.tile_card(*tile, index, edge, window, cx)),
+            )
     }
 
     fn overflow(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -459,7 +464,7 @@ impl DeckView {
         );
         let tiles = self.queue_tiles();
         view = view.child(
-            row().flex_wrap().children(
+            row().w_full().flex_wrap().justify_center().children(
                 tiles
                     .iter()
                     .enumerate()
