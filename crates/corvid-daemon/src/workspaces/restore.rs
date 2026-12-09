@@ -279,6 +279,7 @@ fn failed(location: Location, error: ProtocolFault) -> PaneRestoreResult {
 mod tests {
     use std::ffi::OsStr;
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::time::Duration;
 
     use corvid_core::agent::{AgentSessionKey, Provider, ProviderDescriptor, ProviderId};
@@ -286,8 +287,12 @@ mod tests {
     use corvid_protocol::wire::UserVar;
 
     use super::*;
+    #[cfg(unix)]
     use crate::executor::time::{sleep, timeout};
-    use crate::metadata::{self, MetadataUpdates};
+    #[cfg(unix)]
+    use crate::metadata;
+    use crate::metadata::MetadataUpdates;
+    #[cfg(unix)]
     use crate::platform::StateDirectory;
 
     #[test]

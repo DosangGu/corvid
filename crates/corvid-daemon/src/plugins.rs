@@ -56,7 +56,7 @@ impl DaemonPlugins {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn start_with_dirs(
         runtime_path: &Path,
         identity: &Identity,
