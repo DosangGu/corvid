@@ -1,13 +1,34 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use corvid_core::agent::ProviderId;
+use corvid_core::agent::{ProviderId, valid_session_id};
 use corvid_plugin_sdk::LauncherItem;
 use serde::{Deserialize, Serialize};
 
 const MAX_MANIFEST_FILES: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAX_ALIASES: usize = 16;
+const SHELL_WRAPPERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedResumeSpec {
+    pub provider_id: ProviderId,
+    pub display_name: String,
+    pub program: String,
+    pub argv: Vec<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCatalogEntry {
@@ -130,6 +151,51 @@ impl ProviderCatalog {
             })
             .collect()
     }
+
+    pub fn resumable(&self) -> Vec<&ProviderCatalogEntry> {
+        self.providers
+            .iter()
+            .filter(|entry| !entry.command_names.is_empty() && !entry.resume_args.is_empty())
+            .collect()
+    }
+
+    pub fn resolve_resume_spec(
+        &self,
+        provider_id: &ProviderId,
+        session_id: &str,
+    ) -> Result<ResolvedResumeSpec, (&'static str, String)> {
+        if !valid_session_id(session_id) {
+            return Err((
+                "InvalidArgument",
+                "invalid saved session identifier".to_owned(),
+            ));
+        }
+        let Some(entry) = self
+            .providers
+            .iter()
+            .find(|entry| &entry.id == provider_id)
+            .filter(|entry| !entry.command_names.is_empty() && !entry.resume_args.is_empty())
+        else {
+            return Err((
+                "ResumeUnsupported",
+                format!(
+                    "provider '{}' does not support native resume",
+                    provider_id.as_str()
+                ),
+            ));
+        };
+        let argv = entry
+            .resume_args
+            .iter()
+            .map(|arg| arg.replace("{session_id}", session_id))
+            .collect();
+        Ok(ResolvedResumeSpec {
+            provider_id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            program: entry.command_names[0].clone(),
+            argv,
+        })
+    }
 }
 
 fn default_providers_dir() -> Option<PathBuf> {
@@ -164,7 +230,12 @@ fn valid_descriptor(descriptor: &ProviderCatalogEntry) -> bool {
         && valid_aliases(&descriptor.osc_app_names)
         && valid_aliases(&descriptor.command_names)
         && valid_aliases(&descriptor.launch_args)
-        && valid_aliases(&descriptor.resume_args)
+        && valid_resume_args(&descriptor.resume_args)
+        && (descriptor.resume_args.is_empty()
+            || descriptor
+                .command_names
+                .iter()
+                .all(|cmd| is_safe_direct_command(cmd)))
         && descriptor
             .icon_hint
             .as_deref()
@@ -173,6 +244,18 @@ fn valid_descriptor(descriptor: &ProviderCatalogEntry) -> bool {
             .accent_color
             .as_deref()
             .is_none_or(|color| valid_bounded_text(color, 32))
+}
+
+fn valid_resume_args(args: &[String]) -> bool {
+    args.len() <= MAX_ALIASES
+        && args.iter().all(|arg| valid_bounded_text(arg, 64))
+        && (args.is_empty() || args.iter().any(|arg| arg.contains("{session_id}")))
+}
+
+fn is_safe_direct_command(cmd: &str) -> bool {
+    !cmd.contains('/')
+        && !cmd.contains('\\')
+        && !SHELL_WRAPPERS.contains(&cmd.to_ascii_lowercase().as_str())
 }
 
 fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {

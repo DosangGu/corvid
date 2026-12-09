@@ -248,10 +248,19 @@ impl Workspaces {
             .await
     }
     pub(crate) fn new(metadata: MetadataUpdates) -> Self {
+        Self::new_with_providers(metadata, ProviderRegistry::load_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
+        Self::new_with_providers(metadata, providers)
+    }
+
+    fn new_with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
         let publication = Publication::seed(projection::layout(&metadata.layout()));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::with_providers(ProviderRegistry::load_default()),
+                agents: Agents::with_providers(providers),
                 metadata: metadata.clone(),
                 publication,
                 titles: Arc::default(),
@@ -1275,6 +1284,11 @@ impl Registry {
         host_version: Option<String>,
         host_outdated: bool,
     ) {
+        if let Some(attempt) = self.restores.get(&location.pane)
+            && attempt.is_failed()
+        {
+            self.restores.remove(&location.pane);
+        }
         self.terminals.insert(id, location);
         self.terminal_hosts
             .insert(id, (host_version.clone(), host_outdated));
@@ -1338,6 +1352,7 @@ impl Registry {
             self.agents
                 .record_program_status(id, location, status.as_ref());
         }
+        self.sync_user_var_session(id, location, &user_vars);
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
             .publish_program_status(location.pane, final_status.clone());
@@ -1455,6 +1470,7 @@ impl Registry {
         let context = display.execution_contexts.get(&location.pane).cloned();
         self.metadata
             .publish_user_vars(location.pane, user_vars.clone());
+        self.sync_user_var_session(id, location, &user_vars);
         let (host_version, host_outdated) =
             self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
@@ -1467,6 +1483,44 @@ impl Registry {
             host_version,
             host_outdated,
         )]);
+    }
+
+    fn sync_user_var_session(
+        &mut self,
+        id: Uuid,
+        location: Location,
+        user_vars: &[corvid_protocol::wire::UserVar],
+    ) {
+        let Some((session_id, explicit_provider)) = extract_session_user_vars(user_vars) else {
+            return;
+        };
+        match session_id {
+            None => {
+                self.agents.record_session_id(id, location, None, None);
+                self.metadata.observe_provider_session(location, None);
+            }
+            Some(session_id) => {
+                if !corvid_core::agent::valid_session_id(session_id) {
+                    return;
+                }
+                let provider_id = explicit_provider
+                    .filter(|raw| !raw.trim().is_empty())
+                    .and_then(|raw| self.agents.providers().resolve_osc_app(raw).1)
+                    .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
+                    .or_else(|| self.agents.provider_id_for_terminal(id));
+                let Some(provider_id) = provider_id else {
+                    return;
+                };
+                self.agents.record_session_id(
+                    id,
+                    location,
+                    Some(provider_id.clone()),
+                    Some(session_id.to_owned()),
+                );
+                self.metadata
+                    .observe_provider_session(location, Some((provider_id, session_id.to_owned())));
+            }
+        }
     }
 
     pub(crate) fn record_cwd(&self, terminal: Uuid, cwd: &Path, source: CwdSource) {
@@ -1491,10 +1545,12 @@ impl Registry {
             source,
         };
         if Arc::make_mut(&mut layout)
-            .record_cwd(location, observation)
+            .record_cwd(location, observation.clone())
             .is_ok()
         {
             self.metadata.update(Some(layout), std::iter::empty());
+            self.metadata
+                .refresh_saved_session_cwd(location, observation);
             self.metadata.publish_display(&self.titles);
         }
     }
@@ -2496,6 +2552,26 @@ fn invalid_layout() -> ProtocolFault {
         "InvalidMessage",
         "invalid workspace label, tab label, or layout size",
     )
+}
+
+fn extract_session_user_vars(
+    vars: &[corvid_protocol::wire::UserVar],
+) -> Option<(Option<&str>, Option<&str>)> {
+    let mut primary_session = None;
+    let mut fallback_session = None;
+    let mut provider = None;
+    for var in vars {
+        if var.key.eq_ignore_ascii_case("corvid_session_id") {
+            primary_session = Some(var.value.trim());
+        } else if var.key.eq_ignore_ascii_case("agent_session_id") {
+            fallback_session = Some(var.value.trim());
+        } else if var.key.eq_ignore_ascii_case("corvid_provider_id") {
+            provider = Some(var.value.trim());
+        }
+    }
+    let session = primary_session.or(fallback_session)?;
+    let session = (!session.is_empty()).then_some(session);
+    Some((session, provider))
 }
 
 #[cfg(test)]

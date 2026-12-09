@@ -132,6 +132,13 @@ pub struct ProviderDescriptor {
     pub launchable: bool,
     pub icon_hint: Option<String>,
     pub accent_color: Option<String>,
+    #[serde(default)]
+    pub resume_args: Vec<String>,
+}
+
+/// Validates a provider session identifier for safe storage and shell-free CLI resume.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.starts_with('-') && !id.chars().any(char::is_control)
 }
 
 /// A provider conversation, independent of a process, pane, or daemon epoch.
@@ -143,8 +150,7 @@ pub struct AgentSessionKey {
 
 impl AgentSessionKey {
     pub fn has_valid_id(&self) -> bool {
-        let id = &self.provider_session_id;
-        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+        valid_session_id(&self.provider_session_id)
     }
 }
 

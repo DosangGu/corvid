@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::executor::{self, Task};
 use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
-use corvid_core::agent::AgentSessionKey;
+use corvid_core::agent::{AgentSessionKey, Provider, ProviderId, valid_session_id};
 use corvid_core::layout::Layout;
 use corvid_core::layout::{CwdObservation, Location};
 use corvid_protocol::wire::{HistoricalRun, ProgramStatus};
@@ -50,8 +50,18 @@ struct Stored {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct SavedSession {
     pub(crate) key: AgentSessionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_id: Option<ProviderId>,
     pub(crate) cwd: Option<CwdObservation>,
     pub(crate) verified: bool,
+}
+
+impl SavedSession {
+    pub(crate) fn resolved_provider_id(&self) -> ProviderId {
+        self.provider_id
+            .clone()
+            .unwrap_or_else(|| ProviderId::from_provider(self.key.provider))
+    }
 }
 
 impl Stored {
@@ -150,24 +160,44 @@ impl MetadataUpdates {
         self.0.borrow().history.retained_session(terminal)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn saved_session(&self, pane: Uuid) -> Option<SavedSession> {
         self.0.borrow().resumes.get(&pane).cloned()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn observe_session(&self, location: Location, key: Option<AgentSessionKey>) {
+        let mapped = key.map(|key| {
+            let provider_id = ProviderId::from_provider(key.provider);
+            (provider_id, key.provider_session_id)
+        });
+        self.observe_provider_session(location, mapped);
+    }
+
+    pub(crate) fn observe_provider_session(
+        &self,
+        location: Location,
+        session: Option<(ProviderId, String)>,
+    ) {
         self.0.send_if_modified(|stored| {
             if !stored.layout.contains(location) {
                 return false;
             }
             let previous = stored.resumes.get(&location.pane);
-            let next = match key.filter(AgentSessionKey::has_valid_id) {
-                Some(key) => SavedSession {
-                    key,
-                    cwd: stored.layout.last_cwd(location).cloned(),
-                    verified: true,
-                },
+            let next = match session.filter(|(_, id)| valid_session_id(id)) {
+                Some((provider_id, provider_session_id)) => {
+                    let key = AgentSessionKey {
+                        provider: provider_id
+                            .into_known_provider()
+                            .unwrap_or(Provider::Terminal),
+                        provider_session_id,
+                    };
+                    SavedSession {
+                        key,
+                        provider_id: Some(provider_id),
+                        cwd: stored.layout.last_cwd(location).cloned(),
+                        verified: true,
+                    }
+                }
                 None => match previous {
                     Some(saved) if saved.verified => SavedSession {
                         verified: false,
@@ -180,6 +210,21 @@ impl MetadataUpdates {
                 return false;
             }
             Arc::make_mut(&mut stored.resumes).insert(location.pane, next);
+            true
+        });
+    }
+
+    pub(crate) fn refresh_saved_session_cwd(&self, location: Location, cwd: CwdObservation) {
+        self.0.send_if_modified(|stored| {
+            let Some(previous) = stored.resumes.get(&location.pane) else {
+                return false;
+            };
+            if !previous.verified || previous.cwd.as_ref() == Some(&cwd) {
+                return false;
+            }
+            let mut updated = previous.clone();
+            updated.cwd = Some(cwd);
+            Arc::make_mut(&mut stored.resumes).insert(location.pane, updated);
             true
         });
     }
@@ -569,6 +614,52 @@ mod tests {
         // A late event from a deleted pane cannot recreate its resume entry.
         metadata.observe_session(first, Some(key("late")));
         assert!(metadata.saved_session(first.pane).is_none());
+    }
+
+    #[test]
+    fn custom_provider_session_roundtrips_and_refreshes_cwd() {
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
+        let mut layout = Layout::empty_terminal();
+        let pane = layout.primary().unwrap();
+        let initial_cwd = CwdObservation {
+            path: root.path().as_os_str().as_encoded_bytes().to_vec(),
+            source: corvid_core::layout::CwdSource::LaunchDirectory,
+            observed_unix_ms: 1,
+        };
+        layout.record_cwd(pane, initial_cwd.clone()).unwrap();
+        let metadata = MetadataUpdates::in_memory(layout);
+        let aider = ProviderId::parse("aider").unwrap();
+        metadata.observe_provider_session(pane, Some((aider.clone(), "ses_custom_1".into())));
+
+        let updated_dir = root.path().join("sub");
+        std::fs::create_dir_all(&updated_dir).unwrap();
+        let updated_cwd = CwdObservation {
+            path: updated_dir.as_os_str().as_encoded_bytes().to_vec(),
+            source: corvid_core::layout::CwdSource::ProcessDirectory,
+            observed_unix_ms: 2,
+        };
+        metadata.refresh_saved_session_cwd(pane, updated_cwd.clone());
+
+        let saved = metadata.saved_session(pane.pane).unwrap();
+        assert_eq!(saved.resolved_provider_id(), aider);
+        assert_eq!(saved.key.provider_session_id, "ses_custom_1");
+        assert_eq!(saved.cwd, Some(updated_cwd.clone()));
+        assert!(saved.verified);
+
+        let bytes = serde_json::to_vec(&Save {
+            schema_version: SCHEMA_VERSION,
+            stored: &metadata.0.borrow(),
+        })
+        .unwrap();
+        directory.replace_private_file(STATE, &bytes).unwrap();
+        let Candidate::Valid(reloaded, _) = read(&directory, STATE).unwrap() else {
+            panic!("reloaded state rejected")
+        };
+        let reloaded_saved = reloaded.resumes.get(&pane.pane).unwrap();
+        assert_eq!(reloaded_saved.resolved_provider_id(), aider);
+        assert_eq!(reloaded_saved.key.provider_session_id, "ses_custom_1");
+        assert_eq!(reloaded_saved.cwd, Some(updated_cwd));
     }
 
     #[test]
