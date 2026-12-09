@@ -32,11 +32,12 @@ pub use discovery::{
 };
 #[cfg(feature = "plugin-runtime")]
 pub use host::{
-    ActionOrigin, CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState,
+    ActionOrigin, CommandEntryState, DependencyPlan, ExtensionRegistry, SettingsEntryState,
+    ToolbarItemState,
 };
 pub use installer::{
     ArchiveFormat, MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES, MAX_PLUGIN_ARCHIVE_BYTES,
-    PluginInventoryRecord, detect_archive_format, inspect_archive_manifest,
+    PluginInventoryRecord, detect_archive_format, enabled_dependents_of, inspect_archive_manifest,
     install_verified_archive, list_installed_plugins, parse_sha256sums, sha256_hex,
     uninstall_plugin, validate_sha256_hex,
 };

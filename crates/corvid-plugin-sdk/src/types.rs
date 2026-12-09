@@ -280,6 +280,23 @@ pub struct FocusTarget {
     pub pane_id: Option<Uuid>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceCall {
+    pub call_id: String,
+    pub caller_plugin_id: String,
+    pub service_id: String,
+    pub method: String,
+    pub payload_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceEvent {
+    pub service_id: String,
+    pub topic: String,
+    pub payload_json: Vec<u8>,
+    pub sequence: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     ActionInvoked {
@@ -292,5 +309,12 @@ pub enum HostEvent {
     },
     Retire {
         controller_id: Option<Uuid>,
+    },
+    ServiceCall(ServiceCall),
+    ServiceEvent(ServiceEvent),
+    ServiceProviderChanged {
+        service_id: String,
+        available: bool,
+        provider_plugin_id: Option<String>,
     },
 }

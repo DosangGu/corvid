@@ -21,11 +21,11 @@ corvid-extension-host.workspace = true
 corvid-hub.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -38,6 +38,8 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
             PluginPermission::UiCommands,
             PluginPermission::UiSurface,
         ]),
+        provides: BTreeSet::new(),
+        requires: BTreeSet::new(),
         contributions: PluginContributions {
             toolbar: vec![ToolbarContribution {
                 id: AGENT_DECK_TOOLBAR_ITEM_ID.into(),
@@ -55,6 +57,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
                 id: "open-agents".into(),
                 title: "Agents".into(),
                 action: Some(AGENT_DECK_OPEN_ACTION.into()),
+                leader_key: None,
             }],
         },
     }

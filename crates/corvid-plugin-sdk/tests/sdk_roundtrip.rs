@@ -339,3 +339,148 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn sdk_service_bus_roundtrip_handles_calls_events_and_provider_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+
+    let write_manifest = |folder: &str, json: &str| {
+        let p = plugins_dir.join(folder);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("plugin.json"), json).unwrap();
+    };
+    write_manifest(
+        "ai-agents",
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "provides": ["ai.agents.v1"],
+            "permissions": ["service.provide"]
+        }"#,
+    );
+    write_manifest(
+        "agent-deck",
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.agent-deck",
+            "name": "Agent Deck",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "requires": ["ai.agents.v1"],
+            "permissions": ["service.consume"]
+        }"#,
+    );
+
+    let ext_dir = dir.path().join("ext");
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, _handle, _events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ext_server.run(stop_rx, Some(ready_tx)))
+    });
+    ready_rx.recv_blocking().unwrap();
+
+    let (provider, prov_events) = corvid_plugin_sdk::HostClient::connect(
+        &ext_dir,
+        "corvid.ai-agents",
+        "0.1.0",
+        &[PluginPermission::ServiceProvide],
+    )
+    .unwrap();
+    assert!(provider.supports_service_bus());
+    assert_eq!(
+        provider.register_services(&["ai.agents.v1"]).unwrap(),
+        vec!["ai.agents.v1".to_owned()]
+    );
+
+    let (consumer, cons_events) = corvid_plugin_sdk::HostClient::connect(
+        &ext_dir,
+        "corvid.agent-deck",
+        "0.1.0",
+        &[PluginPermission::ServiceConsume],
+    )
+    .unwrap();
+    assert!(consumer.supports_service_bus());
+    consumer
+        .subscribe_service("ai.agents.v1", &["agents.updated"])
+        .unwrap();
+    assert_eq!(
+        cons_events.next(),
+        Some(HostEvent::ServiceProviderChanged {
+            service_id: "ai.agents.v1".into(),
+            available: true,
+            provider_plugin_id: Some("corvid.ai-agents".into()),
+        })
+    );
+
+    let call_thread = std::thread::spawn(move || {
+        let req = serde_json::json!({ "include_custom": true });
+        let res: serde_json::Value = consumer
+            .call_service_json("ai.agents.v1", "list_providers", &req)
+            .unwrap();
+        assert_eq!(res["providers"], serde_json::json!(["claude", "codex"]));
+        consumer
+    });
+
+    match prov_events.next() {
+        Some(HostEvent::ServiceCall(call)) => {
+            assert_eq!(call.caller_plugin_id, "corvid.agent-deck");
+            assert_eq!(call.service_id, "ai.agents.v1");
+            assert_eq!(call.method, "list_providers");
+            provider
+                .respond_service_call(&call.call_id, br#"{"providers":["claude","codex"]}"#)
+                .unwrap();
+        }
+        other => panic!("expected ServiceCall, got {other:?}"),
+    }
+
+    let consumer = call_thread.join().unwrap();
+
+    provider
+        .publish_service_event_json(
+            "ai.agents.v1",
+            "agents.updated",
+            &serde_json::json!({ "active": 2 }),
+        )
+        .unwrap();
+    match cons_events.next() {
+        Some(HostEvent::ServiceEvent(ev)) => {
+            assert_eq!(ev.service_id, "ai.agents.v1");
+            assert_eq!(ev.topic, "agents.updated");
+            assert_eq!(ev.payload_json, br#"{"active":2}"#);
+        }
+        other => panic!("expected ServiceEvent, got {other:?}"),
+    }
+
+    drop(provider);
+    drop(prov_events);
+    assert_eq!(
+        cons_events.next(),
+        Some(HostEvent::ServiceProviderChanged {
+            service_id: "ai.agents.v1".into(),
+            available: false,
+            provider_plugin_id: None,
+        })
+    );
+
+    drop(consumer);
+    drop(cons_events);
+    drop(stop_tx);
+    server_thread.join().unwrap().unwrap();
+}

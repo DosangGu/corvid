@@ -304,7 +304,12 @@ impl Session {
                 | Body::UpsertToolbarItem(_)
                 | Body::RemoveToolbarItem(_)
                 | Body::InvokePluginAction(_)
-                | Body::FocusDesktopTarget(_),
+                | Body::FocusDesktopTarget(_)
+                | Body::RegisterService(_)
+                | Body::CallService(_)
+                | Body::ServiceResponse(_)
+                | Body::SubscribeService(_)
+                | Body::PublishServiceEvent(_),
             )
             | (
                 PeerRole::Hub,

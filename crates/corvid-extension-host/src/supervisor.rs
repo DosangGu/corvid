@@ -87,6 +87,8 @@ struct SpawnedMeta {
     executable: PathBuf,
     args: Vec<String>,
     permissions: BTreeSet<PluginPermission>,
+    provides: BTreeSet<String>,
+    requires: BTreeSet<String>,
     fingerprint: Option<ExecutableFingerprint>,
 }
 
@@ -97,6 +99,8 @@ impl SpawnedMeta {
             executable: executable.to_path_buf(),
             args: plugin.manifest.entrypoint.args.clone(),
             permissions: plugin.manifest.permissions.clone(),
+            provides: plugin.manifest.provides.clone(),
+            requires: plugin.manifest.requires.clone(),
             fingerprint: executable_fingerprint(executable, MAX_PLUGIN_ARCHIVE_BYTES as u64),
         }
     }
@@ -113,8 +117,11 @@ pub struct PluginSupervisor {
     children: HashMap<String, Child>,
     crash_states: HashMap<String, CrashState>,
     spawned_meta: HashMap<String, SpawnedMeta>,
+    dependency_blocked_reported: HashMap<String, String>,
     scope_filter: Option<PluginScope>,
     backoff_base: Option<Duration>,
+    #[cfg(all(test, unix))]
+    spawn_history: Vec<String>,
 }
 
 impl PluginSupervisor {
@@ -219,7 +226,72 @@ impl PluginSupervisor {
             .with_context(|| format!("spawning plugin '{plugin_id}'"))?;
         self.children.insert(plugin_id.clone(), child);
         self.spawned_meta.insert(plugin_id.clone(), meta);
+        #[cfg(all(test, unix))]
+        self.spawn_history.push(plugin_id.clone());
         Ok(())
+    }
+
+    fn effective_dependency_plan(
+        &self,
+        registry: &ExtensionRegistry,
+    ) -> (Vec<String>, HashMap<String, String>) {
+        let plan = registry.startup_order_for_scope(self.scope_filter);
+        let mut blocked_map: HashMap<String, String> = plan.blocked.into_iter().collect();
+        let mut ordered = plan.ordered_plugin_ids;
+
+        let mut healthy_providers: HashMap<String, String> = HashMap::new();
+        for id in &ordered {
+            if self
+                .crash_states
+                .get(id)
+                .is_some_and(|s| s.consecutive_crashes >= MAX_CONSECUTIVE_CRASHES)
+            {
+                continue;
+            }
+            if let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == *id)
+                && plugin
+                    .manifest
+                    .permissions
+                    .contains(&PluginPermission::ServiceProvide)
+            {
+                for svc in &plugin.manifest.provides {
+                    healthy_providers
+                        .entry(svc.clone())
+                        .or_insert_with(|| id.clone());
+                }
+            }
+        }
+
+        // Propagate crash-paused providers in topological order.
+        let mut newly_blocked_ids = HashSet::new();
+        let mut filtered_ordered = Vec::with_capacity(ordered.len());
+        for id in ordered.drain(..) {
+            if let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == id) {
+                let paused_dep = plugin.manifest.requires.iter().find_map(|req| {
+                    if healthy_providers.contains_key(req) {
+                        None
+                    } else {
+                        Some(req.clone())
+                    }
+                });
+                if let Some(missing_svc) = paused_dep {
+                    for svc in &plugin.manifest.provides {
+                        if healthy_providers.get(svc) == Some(&id) {
+                            healthy_providers.remove(svc);
+                        }
+                    }
+                    blocked_map.insert(
+                        id.clone(),
+                        format!("required provider for '{missing_svc}' is paused after crashes"),
+                    );
+                    newly_blocked_ids.insert(id);
+                    continue;
+                }
+            }
+            filtered_ordered.push(id);
+        }
+        let _ = newly_blocked_ids;
+        (filtered_ordered, blocked_map)
     }
 
     pub fn spawn_background_services(
@@ -229,12 +301,33 @@ impl PluginSupervisor {
         hub_runtime_dir: Option<&Path>,
     ) -> Vec<(String, anyhow::Error)> {
         let mut errors = Vec::new();
-        for plugin in registry.plugins() {
-            if registry.is_enabled(&plugin.manifest.id)
-                && self
-                    .scope_filter
-                    .is_none_or(|scope| plugin.manifest.supports_scope(scope))
-                && plugin.executable.is_some()
+        let (ordered_ids, blocked_map) = self.effective_dependency_plan(registry);
+
+        self.dependency_blocked_reported
+            .retain(|id, reason| blocked_map.get(id) == Some(reason));
+
+        for (id, reason) in &blocked_map {
+            let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == *id) else {
+                continue;
+            };
+            if plugin.executable.is_some()
+                && plugin
+                    .manifest
+                    .kind
+                    .contains(&PluginKind::BackgroundService)
+                && self.dependency_blocked_reported.get(id) != Some(reason)
+            {
+                self.dependency_blocked_reported
+                    .insert(id.clone(), reason.clone());
+                errors.push((id.clone(), anyhow::anyhow!("{reason}")));
+            }
+        }
+
+        for id in ordered_ids {
+            let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == id) else {
+                continue;
+            };
+            if plugin.executable.is_some()
                 && plugin
                     .manifest
                     .kind
@@ -260,6 +353,7 @@ impl PluginSupervisor {
     }
 
     pub fn changed_or_disabled_ids(&self, registry: &ExtensionRegistry) -> Vec<String> {
+        let (_, blocked_map) = self.effective_dependency_plan(registry);
         let candidate_ids: BTreeSet<String> = self
             .children
             .keys()
@@ -270,7 +364,7 @@ impl PluginSupervisor {
         candidate_ids
             .into_iter()
             .filter(|id| {
-                if !registry.is_enabled(id) {
+                if !registry.is_enabled(id) || blocked_map.contains_key(id) {
                     return true;
                 }
                 let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == *id) else {
@@ -878,6 +972,119 @@ mod tests {
         }
         let second_pid = second_pid.expect("reconcile should restart after permission change");
         assert_ne!(second_pid, first_pid);
+        supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let order_log = dir.path().join("order.log");
+
+        let make_plugin = |folder: &str, id: &str, extra_json: &str| {
+            let pdir = plugins_dir.join(folder);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let script = pdir.join("run.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"{id}\" >> \"{}\"\nsleep 30\n",
+                    order_log.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "{id}",
+                        "name": "{id}",
+                        "version": "0.1.0",
+                        "publisher": "corvid",
+                        "trust": "user",
+                        "kind": ["background-service"],
+                        "min_corvid_version": "0.15.0",
+                        "entrypoint": {{ "unix": "run.sh" }},
+                        {extra_json}
+                    }}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Alphabetically "a-consumer" comes first, but "z-provider" must be spawned first.
+        make_plugin(
+            "a-consumer",
+            "corvid.a-consumer",
+            r#""requires": ["ai.agents.v1"], "permissions": ["service.consume"]"#,
+        );
+        make_plugin(
+            "z-provider",
+            "corvid.z-provider",
+            r#""provides": ["ai.agents.v1"], "permissions": ["service.provide"]"#,
+        );
+
+        let reg_both = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        let mut supervisor = PluginSupervisor::default();
+        let errs = supervisor.reconcile(&reg_both, &dir.path().join("ext"), None);
+        assert!(errs.is_empty());
+        assert!(supervisor.is_running("corvid.z-provider"));
+        assert!(supervisor.is_running("corvid.a-consumer"));
+        assert_eq!(
+            supervisor.spawn_history,
+            vec![
+                "corvid.z-provider".to_owned(),
+                "corvid.a-consumer".to_owned()
+            ]
+        );
+
+        for _ in 0..40 {
+            if std::fs::read_to_string(&order_log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let lines: Vec<String> = std::fs::read_to_string(&order_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(lines.contains(&"corvid.z-provider".to_owned()));
+        assert!(lines.contains(&"corvid.a-consumer".to_owned()));
+
+        // Disable provider -> consumer is stopped and blocked once without spamming on repeat reconcile.
+        let reg_disabled = ExtensionRegistry::from_discovered_with_disabled(
+            discover_in_dirs(&[], std::slice::from_ref(&plugins_dir)),
+            BTreeSet::from(["corvid.z-provider".to_owned()]),
+        );
+        let errs_once = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"), None);
+        assert_eq!(errs_once.len(), 1);
+        assert_eq!(errs_once[0].0, "corvid.a-consumer");
+        assert!(!supervisor.is_running("corvid.z-provider"));
+        assert!(!supervisor.is_running("corvid.a-consumer"));
+
+        let errs_repeat = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"), None);
+        assert!(errs_repeat.is_empty());
+
+        // Re-enable provider -> both start again.
+        let errs_re_enabled = supervisor.reconcile(&reg_both, &dir.path().join("ext"), None);
+        assert!(errs_re_enabled.is_empty());
+        assert!(supervisor.is_running("corvid.z-provider"));
+        assert!(supervisor.is_running("corvid.a-consumer"));
         supervisor.shutdown_all();
     }
 }
