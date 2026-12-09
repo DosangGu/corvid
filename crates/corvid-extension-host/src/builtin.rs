@@ -25,7 +25,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
         trust: PluginTrust::Bundled,
         kind: vec![PluginKind::UiSurface],
         scope: BTreeSet::from([PluginScope::Local]),
-        min_corvid_version: "0.13.0".into(),
+        min_corvid_version: "0.15.0".into(),
         entrypoint: PluginEntrypoint {
             unix: Some("corvid-agent-deck".into()),
             windows: Some("corvid-agent-deck.exe".into()),
@@ -33,9 +33,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
             args: Vec::new(),
         },
         permissions: BTreeSet::from([
-            PluginPermission::ReadHosts,
-            PluginPermission::ReadAgents,
-            PluginPermission::ReadAttention,
+            PluginPermission::ServiceConsume,
             PluginPermission::ActionFocus,
             PluginPermission::ActionAckAttention,
             PluginPermission::UiToolbar,
@@ -44,7 +42,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
             PluginPermission::UiSurface,
         ]),
         provides: BTreeSet::new(),
-        requires: BTreeSet::new(),
+        requires: BTreeSet::from([AI_AGENTS_SERVICE_ID.into()]),
         contributions: PluginContributions {
             toolbar: vec![ToolbarContribution {
                 id: AGENT_DECK_TOOLBAR_ITEM_ID.into(),
@@ -131,5 +129,34 @@ mod tests {
         let loaded = PluginManifest::load_from_file(&manifest_path, PluginTrust::Bundled)
             .expect("plugins/ai-agents/plugin.json should load cleanly");
         assert_eq!(loaded, builtin_ai_agents_manifest());
+    }
+
+    #[test]
+    fn builtin_agent_deck_requires_ai_agents_in_startup_order() {
+        use crate::discovery::DiscoveredPlugin;
+        use crate::host::ExtensionRegistry;
+        use std::path::PathBuf;
+
+        let registry = ExtensionRegistry::from_discovered(vec![
+            DiscoveredPlugin {
+                manifest: builtin_agent_deck_manifest(),
+                root_dir: PathBuf::new(),
+                executable: None,
+            },
+            DiscoveredPlugin {
+                manifest: builtin_ai_agents_manifest(),
+                root_dir: PathBuf::new(),
+                executable: None,
+            },
+        ]);
+        let plan = registry.startup_order_for_scope(Some(PluginScope::Local));
+        assert!(plan.blocked.is_empty());
+        assert_eq!(
+            plan.ordered_plugin_ids,
+            vec![
+                AI_AGENTS_PLUGIN_ID.to_owned(),
+                AGENT_DECK_PLUGIN_ID.to_owned()
+            ]
+        );
     }
 }
