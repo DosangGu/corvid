@@ -29,9 +29,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     std::fs::create_dir_all(&ai_agents_dir).unwrap();
     std::fs::create_dir_all(&agent_deck_dir).unwrap();
-    std::fs::create_dir_all(&hub_dir).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // Stage a clean packaged layout outside target/ with only the installed files.
     let bin_name = if cfg!(windows) {
