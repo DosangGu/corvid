@@ -45,7 +45,7 @@ const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Reply<T> = Result<T, ProtocolFault>;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
@@ -216,6 +216,7 @@ pub(crate) struct Render {
 }
 
 enum Command {
+    Restore(Launch, oneshot::Sender<Reply<Uuid>>),
     Transfer(
         InputRoute,
         AttachSpec,
@@ -262,6 +263,14 @@ pub(crate) struct TerminalHandle {
 }
 
 impl TerminalHandle {
+    pub(crate) async fn restore(&self, launch: Launch) -> Reply<Uuid> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .try_send(Command::Restore(launch, send))
+            .map_err(|_| overloaded())?;
+        timeout_reply(receive).await
+    }
+
     pub(crate) fn start(scope: LaunchScope) -> (Self, Task) {
         Self::start_worker(scope, None)
     }
@@ -531,6 +540,45 @@ impl Worker {
         self.revoke_if_disconnected();
         let mode = self.input_mode();
         match command {
+            Command::Restore(launch, reply) => {
+                if !reply.is_closed() {
+                    let result = if self.terminal.is_some() || self.lease.is_some() {
+                        Err(ProtocolFault::new(
+                            "TerminalExists",
+                            "pane already has a terminal",
+                        ))
+                    } else {
+                        Running::spawn(
+                            launch,
+                            Viewport::new(112, 26).expect("valid restore size"),
+                            &self.scope,
+                        )
+                        .map(|terminal| {
+                            let id = terminal.id;
+                            self.terminal = Some(terminal);
+                            self.live.store(true, Ordering::Release);
+                            self.bump_screen_version();
+                            id
+                        })
+                        .map_err(|error| {
+                            let detail: String = error
+                                .to_string()
+                                .chars()
+                                .filter(|ch| !ch.is_control())
+                                .take(256)
+                                .collect();
+                            let msg = if detail.is_empty() {
+                                "could not launch the provider; check its installation on the daemon host"
+                                    .to_owned()
+                            } else {
+                                format!("could not launch the provider: {detail}")
+                            };
+                            ProtocolFault::new("TerminalStartFailed", &msg)
+                        })
+                    };
+                    let _ = reply.send(result);
+                }
+            }
             Command::Attach(spec, reply) if !reply.is_closed() => {
                 let _ = reply.send(self.attach(spec));
             }

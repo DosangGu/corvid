@@ -3,11 +3,19 @@ pub mod providers;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
     HostClient, HostEvent, HostEventReceiver, LauncherPresentation, PluginPermission,
 };
+use serde::Deserialize;
 
 use crate::providers::ProviderCatalog;
+
+#[derive(Deserialize)]
+struct ResolveResumeSpecRequest {
+    provider_id: String,
+    session_id: String,
+}
 
 pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
 pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
@@ -68,11 +76,66 @@ pub fn run_with_client(
                             )?;
                         }
                     }
+                } else if call.service_id == AI_SESSIONS_SERVICE_ID {
+                    let catalog = load_catalog();
+                    match call.method.as_str() {
+                        "list_resumable_providers" => {
+                            let bytes = serde_json::to_vec(&catalog.resumable())?;
+                            client.respond_service_call(&call.call_id, &bytes)?;
+                        }
+                        "resolve_resume_spec" => {
+                            match serde_json::from_slice::<ResolveResumeSpecRequest>(
+                                &call.payload_json,
+                            ) {
+                                Ok(req) => match ProviderId::parse(&req.provider_id) {
+                                    Some(provider_id) => {
+                                        match catalog
+                                            .resolve_resume_spec(&provider_id, &req.session_id)
+                                        {
+                                            Ok(spec) => {
+                                                let bytes = serde_json::to_vec(&spec)?;
+                                                client
+                                                    .respond_service_call(&call.call_id, &bytes)?;
+                                            }
+                                            Err((code, msg)) => {
+                                                client.respond_service_error(
+                                                    &call.call_id,
+                                                    code,
+                                                    &msg,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        client.respond_service_error(
+                                            &call.call_id,
+                                            "InvalidArgument",
+                                            "invalid provider_id",
+                                        )?;
+                                    }
+                                },
+                                Err(err) => {
+                                    client.respond_service_error(
+                                        &call.call_id,
+                                        "InvalidArgument",
+                                        &format!("invalid request payload: {err}"),
+                                    )?;
+                                }
+                            }
+                        }
+                        other => {
+                            client.respond_service_error(
+                                &call.call_id,
+                                "MethodNotFound",
+                                &format!("unknown method '{other}' on {AI_SESSIONS_SERVICE_ID}"),
+                            )?;
+                        }
+                    }
                 } else {
                     client.respond_service_error(
                         &call.call_id,
                         "MethodNotFound",
-                        &format!("service '{}' has no RPC handlers yet", call.service_id),
+                        &format!("unknown service '{}'", call.service_id),
                     )?;
                 }
             }
@@ -115,7 +178,7 @@ mod tests {
                 "kind": ["background-service"],
                 "min_corvid_version": "0.15.0",
                 "entrypoint": { "unix": "bin" },
-                "requires": ["ai.agents.v1"],
+                "requires": ["ai.agents.v1", "ai.sessions.v1"],
                 "permissions": ["service.consume"]
             }"#,
         )
@@ -130,7 +193,8 @@ mod tests {
                 "display_name": "Aider",
                 "osc_app_names": ["aider"],
                 "command_names": ["aider"],
-                "launchable": true
+                "launchable": true,
+                "resume_args": ["--restore", "{session_id}"]
             }"#,
         )
         .unwrap();
@@ -203,6 +267,51 @@ mod tests {
             .unwrap();
         assert_eq!(list.len(), 4);
         assert_eq!(list[3].id.as_str(), "aider");
+
+        let resumable: Vec<crate::providers::ProviderCatalogEntry> = consumer
+            .call_service_json(AI_SESSIONS_SERVICE_ID, "list_resumable_providers", &())
+            .unwrap();
+        let resumable_ids: Vec<&str> = resumable.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(resumable_ids, vec!["claude", "codex", "aider"]);
+
+        let spec: crate::providers::ResolvedResumeSpec = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "resolve_resume_spec",
+                &serde_json::json!({ "provider_id": "claude", "session_id": "ses_123" }),
+            )
+            .unwrap();
+        assert_eq!(spec.program, "claude");
+        assert_eq!(spec.argv, vec!["--resume", "ses_123"]);
+
+        let custom_spec: crate::providers::ResolvedResumeSpec = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "resolve_resume_spec",
+                &serde_json::json!({ "provider_id": "aider", "session_id": "ses_aider" }),
+            )
+            .unwrap();
+        assert_eq!(custom_spec.program, "aider");
+        assert_eq!(custom_spec.argv, vec!["--restore", "ses_aider"]);
+
+        assert!(
+            consumer
+                .call_service_json::<_, crate::providers::ResolvedResumeSpec>(
+                    AI_SESSIONS_SERVICE_ID,
+                    "resolve_resume_spec",
+                    &serde_json::json!({ "provider_id": "antigravity", "session_id": "agy_1" }),
+                )
+                .is_err()
+        );
+        assert!(
+            consumer
+                .call_service_json::<_, crate::providers::ResolvedResumeSpec>(
+                    AI_SESSIONS_SERVICE_ID,
+                    "resolve_resume_spec",
+                    &serde_json::json!({ "provider_id": "claude", "session_id": "-bad" }),
+                )
+                .is_err()
+        );
 
         handle.retire_plugin("corvid.ai-agents", None).unwrap();
         plugin_thread.join().unwrap();

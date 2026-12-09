@@ -343,6 +343,84 @@ impl OscAgents {
         true
     }
 
+    pub(crate) fn providers(&self) -> &ProviderRegistry {
+        &self.providers
+    }
+
+    pub(crate) fn provider_id_for_terminal(&self, terminal_id: Uuid) -> Option<ProviderId> {
+        let run = self.runs.get(&terminal_id)?;
+        run.provider_id
+            .clone()
+            .filter(|id| id.as_str() != ProviderId::TERMINAL)
+            .or_else(|| {
+                (run.run.identity.provider != Provider::Terminal)
+                    .then(|| ProviderId::from_provider(run.run.identity.provider))
+            })
+    }
+
+    pub(crate) fn record_session_id(
+        &mut self,
+        terminal_id: Uuid,
+        location: Location,
+        provider_id: Option<ProviderId>,
+        session_id: Option<String>,
+    ) -> bool {
+        match (provider_id, session_id) {
+            (Some(provider_id), Some(session_id)) => {
+                let known = provider_id
+                    .into_known_provider()
+                    .unwrap_or(Provider::Terminal);
+                let evidence = osc_evidence();
+                let run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
+                    run: AgentRun::new_osc(
+                        RunIdentity {
+                            id: terminal_id,
+                            terminal_id,
+                            launch_association: terminal_id,
+                            provider: known,
+                            provider_session: None,
+                            parent_run_id: None,
+                            actor: None,
+                        },
+                        evidence,
+                    ),
+                    provider_id: Some(provider_id.clone()),
+                    location,
+                    terminal_available: true,
+                });
+                let mut changed = false;
+                if run.location != location {
+                    run.location = location;
+                    changed = true;
+                }
+                if run.run.identity.provider_session.as_deref() != Some(session_id.as_str()) {
+                    run.run.identity.provider_session = Some(session_id);
+                    changed = true;
+                }
+                if run.provider_id.as_ref() != Some(&provider_id) {
+                    run.provider_id = Some(provider_id);
+                    run.run.identity.provider = known;
+                    changed = true;
+                }
+                if changed {
+                    self.dirty.insert(terminal_id);
+                }
+                changed
+            }
+            _ => {
+                let Some(run) = self.runs.get_mut(&terminal_id) else {
+                    return false;
+                };
+                if run.run.identity.provider_session.take().is_some() {
+                    self.dirty.insert(terminal_id);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub(crate) fn take_projections(&mut self) -> impl Iterator<Item = Projection> + '_ {
         std::mem::take(&mut self.dirty).into_iter().map(|id| {
             let entries = self.runs.get(&id).map_or_else(Vec::new, |record| {
