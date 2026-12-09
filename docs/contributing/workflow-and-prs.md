@@ -64,11 +64,15 @@ minor release ships, retire the previous `release/<major>.<minor>` branch.
    `v0.14.0`; repository admin privileges are required because the
    `release-branches` ruleset restricts branch creation) and push it to
    `origin`.
-2. Land fix PRs in dedicated task branches and Git worktrees targeting
-   `origin/release/<major>.<minor>` (prefer fixing on `main` first and
-   cherry-picking when practical, or target `release/<major>.<minor>` directly
-   for urgent hotfixes). Matching `main`-equivalent PR CI workflows run
-   automatically; merge with **squash merge** (or a **merge commit**).
+2. Land patch-release fix PRs in dedicated task branches and Git worktrees
+   targeting `origin/release/<major>.<minor>` by default, so fixes flow back to
+   `main` through the single back-merge in step 5 without duplicate cherry-pick
+   commits. Reserve fixing on `main` first and cherry-picking (or porting) for
+   exceptions—such as when `main` has heavily refactored the affected area or
+   the fix needs soak validation on `main` before patching. Bugs that do not
+   need an immediate patch release still target `main` directly. Matching
+   `main`-equivalent PR CI workflows run automatically; merge with **squash
+   merge** (or a **merge commit**).
 3. Open a release preparation PR targeting `release/<major>.<minor>` (for
    example `chore: prepare Corvid v0.14.1`) that updates `Cargo.toml`,
    `Cargo.lock`, and `deploy/release-notes.md`, which triggers **Checks /
