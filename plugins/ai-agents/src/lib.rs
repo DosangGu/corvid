@@ -1,14 +1,23 @@
+pub mod intelligence;
 pub mod providers;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
-    HostClient, HostEvent, HostEventReceiver, LauncherPresentation, PluginPermission,
+    HostClient, HostEvent, HostEventReceiver, HubClient, HubTopic, LauncherPresentation,
+    PluginPermission, ServiceCall,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::intelligence::{
+    AgentStateEngine, ClaimNotificationsRequest, ClaimNotificationsResponse, PinAgentRequest,
+    ResolveProviderRequest, ScoreRunsRequest, ScoreRunsResponse, TOPIC_AGENTS_UPDATED, now_unix_ms,
+    resolve_provider_metadata, score_run_priority,
+};
 use crate::providers::ProviderCatalog;
 
 #[derive(Deserialize)]
@@ -36,18 +45,76 @@ pub fn run_with_client(
     events: HostEventReceiver,
     providers_dir: Option<PathBuf>,
 ) -> Result<()> {
+    run_with_client_and_hub(client, events, providers_dir, None)
+}
+
+pub fn run_with_client_and_hub(
+    client: HostClient,
+    events: HostEventReceiver,
+    providers_dir: Option<PathBuf>,
+    hub_runtime_dir: Option<PathBuf>,
+) -> Result<()> {
     client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
 
-    let load_catalog = || match &providers_dir {
-        Some(dir) => ProviderCatalog::load_from_dir(dir),
-        None => ProviderCatalog::load_default(),
-    };
+    let engine = Arc::new(Mutex::new(AgentStateEngine::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut _hub_thread = None;
+
+    if let Some(hub_dir) = hub_runtime_dir {
+        let hub = HubClient::connect(&hub_dir, "corvid.ai-agents")?;
+        let mut sub = hub.subscribe(
+            &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+            true,
+        )?;
+        {
+            let mut guard = engine.lock().expect("agent state engine lock");
+            guard.apply_hub_events(sub.initial_events());
+        }
+        let engine_bg = Arc::clone(&engine);
+        let client_bg = client.clone();
+        let providers_bg = providers_dir.clone();
+        let stop_bg = Arc::clone(&stop);
+        _hub_thread = Some(
+            std::thread::Builder::new()
+                .name("corvid-ai-agents-hub".into())
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let Ok(Some(batch)) = sub.next_batch() else {
+                            break;
+                        };
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let snapshot = {
+                            let mut guard = engine_bg.lock().expect("agent state engine lock");
+                            if !guard.apply_hub_events(&batch) {
+                                None
+                            } else {
+                                let catalog = load_catalog(providers_bg.as_deref());
+                                Some(guard.snapshot(&catalog, now_unix_ms()))
+                            }
+                        };
+                        if let Some(snapshot) = snapshot
+                            && client_bg
+                                .publish_service_event_json(
+                                    AI_AGENTS_SERVICE_ID,
+                                    TOPIC_AGENTS_UPDATED,
+                                    &snapshot,
+                                )
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })?,
+        );
+    }
 
     while let Some(event) = events.next() {
         match event {
             HostEvent::ActionInvoked { action_id } => {
                 if action_id == LAUNCH_AGENT_ACTION {
-                    let catalog = load_catalog();
+                    let catalog = load_catalog(providers_dir.as_deref());
                     client.present_launcher(LauncherPresentation {
                         title: "Launch agent".to_owned(),
                         subtitle: None,
@@ -57,87 +124,8 @@ pub fn run_with_client(
                 }
             }
             HostEvent::ServiceCall(call) => {
-                if call.service_id == AI_AGENTS_SERVICE_ID {
-                    let catalog = load_catalog();
-                    match call.method.as_str() {
-                        "list_providers" => {
-                            let bytes = serde_json::to_vec(catalog.all())?;
-                            client.respond_service_call(&call.call_id, &bytes)?;
-                        }
-                        "list_launchable_providers" => {
-                            let bytes = serde_json::to_vec(&catalog.launchable())?;
-                            client.respond_service_call(&call.call_id, &bytes)?;
-                        }
-                        other => {
-                            client.respond_service_error(
-                                &call.call_id,
-                                "MethodNotFound",
-                                &format!("unknown method '{other}' on {AI_AGENTS_SERVICE_ID}"),
-                            )?;
-                        }
-                    }
-                } else if call.service_id == AI_SESSIONS_SERVICE_ID {
-                    let catalog = load_catalog();
-                    match call.method.as_str() {
-                        "list_resumable_providers" => {
-                            let bytes = serde_json::to_vec(&catalog.resumable())?;
-                            client.respond_service_call(&call.call_id, &bytes)?;
-                        }
-                        "resolve_resume_spec" => {
-                            match serde_json::from_slice::<ResolveResumeSpecRequest>(
-                                &call.payload_json,
-                            ) {
-                                Ok(req) => match ProviderId::parse(&req.provider_id) {
-                                    Some(provider_id) => {
-                                        match catalog
-                                            .resolve_resume_spec(&provider_id, &req.session_id)
-                                        {
-                                            Ok(spec) => {
-                                                let bytes = serde_json::to_vec(&spec)?;
-                                                client
-                                                    .respond_service_call(&call.call_id, &bytes)?;
-                                            }
-                                            Err((code, msg)) => {
-                                                client.respond_service_error(
-                                                    &call.call_id,
-                                                    code,
-                                                    &msg,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        client.respond_service_error(
-                                            &call.call_id,
-                                            "InvalidArgument",
-                                            "invalid provider_id",
-                                        )?;
-                                    }
-                                },
-                                Err(err) => {
-                                    client.respond_service_error(
-                                        &call.call_id,
-                                        "InvalidArgument",
-                                        &format!("invalid request payload: {err}"),
-                                    )?;
-                                }
-                            }
-                        }
-                        other => {
-                            client.respond_service_error(
-                                &call.call_id,
-                                "MethodNotFound",
-                                &format!("unknown method '{other}' on {AI_SESSIONS_SERVICE_ID}"),
-                            )?;
-                        }
-                    }
-                } else {
-                    client.respond_service_error(
-                        &call.call_id,
-                        "MethodNotFound",
-                        &format!("unknown service '{}'", call.service_id),
-                    )?;
-                }
+                let catalog = load_catalog(providers_dir.as_deref());
+                handle_service_call(&client, &engine, &catalog, &call)?;
             }
             HostEvent::Retire { .. } => break,
             HostEvent::OpenSurface { .. }
@@ -146,7 +134,206 @@ pub fn run_with_client(
         }
     }
 
+    stop.store(true, Ordering::Release);
     Ok(())
+}
+
+fn load_catalog(providers_dir: Option<&Path>) -> ProviderCatalog {
+    match providers_dir {
+        Some(dir) => ProviderCatalog::load_from_dir(dir),
+        None => ProviderCatalog::load_default(),
+    }
+}
+
+fn respond_json<T: Serialize + ?Sized>(
+    client: &HostClient,
+    call_id: &str,
+    value: &T,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    client.respond_service_call(call_id, &bytes)?;
+    Ok(())
+}
+
+fn handle_service_call(
+    client: &HostClient,
+    engine: &Arc<Mutex<AgentStateEngine>>,
+    catalog: &ProviderCatalog,
+    call: &ServiceCall,
+) -> Result<()> {
+    if call.service_id == AI_AGENTS_SERVICE_ID {
+        match call.method.as_str() {
+            "list_providers" => respond_json(client, &call.call_id, catalog.all()),
+            "list_launchable_providers" => {
+                respond_json(client, &call.call_id, &catalog.launchable())
+            }
+            "resolve_provider" => {
+                match serde_json::from_slice::<ResolveProviderRequest>(&call.payload_json) {
+                    Ok(req) => respond_json(
+                        client,
+                        &call.call_id,
+                        &resolve_provider_metadata(
+                            catalog,
+                            req.provider_id.as_deref(),
+                            req.wire_provider,
+                        ),
+                    ),
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            "get_snapshot" => {
+                let snap = engine
+                    .lock()
+                    .expect("agent state engine lock")
+                    .snapshot(catalog, now_unix_ms());
+                respond_json(client, &call.call_id, &snap)
+            }
+            "pin_agent" | "unpin_agent" => {
+                let pinning = call.method == "pin_agent";
+                match serde_json::from_slice::<PinAgentRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let (changed, snapshot) = {
+                            let mut guard = engine.lock().expect("agent state engine lock");
+                            let changed = if pinning {
+                                guard.pin(req.key)
+                            } else {
+                                guard.unpin(req.key)
+                            };
+                            let snapshot = changed.then(|| guard.snapshot(catalog, now_unix_ms()));
+                            (changed, snapshot)
+                        };
+                        if let Some(snapshot) = snapshot {
+                            let _ = client.publish_service_event_json(
+                                AI_AGENTS_SERVICE_ID,
+                                TOPIC_AGENTS_UPDATED,
+                                &snapshot,
+                            );
+                        }
+                        respond_json(
+                            client,
+                            &call.call_id,
+                            &serde_json::json!({ "changed": changed }),
+                        )
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            "claim_notifications" => {
+                match serde_json::from_slice::<ClaimNotificationsRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let claimed = engine
+                            .lock()
+                            .expect("agent state engine lock")
+                            .claim_notifications(req.keys);
+                        respond_json(
+                            client,
+                            &call.call_id,
+                            &ClaimNotificationsResponse { claimed },
+                        )
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            "score_runs" => match serde_json::from_slice::<ScoreRunsRequest>(&call.payload_json) {
+                Ok(req) => {
+                    let now = req.now_unix_ms.unwrap_or_else(now_unix_ms);
+                    let scores = req
+                        .runs
+                        .iter()
+                        .map(|run| score_run_priority(run, now))
+                        .collect();
+                    respond_json(client, &call.call_id, &ScoreRunsResponse { scores })
+                }
+                Err(err) => {
+                    client.respond_service_error(
+                        &call.call_id,
+                        "InvalidArgument",
+                        &format!("invalid request payload: {err}"),
+                    )?;
+                    Ok(())
+                }
+            },
+            other => {
+                client.respond_service_error(
+                    &call.call_id,
+                    "MethodNotFound",
+                    &format!("unknown method '{other}' on {AI_AGENTS_SERVICE_ID}"),
+                )?;
+                Ok(())
+            }
+        }
+    } else if call.service_id == AI_SESSIONS_SERVICE_ID {
+        match call.method.as_str() {
+            "list_resumable_providers" => respond_json(client, &call.call_id, &catalog.resumable()),
+            "resolve_resume_spec" => {
+                match serde_json::from_slice::<ResolveResumeSpecRequest>(&call.payload_json) {
+                    Ok(req) => match ProviderId::parse(&req.provider_id) {
+                        Some(provider_id) => {
+                            match catalog.resolve_resume_spec(&provider_id, &req.session_id) {
+                                Ok(spec) => respond_json(client, &call.call_id, &spec),
+                                Err((code, msg)) => {
+                                    client.respond_service_error(&call.call_id, code, &msg)?;
+                                    Ok(())
+                                }
+                            }
+                        }
+                        None => {
+                            client.respond_service_error(
+                                &call.call_id,
+                                "InvalidArgument",
+                                "invalid provider_id",
+                            )?;
+                            Ok(())
+                        }
+                    },
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            other => {
+                client.respond_service_error(
+                    &call.call_id,
+                    "MethodNotFound",
+                    &format!("unknown method '{other}' on {AI_SESSIONS_SERVICE_ID}"),
+                )?;
+                Ok(())
+            }
+        }
+    } else {
+        client.respond_service_error(
+            &call.call_id,
+            "MethodNotFound",
+            &format!("unknown service '{}'", call.service_id),
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
