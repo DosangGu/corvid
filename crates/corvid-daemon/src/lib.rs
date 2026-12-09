@@ -13,7 +13,10 @@ mod metadata;
 #[cfg(windows)]
 mod native_process;
 mod osc_agents;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod platform;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod plugins;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;
 mod projection;
@@ -119,6 +122,8 @@ async fn serve_daemon(
     if autostarted {
         handoff::recover(runtime.path(), &identity, &workspaces).await?;
     }
+    let plugins =
+        plugins::DaemonPlugins::start(runtime.path(), &identity, Arc::clone(&workspaces)).await;
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
     let incoming_upgrade = upgrade::listen(upgrade_socket.as_ref(), &identity);
@@ -172,6 +177,9 @@ async fn serve_daemon(
                 }
             }
         }
+    }
+    if let Some(plugins) = plugins {
+        plugins.shutdown().await;
     }
     crate::executor::time::timeout(COMMAND_TIMEOUT, controls.shutdown())
         .await

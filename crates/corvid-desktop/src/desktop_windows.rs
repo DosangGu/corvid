@@ -163,26 +163,21 @@ impl DesktopWindows {
         let epoch = Uuid::new_v4();
         let (hub_server, hub_handle) = HubServer::new(&hub_runtime_dir, hub_id, epoch, actions)?;
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
+        let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
         corvid_async::task::worker("corvid-hub-server", move |runtime| {
-            if let Err(error) = runtime.block_on(hub_server.run(hub_stop_rx, None)) {
+            if let Err(error) = runtime.block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx))) {
                 eprintln!("Corvid Hub server stopped: {error:#}");
             }
         })?;
 
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
-        let mut supervisor = PluginSupervisor::default();
-        for (plugin_id, error) in supervisor.spawn_background_services(
-            &registry,
-            &ext_runtime_dir,
-            Some(&hub_runtime_dir),
-        ) {
-            eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
-        }
+        let supervisor = PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
         let (ext_server, extension_handle, ext_events) =
-            ExtensionServer::new(&ext_runtime_dir, registry, hub_id, epoch)?;
+            ExtensionServer::new(&ext_runtime_dir, registry.clone(), hub_id, epoch)?;
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
+        let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         corvid_async::task::worker("corvid-ext-server", move |runtime| {
-            if let Err(error) = runtime.block_on(ext_server.run(ext_stop_rx, None)) {
+            if let Err(error) = runtime.block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx))) {
                 eprintln!("Corvid Extension server stopped: {error:#}");
             }
         })?;
@@ -197,6 +192,29 @@ impl DesktopWindows {
             supervisor,
             host_endpoints: HashMap::new(),
         });
+
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            let hub_ok = hub_ready_rx.recv().await.is_ok();
+            let ext_ok = ext_ready_rx.recv().await.is_ok();
+            if !hub_ok || !ext_ok {
+                return;
+            }
+            cx.update(|_| {
+                let mut guard = windows.0.plugins.borrow_mut();
+                let Some(services) = guard.as_mut() else {
+                    return;
+                };
+                for (plugin_id, error) in services.supervisor.spawn_background_services(
+                    &registry,
+                    &services.extension_runtime_dir,
+                    Some(&services.hub_runtime_dir),
+                ) {
+                    eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
+                }
+            });
+        })
+        .detach();
 
         let windows = self.clone();
         cx.spawn(async move |cx| {

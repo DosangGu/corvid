@@ -1,18 +1,23 @@
+pub mod builtin;
 pub mod catalog;
 pub mod discovery;
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub mod host;
 pub mod installer;
 pub mod manifest;
 pub mod permissions;
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub mod server;
 pub mod state;
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
 #[cfg(feature = "host-runtime")]
 pub mod surface;
 
+pub use builtin::{
+    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
+    builtin_agent_deck_manifest,
+};
 pub use catalog::{
     CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
     GitHubRelease, ParsedGitHubRepo, PreparedPluginPackage, RegistryIndex, ReleaseAsset,
@@ -25,7 +30,7 @@ pub use discovery::{
     DiscoveredPlugin, ENV_PLUGINS_DIR, default_plugin_dirs, discover_in_dirs,
     primary_user_plugins_dir, resolve_entrypoint,
 };
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub use host::{
     ActionOrigin, CommandEntryState, ExtensionRegistry, SettingsEntryState, ToolbarItemState,
 };
@@ -41,19 +46,16 @@ pub use manifest::{
     ToolbarContribution,
 };
 pub use permissions::PluginPermission;
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionServer, ExtensionServerHandle,
     ExtensionServerStream, connect_extension,
 };
 pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
-#[cfg(feature = "host-runtime")]
+#[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
     ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
-    PluginSupervisor,
+    ExecutableFingerprint, PluginSupervisor, executable_fingerprint,
 };
 #[cfg(feature = "host-runtime")]
-pub use surface::{
-    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
-    ExtensionHostSettings, FocusRequest, PluginSurfaceJob, builtin_agent_deck_manifest,
-};
+pub use surface::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};

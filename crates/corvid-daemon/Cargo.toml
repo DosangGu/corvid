@@ -21,6 +21,7 @@ compio = []
 
 [dependencies]
 corvid-async.workspace = true
+async-channel.workspace = true
 compio = { workspace = true, features = ["macros", "signal"] }
 futures-util.workspace = true
 anyhow.workspace = true
@@ -28,7 +29,8 @@ base64.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
 corvid-core.workspace = true
-corvid-extension-host = { workspace = true, default-features = false }
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
+corvid-hub.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio"] }
 corvid-vt.workspace = true
 dunce.workspace = true

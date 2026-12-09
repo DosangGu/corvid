@@ -55,6 +55,9 @@ pub(crate) async fn serve_daemon(
     if autostarted {
         handoff::recover(runtime_path, &identity, &workspaces).await?;
     }
+    let plugins =
+        crate::plugins::DaemonPlugins::start(runtime_path, &identity, Arc::clone(&workspaces))
+            .await;
     let upgrade_pipe = if autostarted {
         Some(Listener::bind(&runtime, DaemonPipe::Upgrade)?)
     } else {
@@ -110,6 +113,9 @@ pub(crate) async fn serve_daemon(
                 }
             }
         }
+    }
+    if let Some(plugins) = plugins {
+        plugins.shutdown().await;
     }
     crate::executor::time::timeout(COMMAND_TIMEOUT, controls.shutdown())
         .await

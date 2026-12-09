@@ -106,6 +106,7 @@ enum OutboundCommand {
     },
     Retire {
         controller_id: Option<String>,
+        close_session: bool,
     },
 }
 
@@ -139,10 +140,32 @@ impl ExtensionServerHandle {
     pub fn replace_registry(&self, mut registry: ExtensionRegistry) {
         let retire_txs: Vec<async_channel::Sender<OutboundCommand>> = {
             let mut inner = self.inner.lock().unwrap();
+            let retired_ids: HashSet<String> = inner
+                .peers
+                .keys()
+                .filter(|plugin_id| {
+                    if !registry.is_enabled(plugin_id) {
+                        return true;
+                    }
+                    let old_perms = inner
+                        .registry
+                        .plugins()
+                        .iter()
+                        .find(|p| p.manifest.id == **plugin_id)
+                        .map(|p| &p.manifest.permissions);
+                    let new_perms = registry
+                        .plugins()
+                        .iter()
+                        .find(|p| p.manifest.id == **plugin_id)
+                        .map(|p| &p.manifest.permissions);
+                    old_perms != new_perms
+                })
+                .cloned()
+                .collect();
             let connected: HashSet<String> = inner
                 .peers
                 .iter()
-                .filter(|(_, peer)| !peer.tx.is_closed())
+                .filter(|(id, peer)| !peer.tx.is_closed() && !retired_ids.contains(*id))
                 .map(|(id, _)| id.clone())
                 .collect();
             registry.preserve_live_toolbar_items_from(&inner.registry, &connected);
@@ -150,16 +173,16 @@ impl ExtensionServerHandle {
                 .pending_actions
                 .retain(|plugin_id, _| registry.is_enabled(plugin_id));
             inner.registry = registry;
-            inner
-                .peers
-                .iter()
-                .filter(|(plugin_id, _)| !inner.registry.is_enabled(plugin_id))
-                .map(|(_, peer)| peer.tx.clone())
+            retired_ids
+                .into_iter()
+                .filter_map(|id| inner.peers.remove(&id))
+                .map(|peer| peer.tx)
                 .collect()
         };
         for tx in retire_txs {
             let _ = tx.try_send(OutboundCommand::Retire {
                 controller_id: None,
+                close_session: true,
             });
         }
     }
@@ -232,19 +255,37 @@ impl ExtensionServerHandle {
     }
 
     pub fn retire_plugin(&self, plugin_id: &str, controller_id: Option<String>) -> Result<()> {
-        self.send_to(plugin_id, OutboundCommand::Retire { controller_id })
+        self.send_to(
+            plugin_id,
+            OutboundCommand::Retire {
+                controller_id,
+                close_session: false,
+            },
+        )
     }
 
-    pub fn retire_all(&self) {
-        let peers: Vec<async_channel::Sender<OutboundCommand>> = {
-            let inner = self.inner.lock().unwrap();
-            inner.peers.values().map(|p| p.tx.clone()).collect()
+    pub fn retire_all(&self) -> HashSet<String> {
+        let peers: Vec<(String, async_channel::Sender<OutboundCommand>)> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .peers
+                .drain()
+                .map(|(id, peer)| (id, peer.tx))
+                .collect()
         };
-        for tx in peers {
-            let _ = tx.try_send(OutboundCommand::Retire {
-                controller_id: None,
-            });
+        let mut notified = HashSet::new();
+        for (id, tx) in peers {
+            if tx
+                .try_send(OutboundCommand::Retire {
+                    controller_id: None,
+                    close_session: true,
+                })
+                .is_ok()
+            {
+                notified.insert(id);
+            }
         }
+        notified
     }
 
     fn send_to(&self, plugin_id: &str, cmd: OutboundCommand) -> Result<()> {
@@ -552,6 +593,7 @@ async fn serve_peer(
     });
 
     let mut next_server_req: u64 = 1;
+    let mut server_closed = false;
     loop {
         corvid_async::select! {
             incoming = in_rx.recv() => {
@@ -599,17 +641,31 @@ async fn serve_peer(
                         controller_id,
                         register_desktop,
                     }),
-                    OutboundCommand::Retire { controller_id } => Body::RetirePlugin(RetirePlugin {
-                        plugin_id: plugin_id.clone(),
+                    OutboundCommand::Retire {
                         controller_id,
-                    }),
+                        close_session,
+                    } => {
+                        let body = Body::RetirePlugin(RetirePlugin {
+                            plugin_id: plugin_id.clone(),
+                            controller_id,
+                        });
+                        send_reply(&session, &mut writer, Some(req_id), body).await?;
+                        if close_session {
+                            server_closed = true;
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 send_reply(&session, &mut writer, Some(req_id), body).await?;
             }
         }
     }
+    drop(writer);
     drop(in_rx);
-    let _ = reader_task.await;
+    if !server_closed {
+        let _ = reader_task.await;
+    }
 
     let mut inner = handle.inner.lock().unwrap();
     if inner
@@ -1039,6 +1095,99 @@ mod tests {
             .unwrap();
         let denied = reader.next_envelope().await.unwrap().unwrap();
         assert!(matches!(denied.body, Some(Body::Error(_))));
+
+        drop(writer);
+        drop(reader);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn replace_registry_retires_and_closes_peer_when_permissions_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let pdir = plugins_dir.join("perm-plugin");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let write_manifest = |perms: &str| {
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "community.perm-plugin",
+                        "name": "Perm Plugin",
+                        "version": "0.1.0",
+                        "publisher": "community",
+                        "trust": "user",
+                        "kind": ["background-service"],
+                        "min_corvid_version": "0.14.0",
+                        "entrypoint": {{ "unix": "bin" }},
+                        "permissions": {perms}
+                    }}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_manifest(r#"["read.hosts", "read.agents"]"#);
+
+        let reg_1 = ExtensionRegistry::from_discovered(crate::discovery::discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        let (server, handle, _events) =
+            ExtensionServer::new(&runtime, reg_1, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "ext-hello".into(),
+            Some("community.perm-plugin".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+        writer
+            .envelope(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "community.perm-plugin".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec![],
+                }),
+            ))
+            .await
+            .unwrap();
+        let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+        assert!(handle.is_connected("community.perm-plugin"));
+
+        write_manifest(r#"["read.hosts"]"#);
+        let reg_2 = ExtensionRegistry::from_discovered(crate::discovery::discover_in_dirs(
+            &[],
+            &[plugins_dir],
+        ));
+        handle.replace_registry(reg_2);
+
+        let retired = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(retired.body, Some(Body::RetirePlugin(_))));
+        assert!(
+            reader.next_envelope().await.unwrap().is_none(),
+            "session should close after RetirePlugin on permission change"
+        );
+        assert!(!handle.is_connected("community.perm-plugin"));
 
         drop(writer);
         drop(reader);
