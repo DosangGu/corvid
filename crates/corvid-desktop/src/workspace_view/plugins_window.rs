@@ -4,12 +4,13 @@ use super::*;
 use anyhow::Context as _;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost};
 use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER, PluginInventoryRecord,
-    PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage, RegistryIndex,
-    builtin_agent_deck_manifest, current_plugin_target, default_plugin_dirs,
-    download_and_verify_release, enabled_dependents_of, ensure_first_party_github_repo,
-    fetch_registry, install_verified_archive, is_first_party_github_owner, list_installed_plugins,
-    parse_github_repo, primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
+    AGENT_DECK_PLUGIN_ID, AI_AGENTS_PLUGIN_ID, CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER,
+    PluginInventoryRecord, PluginScope, PluginStoreState, PluginTrust, PreparedPluginPackage,
+    RegistryIndex, builtin_agent_deck_manifest, builtin_ai_agents_manifest, current_plugin_target,
+    default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
+    ensure_first_party_github_repo, fetch_registry, install_verified_archive,
+    is_first_party_github_owner, list_installed_plugins, parse_github_repo,
+    primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
 };
 use gpui::{Bounds, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size};
 
@@ -1612,6 +1613,27 @@ fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
     let mut records = list_installed_plugins(&bundled, &user_dir)?;
     if !records.iter().any(|r| r.id == AGENT_DECK_PLUGIN_ID) {
         let manifest = builtin_agent_deck_manifest();
+        records.insert(
+            0,
+            PluginInventoryRecord {
+                id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
+                publisher: manifest.publisher,
+                trust: manifest.trust,
+                kind: manifest.kind,
+                scope: manifest.scope,
+                permissions: manifest.permissions,
+                provides: manifest.provides,
+                requires: manifest.requires,
+                enabled: true,
+                executable_present: true,
+                description: manifest.contributions.settings.map(|s| s.description),
+            },
+        );
+    }
+    if !records.iter().any(|r| r.id == AI_AGENTS_PLUGIN_ID) {
+        let manifest = builtin_ai_agents_manifest();
         records.insert(
             0,
             PluginInventoryRecord {

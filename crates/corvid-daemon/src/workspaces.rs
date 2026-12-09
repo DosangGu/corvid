@@ -112,6 +112,14 @@ impl Active {
 }
 
 #[derive(Clone)]
+pub(crate) enum LaunchTarget {
+    CreateTab(String),
+    Split(Axis),
+    SplitPane(Uuid, Axis),
+    Open(Location),
+}
+
+#[derive(Clone)]
 pub(crate) enum Destination {
     Exact(Location),
     Open(Location, Option<Provider>),
@@ -119,6 +127,12 @@ pub(crate) enum Destination {
     CreateTab(String, Option<Provider>),
     Split(Axis, Option<Provider>),
     SplitPane(Uuid, Axis, Option<Provider>),
+    LaunchAgentId {
+        target: LaunchTarget,
+        provider: Provider,
+        program: String,
+        label: String,
+    },
     Tab(TabCommand),
 }
 
@@ -152,6 +166,7 @@ pub(crate) struct Workspaces {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
+    agent_launcher_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) struct Registry {
@@ -258,7 +273,18 @@ impl Workspaces {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
+            agent_launcher_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    pub(crate) fn agent_launcher_enabled(&self) -> bool {
+        self.agent_launcher_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_agent_launcher_enabled(&self, enabled: bool) {
+        self.agent_launcher_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn enable_terminal_hosts(mut self, runtime: &Path) -> Result<Self> {
@@ -434,6 +460,8 @@ impl Workspaces {
             mpsc::Sender<Provider>,
         >,
     ) -> Result<Active, AttachFailure> {
+        target.keymap.agent_launcher =
+            target.keymap.agent_launcher && self.agent_launcher_enabled();
         let mut checked = None;
         let ReservedAttach {
             location,
@@ -2027,6 +2055,50 @@ fn resolve_switch(
                 })
                 .map(|pane| (pane, None)))
         }
+        Destination::LaunchAgentId {
+            target,
+            provider,
+            program,
+            label,
+        } => {
+            let mut launch = new_launch(Some(provider));
+            launch.provider_program = Some(program);
+            launch.provider_label = Some(label.clone());
+            let inherited = saved_directory(layout, old.location);
+            let layout = Arc::make_mut(layout);
+            let location = match target {
+                LaunchTarget::CreateTab(tab_label) => {
+                    let resolved_label = if tab_label.is_empty() {
+                        label
+                    } else {
+                        tab_label
+                    };
+                    layout.add_tab(old.location.workspace, resolved_label)
+                }
+                LaunchTarget::Split(axis) => layout.split_pane(old.location, axis),
+                LaunchTarget::SplitPane(pane, axis) => layout.split_pane(
+                    Location {
+                        pane,
+                        ..old.location
+                    },
+                    axis,
+                ),
+                LaunchTarget::Open(loc) => {
+                    if !layout.contains(loc) {
+                        return Err(target_gone().into());
+                    }
+                    let mut launch = launch;
+                    launch.if_empty = true;
+                    launch.cwd =
+                        CwdPaths::for_launch(layout, loc, &launch, None).resolved(checked)?;
+                    return Ok(Some((loc, Some(launch))));
+                }
+            }
+            .map_err(|_| invalid_layout())?;
+            let fallback = inherited.map(CwdFallback::Inherited);
+            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
+            Ok(Some((location, Some(launch))))
+        }
         Destination::Tab(command) => {
             Ok(select_tab(registry, layout, old, command).map(|location| (location, None)))
         }
@@ -2079,6 +2151,7 @@ fn new_launch(provider: Option<Provider>) -> Launch {
         cwd: None,
         provider,
         if_empty: false,
+        ..Default::default()
     }
 }
 

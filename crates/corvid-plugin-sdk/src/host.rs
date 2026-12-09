@@ -7,9 +7,9 @@ use compio::time::timeout;
 use corvid_extension_host::{PluginPermission, connect_extension};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    CallService, FocusDesktopTarget, PluginRetired, PluginSurfaceOpened, PublishServiceEvent,
-    RegisterPlugin, RegisterService, RemoveToolbarItem, ServiceResponse, SubscribeService,
-    UpsertToolbarItem,
+    CallService, FocusDesktopTarget, PluginLauncherItem, PluginRetired, PluginSurfaceOpened,
+    PresentPluginLauncher, PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem,
+    ServiceResponse, SubscribeService, UpsertToolbarItem,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::env::PluginEnv;
 use crate::error::SdkError;
-use crate::types::{FocusTarget, HostEvent, ServiceCall, ServiceEvent, ToolbarItem};
+use crate::types::{
+    FocusTarget, HostEvent, LauncherPresentation, ServiceCall, ServiceEvent, ToolbarItem,
+};
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
 
@@ -70,6 +72,10 @@ enum HostCommand {
         service_id: String,
         topic: String,
         payload_json: Vec<u8>,
+        reply: ReplyTx<()>,
+    },
+    PresentLauncher {
+        presentation: LauncherPresentation,
         reply: ReplyTx<()>,
     },
 }
@@ -455,6 +461,24 @@ impl HostClient {
         self.publish_service_event_async(service_id, topic, &bytes)
             .await
     }
+
+    pub fn present_launcher(&self, presentation: LauncherPresentation) -> Result<(), SdkError> {
+        self.call_sync(|reply| HostCommand::PresentLauncher {
+            presentation,
+            reply,
+        })
+    }
+
+    pub async fn present_launcher_async(
+        &self,
+        presentation: LauncherPresentation,
+    ) -> Result<(), SdkError> {
+        self.call_async(|reply| HostCommand::PresentLauncher {
+            presentation,
+            reply,
+        })
+        .await
+    }
 }
 
 async fn run_host_session(
@@ -779,6 +803,28 @@ async fn run_host_session(
                             service_id,
                             topic,
                             payload_json,
+                        }),
+                        PendingReply::Unit(reply),
+                    ),
+                    HostCommand::PresentLauncher {
+                        presentation,
+                        reply,
+                    } => (
+                        Body::PresentPluginLauncher(PresentPluginLauncher {
+                            plugin_id: plugin_id.to_owned(),
+                            title: presentation.title,
+                            subtitle: presentation.subtitle,
+                            leader_key: presentation.leader_key,
+                            items: presentation
+                                .items
+                                .into_iter()
+                                .map(|item| PluginLauncherItem {
+                                    id: item.id,
+                                    label: item.label,
+                                    detail: item.detail,
+                                    provider_id: item.provider_id,
+                                })
+                                .collect(),
                         }),
                         PendingReply::Unit(reply),
                     ),

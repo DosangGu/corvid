@@ -5,11 +5,12 @@ use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
 use crate::builtin::{
-    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
-    builtin_agent_deck_manifest,
+    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID, AI_AGENTS_PLUGIN_ID,
+    builtin_agent_deck_manifest, builtin_ai_agents_manifest,
 };
 use crate::discovery::{
     DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
+    resolve_entrypoint,
 };
 use crate::manifest::{PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
@@ -85,6 +86,7 @@ impl ExtensionRegistry {
                 },
             );
         }
+        seed_builtin_ai_agents(&mut plugins, current_exe);
         let disabled = primary_user_plugins_dir()
             .ok()
             .and_then(|dir| PluginStoreState::load(&dir).ok())
@@ -96,7 +98,31 @@ impl ExtensionRegistry {
     pub fn discover_for_scope(current_exe: Option<&Path>, scope: PluginScope) -> Self {
         let (bundled, user) = default_plugin_dirs(current_exe);
         let state_dir = primary_user_plugins_dir().ok();
-        Self::discover_in_dirs_for_scope(&bundled, &user, state_dir.as_deref(), scope)
+        let mut plugins: Vec<DiscoveredPlugin> = discover_in_dirs(&bundled, &user)
+            .into_iter()
+            .filter(|plugin| plugin.manifest.supports_scope(scope))
+            .collect();
+        if scope == PluginScope::Local
+            && !plugins
+                .iter()
+                .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
+        {
+            plugins.insert(
+                0,
+                DiscoveredPlugin {
+                    manifest: builtin_agent_deck_manifest(),
+                    root_dir: PathBuf::new(),
+                    executable: None,
+                },
+            );
+        }
+        seed_builtin_ai_agents(&mut plugins, current_exe);
+        let disabled = state_dir
+            .as_deref()
+            .and_then(|dir| PluginStoreState::load(dir).ok())
+            .map(|state| state.disabled)
+            .unwrap_or_default();
+        Self::from_discovered_with_disabled(plugins, disabled)
     }
 
     pub fn discover_in_dirs_for_scope(
@@ -525,6 +551,27 @@ impl ExtensionRegistry {
         );
         Ok(())
     }
+}
+
+fn seed_builtin_ai_agents(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Option<&Path>) {
+    if plugins
+        .iter()
+        .any(|plugin| plugin.manifest.id == AI_AGENTS_PLUGIN_ID)
+    {
+        return;
+    }
+    let manifest = builtin_ai_agents_manifest();
+    let executable = current_exe
+        .and_then(Path::parent)
+        .and_then(|dir| resolve_entrypoint(dir, &manifest.entrypoint));
+    plugins.insert(
+        0,
+        DiscoveredPlugin {
+            manifest,
+            root_dir: PathBuf::new(),
+            executable,
+        },
+    );
 }
 
 #[cfg(test)]

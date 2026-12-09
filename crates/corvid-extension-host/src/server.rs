@@ -17,8 +17,8 @@ use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
     EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole,
     MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, PeerRole,
-    ProtocolFault, Session, accept_hello, valid_service_id, valid_service_method,
-    valid_service_topic, valid_toolbar_item,
+    ProtocolFault, Session, accept_hello, valid_plugin_launcher, valid_service_id,
+    valid_service_method, valid_service_topic, valid_toolbar_item,
 };
 use uuid::Uuid;
 
@@ -79,6 +79,23 @@ pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStre
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherItemState {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherState {
+    pub plugin_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub leader_key: Option<String>,
+    pub items: Vec<PluginLauncherItemState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -99,6 +116,7 @@ pub enum ExtensionHostEvent {
         agent_run_id: Option<Uuid>,
         pane_id: Option<Uuid>,
     },
+    LauncherPresented(PluginLauncherState),
 }
 
 enum OutboundCommand {
@@ -1490,6 +1508,56 @@ fn handle_rpc(
             }
             Some(Body::Pong(Pong {}))
         }
+        Body::PresentPluginLauncher(launcher) => {
+            if !granted.contains(&PluginPermission::ActionLaunchPane) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if launcher.plugin_id != plugin_id || !valid_plugin_launcher(&launcher) {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin launcher payload")
+                        .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let state = PluginLauncherState {
+                plugin_id: launcher.plugin_id,
+                title: launcher.title,
+                subtitle: launcher.subtitle,
+                leader_key: launcher.leader_key,
+                items: launcher
+                    .items
+                    .into_iter()
+                    .map(|item| PluginLauncherItemState {
+                        id: item.id,
+                        label: item.label,
+                        detail: item.detail,
+                        provider_id: item.provider_id,
+                    })
+                    .collect(),
+            };
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::LauncherPresented(state));
+            Some(Body::Pong(Pong {}))
+        }
         _ => Some(Body::Error(
             ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
                 .into_wire(),
@@ -2149,6 +2217,127 @@ mod tests {
         drop(cons_r);
         drop(prov_w2);
         drop(prov_r2);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn present_plugin_launcher_enforces_permission_and_validates_items() {
+        use corvid_protocol::wire::{PluginLauncherItem, PresentPluginLauncher};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let pdir = plugins_dir.join("launcher");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "permissions": ["action.launch_pane"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, _handle, events) =
+            ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "hello-launcher".into(),
+            Some("corvid.ai-agents".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+        writer
+            .envelope(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.ai-agents".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["action.launch_pane".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        let _ = reader.next_envelope().await.unwrap().unwrap();
+        let _ = events.recv().await.unwrap();
+
+        writer
+            .envelope(&session.envelope(
+                Some("launch-1".into()),
+                Body::PresentPluginLauncher(PresentPluginLauncher {
+                    plugin_id: "corvid.ai-agents".into(),
+                    title: "Launch agent".into(),
+                    subtitle: None,
+                    leader_key: Some("a".into()),
+                    items: vec![PluginLauncherItem {
+                        id: "claude".into(),
+                        label: "Claude Code".into(),
+                        detail: Some("claude".into()),
+                        provider_id: "claude".into(),
+                    }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ExtensionHostEvent::LauncherPresented(l) if l.items.len() == 1 && l.items[0].provider_id == "claude"
+        ));
+
+        // Invalid provider_id must be rejected.
+        writer
+            .envelope(&session.envelope(
+                Some("launch-bad".into()),
+                Body::PresentPluginLauncher(PresentPluginLauncher {
+                    plugin_id: "corvid.ai-agents".into(),
+                    title: "Launch agent".into(),
+                    subtitle: None,
+                    leader_key: Some("a".into()),
+                    items: vec![PluginLauncherItem {
+                        id: "bad".into(),
+                        label: "Bad".into(),
+                        detail: None,
+                        provider_id: "Bad/Id".into(),
+                    }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        drop(writer);
+        drop(reader);
         drop(stop_tx);
         task.await.unwrap().unwrap();
     }

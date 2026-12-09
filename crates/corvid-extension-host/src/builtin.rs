@@ -10,6 +10,11 @@ pub const AGENT_DECK_PLUGIN_ID: &str = "corvid.agent-deck";
 pub const AGENT_DECK_TOOLBAR_ITEM_ID: &str = "agents-button";
 pub const AGENT_DECK_OPEN_ACTION: &str = "open_surface";
 
+pub const AI_AGENTS_PLUGIN_ID: &str = "corvid.ai-agents";
+pub const AI_AGENTS_LAUNCH_ACTION: &str = "launch_agent";
+pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
+pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
+
 pub fn builtin_agent_deck_manifest() -> PluginManifest {
     PluginManifest {
         schema_version: SCHEMA_VERSION,
@@ -63,6 +68,47 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
     }
 }
 
+pub fn builtin_ai_agents_manifest() -> PluginManifest {
+    PluginManifest {
+        schema_version: SCHEMA_VERSION,
+        id: AI_AGENTS_PLUGIN_ID.into(),
+        name: "AI Agents".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        publisher: "corvid".into(),
+        trust: PluginTrust::Bundled,
+        kind: vec![PluginKind::BackgroundService],
+        scope: BTreeSet::from([PluginScope::Local, PluginScope::Remote]),
+        min_corvid_version: "0.15.0".into(),
+        entrypoint: PluginEntrypoint {
+            unix: Some("corvid-ai-agents".into()),
+            windows: Some("corvid-ai-agents.exe".into()),
+            macos_app: None,
+            args: Vec::new(),
+        },
+        permissions: BTreeSet::from([
+            PluginPermission::ReadHosts,
+            PluginPermission::ReadAgents,
+            PluginPermission::ReadAttention,
+            PluginPermission::ServiceProvide,
+            PluginPermission::ActionLaunchPane,
+            PluginPermission::ActionRestoreSession,
+            PluginPermission::UiCommands,
+        ]),
+        provides: BTreeSet::from([AI_AGENTS_SERVICE_ID.into(), AI_SESSIONS_SERVICE_ID.into()]),
+        requires: BTreeSet::new(),
+        contributions: PluginContributions {
+            toolbar: Vec::new(),
+            settings: None,
+            commands: vec![CommandContribution {
+                id: "launch-agent".into(),
+                title: "Launch agent".into(),
+                action: Some(AI_AGENTS_LAUNCH_ACTION.into()),
+                leader_key: Some("a".into()),
+            }],
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -76,5 +122,14 @@ mod tests {
         let loaded = PluginManifest::load_from_file(&manifest_path, PluginTrust::Bundled)
             .expect("plugins/agent-deck/plugin.json should load cleanly");
         assert_eq!(loaded, builtin_agent_deck_manifest());
+    }
+
+    #[test]
+    fn bundled_ai_agents_plugin_json_matches_builtin_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/ai-agents/plugin.json");
+        let loaded = PluginManifest::load_from_file(&manifest_path, PluginTrust::Bundled)
+            .expect("plugins/ai-agents/plugin.json should load cleanly");
+        assert_eq!(loaded, builtin_ai_agents_manifest());
     }
 }

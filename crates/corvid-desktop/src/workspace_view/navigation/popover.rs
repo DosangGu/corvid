@@ -1,7 +1,7 @@
 use super::super::*;
-use super::{Command, Overlay, collect_panes};
-use corvid_core::agent::Provider;
+use super::{Command, LeaderEntry, Overlay, collect_panes};
 use corvid_core::navigation::{KeyHint, agent_launcher_hints, pane_mode_hints, tab_mode_hints};
+use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::TabStep;
 use gpui::{AnyElement, ElementId, MouseButton};
 
@@ -32,7 +32,23 @@ impl WorkspaceView {
                 tab_id,
             }) => self.tabs_popover(workspace_id, tab_id, window, cx),
             Some(Overlay::Panes(target)) => self.panes_popover(target, window, cx),
-            Some(Overlay::Agents { index }) => Some(self.agents_popover(*index, window, cx)),
+            Some(Overlay::PluginLauncher {
+                plugin_id,
+                title,
+                subtitle,
+                leader_key,
+                items,
+                index,
+            }) => Some(self.plugin_launcher_popover(
+                plugin_id,
+                title,
+                subtitle.as_deref(),
+                leader_key.as_deref(),
+                items,
+                *index,
+                window,
+                cx,
+            )),
             Some(Overlay::Commands { query, index }) => {
                 Some(self.commands_popover(query, *index, window, cx))
             }
@@ -42,19 +58,39 @@ impl WorkspaceView {
 
     fn leader_popover(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let rows = self
-            .leader_commands()
+            .leader_entries()
             .into_iter()
             .enumerate()
-            .map(|(row, command)| {
-                let mut key_buf = [0u8; 4];
-                let key = command.key().encode_utf8(&mut key_buf).to_owned();
-                popover_row(("leader-command-row", row), false)
-                    .child(div().flex_1().min_w_0().truncate().child(command.label()))
+            .map(|(row, entry)| match entry {
+                LeaderEntry::Core(command) => {
+                    let mut key_buf = [0u8; 4];
+                    let key = command.key().encode_utf8(&mut key_buf).to_owned();
+                    popover_row(("leader-command-row", row), false)
+                        .child(div().flex_1().min_w_0().truncate().child(command.label()))
+                        .child(key_badge(key))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.run_command(Command::Workspace(command), window, cx);
+                        }))
+                        .into_any_element()
+                }
+                LeaderEntry::Plugin {
+                    plugin_id,
+                    action_id,
+                    title,
+                    key,
+                } => popover_row(("leader-command-row", row), false)
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(key_badge(key))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.run_command(Command::Workspace(command), window, cx);
+                        view.invoke_plugin_action(
+                            &plugin_id,
+                            &action_id,
+                            corvid_extension_host::ActionOrigin::Command,
+                            window,
+                            cx,
+                        );
                     }))
-                    .into_any_element()
+                    .into_any_element(),
             })
             .collect();
         popover_shell(
@@ -317,18 +353,40 @@ impl WorkspaceView {
         ))
     }
 
-    fn agents_popover(
+    #[expect(clippy::too_many_arguments)]
+    fn plugin_launcher_popover(
         &self,
+        plugin_id: &str,
+        title: &str,
+        subtitle: Option<&str>,
+        leader_key: Option<&str>,
+        items: &[PluginLauncherItemState],
         index: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let rows = Provider::LAUNCHABLE
+        let rows = items
             .iter()
             .enumerate()
-            .map(|(row, &provider)| {
+            .map(|(row, item)| {
+                let plugin_id_tab = plugin_id.to_owned();
+                let plugin_id_r = plugin_id.to_owned();
+                let plugin_id_d = plugin_id.to_owned();
+                let provider_tab = item.provider_id.clone();
+                let provider_r = item.provider_id.clone();
+                let provider_d = item.provider_id.clone();
+                let mut left = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(ui_px(6.))
+                    .child(div().min_w_0().truncate().child(item.label.clone()));
+                if let Some(detail) = &item.detail {
+                    left = left.child(muted_tag(detail.clone()));
+                }
                 popover_row(("launch-agent-row", row), row == index)
-                    .child(provider.label())
+                    .child(left)
                     .child(
                         div()
                             .flex()
@@ -339,8 +397,9 @@ impl WorkspaceView {
                                 action_chip(("launch-agent-split-r", row), "Split →", true)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
-                                        view.launch_agent(
-                                            provider,
+                                        view.launch_agent_by_id(
+                                            &plugin_id_r,
+                                            &provider_r,
                                             Target::SplitAxis(SplitAxis::Horizontal as i32),
                                             window,
                                             cx,
@@ -351,8 +410,9 @@ impl WorkspaceView {
                                 action_chip(("launch-agent-split-d", row), "Split ↓", true)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
-                                        view.launch_agent(
-                                            provider,
+                                        view.launch_agent_by_id(
+                                            &plugin_id_d,
+                                            &provider_d,
                                             Target::SplitAxis(SplitAxis::Vertical as i32),
                                             window,
                                             cx,
@@ -361,19 +421,34 @@ impl WorkspaceView {
                             ),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.launch_agent(provider, Target::TabLabel(String::new()), window, cx);
+                        view.launch_agent_by_id(
+                            &plugin_id_tab,
+                            &provider_tab,
+                            Target::TabLabel(String::new()),
+                            window,
+                            cx,
+                        );
                     }))
                     .into_any_element()
             })
             .collect();
 
+        let shortcut = leader_key
+            .map(|k| format!("Ctrl+] {k}"))
+            .unwrap_or_default();
         popover_shell(
             "command-popover-agents",
             window,
-            "Launch agent",
-            "Ctrl+] a",
+            title.to_owned(),
+            shortcut,
             None,
-            None,
+            subtitle.map(|s| {
+                div()
+                    .text_size(ui_px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(s.to_owned())
+                    .into_any_element()
+            }),
             rows,
             agent_launcher_hints(true),
         )
@@ -448,8 +523,8 @@ impl WorkspaceView {
 fn popover_shell(
     id: impl Into<SharedString>,
     window: &Window,
-    title: &'static str,
-    badge: &'static str,
+    title: impl Into<SharedString>,
+    badge: impl Into<SharedString>,
     header_action: Option<AnyElement>,
     top_accessory: Option<AnyElement>,
     rows: Vec<AnyElement>,
@@ -485,7 +560,7 @@ fn popover_shell(
                     div()
                         .text_size(ui_px(13.))
                         .text_color(rgb(TEXT))
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
@@ -494,7 +569,7 @@ fn popover_shell(
                         .items_center()
                         .gap(ui_px(6.))
                         .children(header_action)
-                        .child(key_badge(badge)),
+                        .child(key_badge(badge.into())),
                 ),
         )
         .children(top_accessory)
@@ -545,12 +620,12 @@ fn key_badge(keys: impl Into<SharedString>) -> Div {
         .child(keys.into())
 }
 
-fn muted_tag(label: &'static str) -> Div {
+fn muted_tag(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
         .text_size(ui_px(11.))
         .text_color(rgb(MUTED))
-        .child(label)
+        .child(label.into())
 }
 
 fn action_chip(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {

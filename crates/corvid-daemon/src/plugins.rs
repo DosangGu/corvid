@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use corvid_extension_host::{
     ExecutableFingerprint, ExtensionRegistry, ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS,
-    PluginManifest, PluginScope, PluginStoreState, PluginSupervisor, default_plugin_dirs,
-    executable_fingerprint, primary_user_plugins_dir, resolve_entrypoint,
+    PluginManifest, PluginPermission, PluginScope, PluginStoreState, PluginSupervisor,
+    default_plugin_dirs, executable_fingerprint, primary_user_plugins_dir, resolve_entrypoint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::COMMAND_TIMEOUT;
@@ -33,10 +33,10 @@ impl DaemonPlugins {
         identity: &Identity,
         workspaces: Arc<Workspaces>,
     ) -> Option<Self> {
-        let (bundled_dirs, user_dirs) =
-            default_plugin_dirs(std::env::current_exe().ok().as_deref());
+        let current_exe = std::env::current_exe().ok();
+        let (bundled_dirs, user_dirs) = default_plugin_dirs(current_exe.as_deref());
         let user_dir = primary_user_plugins_dir().ok();
-        match Self::start_with_dirs(
+        match Self::start_with_dirs_and_exe(
             runtime_path,
             identity,
             workspaces,
@@ -44,6 +44,7 @@ impl DaemonPlugins {
             user_dirs,
             user_dir,
             DEFAULT_RECONCILE_INTERVAL,
+            current_exe,
         )
         .await
         {
@@ -55,6 +56,7 @@ impl DaemonPlugins {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_with_dirs(
         runtime_path: &Path,
         identity: &Identity,
@@ -64,18 +66,47 @@ impl DaemonPlugins {
         user_dir: Option<PathBuf>,
         reconcile_interval: Duration,
     ) -> Result<Self> {
+        Self::start_with_dirs_and_exe(
+            runtime_path,
+            identity,
+            workspaces,
+            bundled_dirs,
+            user_dirs,
+            user_dir,
+            reconcile_interval,
+            None,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn start_with_dirs_and_exe(
+        runtime_path: &Path,
+        identity: &Identity,
+        workspaces: Arc<Workspaces>,
+        bundled_dirs: Vec<PathBuf>,
+        user_dirs: Vec<PathBuf>,
+        user_dir: Option<PathBuf>,
+        reconcile_interval: Duration,
+        seed_builtin_exe: Option<PathBuf>,
+    ) -> Result<Self> {
         let host_id = Uuid::parse_str(&identity.host_id).context("parsing daemon host_id")?;
         let epoch = Uuid::parse_str(&identity.epoch).context("parsing daemon epoch")?;
 
         let hub_runtime_dir = runtime_path.join("hub");
         let ext_runtime_dir = runtime_path.join("ext");
 
-        let mut current_registry = ExtensionRegistry::discover_in_dirs_for_scope(
-            &bundled_dirs,
-            &user_dirs,
-            user_dir.as_deref(),
-            PluginScope::Remote,
-        );
+        let mut current_registry = if let Some(exe) = seed_builtin_exe.as_deref() {
+            ExtensionRegistry::discover_for_scope(Some(exe), PluginScope::Remote)
+        } else {
+            ExtensionRegistry::discover_in_dirs_for_scope(
+                &bundled_dirs,
+                &user_dirs,
+                user_dir.as_deref(),
+                PluginScope::Remote,
+            )
+        };
+        workspaces.set_agent_launcher_enabled(has_agent_launcher(&current_registry));
 
         let (hub_server, hub_handle) = HubServer::new(
             &hub_runtime_dir,
@@ -195,13 +226,21 @@ impl DaemonPlugins {
                             let disc_user = user_dirs.clone();
                             let disc_state = user_dir.clone();
                             let disc_sup = Arc::clone(&supervisor);
+                            let disc_exe = seed_builtin_exe.clone();
                             let Ok((next_registry, changed_ids)) = crate::executor::blocking(move || {
-                                let reg = ExtensionRegistry::discover_in_dirs_for_scope(
-                                    &disc_bundled,
-                                    &disc_user,
-                                    disc_state.as_deref(),
-                                    PluginScope::Remote,
-                                );
+                                let reg = if let Some(exe) = disc_exe.as_deref() {
+                                    ExtensionRegistry::discover_for_scope(
+                                        Some(exe),
+                                        PluginScope::Remote,
+                                    )
+                                } else {
+                                    ExtensionRegistry::discover_in_dirs_for_scope(
+                                        &disc_bundled,
+                                        &disc_user,
+                                        disc_state.as_deref(),
+                                        PluginScope::Remote,
+                                    )
+                                };
                                 let changed = disc_sup.lock().unwrap().changed_or_disabled_ids(&reg);
                                 (reg, changed)
                             })
@@ -210,6 +249,7 @@ impl DaemonPlugins {
                             };
 
                             ext_handle.replace_registry(next_registry.clone());
+                            workspaces.set_agent_launcher_enabled(has_agent_launcher(&next_registry));
                             let mut grace_ids = HashSet::new();
                             for id in changed_ids {
                                 if ext_handle.is_connected(&id) {
@@ -336,6 +376,13 @@ struct PluginFingerprint {
     dir_name: String,
     manifest_bytes: Option<Vec<u8>>,
     executable_fp: Option<ExecutableFingerprint>,
+}
+
+fn has_agent_launcher(registry: &ExtensionRegistry) -> bool {
+    registry.leader_commands().iter().any(|cmd| {
+        cmd.leader_key.as_deref() == Some("a")
+            && registry.has_permission(&cmd.plugin_id, PluginPermission::ActionLaunchPane)
+    })
 }
 
 fn store_fingerprint(

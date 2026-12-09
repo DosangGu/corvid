@@ -153,6 +153,7 @@ message Envelope {
     PublishServiceEvent publish_service_event = 256;
     ServiceEventBatch service_event_batch = 257;
     ServiceProviderChanged service_provider_changed = 258;
+    PresentPluginLauncher present_plugin_launcher = 259;
   }
 }
 
@@ -1851,4 +1852,19 @@ message ServiceProviderChanged {
   string service_id = 1;
   bool available = 2;
   optional string provider_plugin_id = 3;
+}
+
+message PluginLauncherItem {
+  string id = 1;
+  string label = 2;
+  optional string detail = 3;
+  string provider_id = 4;
+}
+
+message PresentPluginLauncher {
+  string plugin_id = 1;
+  string title = 2;
+  optional string subtitle = 3;
+  optional string leader_key = 4;
+  repeated PluginLauncherItem items = 5;
 }

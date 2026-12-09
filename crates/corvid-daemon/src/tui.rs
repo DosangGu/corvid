@@ -1166,6 +1166,61 @@ async fn create_destination(
     use corvid_protocol::wire::create_view::Target;
 
     require_view(view.expected_view_revision, revision)?;
+    let custom_provider = view
+        .agent_provider_id
+        .as_deref()
+        .map(|raw| {
+            let id = corvid_core::agent::ProviderId::parse(raw)
+                .ok_or_else(|| invalid("invalid agent_provider_id"))?;
+            let registry = crate::provider_registry::ProviderRegistry::load_default();
+            let program = registry
+                .launch_program(&id)
+                .ok_or_else(|| invalid("unknown or non-launchable agent_provider_id"))?
+                .to_owned();
+            let label = registry
+                .display_name(&id)
+                .unwrap_or_else(|| id.as_str())
+                .to_owned();
+            let provider = id.into_known_provider().unwrap_or(Provider::Terminal);
+            Ok::<_, ProtocolFault>((provider, program, label))
+        })
+        .transpose()?;
+    if let Some((provider, program, label)) = custom_provider {
+        let target = match view
+            .target
+            .as_ref()
+            .ok_or_else(|| invalid("missing view target"))?
+        {
+            Target::WorkspaceLabel(_) | Target::Workspace(_) => {
+                return Err(invalid("agent launch requires a tab or pane target"));
+            }
+            Target::TabLabel(tab_label) => {
+                crate::workspaces::LaunchTarget::CreateTab(tab_label.clone())
+            }
+            Target::SplitAxis(axis) => match SplitAxis::try_from(*axis) {
+                Ok(SplitAxis::Horizontal) => {
+                    crate::workspaces::LaunchTarget::Split(Axis::Horizontal)
+                }
+                Ok(SplitAxis::Vertical) => crate::workspaces::LaunchTarget::Split(Axis::Vertical),
+                _ => return Err(invalid("invalid split axis")),
+            },
+            Target::SplitPane(split) => {
+                let axis = match SplitAxis::try_from(split.axis) {
+                    Ok(SplitAxis::Horizontal) => Axis::Horizontal,
+                    Ok(SplitAxis::Vertical) => Axis::Vertical,
+                    _ => return Err(invalid("invalid split axis")),
+                };
+                crate::workspaces::LaunchTarget::SplitPane(parse_id(&split.pane_id)?, axis)
+            }
+            Target::OpenPane(sel) => crate::workspaces::LaunchTarget::Open(parse_selection(sel)?),
+        };
+        return Ok(Destination::LaunchAgentId {
+            target,
+            provider,
+            program,
+            label,
+        });
+    }
     let provider = view
         .agent_provider
         .map(|id| {
@@ -1539,6 +1594,7 @@ async fn attach_target(attach: &Attach) -> Result<AttachTarget, ProtocolFault> {
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == CLOSE_VIEW_CAPABILITY),
+            agent_launcher: true,
         },
         viewport: TuiViewport {
             outer: viewport(attach.viewport.as_ref())?,
@@ -1629,6 +1685,7 @@ fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, ProtocolFau
         cwd,
         provider,
         if_empty,
+        ..Default::default()
     })
 }
 
@@ -1740,5 +1797,24 @@ mod tests {
             agent_provider_id: None,
         };
         assert!(create_destination(&workspace_target, 2).await.is_err());
+
+        let custom_ok = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            agent_provider: None,
+            agent_provider_id: Some("claude".into()),
+        };
+        assert!(matches!(
+            create_destination(&custom_ok, 2).await,
+            Ok(Destination::LaunchAgentId { program, .. }) if program == "claude"
+        ));
+
+        let custom_bad = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            agent_provider: None,
+            agent_provider_id: Some("nonexistent-provider".into()),
+        };
+        assert!(create_destination(&custom_bad, 2).await.is_err());
     }
 }
