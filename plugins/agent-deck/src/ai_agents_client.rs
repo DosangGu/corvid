@@ -205,8 +205,6 @@ fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use corvid_ai_agents::{REQUIRED_PERMISSIONS, run_with_client_and_hub};
@@ -228,12 +226,9 @@ mod tests {
         let ext_dir = dir.path().join("ext");
         let plugins_dir = dir.path().join("plugins");
         let providers_dir = dir.path().join("providers");
-        std::fs::create_dir_all(&hub_dir).unwrap();
         std::fs::create_dir_all(plugins_dir.join("ai-agents")).unwrap();
         std::fs::create_dir_all(plugins_dir.join("agent-deck")).unwrap();
         std::fs::create_dir_all(&providers_dir).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         std::fs::write(
             plugins_dir.join("ai-agents/plugin.json"),
