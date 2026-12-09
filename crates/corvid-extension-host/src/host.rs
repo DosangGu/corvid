@@ -561,9 +561,16 @@ fn seed_builtin_ai_agents(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Opti
         return;
     }
     let manifest = builtin_ai_agents_manifest();
-    let executable = current_exe
-        .and_then(Path::parent)
-        .and_then(|dir| resolve_entrypoint(dir, &manifest.entrypoint));
+    let executable = current_exe.and_then(Path::parent).and_then(|exe_dir| {
+        let mut candidates = vec![exe_dir.join("plugins").join("ai-agents")];
+        if let Some(contents) = exe_dir.parent() {
+            candidates.push(contents.join("Resources").join("plugins").join("ai-agents"));
+        }
+        candidates.push(exe_dir.to_path_buf());
+        candidates
+            .into_iter()
+            .find_map(|dir| resolve_entrypoint(&dir, &manifest.entrypoint))
+    });
     plugins.insert(
         0,
         DiscoveredPlugin {
@@ -936,6 +943,40 @@ mod tests {
                 "corvid.a-consumer".to_owned(),
                 vec!["ai.agents.v1".to_owned()]
             )]
+        );
+    }
+
+    #[test]
+    fn seed_builtin_ai_agents_finds_packaged_and_sibling_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("corvid-desktop");
+        let bin_name = if cfg!(windows) {
+            "corvid-ai-agents.exe"
+        } else {
+            "corvid-ai-agents"
+        };
+
+        // 1. Packaged layout: <exe_dir>/plugins/ai-agents/corvid-ai-agents[.exe]
+        let packaged_dir = dir.path().join("plugins/ai-agents");
+        std::fs::create_dir_all(&packaged_dir).unwrap();
+        let packaged_bin = packaged_dir.join(bin_name);
+        std::fs::write(&packaged_bin, b"bin").unwrap();
+        let mut plugins = Vec::new();
+        seed_builtin_ai_agents(&mut plugins, Some(&exe));
+        assert_eq!(
+            plugins[0].executable.as_deref(),
+            Some(packaged_bin.as_path())
+        );
+
+        // 2. Fallback sibling layout: <exe_dir>/corvid-ai-agents[.exe]
+        std::fs::remove_dir_all(dir.path().join("plugins")).unwrap();
+        let sibling_bin = dir.path().join(bin_name);
+        std::fs::write(&sibling_bin, b"bin").unwrap();
+        let mut plugins = Vec::new();
+        seed_builtin_ai_agents(&mut plugins, Some(&exe));
+        assert_eq!(
+            plugins[0].executable.as_deref(),
+            Some(sibling_bin.as_path())
         );
     }
 }

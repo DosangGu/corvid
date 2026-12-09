@@ -127,6 +127,9 @@ if [ "$product" = desktop ]; then
         if [ -f "$stage/package/plugins/agent-deck/corvid-agent-deck" ]; then
             chmod 755 "$stage/package/plugins/agent-deck/corvid-agent-deck"
         fi
+        if [ -f "$stage/package/plugins/ai-agents/corvid-ai-agents" ]; then
+            chmod 755 "$stage/package/plugins/ai-agents/corvid-ai-agents"
+        fi
         for daemon in "$stage/package"/daemon/*-unknown-linux-musl/corvid; do
             chmod 755 "$daemon"
         done

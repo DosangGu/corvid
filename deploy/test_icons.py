@@ -62,7 +62,7 @@ def desktop_packages():
             runtimes[target] = directory
         build = base / "build"
         build.mkdir()
-        for name in BINARIES:
+        for name in [*BINARIES, "corvid-ai-agents"]:
             for suffix in ["", ".exe"]:
                 (build / (name + suffix)).write_bytes(b"fixture application")
         output = base / "dist"

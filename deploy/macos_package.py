@@ -84,6 +84,15 @@ def app_bundle(stage, version):
         plist(helper, "Corvid Agent Deck", "corvid-agent-deck", "org.corvid.agent-deck", version, True)
         copy(app / "Contents/Resources/corvid.icns", helper / "Contents/Resources/corvid.icns")
         sign(helper)
+    ai_agents = stage / "plugins/ai-agents/corvid-ai-agents"
+    if ai_agents.exists():
+        ai_dest = app / "Contents/Resources/plugins/ai-agents"
+        copy(ai_agents, ai_dest / "corvid-ai-agents", True)
+        ai_manifest = stage / "plugins/ai-agents/plugin.json"
+        if ai_manifest.exists():
+            copy(ai_manifest, ai_dest / "plugin.json")
+        sign(ai_dest / "corvid-ai-agents")
+    if (stage / "plugins").exists():
         shutil.rmtree(stage / "plugins")
     shutil.rmtree(stage / "icons")
     sign(app)
