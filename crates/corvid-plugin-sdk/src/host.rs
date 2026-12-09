@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use compio::io::util::Splittable;
-use compio::runtime::spawn;
 use compio::time::timeout;
 use corvid_extension_host::{PluginPermission, connect_extension};
 use corvid_protocol::wire::envelope::Body;
@@ -566,7 +565,7 @@ async fn run_host_session(
 
     // Dedicated reader task so CompioFrameReader is never cancelled mid-frame by select!.
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(16);
-    let reader_task = spawn(async move {
+    let reader_task = corvid_async::task::spawn(async move {
         while let Ok(Some(env)) = reader.next_envelope().await {
             if in_tx.send(Some(env)).await.is_err() {
                 return;
@@ -577,7 +576,6 @@ async fn run_host_session(
 
     let mut pending: HashMap<String, PendingReply> = HashMap::new();
     let mut next_req: u64 = 1;
-    let mut client_closed = false;
 
     loop {
         corvid_async::select! {
@@ -699,7 +697,6 @@ async fn run_host_session(
             }
             outbound = cmd_rx.recv() => {
                 let Ok(cmd) = outbound else {
-                    client_closed = true;
                     break;
                 };
                 if let HostCommand::RespondServiceCall {
@@ -865,10 +862,20 @@ async fn run_host_session(
             }
         }
     }
-    drop(writer);
     drop(in_rx);
-    if !client_closed {
-        let _ = reader_task.await;
+    reader_task.abort();
+    let _ = reader_task.await;
+    #[cfg(windows)]
+    {
+        // On Windows IOCP, aborting `reader_task` issues `CancelIoEx` for the
+        // pending ReadFile; `NamedPipeClient::close().await` waits for the
+        // IOCP driver to reap that cancelled op and closes the pipe handle so
+        // the server observes EOF promptly before this worker Runtime drops.
+        let _ = timeout(COMMAND_TIMEOUT, writer.into_inner().close()).await;
+    }
+    #[cfg(not(windows))]
+    {
+        drop(writer);
     }
     Ok(())
 }
