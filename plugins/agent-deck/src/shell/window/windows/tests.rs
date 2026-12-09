@@ -49,3 +49,35 @@ fn scaled_gap_and_small_work_areas_stay_on_screen() {
         12
     ));
 }
+
+#[test]
+fn outer_size_uses_live_border_delta_and_dpi_scale() {
+    use gpui::{px, size};
+
+    assert_eq!(dpi_scale(0), 1.0);
+    assert_eq!(dpi_scale(96), 1.0);
+    assert_eq!(dpi_scale(144), 1.5);
+    assert_eq!(dpi_scale(192), 2.0);
+
+    let logical = size(px(392.), px(256.));
+    // Borderless mini mode has zero non-client delta.
+    assert_eq!(
+        outer_size(logical, 1.0, rect(100, 100, 492, 356), rect(0, 0, 392, 256)),
+        [392, 256]
+    );
+    // Thick-frame expanded mode adds the live non-client border delta.
+    assert_eq!(
+        outer_size(
+            size(px(800.), px(560.)),
+            1.0,
+            rect(92, 100, 908, 668),
+            rect(0, 0, 800, 560)
+        ),
+        [816, 568]
+    );
+    // 150% DPI scaling rounds cleanly.
+    assert_eq!(
+        outer_size(logical, 1.5, rect(0, 0, 588, 384), rect(0, 0, 588, 384)),
+        [588, 384]
+    );
+}

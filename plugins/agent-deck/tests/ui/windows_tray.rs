@@ -50,6 +50,13 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
 
     let mini = window_state(window)?;
     assert!(!mini.resizable && !mini.pinned);
+    let dpi = unsafe { GetDpiForWindow(window) } as f32;
+    let expected_client = (
+        (392.0 * dpi / 96.0).round() as i32,
+        (256.0 * dpi / 96.0).round() as i32,
+    );
+    assert_eq!(client_size(window)?, expected_client);
+    assert_eq!(top_edge_hit_test(window)?, HTCLIENT as isize);
     hide_and_reopen(window, tray, TrayEntry::Icon, mini)?;
     hide_and_reopen(window, tray, TrayEntry::Menu, mini)?;
 
@@ -57,6 +64,7 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     until("expanded resizable Deck", || {
         window_state(window).ok().filter(|state| state.resizable)
     })?;
+    assert_eq!(top_edge_hit_test(window)?, HTTOP as isize);
     let expanded = window_state(window)?;
     let [left, top, right, bottom] = expanded.bounds;
     ensure!(
@@ -86,6 +94,7 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
             .ok()
             .filter(|state| state.pinned && !state.resizable)
     })?;
+    assert_eq!(top_edge_hit_test(window)?, HTCLIENT as isize);
     assert_eq!(pinned.bounds, moved.bounds);
     hide_and_reopen(window, tray, TrayEntry::Icon, pinned)?;
     hide_and_reopen(window, tray, TrayEntry::Menu, pinned)?;
@@ -147,6 +156,27 @@ fn window_state(window: HWND) -> Result<WindowState> {
         pinned: extended & WS_EX_TOPMOST != 0,
         resizable: style & WS_THICKFRAME != 0,
     })
+}
+
+fn client_size(window: HWND) -> Result<(i32, i32)> {
+    let mut client = RECT::default();
+    ensure!(
+        unsafe { GetClientRect(window, &mut client) } != 0,
+        "reading Deck client area"
+    );
+    Ok((client.right - client.left, client.bottom - client.top))
+}
+
+fn top_edge_hit_test(window: HWND) -> Result<isize> {
+    let mut rect = RECT::default();
+    ensure!(
+        unsafe { GetWindowRect(window, &mut rect) } != 0,
+        "reading Deck bounds for hit test"
+    );
+    let x = (rect.left + rect.right) / 2;
+    let y = rect.top + 1;
+    let lparam = ((((y as i16 as u16) as u32) << 16) | ((x as i16 as u16) as u32)) as isize;
+    Ok(unsafe { SendMessageW(window, WM_NCHITTEST, 0, lparam) })
 }
 
 fn find_window(pid: u32, class: Option<&str>, title: Option<&str>) -> Option<HWND> {

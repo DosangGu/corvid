@@ -164,18 +164,60 @@ fn native_move_messages_snap_only_when_unpinned_and_keep_the_subclass_chain() {
         unsafe { SendMessageW(window.0, WM_MOVING, 0, &mut frame as *mut RECT as LPARAM) };
         frame
     };
-    install(window.0, false).unwrap();
+    install(window.0, false, false).unwrap();
     let snapped = visible_frame(window.0, send_move(proposal));
     assert_eq!(
         (snapped.right, snapped.bottom),
         (info.rcWork.right, info.rcWork.bottom)
     );
 
-    install(window.0, true).unwrap();
+    install(window.0, true, false).unwrap();
     assert_eq!(origin(send_move(proposal)), origin(proposal));
-    install(window.0, false).unwrap();
+    install(window.0, false, false).unwrap();
     let pulled_away = rect(info.rcWork.left + 80, info.rcWork.top + 80, 200, 100);
     assert_eq!(origin(send_move(pulled_away)), origin(pulled_away));
+
+    // Non-resizable mode blocks SC_SIZE and clears ptMinTrackSize.
+    assert_eq!(
+        unsafe { SendMessageW(window.0, WM_SYSCOMMAND, SC_SIZE as usize, 0) },
+        0
+    );
+    let mut minmax = MINMAXINFO {
+        ptMinTrackSize: POINT { x: 220, y: 150 },
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            window.0,
+            WM_GETMINMAXINFO,
+            0,
+            &mut minmax as *mut MINMAXINFO as LPARAM,
+        );
+    }
+    assert_eq!((minmax.ptMinTrackSize.x, minmax.ptMinTrackSize.y), (0, 0));
+
+    // Resizable mode leaves pre-populated ptMinTrackSize intact.
+    install(window.0, false, true).unwrap();
+    let mut resizable_minmax = MINMAXINFO {
+        ptMinTrackSize: POINT { x: 220, y: 150 },
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            window.0,
+            WM_GETMINMAXINFO,
+            0,
+            &mut resizable_minmax as *mut MINMAXINFO as LPARAM,
+        );
+    }
+    assert_eq!(
+        (
+            resizable_minmax.ptMinTrackSize.x,
+            resizable_minmax.ptMinTrackSize.y
+        ),
+        (220, 150)
+    );
+
     unsafe {
         assert_eq!(SendMessageW(window.0, WM_GETTEXTLENGTH, 0, 0), 14);
         let mut data = 0;
@@ -189,5 +231,37 @@ fn native_move_messages_snap_only_when_unpinned_and_keep_the_subclass_chain() {
             0
         );
         window.0 = std::ptr::null_mut();
+    }
+}
+
+#[test]
+fn hit_test_filter_blocks_resize_borders_only_when_not_resizable() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTNOWHERE};
+
+    let resize_codes = [
+        HTLEFT,
+        HTRIGHT,
+        HTTOP,
+        HTTOPLEFT,
+        HTTOPRIGHT,
+        HTBOTTOM,
+        HTBOTTOMLEFT,
+        HTBOTTOMRIGHT,
+        HTBORDER,
+        HTGROWBOX,
+    ];
+    for code in resize_codes {
+        assert_eq!(filter_hit_test(code as LRESULT, false), HTCLIENT as LRESULT);
+        assert_eq!(filter_hit_test(code as LRESULT, true), code as LRESULT);
+    }
+    for preserved in [
+        HTCLIENT as LRESULT,
+        HTCAPTION as LRESULT,
+        HTNOWHERE as LRESULT,
+        -1,
+        -2,
+    ] {
+        assert_eq!(filter_hit_test(preserved, false), preserved);
+        assert_eq!(filter_hit_test(preserved, true), preserved);
     }
 }

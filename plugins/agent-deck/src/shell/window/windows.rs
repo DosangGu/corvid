@@ -71,15 +71,12 @@ pub fn show(window: &Window, activate: bool, cx: &App) -> Result<()> {
 
 pub fn configure(window: &Window, pinned: bool, expanded: bool) -> Result<()> {
     let hwnd = handle(window)?;
-    snap::install(hwnd, pinned)?;
+    let resizable = expanded && !pinned;
+    snap::install(hwnd, pinned, resizable)?;
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32
             & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
-        let resize = if expanded && !pinned {
-            WS_THICKFRAME
-        } else {
-            0
-        };
+        let resize = if resizable { WS_THICKFRAME } else { 0 };
         SetWindowLongW(hwnd, GWL_STYLE, (style | resize) as i32);
         let extended = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongW(
@@ -103,6 +100,19 @@ pub fn configure(window: &Window, pinned: bool, expanded: bool) -> Result<()> {
     Ok(())
 }
 
+fn dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+fn outer_size(size: Size<Pixels>, scale: f32, window: RECT, client: RECT) -> [i32; 2] {
+    let border_width = ((window.right - window.left) - (client.right - client.left)).max(0);
+    let border_height = ((window.bottom - window.top) - (client.bottom - client.top)).max(0);
+    [
+        (f32::from(size.width) * scale).round() as i32 + border_width,
+        (f32::from(size.height) * scale).round() as i32 + border_height,
+    ]
+}
+
 pub fn set_bounds(window: &mut Window, size: Size<Pixels>, initial: bool, cx: &App) -> Result<()> {
     let hwnd = handle(window)?;
     let scale = window.scale_factor();
@@ -124,15 +134,10 @@ pub fn set_bounds(window: &mut Window, size: Size<Pixels>, initial: bool, cx: &A
                 && GetClientRect(hwnd, &mut client) != 0,
             "reading Agent Deck monitor bounds"
         );
-        // Use the requested dimensions for clamping, since GPUI queues
-        // the resize on the foreground executor.
-        let width = (f32::from(size.width) * scale).round() as i32
-            + (rect.right - rect.left - client.right);
-        let height = (f32::from(size.height) * scale).round() as i32
-            + (rect.bottom - rect.top - client.bottom);
+        let target = outer_size(size, scale, rect, client);
         let gap = (12. * scale).round() as i32;
         let anchored = initial || at_default_position(info.rcWork, rect, gap);
-        let (x, y) = position(info.rcWork, [width, height], rect, anchored, gap);
+        let (x, y) = position(info.rcWork, target, rect, anchored, gap);
         ensure!(
             SetWindowPos(
                 hwnd,
@@ -147,20 +152,16 @@ pub fn set_bounds(window: &mut Window, size: Size<Pixels>, initial: bool, cx: &A
         );
         anchored
     };
-    if window.viewport_size() != size {
-        window.resize(size);
-    }
-    if anchored {
-        // GPUI queues the resize on this executor. Align the final frame even
-        // if the window is still hidden and no animation frame is requested.
-        cx.foreground_executor()
-            .spawn(async move {
-                if let Err(error) = align_after_resize(hwnd, initial) {
-                    eprintln!("Could not align Agent Deck: {error:#}");
-                }
-            })
-            .detach();
-    }
+    // Resize on the foreground executor using the live non-client border delta
+    // rather than GPUI's window.resize(), which adds its creation-time
+    // thick-frame border_offset even after WS_THICKFRAME is removed.
+    cx.foreground_executor()
+        .spawn(async move {
+            if let Err(error) = apply_size(hwnd, size, initial, anchored) {
+                eprintln!("Could not size Agent Deck: {error:#}");
+            }
+        })
+        .detach();
     Ok(())
 }
 
@@ -198,42 +199,50 @@ fn position(work: RECT, size: [i32; 2], current: RECT, anchored: bool, gap: i32)
     }
 }
 
-fn align_after_resize(hwnd: HWND, initial: bool) -> Result<()> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let mut rect = RECT::default();
-    unsafe {
-        let monitor = if initial {
-            tray_monitor()
-        } else {
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+fn apply_size(hwnd: HWND, size: Size<Pixels>, initial: bool, anchored: bool) -> Result<()> {
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Ok(());
+    }
+    for _ in 0..2 {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        ensure!(
-            GetMonitorInfoW(monitor, &mut info) != 0 && GetWindowRect(hwnd, &mut rect) != 0,
-            "reading resized Agent Deck bounds"
-        );
-        let gap = (12. * GetDpiForWindow(hwnd) as f32 / 96.).round() as i32;
-        let (x, y) = position(
-            info.rcWork,
-            [rect.right - rect.left, rect.bottom - rect.top],
-            rect,
-            true,
-            gap,
-        );
-        ensure!(
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
-            ) != 0,
-            "aligning Agent Deck above the taskbar"
-        );
+        let mut rect = RECT::default();
+        let mut client = RECT::default();
+        unsafe {
+            let dpi_before = GetDpiForWindow(hwnd);
+            let scale = dpi_scale(dpi_before);
+            let monitor = if initial {
+                tray_monitor()
+            } else {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            };
+            ensure!(
+                GetMonitorInfoW(monitor, &mut info) != 0
+                    && GetWindowRect(hwnd, &mut rect) != 0
+                    && GetClientRect(hwnd, &mut client) != 0,
+                "reading Agent Deck bounds for sizing"
+            );
+            let target = outer_size(size, scale, rect, client);
+            let gap = (12. * scale).round() as i32;
+            let (x, y) = position(info.rcWork, target, rect, anchored, gap);
+            ensure!(
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    target[0],
+                    target[1],
+                    SWP_NOACTIVATE | SWP_NOZORDER
+                ) != 0,
+                "sizing and aligning Agent Deck window"
+            );
+            if !initial || GetDpiForWindow(hwnd) == dpi_before {
+                break;
+            }
+        }
     }
     Ok(())
 }

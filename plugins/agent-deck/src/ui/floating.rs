@@ -34,7 +34,12 @@ impl DeckView {
     }
 
     pub(super) fn floating(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut grid = column().px(px(12.)).py(px(8.)).gap(px(GAP));
+        let mut grid = column()
+            .flex_shrink_0()
+            .m_auto()
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(GAP));
         let layout = self.window.layout();
         let (columns, _) = layout.dimensions();
         let tiles = self.mini_tiles();
@@ -53,6 +58,9 @@ impl DeckView {
             .child(
                 div()
                     .id("mini-scroll")
+                    .flex()
+                    .flex_col()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

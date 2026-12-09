@@ -1,22 +1,71 @@
 use anyhow::{Result, ensure};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_MOVING, WM_NCDESTROY};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, HTBORDER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTGROWBOX, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, SC_SIZE, WM_GETMINMAXINFO, WM_MOVING,
+    WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND,
+};
 
 const SUBCLASS_ID: usize = 1;
 const SNAP_DISTANCE: i32 = 12;
+const FLAG_PINNED: usize = 1 << 0;
+const FLAG_RESIZABLE: usize = 1 << 1;
 
-pub(super) fn install(hwnd: HWND, pinned: bool) -> Result<()> {
+fn subclass_flags(pinned: bool, resizable: bool) -> usize {
+    let mut flags = 0;
+    if pinned {
+        flags |= FLAG_PINNED;
+    }
+    if resizable {
+        flags |= FLAG_RESIZABLE;
+    }
+    flags
+}
+
+fn is_resize_hit_test(hit: LRESULT) -> bool {
+    u32::try_from(hit).is_ok_and(|code| {
+        matches!(
+            code,
+            HTLEFT
+                | HTRIGHT
+                | HTTOP
+                | HTTOPLEFT
+                | HTTOPRIGHT
+                | HTBOTTOM
+                | HTBOTTOMLEFT
+                | HTBOTTOMRIGHT
+                | HTBORDER
+                | HTGROWBOX
+        )
+    })
+}
+
+fn filter_hit_test(hit: LRESULT, resizable: bool) -> LRESULT {
+    if !resizable && is_resize_hit_test(hit) {
+        HTCLIENT as LRESULT
+    } else {
+        hit
+    }
+}
+
+pub(super) fn install(hwnd: HWND, pinned: bool, resizable: bool) -> Result<()> {
     // configure runs on the window's owning thread. Reinstalling this pair
-    // updates the pin flag without adding another callback or owning heap data.
+    // updates the flags without adding another callback or owning heap data.
     ensure!(
-        unsafe { SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, usize::from(pinned)) }
-            != 0,
+        unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(window_proc),
+                SUBCLASS_ID,
+                subclass_flags(pinned, resizable),
+            )
+        } != 0,
         "installing Agent Deck edge snapping"
     );
     Ok(())
@@ -28,11 +77,14 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     subclass_id: usize,
-    pinned: usize,
+    data: usize,
 ) -> LRESULT {
+    let pinned = data & FLAG_PINNED != 0;
+    let resizable = data & FLAG_RESIZABLE != 0;
+
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(window_proc), subclass_id) };
-    } else if message == WM_MOVING && pinned == 0 && lparam != 0 {
+    } else if message == WM_MOVING && !pinned && lparam != 0 {
         // WM_MOVING supplies the proposed screen rectangle during the native
         // move loop. Adjust that proposal, never move the window recursively.
         let proposed = unsafe { &mut *(lparam as *mut RECT) };
@@ -51,6 +103,16 @@ unsafe extern "system" fn window_proc(
             targets.apply(proposed);
             return 1;
         }
+    } else if message == WM_NCHITTEST && !resizable {
+        let hit = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        return filter_hit_test(hit, false);
+    } else if message == WM_SYSCOMMAND && !resizable && (wparam & 0xFFF0) == SC_SIZE as usize {
+        return 0;
+    } else if message == WM_GETMINMAXINFO && !resizable && lparam != 0 {
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        let minmax = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+        minmax.ptMinTrackSize = POINT { x: 0, y: 0 };
+        return result;
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
