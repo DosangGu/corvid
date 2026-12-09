@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -50,6 +50,13 @@ pub struct CommandEntryState {
     pub command_id: String,
     pub title: String,
     pub action_id: String,
+    pub leader_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DependencyPlan {
+    pub ordered_plugin_ids: Vec<String>,
+    pub blocked: Vec<(String, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -134,6 +141,7 @@ impl ExtensionRegistry {
         let mut toolbar_items = Vec::new();
         let mut settings_entries = Vec::new();
         let mut command_entries = Vec::new();
+        let mut claimed_leader_keys = HashSet::new();
 
         for plugin in &plugins {
             let manifest = &plugin.manifest;
@@ -165,11 +173,17 @@ impl ExtensionRegistry {
                 });
             }
             for cmd in &manifest.contributions.commands {
+                let leader_key = cmd
+                    .leader_key
+                    .as_ref()
+                    .filter(|key| claimed_leader_keys.insert((*key).clone()))
+                    .cloned();
                 command_entries.push(CommandEntryState {
                     plugin_id: manifest.id.clone(),
                     command_id: cmd.id.clone(),
                     title: cmd.title.clone(),
                     action_id: cmd.action.clone().unwrap_or_else(|| cmd.id.clone()),
+                    leader_key,
                 });
             }
         }
@@ -301,6 +315,197 @@ impl ExtensionRegistry {
 
     pub fn command_entries(&self) -> &[CommandEntryState] {
         &self.command_entries
+    }
+
+    pub fn leader_commands(&self) -> Vec<&CommandEntryState> {
+        self.command_entries
+            .iter()
+            .filter(|cmd| cmd.leader_key.is_some())
+            .collect()
+    }
+
+    pub fn provider_for_service(&self, service_id: &str) -> Option<&str> {
+        self.plugins
+            .iter()
+            .find(|plugin| {
+                self.is_enabled(&plugin.manifest.id)
+                    && plugin
+                        .manifest
+                        .permissions
+                        .contains(&PluginPermission::ServiceProvide)
+                    && plugin.manifest.provides.contains(service_id)
+            })
+            .map(|plugin| plugin.manifest.id.as_str())
+    }
+
+    pub fn can_provide_service(&self, plugin_id: &str, service_id: &str) -> bool {
+        self.has_permission(plugin_id, PluginPermission::ServiceProvide)
+            && self
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.id == plugin_id)
+                .is_some_and(|plugin| plugin.manifest.provides.contains(service_id))
+    }
+
+    pub fn can_consume_service(&self, plugin_id: &str, service_id: &str) -> bool {
+        self.has_permission(plugin_id, PluginPermission::ServiceConsume)
+            && self
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.id == plugin_id)
+                .is_some_and(|plugin| plugin.manifest.requires.contains(service_id))
+    }
+
+    pub fn enabled_dependents_of(&self, target_plugin_id: &str) -> Vec<(String, Vec<String>)> {
+        let Some(target) = self
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == target_plugin_id)
+        else {
+            return Vec::new();
+        };
+        if target.manifest.provides.is_empty() {
+            return Vec::new();
+        }
+        let remaining_provided: BTreeSet<&str> = self
+            .plugins
+            .iter()
+            .filter(|p| self.is_enabled(&p.manifest.id) && p.manifest.id != target_plugin_id)
+            .flat_map(|p| p.manifest.provides.iter().map(String::as_str))
+            .collect();
+        let mut dependents: Vec<(String, Vec<String>)> = self
+            .plugins
+            .iter()
+            .filter(|p| self.is_enabled(&p.manifest.id) && p.manifest.id != target_plugin_id)
+            .filter_map(|p| {
+                let missing: Vec<String> = p
+                    .manifest
+                    .requires
+                    .iter()
+                    .filter(|req| {
+                        target.manifest.provides.contains(*req)
+                            && !remaining_provided.contains(req.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                (!missing.is_empty()).then(|| (p.manifest.id.clone(), missing))
+            })
+            .collect();
+        dependents.sort_by(|a, b| a.0.cmp(&b.0));
+        dependents
+    }
+
+    pub fn startup_order_for_scope(&self, scope: Option<PluginScope>) -> DependencyPlan {
+        let eligible: Vec<&DiscoveredPlugin> = self
+            .plugins
+            .iter()
+            .filter(|p| {
+                self.is_enabled(&p.manifest.id)
+                    && scope.is_none_or(|s| p.manifest.supports_scope(s))
+            })
+            .collect();
+
+        let mut service_provider: HashMap<&str, usize> = HashMap::new();
+        for (idx, plugin) in eligible.iter().enumerate() {
+            if plugin
+                .manifest
+                .permissions
+                .contains(&PluginPermission::ServiceProvide)
+            {
+                for svc in &plugin.manifest.provides {
+                    service_provider.entry(svc.as_str()).or_insert(idx);
+                }
+            }
+        }
+
+        let n = eligible.len();
+        let mut blocked_reason: Vec<Option<String>> = vec![None; n];
+        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        for (idx, plugin) in eligible.iter().enumerate() {
+            for req in &plugin.manifest.requires {
+                match service_provider.get(req.as_str()).copied() {
+                    Some(prov_idx) if prov_idx != idx => {
+                        deps[idx].push(prov_idx);
+                        dependents[prov_idx].push(idx);
+                    }
+                    Some(_) => {}
+                    None => {
+                        blocked_reason[idx] = Some(format!("missing required service '{req}'"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Propagate blocks transitively to downstream dependents.
+        let mut queue: VecDeque<usize> = blocked_reason
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.is_some().then_some(i))
+            .collect();
+        while let Some(bad_idx) = queue.pop_front() {
+            let bad_id = eligible[bad_idx].manifest.id.as_str();
+            for &dep_idx in &dependents[bad_idx] {
+                if blocked_reason[dep_idx].is_none() {
+                    blocked_reason[dep_idx] =
+                        Some(format!("required provider '{bad_id}' is unavailable"));
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+
+        // Kahn's topological sort over unblocked nodes with deterministic registry-order tie-breaking.
+        let mut in_degree = vec![0usize; n];
+        for idx in 0..n {
+            if blocked_reason[idx].is_some() {
+                continue;
+            }
+            for &prov_idx in &deps[idx] {
+                if blocked_reason[prov_idx].is_none() {
+                    in_degree[idx] += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<usize> = (0..n)
+            .filter(|&i| blocked_reason[i].is_none() && in_degree[i] == 0)
+            .collect();
+        let mut ordered_plugin_ids = Vec::new();
+        let mut visited = vec![false; n];
+
+        while let Some(&idx) = ready.first() {
+            ready.remove(&idx);
+            visited[idx] = true;
+            ordered_plugin_ids.push(eligible[idx].manifest.id.clone());
+            for &dep_idx in &dependents[idx] {
+                if blocked_reason[dep_idx].is_some() {
+                    continue;
+                }
+                in_degree[dep_idx] -= 1;
+                if in_degree[dep_idx] == 0 {
+                    ready.insert(dep_idx);
+                }
+            }
+        }
+
+        let mut blocked = Vec::new();
+        for idx in 0..n {
+            if let Some(reason) = blocked_reason[idx].take() {
+                blocked.push((eligible[idx].manifest.id.clone(), reason));
+            } else if !visited[idx] {
+                blocked.push((
+                    eligible[idx].manifest.id.clone(),
+                    "cyclic service dependency".to_owned(),
+                ));
+            }
+        }
+
+        DependencyPlan {
+            ordered_plugin_ids,
+            blocked,
+        }
     }
 
     fn require_permission(&self, plugin_id: &str, permission: PluginPermission) -> Result<()> {
@@ -527,5 +732,163 @@ mod tests {
         assert!(ids.contains(&"community.both"));
         assert!(remote_reg.is_enabled("community.remote"));
         assert!(!remote_reg.is_enabled("community.both"));
+    }
+
+    #[test]
+    fn startup_order_resolves_dependencies_blocks_missing_or_cycles_and_dedups_leader_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_plugin = |folder: &str, json: &str| {
+            let pdir = dir.path().join(folder);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("plugin.json"), json).unwrap();
+        };
+
+        // Alphabetically, "a-consumer" is discovered BEFORE "b-provider".
+        write_plugin(
+            "a-consumer",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.a-consumer",
+                "name": "A Consumer",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "requires": ["ai.agents.v1"],
+                "permissions": ["service.consume", "ui.commands"],
+                "contributions": {
+                    "commands": [
+                        { "id": "cmd-a", "title": "Cmd A", "leader_key": "a" }
+                    ]
+                }
+            }"#,
+        );
+        write_plugin(
+            "b-provider",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.b-provider",
+                "name": "B Provider",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "provides": ["ai.agents.v1"],
+                "permissions": ["service.provide", "ui.commands"],
+                "contributions": {
+                    "commands": [
+                        { "id": "cmd-b", "title": "Cmd B", "leader_key": "a" }
+                    ]
+                }
+            }"#,
+        );
+        write_plugin(
+            "c-missing",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.c-missing",
+                "name": "C Missing",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "requires": ["nonexistent.v1"],
+                "permissions": ["service.consume"]
+            }"#,
+        );
+        write_plugin(
+            "d-transitive",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.d-transitive",
+                "name": "D Transitive",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "requires": ["missing.downstream.v1"],
+                "provides": ["unused.v1"],
+                "permissions": ["service.consume", "service.provide"]
+            }"#,
+        );
+        write_plugin(
+            "e-cycle-1",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.e-cycle-1",
+                "name": "Cycle 1",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "provides": ["svc.one.v1"],
+                "requires": ["svc.two.v1"],
+                "permissions": ["service.provide", "service.consume"]
+            }"#,
+        );
+        write_plugin(
+            "f-cycle-2",
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.f-cycle-2",
+                "name": "Cycle 2",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "provides": ["svc.two.v1"],
+                "requires": ["svc.one.v1"],
+                "permissions": ["service.provide", "service.consume"]
+            }"#,
+        );
+
+        let reg =
+            ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().to_path_buf()]));
+
+        // Only the first plugin claiming leader_key "a" keeps it.
+        let leaders = reg.leader_commands();
+        assert_eq!(leaders.len(), 1);
+        assert_eq!(leaders[0].plugin_id, "corvid.a-consumer");
+        assert_eq!(leaders[0].leader_key.as_deref(), Some("a"));
+
+        let plan = reg.startup_order_for_scope(None);
+        assert_eq!(
+            plan.ordered_plugin_ids,
+            vec![
+                "corvid.b-provider".to_owned(),
+                "corvid.a-consumer".to_owned()
+            ]
+        );
+        assert_eq!(plan.blocked.len(), 4);
+        assert!(
+            plan.blocked.iter().any(|(id, r)| {
+                id == "corvid.c-missing" && r.contains("missing required service")
+            })
+        );
+        assert!(plan.blocked.iter().any(|(id, r)| {
+            id == "corvid.e-cycle-1" && r.contains("cyclic service dependency")
+        }));
+        assert!(plan.blocked.iter().any(|(id, r)| {
+            id == "corvid.f-cycle-2" && r.contains("cyclic service dependency")
+        }));
+        assert_eq!(
+            reg.enabled_dependents_of("corvid.b-provider"),
+            vec![(
+                "corvid.a-consumer".to_owned(),
+                vec!["ai.agents.v1".to_owned()]
+            )]
+        );
     }
 }

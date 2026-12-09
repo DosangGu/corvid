@@ -11,5 +11,5 @@ pub use hub::{HubClient, HubSubscription};
 pub use types::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionKey, AttentionReason, FocusTarget,
     HostConnection, HostEvent, HostInfo, HubEvent, HubTopic, PluginManifest, PluginPermission,
-    PluginTrust, ToolbarItem,
+    PluginTrust, ServiceCall, ServiceEvent, ToolbarItem,
 };

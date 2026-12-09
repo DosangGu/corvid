@@ -29,6 +29,14 @@ pub enum PluginPermission {
     ActionReconnect,
     #[serde(rename = "action.pair")]
     ActionPair,
+    #[serde(rename = "action.launch_pane")]
+    ActionLaunchPane,
+    #[serde(rename = "action.restore_session")]
+    ActionRestoreSession,
+    #[serde(rename = "service.provide")]
+    ServiceProvide,
+    #[serde(rename = "service.consume")]
+    ServiceConsume,
     #[serde(rename = "ui.toolbar")]
     UiToolbar,
     #[serde(rename = "ui.settings")]
@@ -53,6 +61,10 @@ impl PluginPermission {
             Self::ActionAckAttention => "action.ack_attention",
             Self::ActionReconnect => "action.reconnect",
             Self::ActionPair => "action.pair",
+            Self::ActionLaunchPane => "action.launch_pane",
+            Self::ActionRestoreSession => "action.restore_session",
+            Self::ServiceProvide => "service.provide",
+            Self::ServiceConsume => "service.consume",
             Self::UiToolbar => "ui.toolbar",
             Self::UiSettings => "ui.settings",
             Self::UiCommands => "ui.commands",
@@ -73,6 +85,10 @@ impl PluginPermission {
             "action.ack_attention" => Some(Self::ActionAckAttention),
             "action.reconnect" => Some(Self::ActionReconnect),
             "action.pair" => Some(Self::ActionPair),
+            "action.launch_pane" => Some(Self::ActionLaunchPane),
+            "action.restore_session" => Some(Self::ActionRestoreSession),
+            "service.provide" => Some(Self::ServiceProvide),
+            "service.consume" => Some(Self::ServiceConsume),
             "ui.toolbar" => Some(Self::UiToolbar),
             "ui.settings" => Some(Self::UiSettings),
             "ui.commands" => Some(Self::UiCommands),

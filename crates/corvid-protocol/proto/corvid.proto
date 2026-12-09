@@ -142,6 +142,17 @@ message Envelope {
     RemoveToolbarItem remove_toolbar_item = 247;
     InvokePluginAction invoke_plugin_action = 248;
     FocusDesktopTarget focus_desktop_target = 249;
+
+    // Extension host Service Bus (tags 250..=259)
+    RegisterService register_service = 250;
+    ServiceRegistered service_registered = 251;
+    CallService call_service = 252;
+    ServiceCallRequest service_call_request = 253;
+    ServiceResponse service_response = 254;
+    SubscribeService subscribe_service = 255;
+    PublishServiceEvent publish_service_event = 256;
+    ServiceEventBatch service_event_batch = 257;
+    ServiceProviderChanged service_provider_changed = 258;
   }
 }
 
@@ -1780,4 +1791,64 @@ message FocusDesktopTarget {
   string remote_epoch = 2;
   optional string agent_run_id = 3;
   optional string pane_id = 4;
+}
+
+message RegisterService {
+  string plugin_id = 1;
+  repeated string service_ids = 2;
+}
+
+message ServiceRegistered {
+  string plugin_id = 1;
+  repeated string registered_service_ids = 2;
+}
+
+message CallService {
+  string service_id = 1;
+  string method = 2;
+  bytes payload_json = 3;
+}
+
+message ServiceCallRequest {
+  string call_id = 1;
+  string caller_plugin_id = 2;
+  string service_id = 3;
+  string method = 4;
+  bytes payload_json = 5;
+}
+
+message ServiceResponse {
+  string call_id = 1;
+  bool ok = 2;
+  bytes payload_json = 3;
+  optional string error_code = 4;
+  optional string error_message = 5;
+}
+
+message SubscribeService {
+  string service_id = 1;
+  repeated string topics = 2;
+}
+
+message ServiceEventItem {
+  string service_id = 1;
+  string topic = 2;
+  bytes payload_json = 3;
+  uint64 sequence = 4;
+}
+
+message PublishServiceEvent {
+  string service_id = 1;
+  string topic = 2;
+  bytes payload_json = 3;
+}
+
+message ServiceEventBatch {
+  repeated ServiceEventItem events = 1;
+}
+
+message ServiceProviderChanged {
+  string service_id = 1;
+  bool available = 2;
+  optional string provider_plugin_id = 3;
 }

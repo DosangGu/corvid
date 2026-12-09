@@ -38,6 +38,10 @@ pub struct PluginInventoryRecord {
     pub scope: BTreeSet<PluginScope>,
     #[serde(default)]
     pub permissions: BTreeSet<PluginPermission>,
+    #[serde(default)]
+    pub provides: BTreeSet<String>,
+    #[serde(default)]
+    pub requires: BTreeSet<String>,
     pub enabled: bool,
     pub executable_present: bool,
     #[serde(default)]
@@ -216,6 +220,8 @@ pub fn install_verified_archive(
         kind: manifest.kind.clone(),
         scope: manifest.scope.clone(),
         permissions: manifest.permissions.clone(),
+        provides: manifest.provides.clone(),
+        requires: manifest.requires.clone(),
         enabled: true,
         executable_present: true,
         description: manifest
@@ -274,6 +280,8 @@ pub fn list_installed_plugins(
                 kind: plugin.manifest.kind,
                 scope: plugin.manifest.scope,
                 permissions: plugin.manifest.permissions,
+                provides: plugin.manifest.provides,
+                requires: plugin.manifest.requires,
                 enabled,
                 executable_present: plugin.executable.is_some(),
                 description: plugin
@@ -284,6 +292,40 @@ pub fn list_installed_plugins(
             }
         })
         .collect())
+}
+
+pub fn enabled_dependents_of(
+    inventory: &[PluginInventoryRecord],
+    target_plugin_id: &str,
+) -> Vec<(String, Vec<String>)> {
+    let Some(target) = inventory.iter().find(|p| p.id == target_plugin_id) else {
+        return Vec::new();
+    };
+    if target.provides.is_empty() {
+        return Vec::new();
+    }
+    let remaining_provided: BTreeSet<&str> = inventory
+        .iter()
+        .filter(|p| p.enabled && p.id != target_plugin_id)
+        .flat_map(|p| p.provides.iter().map(String::as_str))
+        .collect();
+    let mut dependents: Vec<(String, Vec<String>)> = inventory
+        .iter()
+        .filter(|p| p.enabled && p.id != target_plugin_id)
+        .filter_map(|p| {
+            let missing: Vec<String> = p
+                .requires
+                .iter()
+                .filter(|req| {
+                    target.provides.contains(*req) && !remaining_provided.contains(req.as_str())
+                })
+                .cloned()
+                .collect();
+            (!missing.is_empty()).then(|| (p.id.clone(), missing))
+        })
+        .collect();
+    dependents.sort_by(|a, b| a.0.cmp(&b.0));
+    dependents
 }
 
 fn verify_archive_bytes(archive_bytes: &[u8], expected_sha256: &str) -> Result<()> {
@@ -549,5 +591,48 @@ mod tests {
         let zip_bytes = zip_buf.into_inner();
         let zip_sha = sha256_hex(&zip_bytes);
         assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
+    }
+
+    #[test]
+    fn enabled_dependents_of_checks_missing_providers_and_ignores_disabled() {
+        let make_rec =
+            |id: &str, enabled: bool, provides: &[&str], requires: &[&str]| PluginInventoryRecord {
+                id: id.into(),
+                name: id.into(),
+                version: "0.1.0".into(),
+                publisher: "corvid".into(),
+                trust: PluginTrust::User,
+                kind: vec![PluginKind::BackgroundService],
+                scope: BTreeSet::new(),
+                permissions: BTreeSet::new(),
+                provides: provides.iter().map(|s| (*s).to_owned()).collect(),
+                requires: requires.iter().map(|s| (*s).to_owned()).collect(),
+                enabled,
+                executable_present: true,
+                description: None,
+            };
+
+        let inv = vec![
+            make_rec("corvid.ai-agents", true, &["ai.agents.v1"], &[]),
+            make_rec("corvid.agent-deck", true, &[], &["ai.agents.v1"]),
+            make_rec("corvid.disabled-consumer", false, &[], &["ai.agents.v1"]),
+        ];
+        assert_eq!(
+            enabled_dependents_of(&inv, "corvid.ai-agents"),
+            vec![(
+                "corvid.agent-deck".to_owned(),
+                vec!["ai.agents.v1".to_owned()]
+            )]
+        );
+
+        // Alternate enabled provider satisfies the requirement.
+        let mut with_alt = inv.clone();
+        with_alt.push(make_rec(
+            "corvid.ai-agents-alt",
+            true,
+            &["ai.agents.v1"],
+            &[],
+        ));
+        assert!(enabled_dependents_of(&with_alt, "corvid.ai-agents").is_empty());
     }
 }
