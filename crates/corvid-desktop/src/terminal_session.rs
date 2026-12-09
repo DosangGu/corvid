@@ -369,6 +369,7 @@ pub struct Ui {
     pub tab_preview_supported: bool,
     pub session_clients_supported: bool,
     pub closed_view: bool,
+    pub reconnecting: bool,
     pub ssh_offline: bool,
     pub reconnect_target: Option<AttachTarget>,
     pub inventory_offline: bool,
@@ -392,6 +393,10 @@ impl Ui {
 
     pub fn can_reorder_tabs(&self) -> bool {
         self.can_write() && self.reorder_supported && self.inventory_ready && !self.changing
+    }
+
+    pub fn keeps_terminal_view(&self) -> bool {
+        self.connected || self.reconnecting
     }
 }
 
@@ -565,6 +570,7 @@ impl Shared {
                 tab_preview_supported: false,
                 session_clients_supported: false,
                 closed_view: false,
+                reconnecting: false,
                 ssh_offline: false,
                 reconnect_target: None,
                 inventory_offline: false,
@@ -1222,6 +1228,7 @@ impl Session {
                             )
                         });
                 ui.connected = false;
+                ui.reconnecting = false;
                 ui.inventory_ready = false;
                 ui.inventory_offline = false;
                 ui.changing = false;
@@ -1789,6 +1796,39 @@ fn in_pane(ui: &Ui, pane: &str) -> bool {
         .is_some_and(|selection| selection.pane_id == pane)
 }
 
+fn publish_attached_view(
+    state: &mut Snapshot,
+    selected: ViewSelection,
+    terminal_id: String,
+    changing: bool,
+    revision: u64,
+    cell_size: Option<(u32, u32)>,
+) {
+    let pane_id = selected.pane_id.clone();
+    let ui = Arc::make_mut(&mut state.ui);
+    let preserve_cached_screens = ui.reconnecting
+        && ui.selected.as_ref() == Some(&selected)
+        && ui.terminal_id.as_deref() == Some(terminal_id.as_str());
+    if !ui.connected && !preserve_cached_screens {
+        Arc::make_mut(&mut state.pane_screens).clear();
+        Arc::make_mut(&mut state.pane_images).clear();
+        Arc::make_mut(&mut state.pane_cell_sizes).clear();
+        state.pane_order.clear();
+    }
+    if let Some(size) = cell_size {
+        Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id, size);
+    }
+    ui.selected = Some(selected);
+    ui.terminal_id = Some(terminal_id);
+    ui.connected = true;
+    ui.reconnecting = false;
+    ui.reconnect_target = None;
+    ui.changing = changing;
+    ui.message = "Attached to Corvid daemon".into();
+    state.revision = revision;
+    state.active_screen_ready = false;
+}
+
 struct Client<'a> {
     recorder: Option<&'a Recorder>,
     record_navigation: bool,
@@ -1910,6 +1950,7 @@ async fn run_reconnecting(
                 requests.terminal = None;
                 shared.update_ui(|ui| {
                     ui.connected = false;
+                    ui.reconnecting = false;
                     ui.changing = true;
                     ui.message = "Restoring saved agent conversation…".into();
                 });
@@ -1976,6 +2017,7 @@ async fn run_reconnecting(
         let retry_target = ssh.then(|| target.clone());
         shared.update_ui(move |ui| {
             ui.connected = false;
+            ui.reconnecting = true;
             ui.inventory_ready = false;
             ui.inventory_offline = false;
             ui.changing = ssh;
@@ -3138,26 +3180,8 @@ impl Client<'_> {
         let revision = self.route.view_revision;
         let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
             .then_some((self.grid.cell_width_px, self.grid.cell_height_px));
-        let pane_id = selected.pane_id.clone();
         self.shared.publish_view(move |state| {
-            let ui = Arc::make_mut(&mut state.ui);
-            if !ui.connected {
-                Arc::make_mut(&mut state.pane_screens).clear();
-                Arc::make_mut(&mut state.pane_images).clear();
-                Arc::make_mut(&mut state.pane_cell_sizes).clear();
-                state.pane_order.clear();
-            }
-            if let Some(size) = cell_size {
-                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id, size);
-            }
-            ui.selected = Some(selected);
-            ui.terminal_id = Some(terminal_id);
-            ui.connected = true;
-            ui.reconnect_target = None;
-            ui.changing = changing;
-            ui.message = "Attached to Corvid daemon".into();
-            state.revision = revision;
-            state.active_screen_ready = false;
+            publish_attached_view(state, selected, terminal_id, changing, revision, cell_size);
         });
     }
 

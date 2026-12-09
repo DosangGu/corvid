@@ -1734,8 +1734,9 @@ impl WorkspaceView {
                     pane_id: pane.clone(),
                     ..selected.clone()
                 };
+                let show_terminal = self.show_terminal_view(ui);
                 let preview_only = target.tab_id != selected.tab_id;
-                let active = ui.connected && target == *selected;
+                let active = show_terminal && target == *selected;
                 let live = inventory.live(&target);
                 let title = tab.nodes[index].title.clone();
                 let title = if title.is_empty() {
@@ -1746,7 +1747,7 @@ impl WorkspaceView {
                 let preview_session = self
                     .session
                     .clone()
-                    .filter(|_| ui.connected && live && !active);
+                    .filter(|_| show_terminal && live && !active);
                 let theme = cx.global::<Appearance>().palette();
                 let region = region
                     .flex_col()
@@ -1821,26 +1822,27 @@ impl WorkspaceView {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_hidden()
-                                .cursor_pointer()
                                 .child(preview(session, pane.clone(), Some(Rc::clone(&surface))))
-                                .on_click(cx.listener(
-                                    move |view, event: &gpui::ClickEvent, window, cx| {
-                                        let cell = if event.modifiers().modified() {
-                                            None
-                                        } else {
-                                            event.mouse_position().zip(surface.get()).and_then(
-                                                |(point, (bounds, metrics))| {
-                                                    bounds
-                                                        .contains(&point)
-                                                        .then(|| metrics.position(bounds, point))
-                                                },
-                                            )
-                                        };
-                                        view.select(target.clone(), false, window, cx);
-                                        view.pending_pane_click =
-                                            cell.map(|cell| (target.clone(), cell, Instant::now()));
-                                    },
-                                )),
+                                .when(ui.connected, |panel| {
+                                    panel.cursor_pointer().on_click(cx.listener(
+                                        move |view, event: &gpui::ClickEvent, window, cx| {
+                                            let cell = if event.modifiers().modified() {
+                                                None
+                                            } else {
+                                                event.mouse_position().zip(surface.get()).and_then(
+                                                    |(point, (bounds, metrics))| {
+                                                        bounds.contains(&point).then(|| {
+                                                            metrics.position(bounds, point)
+                                                        })
+                                                    },
+                                                )
+                                            };
+                                            view.select(target.clone(), false, window, cx);
+                                            view.pending_pane_click = cell
+                                                .map(|cell| (target.clone(), cell, Instant::now()));
+                                        },
+                                    ))
+                                }),
                         )
                     })
                     .when(!active && preview_session.is_none(), |region| {
@@ -1928,6 +1930,10 @@ impl WorkspaceView {
         }
     }
 
+    fn show_terminal_view(&self, ui: &Ui) -> bool {
+        ui.keeps_terminal_view() && self.terminal.is_some()
+    }
+
     fn terminal_layout(
         &self,
         ui: &Ui,
@@ -1938,7 +1944,8 @@ impl WorkspaceView {
         let Some(selected) = &ui.selected else {
             return self.terminal_placeholder(Some(ui), cx);
         };
-        if self.zoom_pane && ui.connected && preview_tab.is_none() {
+        let show_terminal = self.show_terminal_view(ui);
+        if self.zoom_pane && show_terminal && preview_tab.is_none() {
             return div()
                 .flex()
                 .flex_col()
@@ -1985,7 +1992,7 @@ impl WorkspaceView {
                 .filter(|node| matches!(node.body, Some(Node::PaneId(_))))
                 .count()
                 == 1
-        }) && ui.connected
+        }) && show_terminal
         {
             return div()
                 .flex()

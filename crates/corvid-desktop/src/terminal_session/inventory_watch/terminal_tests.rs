@@ -88,20 +88,41 @@ async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> R
     let reordered = wait_for_ssh_ui(&session, tabs_reordered).await?;
     assert_eq!(reordered.selected, original.selected);
     assert_eq!(reordered.terminal_id, original.terminal_id);
+    let original_pane_id = original
+        .selected
+        .as_ref()
+        .context("missing selected pane")?
+        .pane_id
+        .clone();
+    let mut screen_changes = session.screen_changes();
+    timeout(Duration::from_secs(10), async {
+        while !session.active_screen_ready(&original_pane_id) {
+            screen_changes.changed().await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("timed out waiting for initial SSH screen frame")??;
     let recovered = {
         // Keep the daemon-side transport open while the local SSH process exits.
         let _relay = StoppedRelay::stop(&root)?;
         disconnect()?;
-        wait_for_ssh_ui(&session, |ui| !ui.connected && ui.changing).await?;
+        let reconnecting_ui = wait_for_ssh_ui(&session, |ui| !ui.connected && ui.changing).await?;
+        assert!(reconnecting_ui.reconnecting);
+        assert!(reconnecting_ui.keeps_terminal_view());
+        assert!(session.screen_snapshot(&original_pane_id).is_some());
         std::fs::remove_file(root.join("offline"))?;
         wait_for_ssh_ui(&session, |ui| ui.connected && ui.inventory_ready).await?
     };
+    assert!(!recovered.reconnecting);
     assert_eq!(recovered.terminal_id, original.terminal_id);
     assert_eq!(recovered.selected, original.selected);
     assert!(tabs_reordered(&recovered));
 
     disconnect()?;
     let offline = wait_for_ssh_ui(&session, |ui| ui.ssh_offline).await?;
+    assert!(!offline.reconnecting);
+    assert!(!offline.keeps_terminal_view());
     assert!(offline.message.contains("Automatic reconnect stopped"));
     job.join();
     let attempts = std::fs::read(root.join("attempts"))?;
