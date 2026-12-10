@@ -117,12 +117,14 @@ jobs:
         with:
           name: runtime-${{ matrix.runtime }}
           path: target/runtime/
+          retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.package
         with:
           name: tui-${{ matrix.runtime }}
           path: target/dist/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
@@ -198,6 +200,7 @@ jobs:
         with:
           name: binaries-desktop-${{ matrix.desktop }}
           path: target/desktop-binaries/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
@@ -373,12 +376,14 @@ jobs:
         with:
           name: runtime-${{ matrix.runtime }}
           path: target/runtime/
+          retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.package
         with:
           name: tui-${{ matrix.runtime }}
           path: target/dist/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
@@ -436,6 +441,7 @@ jobs:
         with:
           name: binaries-desktop-${{ matrix.desktop }}
           path: target/desktop-binaries/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
@@ -503,12 +509,14 @@ jobs:
         with:
           name: runtime-${{ matrix.runtime }}
           path: target/runtime/
+          retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.package
         with:
           name: tui-${{ matrix.runtime }}
           path: target/dist/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
@@ -560,6 +568,7 @@ jobs:
         with:
           name: binaries-desktop-${{ matrix.desktop }}
           path: target/desktop-binaries/
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
