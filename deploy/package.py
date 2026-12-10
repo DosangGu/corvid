@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Assemble release assets from previously built, revision-matched runtimes."""
 import argparse
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -94,6 +96,39 @@ def runtime(args):
     copy(daemon, output, True)
     record_runtime(output, args.output / "daemon-manifest.json", args.target, version, revision)
 
+    if args.ai_agents is not None:
+        ai_agents = args.ai_agents.resolve()
+        validate_runtime_binary(ai_agents, args.target, version, "corvid-ai-agents")
+        name = "corvid-ai-agents.exe" if args.target in WINDOWS_TARGETS else "corvid-ai-agents"
+        output = args.output / name
+        copy(ai_agents, output, True)
+        record_runtime(output, args.output / "ai-agents-manifest.json", args.target, version, revision)
+
+
+def build_ai_agents_archive(binary, target, destination):
+    suffix = ".exe" if target in WINDOWS_TARGETS else ""
+    members = sorted(
+        [
+            (f"corvid-ai-agents{suffix}", binary, 0o755),
+            ("plugin.json", ROOT / "plugins/ai-agents/plugin.json", 0o644),
+        ],
+        key=lambda item: item[0],
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.GzipFile(destination, mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as archive:
+            for name, source, mode in members:
+                info = tarfile.TarInfo(name=name)
+                data = source.read_bytes()
+                info.size = len(data)
+                info.mode = mode
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                archive.addfile(info, io.BytesIO(data))
+
 
 def daemon_asset_name(target, version):
     suffix = ".exe" if target in WINDOWS_TARGETS else ""
@@ -148,6 +183,13 @@ def package(args):
         if windows:
             copy(args.build / "corvid-launch.exe", stage / "corvid-launch.exe", True)
             copy(ROOT / "assets/icons/corvid.ico", stage / "corvid.ico")
+        if args.product == "tui":
+            ai_manifest = args.runtime / "ai-agents-manifest.json"
+            if ai_manifest.exists():
+                ai_binary = verify_runtime_file(args.runtime / f"corvid-ai-agents{suffix}", ai_manifest,
+                                                native_target, version, revision)
+                copy(ai_binary, stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
+                copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
         if args.product == "desktop":
             copy(ROOT / "assets/fonts/STIX-OFL.txt", stage / "STIX-OFL.txt")
             for icon_extension in ["svg", "png"]:
@@ -180,6 +222,13 @@ def package(args):
                 # The SSH/WSL installer retains the historical managed filename.
                 copy(binary, remote / f"corvid{suffix_for_target}", True)
                 copy(metadata, remote / "manifest.json")
+                ai_manifest = directory / "ai-agents-manifest.json"
+                if ai_manifest.exists():
+                    ai_binary = verify_runtime_file(directory / f"corvid-ai-agents{suffix_for_target}", ai_manifest,
+                                                    target, version, revision)
+                    ai_archive = remote / "ai-agents.tar.gz"
+                    build_ai_agents_archive(ai_binary, target, ai_archive)
+                    record_runtime(ai_archive, remote / "ai-agents-manifest.json", target, version, revision)
         write_json(stage / "package.json", {
             "schema_version": 1, "version": version, "source_revision": revision,
             "product": args.product, "target": args.target,
@@ -258,6 +307,7 @@ def main():
     command.add_argument("--binary", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--daemon", type=Path, required=True)
+    command.add_argument("--ai-agents", type=Path)
     command.set_defaults(run=runtime)
     command = sub.add_parser("daemon-asset")
     command.add_argument("--target", choices=RUNTIME_TARGETS, required=True)

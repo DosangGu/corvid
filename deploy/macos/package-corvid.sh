@@ -14,7 +14,7 @@ release="$build/$target/release"
 runtime="$build/runtime/$target"
 output="$build/macos-dist"
 cargo build --locked --release --target "$target" -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
-python3 deploy/package.py runtime --target "$target" --binary "$release/corvid" --daemon "$release/corvidd" --output "$runtime"
+python3 deploy/package.py runtime --target "$target" --binary "$release/corvid" --daemon "$release/corvidd" --ai-agents "$release/corvid-ai-agents" --output "$runtime"
 python3 deploy/package.py package --product tui --target "$target" --runtime "$runtime" --build "$release" --output "$output"
 python3 deploy/package.py package --product desktop --target "$target" --runtime "$runtime" --linux-runtime "$1" --windows-runtime "$2" --linux-arm64-runtime "$3" --windows-arm64-runtime "$4" --macos-runtime "$runtime" --build "$release" --output "$output"
 python3 deploy/macos_package.py --archive "$output/corvid-desktop-"*"-$target.tar.gz" --output "$output"

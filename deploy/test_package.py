@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check architecture isolation and complete release inventories with synthetic payloads."""
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import tarfile
@@ -36,6 +36,10 @@ class PackageTests(unittest.TestCase):
             daemon = binary.with_name(binary.name.replace("corvid", "corvidd"))
             daemon.write_bytes(f"daemon:{target}".encode())
             package.record_runtime(daemon, directory / "daemon-manifest.json",
+                                   target, self.version, self.revision)
+            ai_agents = binary.with_name(binary.name.replace("corvid", "corvid-ai-agents"))
+            ai_agents.write_bytes(f"ai-agents:{target}".encode())
+            package.record_runtime(ai_agents, directory / "ai-agents-manifest.json",
                                    target, self.version, self.revision)
             self.runtimes[target] = directory
         self.build = self.root / "build"
@@ -91,6 +95,15 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(manifest["target"], remote)
                     remote_name = "corvid.exe" if remote in package.WINDOWS_TARGETS else "corvid"
                     self.assertEqual(contents[f"daemon/{remote}/{remote_name}"], f"daemon:{remote}".encode())
+                    ai_manifest = json.loads(contents[f"daemon/{remote}/ai-agents-manifest.json"])
+                    self.assertEqual(ai_manifest["target"], remote)
+                    ai_bytes = contents[f"daemon/{remote}/ai-agents.tar.gz"]
+                    with tarfile.open(fileobj=BytesIO(ai_bytes), mode="r:gz") as ai_tar:
+                        ai_members = {m.name: ai_tar.extractfile(m).read() for m in ai_tar.getmembers()}
+                    ai_bin = "corvid-ai-agents.exe" if remote in package.WINDOWS_TARGETS else "corvid-ai-agents"
+                    self.assertEqual(ai_members[ai_bin], f"ai-agents:{remote}".encode())
+                    self.assertEqual(ai_members["plugin.json"],
+                                     (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
 
     def test_rejects_swapped_or_missing_arm64_runtimes(self):
         args = self.arguments("desktop", package.WINDOWS_ARM64)
