@@ -10,8 +10,10 @@ use corvid_client::view_state::windows::{WindowRegistry, WindowState};
 use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
 use corvid_companion::monitor::Scope;
 use corvid_extension_host::{
-    DiscoveredPlugin, ExtensionHostEvent, ExtensionHostSettings, ExtensionRegistry,
-    ExtensionServer, ExtensionServerHandle, PluginSupervisor,
+    BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, DiscoveredPlugin,
+    ExtensionHostEvent, ExtensionHostSettings, ExtensionRegistry, ExtensionServer,
+    ExtensionServerHandle, PluginSupervisor, ReconcileMode, reconcile_registry_update,
+    retire_and_shutdown, run_reconcile_loop,
 };
 use corvid_hub::{HubActionHandler, HubAgentKey, HubAttentionKey, HubHandle, HubServer};
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
@@ -269,24 +271,17 @@ impl DesktopWindows {
                 return;
             };
             let bg = cx.background_executor().clone();
-            let bg_timer = bg.clone();
-            bg.spawn(async move {
-                loop {
-                    let stop = supervisor_stop_rx.recv();
-                    let timer = bg_timer.timer(std::time::Duration::from_secs(2));
-                    corvid_async::select! {
-                        _ = stop => break,
-                        _ = timer => {}
-                    }
-                    let live_registry = extension_handle.registry_clone();
-                    let mut guard = supervisor.lock().expect("desktop supervisor lock");
-                    for (plugin_id, error) in
-                        guard.spawn_background_services(&live_registry, &ext_dir, Some(&hub_dir))
-                    {
-                        eprintln!("Could not restart background plugin '{plugin_id}': {error:#}");
-                    }
-                }
-            })
+            bg.spawn(run_reconcile_loop(
+                supervisor_stop_rx,
+                supervisor,
+                extension_handle,
+                ext_dir,
+                Some(hub_dir),
+                DEFAULT_RECONCILE_INTERVAL,
+                DEFAULT_GRACEFUL_STOP_TIMEOUT,
+                ReconcileMode::RestartOnly,
+                BlockingRunner::Inline,
+            ))
             .await;
         })
         .detach();
@@ -454,18 +449,14 @@ impl DesktopWindows {
     pub fn reload_plugins(&self, cx: &mut App) -> Result<ExtensionRegistry> {
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
         if let Some(services) = self.0.plugins.borrow_mut().as_mut() {
-            services.extension_handle.replace_registry(registry);
-            let live_registry = services.extension_handle.registry_clone();
-            for (plugin_id, error) in services
-                .supervisor
-                .lock()
-                .expect("desktop supervisor lock")
-                .reconcile(
-                    &live_registry,
-                    &services.extension_runtime_dir,
-                    Some(&services.hub_runtime_dir),
-                )
-            {
+            for (plugin_id, error) in reconcile_registry_update(
+                &services.extension_handle,
+                &services.supervisor,
+                registry,
+                &services.extension_runtime_dir,
+                Some(&services.hub_runtime_dir),
+                DEFAULT_GRACEFUL_STOP_TIMEOUT,
+            ) {
                 eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
             }
         }
@@ -1006,19 +997,13 @@ impl DesktopWindows {
         self.0.quitting.set(true);
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();
-            let notified = services.extension_handle.retire_all();
-            let grace = if notified.is_empty() {
-                std::time::Duration::ZERO
-            } else {
-                std::time::Duration::from_millis(200)
-            };
             services.hub_stop.take();
             services.extension_stop.take();
-            services
-                .supervisor
-                .lock()
-                .expect("desktop supervisor lock")
-                .shutdown_all_graceful(grace);
+            retire_and_shutdown(
+                &services.extension_handle,
+                &services.supervisor,
+                DEFAULT_GRACEFUL_STOP_TIMEOUT,
+            );
         }
         let mut pending = self.0.closing.borrow().clone();
         pending.extend(

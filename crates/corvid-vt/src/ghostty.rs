@@ -1,47 +1,41 @@
+mod commands;
+mod projection;
+
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
-use corvid_protocol::ansi_screen::{
-    Cell as FrameCell, Color, Cursor, CursorShape, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
-    Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
-};
+use corvid_protocol::ansi_screen::{Cell as FrameCell, Hyperlink, Screen, Width};
 use corvid_protocol::wire::{
-    HistoryCommand, HistoryMark, ImageLayer as WireImageLayer, MouseTrackingMode,
-    ReportedDirectory, TerminalColors, TerminalHistory, TerminalImagePlacement, WheelEncoding,
+    MouseTrackingMode, ReportedDirectory, TerminalColors, TerminalHistory, TerminalImagePlacement,
+    WheelEncoding,
 };
 use corvid_protocol::{
     DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
-    TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES,
-    TERMINAL_IMAGE_MAX_DIMENSION, TERMINAL_IMAGE_MAX_PLACEMENTS,
+    TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
 };
 use ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
-use ghostty_vt::render::{
-    CellIterator, CursorVisualStyle, ImageIterator, ImageLayer, KittyPlacementKind, RenderState,
-    RowIterator,
-};
-use ghostty_vt::screen::{Cell, CellContentTag, CellWide, Screen as ActiveScreen, TrackedGridRef};
-use ghostty_vt::style::{Palette, RgbColor, Style, StyleColor, Underline};
+use ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
+use ghostty_vt::style::{Palette, RgbColor};
 use ghostty_vt::terminal::{
     ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
-    PointCoordinate, PointSpace, Terminal,
+    PointCoordinate, Terminal,
 };
 #[cfg(target_os = "linux")]
 use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 
-use super::history::{ColumnOffsets, HistoryBuilder, HistoryLine};
+use self::commands::{CommandTracker, ResolvedCommand};
+use self::projection::{Projection, cell_style, read_hyperlink};
+use super::MAX_REPLY_BYTES;
+use super::history::{HistoryBuilder, HistoryLine};
 use super::reply_filter::profile_reply;
 use super::sgr::ShellMarker;
-use super::{MAX_REPLY_BYTES, is_bidi_control};
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 const MAX_CELL_CODEPOINTS: usize = 24;
-const MAX_HISTORY_MARKS: usize = 256;
-const MAX_RAW_IMAGE_PLACEMENTS: usize = 8192;
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
@@ -63,8 +57,7 @@ pub struct GhosttyHandoffMeta {
 
 pub(super) struct Ghostty {
     // TrackedGridRefs hold non-owning pointers to `terminal` and must drop first.
-    commands: VecDeque<TrackedCommand>,
-    marks: VecDeque<TrackedMark>,
+    commands: CommandTracker,
     terminal: Terminal,
     surface: OnceCell<Screen>,
     projection: RefCell<Option<Projection>>,
@@ -84,23 +77,6 @@ pub(super) struct Ghostty {
     pub(super) reported_directory: Option<ReportedDirectory>,
 }
 
-struct TrackedAnchor {
-    grid: TrackedGridRef,
-    inclusive: bool,
-}
-
-struct TrackedCommand {
-    prompt: Option<TrackedGridRef>,
-    output_start: Option<TrackedAnchor>,
-    output_end: Option<TrackedAnchor>,
-    finished: bool,
-}
-
-struct TrackedMark {
-    grid: TrackedGridRef,
-    label: Option<String>,
-}
-
 static PNG_DECODER_INIT: std::sync::Once = std::sync::Once::new();
 
 impl Ghostty {
@@ -118,8 +94,7 @@ impl Ghostty {
         terminal.set_default_color_palette(Some(default_palette(None)))?;
         terminal.resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
         Ok(Self {
-            commands: VecDeque::new(),
-            marks: VecDeque::new(),
+            commands: CommandTracker::default(),
             terminal,
             surface: OnceCell::new(),
             projection: RefCell::new(None),
@@ -182,8 +157,7 @@ impl Ghostty {
             }));
         }
         Ok(Self {
-            commands: VecDeque::new(),
-            marks: VecDeque::new(),
+            commands: CommandTracker::default(),
             terminal,
             surface: OnceCell::new(),
             projection: RefCell::new(None),
@@ -296,132 +270,14 @@ impl Ghostty {
         }
         if matches!(marker, ShellMarker::Reset) {
             self.commands.clear();
-            self.marks.clear();
             self.reported_directory = None;
             return;
         }
         if self.alternate_screen() {
             return;
         }
-        let cols = self.viewport.cols.get();
-        let rows = self.viewport.rows.get();
-        let x = self
-            .terminal
-            .cursor_x()
-            .unwrap_or(0)
-            .min(cols.saturating_sub(1));
-        let y = u32::from(
-            self.terminal
-                .cursor_y()
-                .unwrap_or(0)
-                .min(rows.saturating_sub(1)),
-        );
-        let pending_wrap = self.terminal.is_cursor_pending_wrap().unwrap_or(false);
-        let track = |terminal: &Terminal| {
-            terminal
-                .track_grid_ref(Point::Active(PointCoordinate { x, y }))
-                .ok()
-        };
-
-        match marker {
-            ShellMarker::PromptStart { continuation } => {
-                if continuation {
-                    return;
-                }
-                let scrollback =
-                    u32::try_from(self.terminal.scrollback_rows().unwrap_or(0)).unwrap_or(u32::MAX);
-                let current_screen_y = scrollback.saturating_add(y);
-                if let Some(last) = self.commands.back_mut() {
-                    if last.output_start.is_none()
-                        && last
-                            .prompt
-                            .as_ref()
-                            .and_then(|grid| grid.point(PointSpace::Screen).ok().flatten())
-                            .is_some_and(|point| point.y >= current_screen_y)
-                    {
-                        last.prompt = track(&self.terminal);
-                        return;
-                    }
-                    if last.output_start.is_some() && last.output_end.is_none() {
-                        last.output_end = track(&self.terminal).map(|grid| TrackedAnchor {
-                            grid,
-                            inclusive: false,
-                        });
-                        last.finished = true;
-                    }
-                }
-                self.push_command(TrackedCommand {
-                    prompt: track(&self.terminal),
-                    output_start: None,
-                    output_end: None,
-                    finished: false,
-                });
-            }
-            ShellMarker::PromptEnd | ShellMarker::Reset => {}
-            ShellMarker::Mark { label } => {
-                let Some(grid) = track(&self.terminal) else {
-                    return;
-                };
-                while self
-                    .marks
-                    .front()
-                    .is_some_and(|mark| !mark.grid.has_value())
-                {
-                    self.marks.pop_front();
-                }
-                if self.marks.len() >= MAX_HISTORY_MARKS {
-                    self.marks.pop_front();
-                }
-                self.marks.push_back(TrackedMark { grid, label });
-            }
-            ShellMarker::CommandStart => {
-                let Some(grid) = track(&self.terminal) else {
-                    return;
-                };
-                let anchor = TrackedAnchor {
-                    grid,
-                    inclusive: pending_wrap,
-                };
-                if let Some(last) = self.commands.back_mut()
-                    && last.output_start.is_none()
-                {
-                    last.output_start = Some(anchor);
-                } else {
-                    self.push_command(TrackedCommand {
-                        prompt: None,
-                        output_start: Some(anchor),
-                        output_end: None,
-                        finished: false,
-                    });
-                }
-            }
-            ShellMarker::CommandEnd => {
-                if let Some(last) = self.commands.back_mut()
-                    && last.output_start.is_some()
-                    && last.output_end.is_none()
-                {
-                    last.output_end = track(&self.terminal).map(|grid| TrackedAnchor {
-                        grid,
-                        inclusive: pending_wrap,
-                    });
-                    last.finished = true;
-                }
-            }
-        }
-    }
-
-    fn push_command(&mut self, command: TrackedCommand) {
-        while self
-            .commands
-            .front()
-            .is_some_and(|cmd| !cmd.has_live_anchor())
-        {
-            self.commands.pop_front();
-        }
-        if self.commands.len() >= TERMINAL_HISTORY_MAX_COMMANDS {
-            self.commands.pop_front();
-        }
-        self.commands.push_back(command);
+        self.commands
+            .record_marker(&self.terminal, self.viewport, marker);
     }
 
     pub(super) fn set_kitty_graphics_policy(
@@ -698,30 +554,9 @@ impl Ghostty {
         let resolved_commands: Vec<ResolvedCommand> = if alternate_screen {
             Vec::new()
         } else {
-            while self
-                .commands
-                .front()
-                .is_some_and(|cmd| !cmd.has_live_anchor())
-            {
-                self.commands.pop_front();
-            }
-            self.commands.iter().map(TrackedCommand::resolve).collect()
+            self.commands.resolve_live_commands()
         };
-        let mut needed_rows = HashMap::<u32, ColumnOffsets>::new();
-        for cmd in &resolved_commands {
-            if let Some((y, _, _)) = cmd.start {
-                needed_rows.entry(y).or_insert_with(|| ColumnOffsets {
-                    starts: Vec::new(),
-                    ends: Vec::new(),
-                });
-            }
-            if let Some((y, _, _)) = cmd.end {
-                needed_rows.entry(y).or_insert_with(|| ColumnOffsets {
-                    starts: Vec::new(),
-                    ends: Vec::new(),
-                });
-            }
-        }
+        let mut needed_rows = ResolvedCommand::needed_rows(&resolved_commands);
 
         let columns = self.viewport.cols.get();
         let rows = u32::try_from(self.terminal.total_rows()?)?;
@@ -785,23 +620,7 @@ impl Ghostty {
             }
         }
         if !alternate_screen {
-            while self
-                .marks
-                .front()
-                .is_some_and(|mark| !mark.grid.has_value())
-            {
-                self.marks.pop_front();
-            }
-            for mark in &self.marks {
-                if let Some(point) = mark.grid.point(PointSpace::Screen).ok().flatten()
-                    && let Some(row) = point.y.checked_sub(base_y)
-                {
-                    snapshot.marks.push(HistoryMark {
-                        row,
-                        label: mark.label.clone(),
-                    });
-                }
-            }
+            snapshot.marks = self.commands.export_marks(base_y);
         }
         snapshot.alternate_screen = Some(alternate_screen);
         Ok(snapshot)
@@ -894,280 +713,6 @@ fn idle_compression_preserves_history_and_restarts_after_scroll() -> Result<()> 
     Ok(())
 }
 
-struct Projection {
-    render: RenderState,
-    rows: RowIterator,
-    cells: CellIterator,
-    images: ImageIterator,
-    cached_image_generation: Option<u64>,
-    cached_image_placements: Vec<TerminalImagePlacement>,
-    screen: Screen,
-}
-
-impl Projection {
-    fn new(viewport: Viewport) -> Result<Self> {
-        Ok(Self {
-            render: RenderState::new()?,
-            rows: RowIterator::new()?,
-            cells: CellIterator::new()?,
-            images: ImageIterator::new()?,
-            cached_image_generation: None,
-            cached_image_placements: Vec::new(),
-            screen: Screen::new(viewport.rows, viewport.cols),
-        })
-    }
-
-    fn image_placements(
-        &mut self,
-        terminal: &Terminal,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) -> Result<Vec<TerminalImagePlacement>> {
-        let snapshot = self.render.update(terminal)?;
-        let generation = snapshot.image_placements_generation()?;
-        if self.cached_image_generation == Some(generation) {
-            return Ok(self.cached_image_placements.clone());
-        }
-        let mut iter = self.images.update(&snapshot)?;
-        let mut placements = Vec::new();
-        while let Some(item) = iter.next() {
-            if placements.len() >= MAX_RAW_IMAGE_PLACEMENTS {
-                break;
-            }
-            let p = item?;
-            if !matches!(
-                p.kind,
-                KittyPlacementKind::Fixed
-                    | KittyPlacementKind::Virtual
-                    | KittyPlacementKind::Relative
-            ) {
-                continue;
-            }
-            let layer = match p.layer {
-                ImageLayer::BelowBackground => WireImageLayer::BelowBackground,
-                ImageLayer::BelowText => WireImageLayer::BelowText,
-                ImageLayer::AboveText => WireImageLayer::AboveText,
-            };
-            placements.push(TerminalImagePlacement {
-                image_id: p.image_id,
-                image_generation: p.image_generation,
-                layer: layer.into(),
-                z: p.z,
-                viewport_col: p.viewport_col,
-                viewport_row: p.viewport_row,
-                grid_cols: p.grid_cols,
-                grid_rows: p.grid_rows,
-                cell_offset_x: p.cell_offset_x,
-                cell_offset_y: p.cell_offset_y,
-                pixel_width: p.pixel_width,
-                pixel_height: p.pixel_height,
-                source_x: p.source_x,
-                source_y: p.source_y,
-                source_width: p.source_width,
-                source_height: p.source_height,
-                placement_id: p.placement_id,
-            });
-        }
-        let placements = coalesce_image_placements(placements, cell_width_px, cell_height_px);
-        self.cached_image_generation = Some(generation);
-        self.cached_image_placements = placements.clone();
-        Ok(placements)
-    }
-
-    fn update(&mut self, terminal: &Terminal) -> Result<Screen> {
-        // Refresh the owned grid using Ghostty damage. Each client's last
-        // acknowledged grid remains the independent baseline for ANSI diffs.
-        let snapshot = self.render.update(terminal)?;
-        let mut rows = self.rows.update(&snapshot)?;
-        let columns = usize::from(self.screen.size().1.get());
-        let mut text = String::new();
-        let mut link_buf = Vec::new();
-        while let Some((index, row)) = rows.next_dirty() {
-            let wrapped = row.raw_row()?.is_wrapped()?;
-            let row_has_hyperlink = row.raw_row()?.has_hyperlink()?;
-            let mut cells = self.cells.update(row)?;
-            let mut line: Vec<FrameCell> = Vec::with_capacity(columns);
-            let mut last_link: Option<Arc<Hyperlink>> = None;
-            while let Some(cell) = cells.next() {
-                let col = line.len() as u16;
-                let raw = cell.raw_cell()?;
-                let has_hyperlink = row_has_hyperlink && raw.has_hyperlink()?;
-                let tag = raw.content_tag()?;
-                let codepoint = raw.codepoint()?;
-                let styled = raw.has_styling()?
-                    || matches!(
-                        tag,
-                        CellContentTag::BgColorRgb | CellContentTag::BgColorPalette
-                    );
-                if codepoint == 0 && !styled && !has_hyperlink {
-                    last_link = None;
-                    // Only the cell immediately after a wide glyph can be an
-                    // unstyled continuation. Other empty cells share defaults.
-                    let cell = if line.last().is_some_and(FrameCell::is_wide) {
-                        FrameCell::new("", Width::Continuation, FrameStyle::default())
-                    } else {
-                        FrameCell::default()
-                    };
-                    line.push(cell);
-                    continue;
-                }
-                if !styled
-                    && !has_hyperlink
-                    && tag == CellContentTag::Codepoint
-                    && (32..=126).contains(&codepoint)
-                {
-                    last_link = None;
-                    let ascii = [codepoint as u8];
-                    line.push(FrameCell::new(
-                        std::str::from_utf8(&ascii).unwrap(),
-                        Width::Single,
-                        FrameStyle::default(),
-                    ));
-                    continue;
-                }
-                let hyperlink = if has_hyperlink {
-                    let reference = terminal.grid_ref(Point::Viewport(PointCoordinate {
-                        x: col,
-                        y: u32::from(index),
-                    }))?;
-                    read_hyperlink(&reference, &mut link_buf, &mut last_link)?
-                } else {
-                    last_link = None;
-                    None
-                };
-                let (style, invisible) = if styled {
-                    let attributes = cell.style()?;
-                    (cell_style(raw, tag, attributes)?, attributes.invisible)
-                } else {
-                    (FrameStyle::default(), false)
-                };
-                text.clear();
-                if !invisible && codepoint != 0 && codepoint != 0x10EEEE {
-                    if tag == CellContentTag::CodepointGrapheme
-                        && cell.graphemes_len()? <= MAX_CELL_CODEPOINTS
-                    {
-                        cell.graphemes_utf8(&mut text)?;
-                    } else if let Some(base) = char::from_u32(codepoint) {
-                        text.push(base);
-                    }
-                }
-                text.retain(|ch| !ch.is_control() && !is_bidi_control(ch));
-                line.push(FrameCell::new(&text, cell_width(raw)?, style).with_hyperlink(hyperlink));
-            }
-            self.screen.replace_row(index, line, wrapped);
-        }
-        let render_cursor = snapshot.cursor()?;
-        let cursor_color = snapshot.cursor_color()?;
-        snapshot.clean()?;
-        let attributes = terminal.cursor_style()?;
-        self.screen.cursor = Cursor {
-            row: terminal.cursor_y()?,
-            col: terminal.cursor_x()?,
-            wrap_pending: terminal.is_cursor_pending_wrap()?,
-            hidden: !terminal.is_cursor_visible()?,
-            style: convert_style(attributes, attributes.bg_color),
-            shape: match render_cursor.visual_style {
-                CursorVisualStyle::Bar => CursorShape::Bar,
-                CursorVisualStyle::Underline => CursorShape::Underline,
-                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
-                _ => CursorShape::Block,
-            },
-            blinking: render_cursor.blinking,
-            color: cursor_color.map(|c| (c.r, c.g, c.b)),
-        };
-        self.screen.application_cursor = terminal.mode(Mode::DECCKM)?;
-        self.screen.application_keypad = terminal.mode(Mode::KEYPAD_KEYS)?;
-        self.screen.reverse_video = terminal.mode(Mode::REVERSE_COLORS)?;
-        Ok(self.screen.clone())
-    }
-}
-
-fn read_hyperlink(
-    reference: &ghostty_vt::screen::GridRef<'_>,
-    buf: &mut Vec<u8>,
-    last_link: &mut Option<Arc<Hyperlink>>,
-) -> Result<Option<Arc<Hyperlink>>> {
-    if buf.is_empty() {
-        buf.resize(256, 0);
-    }
-    let len = match reference.hyperlink_uri(buf) {
-        Ok(0) => {
-            *last_link = None;
-            return Ok(None);
-        }
-        Ok(len) => len,
-        Err(ghostty_vt::Error::OutOfSpace { required }) => {
-            if required > MAX_HYPERLINK_URI_BYTES {
-                *last_link = None;
-                return Ok(None);
-            }
-            buf.resize(required, 0);
-            reference.hyperlink_uri(buf)?
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let Ok(uri) = std::str::from_utf8(&buf[..len]) else {
-        *last_link = None;
-        return Ok(None);
-    };
-    if let Some(prev) = last_link.as_ref().filter(|prev| prev.uri == uri) {
-        return Ok(Some(Arc::clone(prev)));
-    }
-    let link = sanitize_hyperlink(uri, None).map(Arc::new);
-    *last_link = link.clone();
-    Ok(link)
-}
-
-fn cell_style(cell: Cell, tag: CellContentTag, style: Style) -> Result<FrameStyle> {
-    let bg = match tag {
-        CellContentTag::BgColorRgb => StyleColor::Rgb(cell.bg_color_rgb()?),
-        CellContentTag::BgColorPalette => StyleColor::Palette(cell.bg_color_palette()?),
-        _ => style.bg_color,
-    };
-    Ok(convert_style(style, bg))
-}
-
-fn convert_style(style: Style, bg: StyleColor) -> FrameStyle {
-    let underline = match style.underline {
-        Underline::None => UnderlineStyle::None,
-        Underline::Single => UnderlineStyle::Single,
-        Underline::Double => UnderlineStyle::Double,
-        Underline::Curly => UnderlineStyle::Curly,
-        Underline::Dotted => UnderlineStyle::Dotted,
-        Underline::Dashed => UnderlineStyle::Dashed,
-        _ => UnderlineStyle::Single,
-    };
-    FrameStyle {
-        fg: color(style.fg_color),
-        bg: color(bg),
-        underline_color: color(style.underline_color),
-        bold: style.bold,
-        dim: style.faint,
-        italic: style.italic,
-        blink: style.blink,
-        underline,
-        inverse: style.inverse,
-        strikethrough: style.strikethrough,
-        overline: style.overline,
-    }
-}
-
-fn color(color: StyleColor) -> Color {
-    match color {
-        StyleColor::None => Color::Default,
-        StyleColor::Palette(index) => Color::Indexed(index.0),
-        StyleColor::Rgb(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
-    }
-}
-
-fn cell_width(cell: Cell) -> Result<Width> {
-    Ok(match cell.wide()? {
-        CellWide::Wide => Width::Wide,
-        CellWide::SpacerTail => Width::Continuation,
-        CellWide::Narrow | CellWide::SpacerHead => Width::Single,
-    })
-}
-
 fn rgb_color(rgb: u32) -> RgbColor {
     RgbColor {
         r: ((rgb >> 16) & 0xff) as u8,
@@ -1201,124 +746,6 @@ fn default_palette(ansi_16: Option<&[u32]>) -> Palette {
     Palette(colors)
 }
 
-impl TrackedAnchor {
-    fn resolve(&self) -> Option<(u32, u16, bool)> {
-        let point = self.grid.point(PointSpace::Screen).ok().flatten()?;
-        Some((point.y, point.x, self.inclusive))
-    }
-}
-
-impl TrackedCommand {
-    fn has_live_anchor(&self) -> bool {
-        self.prompt.as_ref().is_some_and(TrackedGridRef::has_value)
-            || self
-                .output_start
-                .as_ref()
-                .is_some_and(|anchor| anchor.grid.has_value())
-            || self
-                .output_end
-                .as_ref()
-                .is_some_and(|anchor| anchor.grid.has_value())
-    }
-
-    fn resolve(&self) -> ResolvedCommand {
-        ResolvedCommand {
-            had_prompt: self.prompt.is_some(),
-            prompt_y: self
-                .prompt
-                .as_ref()
-                .and_then(|grid| grid.point(PointSpace::Screen).ok().flatten())
-                .map(|point| point.y),
-            had_start: self.output_start.is_some(),
-            start: self.output_start.as_ref().and_then(TrackedAnchor::resolve),
-            end: self.output_end.as_ref().and_then(TrackedAnchor::resolve),
-            finished: self.finished,
-        }
-    }
-}
-
-struct ResolvedCommand {
-    had_prompt: bool,
-    prompt_y: Option<u32>,
-    had_start: bool,
-    start: Option<(u32, u16, bool)>,
-    end: Option<(u32, u16, bool)>,
-    finished: bool,
-}
-
-impl ResolvedCommand {
-    fn export(self, base_y: u32, offsets: &HashMap<u32, ColumnOffsets>) -> Option<HistoryCommand> {
-        if let Some((end_y, _, _)) = self.end
-            && end_y < base_y
-        {
-            return None;
-        }
-        if !self.had_start && self.prompt_y.is_none_or(|prompt_y| prompt_y < base_y) {
-            return None;
-        }
-
-        let prompt_row = self.prompt_y.and_then(|y| y.checked_sub(base_y));
-        let mut truncated = self.had_prompt && prompt_row.is_none();
-
-        let (output_start_row, output_start_offset) = if self.had_start {
-            match self.start {
-                Some((y, x, inclusive)) if y >= base_y => {
-                    let row = y - base_y;
-                    let offset = resolve_offset(offsets.get(&y), x, inclusive);
-                    (Some(row), Some(offset))
-                }
-                _ => {
-                    truncated = true;
-                    (Some(0), Some(0))
-                }
-            }
-        } else {
-            (None, None)
-        };
-
-        let (output_end_row, output_end_offset) = if let Some((y, x, inclusive)) = self.end {
-            if let (Some(sr), Some(so)) = (output_start_row, output_start_offset) {
-                let row = y.checked_sub(base_y)?;
-                let offset = resolve_offset(offsets.get(&y), x, inclusive);
-                if (row, offset) < (sr, so) {
-                    (Some(sr), Some(so))
-                } else {
-                    (Some(row), Some(offset))
-                }
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
-        Some(HistoryCommand {
-            prompt_row,
-            output_start_row,
-            output_start_offset,
-            output_end_row,
-            output_end_offset,
-            finished: self.finished,
-            truncated,
-        })
-    }
-}
-
-fn resolve_offset(offsets: Option<&ColumnOffsets>, x: u16, inclusive: bool) -> u32 {
-    let Some(offsets) = offsets else {
-        return 0;
-    };
-    let slice = if inclusive {
-        &offsets.ends
-    } else {
-        &offsets.starts
-    };
-    slice
-        .get(usize::from(x))
-        .copied()
-        .unwrap_or_else(|| slice.last().copied().unwrap_or(0)) as u32
-}
-
 fn encode_png_buffer(
     width: u32,
     height: u32,
@@ -1330,235 +757,6 @@ fn encode_png_buffer(
     let encoder = image::codecs::png::PngEncoder::new(&mut out);
     encoder.write_image(data, width, height, color.into())?;
     Ok(out)
-}
-
-fn coalesce_image_placements(
-    mut placements: Vec<TerminalImagePlacement>,
-    cell_width_px: u32,
-    cell_height_px: u32,
-) -> Vec<TerminalImagePlacement> {
-    if placements.len() <= 1 {
-        return placements;
-    }
-
-    // Pass 1: merge horizontally adjacent tiles on the same row.
-    placements.sort_by_key(|p| {
-        (
-            p.layer,
-            p.z,
-            p.image_id,
-            p.image_generation,
-            p.viewport_row,
-            p.cell_offset_y,
-            p.viewport_col,
-            p.placement_id,
-        )
-    });
-    let mut row_merged: Vec<TerminalImagePlacement> = Vec::with_capacity(placements.len());
-    for next in placements {
-        if let Some(prev) = row_merged.last_mut()
-            && try_merge_horizontal(prev, &next, cell_width_px)
-        {
-            continue;
-        }
-        row_merged.push(next);
-    }
-
-    // Pass 2: merge vertically adjacent strips with identical horizontal spans.
-    row_merged.sort_by_key(|p| {
-        (
-            p.layer,
-            p.z,
-            p.image_id,
-            p.image_generation,
-            p.viewport_col,
-            p.cell_offset_x,
-            p.viewport_row,
-            p.placement_id,
-        )
-    });
-    let mut rect_merged: Vec<TerminalImagePlacement> = Vec::with_capacity(row_merged.len());
-    for next in row_merged {
-        if let Some(prev) = rect_merged.last_mut()
-            && try_merge_vertical(prev, &next, cell_height_px)
-        {
-            continue;
-        }
-        rect_merged.push(next);
-    }
-
-    rect_merged.sort_by_key(|p| {
-        (
-            p.layer,
-            p.z,
-            p.viewport_row,
-            p.viewport_col,
-            p.image_id,
-            p.placement_id,
-        )
-    });
-    rect_merged.truncate(TERMINAL_IMAGE_MAX_PLACEMENTS);
-    rect_merged
-}
-
-fn same_image_plane(a: &TerminalImagePlacement, b: &TerminalImagePlacement) -> bool {
-    a.image_id == b.image_id
-        && a.image_generation == b.image_generation
-        && a.layer == b.layer
-        && a.z == b.z
-        && a.source_width > 0
-        && a.source_height > 0
-        && b.source_width > 0
-        && b.source_height > 0
-}
-
-fn axis_pixels_match(
-    prev_offset_px: u32,
-    prev_px: u32,
-    next_px: u32,
-    prev_cells: u32,
-    cell_px: u32,
-    prev_src: u32,
-    next_src: u32,
-) -> bool {
-    if prev_px == 0 && next_px == 0 {
-        return prev_offset_px == 0;
-    }
-    if prev_px == 0 || next_px == 0 {
-        return false;
-    }
-    if cell_px > 0 {
-        let prev_end_px = prev_offset_px.saturating_add(prev_px);
-        let target_end_px = prev_cells.saturating_mul(cell_px);
-        let aligned = prev_end_px == target_end_px
-            || (prev_offset_px > 0 && prev_end_px.abs_diff(target_end_px) <= 1);
-        if !aligned {
-            return false;
-        }
-    }
-    let lhs = u64::from(prev_px).saturating_mul(u64::from(next_src));
-    let rhs = u64::from(next_px).saturating_mul(u64::from(prev_src));
-    let tolerance = u64::from(prev_px)
-        .saturating_add(u64::from(next_px))
-        .saturating_add(u64::from(prev_src))
-        .saturating_add(u64::from(next_src));
-    lhs.abs_diff(rhs) <= tolerance
-}
-
-fn try_merge_horizontal(
-    prev: &mut TerminalImagePlacement,
-    next: &TerminalImagePlacement,
-    cell_width_px: u32,
-) -> bool {
-    let Ok(prev_cols) = i32::try_from(prev.grid_cols) else {
-        return false;
-    };
-    let Some(prev_src_end) = prev.source_x.checked_add(prev.source_width) else {
-        return false;
-    };
-    let Some(next_src_end) = next.source_x.checked_add(next.source_width) else {
-        return false;
-    };
-    if !same_image_plane(prev, next)
-        || prev.viewport_row != next.viewport_row
-        || prev.grid_rows != next.grid_rows
-        || prev.cell_offset_y != next.cell_offset_y
-        || next.cell_offset_x != 0
-        || prev.viewport_col.checked_add(prev_cols) != Some(next.viewport_col)
-        || prev.source_y != next.source_y
-        || prev.source_height != next.source_height
-        || prev.source_x > next.source_x
-        || prev_src_end.abs_diff(next.source_x) > 1
-        || next_src_end < prev_src_end
-        || prev.pixel_height != next.pixel_height
-        || !axis_pixels_match(
-            prev.cell_offset_x,
-            prev.pixel_width,
-            next.pixel_width,
-            prev.grid_cols,
-            cell_width_px,
-            prev.source_width,
-            next.source_width,
-        )
-    {
-        return false;
-    }
-    let Some(grid_cols) = prev.grid_cols.checked_add(next.grid_cols) else {
-        return false;
-    };
-    let prev_span = if cell_width_px > 0 && prev.pixel_width > 0 {
-        prev.grid_cols
-            .saturating_mul(cell_width_px)
-            .saturating_sub(prev.cell_offset_x)
-    } else {
-        prev.pixel_width
-    };
-    let Some(pixel_width) = prev_span.checked_add(next.pixel_width) else {
-        return false;
-    };
-    let source_width = next_src_end - prev.source_x;
-    prev.grid_cols = grid_cols;
-    prev.pixel_width = pixel_width;
-    prev.source_width = source_width;
-    true
-}
-
-fn try_merge_vertical(
-    prev: &mut TerminalImagePlacement,
-    next: &TerminalImagePlacement,
-    cell_height_px: u32,
-) -> bool {
-    let Ok(prev_rows) = i32::try_from(prev.grid_rows) else {
-        return false;
-    };
-    let Some(prev_src_end) = prev.source_y.checked_add(prev.source_height) else {
-        return false;
-    };
-    let Some(next_src_end) = next.source_y.checked_add(next.source_height) else {
-        return false;
-    };
-    if !same_image_plane(prev, next)
-        || prev.viewport_col != next.viewport_col
-        || prev.grid_cols != next.grid_cols
-        || prev.cell_offset_x != next.cell_offset_x
-        || next.cell_offset_y != 0
-        || prev.pixel_width != next.pixel_width
-        || prev.source_x != next.source_x
-        || prev.source_width != next.source_width
-        || prev.viewport_row.checked_add(prev_rows) != Some(next.viewport_row)
-        || prev.source_y > next.source_y
-        || prev_src_end.abs_diff(next.source_y) > 1
-        || next_src_end < prev_src_end
-        || !axis_pixels_match(
-            prev.cell_offset_y,
-            prev.pixel_height,
-            next.pixel_height,
-            prev.grid_rows,
-            cell_height_px,
-            prev.source_height,
-            next.source_height,
-        )
-    {
-        return false;
-    }
-    let Some(grid_rows) = prev.grid_rows.checked_add(next.grid_rows) else {
-        return false;
-    };
-    let prev_span = if cell_height_px > 0 && prev.pixel_height > 0 {
-        prev.grid_rows
-            .saturating_mul(cell_height_px)
-            .saturating_sub(prev.cell_offset_y)
-    } else {
-        prev.pixel_height
-    };
-    let Some(pixel_height) = prev_span.checked_add(next.pixel_height) else {
-        return false;
-    };
-    let source_height = next_src_end - prev.source_y;
-    prev.grid_rows = grid_rows;
-    prev.pixel_height = pixel_height;
-    prev.source_height = source_height;
-    true
 }
 
 fn configure_terminal_runtime(

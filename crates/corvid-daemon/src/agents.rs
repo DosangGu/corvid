@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use corvid_core::agent::ProviderId;
 use corvid_core::layout::Location;
@@ -16,7 +17,7 @@ pub(crate) struct Agents {
 
 impl Agents {
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn with_providers(providers: ProviderRegistry) -> Self {
+    pub(crate) fn with_providers(providers: Arc<ProviderRegistry>) -> Self {
         Self {
             osc: OscAgents::with_providers(providers),
         }

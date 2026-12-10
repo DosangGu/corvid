@@ -3,15 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc as blocking};
 use std::thread;
 
-use anyhow::{Context, Result, ensure};
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::{Context, Result};
 use compio::runtime::{Runtime, spawn};
 use compio::time::{sleep, timeout};
 use corvid_async::mpsc;
-use corvid_protocol::{COMMAND_TIMEOUT, RENDER_LIMIT};
-use prost::Message;
+use corvid_protocol::COMMAND_TIMEOUT;
 
-use super::{Request, Response, TICK};
+use super::TICK;
+use super::wire::{Request, Response, read_message, write_message};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type Stream = compio::net::UnixStream;
@@ -142,28 +141,4 @@ async fn connect(path: &Path) -> Result<Stream> {
     corvid_protocol::windows::DaemonPipe::TerminalHost
         .connect_compio(path)
         .await
-}
-
-pub(super) async fn read_message<M: Message + Default>(reader: &mut impl AsyncRead) -> Result<M> {
-    let compio::BufResult(result, size) = reader.read_exact([0; 4]).await;
-    result?;
-    let size = u32::from_be_bytes(size) as usize;
-    ensure!(size <= RENDER_LIMIT, "terminal host frame exceeds limit");
-    let compio::BufResult(result, bytes) = reader.read_exact(vec![0; size]).await;
-    result?;
-    Ok(M::decode(bytes.as_slice())?)
-}
-
-pub(super) async fn write_message(
-    writer: &mut impl AsyncWrite,
-    message: impl Message,
-) -> Result<()> {
-    let size = message.encoded_len();
-    ensure!(size <= RENDER_LIMIT, "terminal host frame exceeds limit");
-    let mut bytes = Vec::with_capacity(4 + size);
-    bytes.extend((size as u32).to_be_bytes());
-    message.encode(&mut bytes)?;
-    writer.write_all(bytes).await.0?;
-    writer.flush().await?;
-    Ok(())
 }

@@ -289,7 +289,7 @@ async fn serve(request: ConnectRequest) {
                 result = negotiate => result,
                 _ = connected.closed() => return,
             };
-            serve_connected(connection, connected).await;
+            serve_connected_inner(connection, connected).await;
         }
         Target::Presentation(address) => {
             let negotiate = compio::time::timeout(COMMAND_TIMEOUT, async {
@@ -307,7 +307,7 @@ async fn serve(request: ConnectRequest) {
                 result = negotiate => result.context("companion Hello timed out").and_then(|value| value),
                 _ = connected.closed() => return,
             };
-            serve_connected(connection, connected).await;
+            serve_connected_inner(connection, connected).await;
         }
         Target::Relay(command) => {
             let setup = set_up_relay(command, peer, capabilities, controller);
@@ -321,7 +321,7 @@ async fn serve(request: ConnectRequest) {
                     return;
                 }
             };
-            serve_connected(Ok(connection), connected).await;
+            serve_connected_inner(Ok(connection), connected).await;
         }
     }
 }
@@ -357,7 +357,15 @@ async fn set_up_relay(
     }
 }
 
-async fn serve_connected<R: AsyncRead, W: AsyncWrite>(
+#[cfg(test)]
+pub(super) async fn serve_connected<R: AsyncRead, W: AsyncWrite>(
+    connection: Result<Connection<R, W>>,
+    connected: oneshot::Sender<Result<(Session, ReadQueue, WriteQueue)>>,
+) {
+    serve_connected_inner(connection, connected).await
+}
+
+async fn serve_connected_inner<R: AsyncRead, W: AsyncWrite>(
     connection: Result<Connection<R, W>>,
     connected: oneshot::Sender<Result<(Session, ReadQueue, WriteQueue)>>,
 ) {

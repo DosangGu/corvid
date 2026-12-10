@@ -22,6 +22,11 @@ impl Wire {
 pub(crate) struct Reader(ReadQueue);
 
 impl Reader {
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) async fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
         self.0.recv().await.transpose()
     }

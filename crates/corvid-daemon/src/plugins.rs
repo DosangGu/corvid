@@ -1,14 +1,13 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_extension_host::{
-    ExecutableFingerprint, ExtensionHostEvent, ExtensionHostMediator, ExtensionRegistry,
-    ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginManifest, PluginPermission,
-    PluginScope, PluginStoreState, PluginSupervisor, default_plugin_dirs, executable_fingerprint,
-    primary_user_plugins_dir, resolve_entrypoint,
+    BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, ExtensionHostEvent,
+    ExtensionHostMediator, ExtensionRegistry, ExtensionServer, PluginPermission, PluginScope,
+    PluginSupervisor, ReconcileMode, default_plugin_dirs, primary_user_plugins_dir,
+    retire_and_shutdown, run_reconcile_loop, store_fingerprint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::wire::{
@@ -22,10 +21,6 @@ use uuid::Uuid;
 use crate::identity::Identity;
 use crate::metadata::MetadataView;
 use crate::workspaces::Workspaces;
-
-const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
-const FINGERPRINT_HASH_LIMIT_BYTES: u64 = 256 * 1024;
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(crate) struct DaemonPlugins {
     stop_tx: async_channel::Sender<()>,
@@ -114,7 +109,7 @@ impl DaemonPlugins {
         let hub_runtime_dir = runtime_path.join("hub");
         let ext_runtime_dir = runtime_path.join("ext");
 
-        let mut current_registry = if let Some(exe) = seed_builtin_exe.as_deref() {
+        let current_registry = if let Some(exe) = seed_builtin_exe.as_deref() {
             ExtensionRegistry::discover_for_scope(Some(exe), PluginScope::Remote)
         } else {
             ExtensionRegistry::discover_in_dirs_for_scope(
@@ -193,35 +188,53 @@ impl DaemonPlugins {
             let supervisor = Arc::new(Mutex::new(sup));
 
             let init_supervisor = Arc::clone(&supervisor);
-            let init_registry = current_registry.clone();
+            let init_registry = current_registry;
             let init_ext_dir = ext_runtime_dir.clone();
             let init_hub_dir = hub_runtime_dir.clone();
             let init_bundled = bundled_dirs.clone();
             let init_user = user_dirs.clone();
-            let init_state_dir = user_dir.clone();
-            let (init_errors, mut last_fingerprint) = crate::executor::blocking(move || {
+            let init_state = user_dir.clone();
+            let (init_errors, initial_fp) = crate::executor::blocking(move || {
                 let errors = init_supervisor.lock().unwrap().spawn_background_services(
                     &init_registry,
                     &init_ext_dir,
                     Some(&init_hub_dir),
                 );
-                let fp = store_fingerprint(&init_bundled, &init_user, init_state_dir.as_deref());
-                (errors, fp)
+                let fp = store_fingerprint(&init_bundled, &init_user, init_state.as_deref());
+                (errors, Some(fp))
             })
             .await
             .unwrap_or_else(|error| {
                 eprintln!("corvidd: failed initial remote plugin scan: {error:#}");
-                (
-                    Vec::new(),
-                    StoreFingerprint {
-                        state_bytes: None,
-                        entries: Vec::new(),
-                    },
-                )
+                (Vec::new(), None)
             });
             for (plugin_id, error) in init_errors {
                 eprintln!("corvidd: could not start remote plugin '{plugin_id}': {error:#}");
             }
+
+            let (reconcile_stop_tx, reconcile_stop_rx) = async_channel::bounded::<()>(1);
+            let workspaces_cb = Arc::clone(&workspaces);
+            let reconcile_task = compio::runtime::spawn(run_reconcile_loop(
+                reconcile_stop_rx,
+                Arc::clone(&supervisor),
+                ext_handle.clone(),
+                ext_runtime_dir,
+                Some(hub_runtime_dir),
+                reconcile_interval,
+                DEFAULT_GRACEFUL_STOP_TIMEOUT,
+                ReconcileMode::WatchStore {
+                    bundled_dirs,
+                    user_dirs,
+                    state_dir: user_dir,
+                    scope: PluginScope::Remote,
+                    builtin_exe: seed_builtin_exe,
+                    on_registry_change: Some(Arc::new(move |next_registry| {
+                        workspaces_cb.set_agent_launcher_enabled(has_agent_launcher(next_registry));
+                    })),
+                    initial_fingerprint: initial_fp,
+                },
+                BlockingRunner::Compio,
+            ));
 
             loop {
                 corvid_async::select! {
@@ -249,106 +262,12 @@ impl DaemonPlugins {
                             Err(_) => break,
                         }
                     }
-                    _ = crate::executor::time::sleep(reconcile_interval) => {
-                        let scan_bundled = bundled_dirs.clone();
-                        let scan_user = user_dirs.clone();
-                        let scan_state = user_dir.clone();
-                        let Ok(fp) = crate::executor::blocking(move || {
-                            store_fingerprint(&scan_bundled, &scan_user, scan_state.as_deref())
-                        })
-                        .await else {
-                            continue;
-                        };
-                        if fp != last_fingerprint {
-                            last_fingerprint = fp;
-                            let disc_bundled = bundled_dirs.clone();
-                            let disc_user = user_dirs.clone();
-                            let disc_state = user_dir.clone();
-                            let disc_sup = Arc::clone(&supervisor);
-                            let disc_exe = seed_builtin_exe.clone();
-                            let Ok((next_registry, changed_ids)) = crate::executor::blocking(move || {
-                                let reg = if let Some(exe) = disc_exe.as_deref() {
-                                    ExtensionRegistry::discover_for_scope(
-                                        Some(exe),
-                                        PluginScope::Remote,
-                                    )
-                                } else {
-                                    ExtensionRegistry::discover_in_dirs_for_scope(
-                                        &disc_bundled,
-                                        &disc_user,
-                                        disc_state.as_deref(),
-                                        PluginScope::Remote,
-                                    )
-                                };
-                                let changed = disc_sup.lock().unwrap().changed_or_disabled_ids(&reg);
-                                (reg, changed)
-                            })
-                            .await else {
-                                continue;
-                            };
-
-                            ext_handle.replace_registry(next_registry.clone());
-                            workspaces.set_agent_launcher_enabled(has_agent_launcher(&next_registry));
-                            let mut grace_ids = HashSet::new();
-                            for id in changed_ids {
-                                if ext_handle.is_connected(&id) {
-                                    let _ = ext_handle.retire_plugin(&id, None);
-                                    grace_ids.insert(id);
-                                }
-                            }
-
-                            let rec_sup = Arc::clone(&supervisor);
-                            let rec_reg = next_registry.clone();
-                            let rec_ext = ext_runtime_dir.clone();
-                            let rec_hub = hub_runtime_dir.clone();
-                            if let Ok(errors) = crate::executor::blocking(move || {
-                                rec_sup.lock().unwrap().reconcile_with_grace(
-                                    &rec_reg,
-                                    &rec_ext,
-                                    Some(&rec_hub),
-                                    &grace_ids,
-                                    GRACEFUL_STOP_TIMEOUT,
-                                )
-                            })
-                            .await {
-                                for (plugin_id, error) in errors {
-                                    eprintln!(
-                                        "corvidd: could not reconcile remote plugin '{plugin_id}': {error:#}"
-                                    );
-                                }
-                            }
-                            current_registry = next_registry;
-                        } else {
-                            let sp_sup = Arc::clone(&supervisor);
-                            let sp_reg = current_registry.clone();
-                            let sp_ext = ext_runtime_dir.clone();
-                            let sp_hub = hub_runtime_dir.clone();
-                            if let Ok(errors) = crate::executor::blocking(move || {
-                                sp_sup.lock().unwrap().spawn_background_services(
-                                    &sp_reg,
-                                    &sp_ext,
-                                    Some(&sp_hub),
-                                )
-                            })
-                            .await {
-                                for (plugin_id, error) in errors {
-                                    eprintln!(
-                                        "corvidd: could not restart remote plugin '{plugin_id}': {error:#}"
-                                    );
-                                }
-                            }
-                        }
-                    }
                 }
             }
-            let notified = ext_handle.retire_all();
-            let grace = if notified.is_empty() {
-                Duration::ZERO
-            } else {
-                GRACEFUL_STOP_TIMEOUT
-            };
+            drop(reconcile_stop_tx);
+            let _ = reconcile_task.await;
             let _ = crate::executor::blocking(move || {
-                supervisor.lock().unwrap().shutdown_all_graceful(grace);
+                retire_and_shutdown(&ext_handle, &supervisor, DEFAULT_GRACEFUL_STOP_TIMEOUT);
             })
             .await;
         });
@@ -404,19 +323,6 @@ fn host_label() -> String {
         .unwrap_or_else(|| "local".to_owned())
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct StoreFingerprint {
-    state_bytes: Option<Vec<u8>>,
-    entries: Vec<PluginFingerprint>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct PluginFingerprint {
-    dir_name: String,
-    manifest_bytes: Option<Vec<u8>>,
-    executable_fp: Option<ExecutableFingerprint>,
-}
-
 struct DaemonMediator {
     metadata: MetadataView,
 }
@@ -459,61 +365,6 @@ fn has_agent_launcher(registry: &ExtensionRegistry) -> bool {
     })
 }
 
-fn store_fingerprint(
-    bundled_dirs: &[PathBuf],
-    user_dirs: &[PathBuf],
-    state_dir: Option<&Path>,
-) -> StoreFingerprint {
-    let state_bytes = state_dir.and_then(|dir| {
-        let path = PluginStoreState::state_path(dir);
-        let meta = std::fs::metadata(&path).ok()?;
-        (meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES).then(|| std::fs::read(&path).ok())?
-    });
-
-    let mut entries = Vec::new();
-    for root in bundled_dirs.iter().chain(user_dirs.iter()) {
-        let Ok(read_dir) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = read_dir
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        children.sort();
-        for child in children {
-            if entries.len() >= MAX_PLUGINS {
-                break;
-            }
-            let dir_name = child
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let manifest_path = child.join("plugin.json");
-            let manifest_bytes = std::fs::metadata(&manifest_path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_MANIFEST_BYTES)
-                .and_then(|_| std::fs::read(&manifest_path).ok());
-
-            let executable_fp = manifest_bytes
-                .as_deref()
-                .and_then(|bytes| serde_json::from_slice::<PluginManifest>(bytes).ok())
-                .and_then(|manifest| resolve_entrypoint(&child, &manifest.entrypoint))
-                .and_then(|path| executable_fingerprint(&path, FINGERPRINT_HASH_LIMIT_BYTES));
-
-            entries.push(PluginFingerprint {
-                dir_name,
-                manifest_bytes,
-                executable_fp,
-            });
-        }
-    }
-
-    StoreFingerprint {
-        state_bytes,
-        entries,
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -523,6 +374,7 @@ mod tests {
 
     use super::*;
     use crate::metadata;
+    use corvid_extension_host::PluginStoreState;
 
     #[compio::test]
     async fn daemon_plugins_runs_remote_only_publishes_hub_and_reconciles() -> Result<()> {

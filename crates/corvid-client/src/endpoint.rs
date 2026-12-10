@@ -17,8 +17,10 @@ pub(crate) mod native;
 mod presentation;
 pub use presentation::CompioPresentation;
 mod process;
+mod tui;
+pub(crate) use tui::TuiConnection;
 pub(crate) mod wire;
-use wire::{Reader, Wire, Writer};
+use wire::Wire;
 mod wsl;
 pub use bootstrap::{DaemonInstallation, HostPlatform};
 pub use wsl::WslDistribution;
@@ -247,19 +249,11 @@ impl ControlConnection {
     }
 }
 
-pub struct InteractiveConnection {
-    session: Session,
-    writer: Writer,
-    incoming: Reader,
-}
+pub struct InteractiveConnection(TuiConnection);
 
 impl InteractiveConnection {
     fn new(wire: Wire) -> Self {
-        Self {
-            session: wire.session,
-            writer: wire.writer,
-            incoming: wire.reader,
-        }
+        Self(TuiConnection::from_wire(wire))
     }
 
     async fn relay(command: Command, capabilities: Vec<String>) -> Result<Self> {
@@ -270,18 +264,15 @@ impl InteractiveConnection {
     }
 
     pub fn session(&self) -> &Session {
-        &self.session
+        self.0.session()
     }
 
     pub async fn send(&mut self, body: Body) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let message = self.session.envelope(Some(id.clone()), body);
-        timeout(COMMAND_TIMEOUT, self.writer.envelope(&message)).await??;
-        Ok(id)
+        Ok(timeout(COMMAND_TIMEOUT, self.0.send_request(body)).await??)
     }
 
     pub async fn receive(&mut self) -> Result<Frame> {
-        self.incoming.next_frame().await?.ok_or_else(|| {
+        self.0.next_frame().await?.ok_or_else(|| {
             ProtocolFault::new("Offline", "daemon closed the interactive connection").into()
         })
     }
@@ -291,7 +282,8 @@ impl InteractiveConnection {
         query: corvid_protocol::wire::BrowseDirectories,
     ) -> Result<corvid_protocol::wire::DirectoryListing> {
         ensure!(
-            self.session
+            self.0
+                .session()
                 .capabilities
                 .iter()
                 .any(|cap| cap == corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY),
@@ -300,16 +292,7 @@ impl InteractiveConnection {
                 "Update Corvid on this host to choose a workspace folder."
             )
         );
-        let id = self.send(Body::BrowseDirectories(query)).await?;
-        let Frame::Structured(payload) = timeout(COMMAND_TIMEOUT, self.receive()).await?? else {
-            bail!("unexpected terminal frame during folder lookup");
-        };
-        let reply = corvid_protocol::decode_envelope(&payload)?;
-        self.session.validate_scope(&reply)?;
-        ensure!(
-            reply.request_id.as_deref() == Some(&id),
-            "folder lookup response ID mismatch"
-        );
+        let reply = self.0.exchange(Body::BrowseDirectories(query)).await?;
         match reply.body {
             Some(Body::DirectoryListing(listing)) => Ok(listing),
             Some(Body::Error(error)) => Err(ProtocolFault::from_wire(&error).into()),

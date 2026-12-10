@@ -2,6 +2,8 @@ mod actor;
 mod close;
 mod controllers;
 mod focus;
+mod leases;
+mod resolver;
 mod restore;
 
 use std::collections::HashMap;
@@ -9,14 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::executor::Task;
 use crate::executor::time::timeout;
-use crate::executor::{Task, blocking};
 use anyhow::{Context, Result};
 use corvid_async::{mpsc, oneshot};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_core::agent::Provider;
-use corvid_core::layout::{
-    Axis, CloseTarget, CwdObservation, CwdSource, Layout, Location, TabPlacement,
-};
+use corvid_core::layout::{CloseTarget, CwdObservation, CwdSource, Layout, Location, TabPlacement};
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
@@ -36,7 +37,7 @@ use crate::provider_registry::ProviderRegistry;
 use crate::publication::{Capture, Group, Projection, Publication};
 use crate::terminal::{
     AttachSpec, Event, HostConfig, InputMode, Keymap, Launch, LaunchScope, RetainedTerminal,
-    TabCommand, TerminalHandle, TuiViewport,
+    TerminalHandle, TuiViewport,
 };
 
 use actor::RegistryActor;
@@ -45,6 +46,11 @@ pub(crate) use close::Closed;
 pub(crate) use controllers::ControllerCommand;
 use controllers::Controllers;
 pub(crate) use focus::{FocusDispatch, FocusRecovery};
+use leases::{Claim, Slot, SlotReservation};
+use resolver::{
+    CheckedCwd, CwdPaths, Reservation, ReservationError, resolve, resolve_switch, saved_directory,
+};
+pub(crate) use resolver::{Destination, LaunchTarget};
 
 pub(crate) const MAX_PTY_WORKERS: usize = 32;
 const EVENT_CAPACITY: usize = 32;
@@ -95,14 +101,14 @@ pub(crate) struct Active {
 }
 
 #[derive(Clone, Copy)]
-struct View {
-    location: Location,
-    viewport: TuiViewport,
-    route: InputRoute,
+pub(super) struct View {
+    pub(super) location: Location,
+    pub(super) viewport: TuiViewport,
+    pub(super) route: InputRoute,
 }
 
 impl Active {
-    fn view(&self) -> View {
+    pub(super) fn view(&self) -> View {
         View {
             location: self.location,
             viewport: self.viewport,
@@ -111,97 +117,9 @@ impl Active {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum LaunchTarget {
-    CreateTab(String),
-    Split(Axis),
-    SplitPane(Uuid, Axis),
-    Open(Location),
-}
-
-#[derive(Clone)]
-pub(crate) enum Destination {
-    Exact(Location),
-    Open(Location, Option<Provider>),
-    CreateWorkspace(String, Option<Vec<u8>>),
-    CreateTab(String, Option<Provider>),
-    Split(Axis, Option<Provider>),
-    SplitPane(Uuid, Axis, Option<Provider>),
-    LaunchAgentId {
-        target: LaunchTarget,
-        provider: Provider,
-        program: String,
-        label: String,
-    },
-    Tab(TabCommand),
-}
-
 pub(crate) struct Switched {
     pub(crate) active: Active,
     pub(crate) paste_discarded: bool,
-}
-
-pub(super) struct SlotReservation {
-    registry: RegistryActor,
-    pane: Uuid,
-    release_pane_claim: Option<Uuid>,
-    release_all_claims: Option<Uuid>,
-    cleanup_created_layout: Option<Location>,
-    armed: bool,
-}
-
-impl SlotReservation {
-    fn for_pane(registry: RegistryActor, pane: Uuid) -> Self {
-        Self {
-            registry,
-            pane,
-            release_pane_claim: None,
-            release_all_claims: None,
-            cleanup_created_layout: None,
-            armed: true,
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SlotReservation {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let pane = self.pane;
-        let release_pane_claim = self.release_pane_claim;
-        let release_all_claims = self.release_all_claims;
-        let cleanup_created_layout = self.cleanup_created_layout;
-        self.registry.defer(move |registry| {
-            if let Some(slot) = registry.slots.get_mut(&pane) {
-                slot.reserved = false;
-            }
-            if let Some(client) = release_pane_claim {
-                registry.remove_pane_claim(pane, client);
-            }
-            if let Some(client) = release_all_claims {
-                registry.release_claims(client);
-            }
-            if let Some(location) = cleanup_created_layout
-                && !registry.has_live_at(location)
-            {
-                if let Some(slot) = registry.slots.remove(&location.pane) {
-                    registry.retired.push(slot.task);
-                }
-                let mut current = registry.metadata.layout();
-                if Arc::make_mut(&mut current)
-                    .close(CloseTarget::Pane(location))
-                    .is_ok()
-                {
-                    registry.publish_layout(current, Vec::new());
-                }
-            }
-        });
-    }
 }
 
 struct ReservedAttach {
@@ -226,6 +144,7 @@ struct ReservedSwitch {
 pub(crate) struct Workspaces {
     registry: RegistryActor,
     metadata: MetadataUpdates,
+    providers: Arc<ProviderRegistry>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     boot_id: Option<Uuid>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -273,22 +192,6 @@ struct ClientView {
     location: Location,
     viewport: Viewport,
     input_mode: InputMode,
-}
-
-#[derive(Clone, Copy)]
-struct Claim {
-    client: Uuid,
-    generation: u64,
-}
-
-struct Slot {
-    workspace: Uuid,
-    terminal: TerminalHandle,
-    task: Task,
-    reserved: bool,
-    // Keep the last writer's token while this PTY is detached so a lost attach
-    // reply can be retried with the same token.
-    resume_token: Option<(Uuid, Uuid)>,
 }
 
 fn workspaces_local_hostname() -> Option<&'static str> {
@@ -354,10 +257,11 @@ impl Workspaces {
         providers: ProviderRegistry,
         epoch: Uuid,
     ) -> Self {
+        let providers = Arc::new(providers);
         let publication = Publication::seed(projection::layout(&metadata.layout()));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::with_providers(providers),
+                agents: Agents::with_providers(Arc::clone(&providers)),
                 metadata: metadata.clone(),
                 publication,
                 epoch,
@@ -375,6 +279,7 @@ impl Workspaces {
                 restores: HashMap::new(),
             }),
             metadata,
+            providers,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             boot_id: process::boot_id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -382,6 +287,10 @@ impl Workspaces {
             host: None,
             agent_launcher_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    pub(crate) fn providers(&self) -> &Arc<ProviderRegistry> {
+        &self.providers
     }
 
     pub(crate) fn agent_launcher_enabled(&self) -> bool {
@@ -830,83 +739,6 @@ impl Workspaces {
             .await;
     }
 
-    pub(crate) async fn disconnect_others(&self, active: &Active) -> Reply<u32> {
-        let active = active.view();
-        self.registry
-            .request(move |registry| {
-                let caller = active.route.client_id;
-                let workspace = active.location.workspace;
-                registry.require_route(active.route)?;
-                registry.require_pane_writer(caller, active.location)?;
-                let mut count = 0;
-                for (id, client) in &mut registry.clients {
-                    if *id != caller
-                        && client
-                            .view
-                            .as_ref()
-                            .is_some_and(|view| view.location.workspace == workspace)
-                    {
-                        count += u32::from(disconnect_client(&mut client.disconnect));
-                    }
-                }
-                Ok(count)
-            })
-            .await
-    }
-
-    pub(crate) async fn release(&self, client: Uuid) {
-        self.registry
-            .request(move |registry| {
-                registry.release_claims(client);
-                registry.controllers.disconnect(client);
-                if registry.clients.remove(&client).is_some() {
-                    registry.publish(vec![(Group::Client(client), Vec::new())]);
-                }
-            })
-            .await
-    }
-
-    pub(crate) async fn claim(
-        &self,
-        client: Uuid,
-        workspace: Uuid,
-        viewport: Viewport,
-    ) -> Reply<u64> {
-        self.registry
-            .request(move |registry| {
-                if registry
-                    .metadata
-                    .layout()
-                    .locate(Some(workspace), None)
-                    .is_none()
-                {
-                    return Err(target_gone());
-                }
-                if registry.clients[&client].keymap.pane_writer {
-                    registry.check_workspace_writer(client, workspace)?;
-                    return Ok(registry.clients[&client].generation);
-                }
-                if let Some(claim) = registry.claims.get(&workspace) {
-                    return if claim.client == client {
-                        Ok(claim.generation)
-                    } else {
-                        Err(busy())
-                    };
-                }
-                if registry.has_shared_writer_or_reservation(workspace) {
-                    return Err(busy());
-                }
-                let generation = registry.next_generation()?;
-                registry
-                    .claims
-                    .insert(workspace, Claim { client, generation });
-                registry.resize_hidden(client, viewport, None);
-                registry.publish_client(client);
-                Ok(generation)
-            })
-            .await
-    }
-
     pub(crate) async fn move_tab(
         &self,
         active: &Active,
@@ -1236,56 +1068,6 @@ impl Workspaces {
         .await
     }
 
-    fn reserve_view(
-        &self,
-        registry: &mut Registry,
-        old: &View,
-        location: Location,
-        lease_generation: u64,
-        launch: Option<Launch>,
-        created_layout: bool,
-    ) -> Reply<ReservedSwitch> {
-        let revision = old.route.view_revision.checked_add(1).ok_or_else(limit)?;
-        let keymap = registry.clients[&old.route.client_id].keymap;
-        let terminal_colors = registry.clients[&old.route.client_id]
-            .terminal_colors
-            .clone();
-        registry.check_not_closing(location)?;
-        let terminal = self.reserve_slot(registry, location, launch.is_some())?;
-        if keymap.pane_writer {
-            registry.insert_claim(location, keymap, old.route.client_id, lease_generation);
-        }
-        let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
-        let spec = AttachSpec {
-            location,
-            client_id: old.route.client_id,
-            generation: old.route.connection_generation,
-            lease_generation,
-            revision,
-            dormant: true,
-            keymap,
-            viewport: old.viewport,
-            launch,
-            terminal_colors,
-            events,
-        };
-        Ok(ReservedSwitch {
-            location,
-            terminal,
-            spec,
-            events: receiver,
-            created_layout,
-            reservation: SlotReservation {
-                registry: self.registry.clone(),
-                pane: location.pane,
-                release_pane_claim: keymap.pane_writer.then_some(old.route.client_id),
-                release_all_claims: None,
-                cleanup_created_layout: created_layout.then_some(location),
-                armed: true,
-            },
-        })
-    }
-
     pub(crate) async fn shutdown(&self) -> Result<()> {
         let (slots, mut workers) = timeout(
             COMMAND_TIMEOUT,
@@ -1302,43 +1084,6 @@ impl Workspaces {
             workers.push(slot.task);
         }
         shutdown_workers(workers, WORKSPACE_SHUTDOWN_TIMEOUT).await
-    }
-
-    fn reserve_slot(
-        &self,
-        registry: &mut Registry,
-        location: Location,
-        launch: bool,
-    ) -> Reply<TerminalHandle> {
-        if let Some(slot) = registry.slots.get_mut(&location.pane) {
-            if slot.reserved {
-                return Err(busy());
-            }
-            slot.reserved = true;
-            return Ok(slot.terminal.clone());
-        }
-        if !launch {
-            return Err(ProtocolFault::new(
-                "NoTerminal",
-                "use corvid attach --new to start a terminal",
-            ));
-        }
-        if registry.slots.len() + registry.retired.len() >= MAX_PTY_WORKERS {
-            return Err(limit());
-        }
-        let scope = self.launch_scope(location);
-        let (terminal, task) = TerminalHandle::start(scope);
-        registry.slots.insert(
-            location.pane,
-            Slot {
-                workspace: location.workspace,
-                terminal: terminal.clone(),
-                task,
-                reserved: true,
-                resume_token: None,
-            },
-        );
-        Ok(terminal)
     }
 }
 
@@ -1482,23 +1227,132 @@ impl Registry {
         )]);
     }
 
-    pub(crate) fn record_title(&mut self, id: Uuid, title: String) {
-        let Some(location) = self.terminals.get(&id) else {
+    pub(crate) fn record_terminal_observation(&mut self, id: Uuid, obs: RegistryObservation) {
+        let Some(&location) = self.terminals.get(&id) else {
             return;
         };
-        let titles = Arc::make_mut(&mut self.titles);
-        if title.is_empty() {
-            titles.remove(&location.pane);
-        } else {
-            titles.insert(location.pane, title);
+        let mut emit_layout = false;
+        let mut emit_terminal = false;
+
+        if let Some(title) = obs.title {
+            let titles = Arc::make_mut(&mut self.titles);
+            if title.is_empty() {
+                titles.remove(&location.pane);
+            } else {
+                titles.insert(location.pane, title);
+            }
+            self.metadata.publish_display(&self.titles);
+            emit_layout = true;
         }
-        self.metadata.publish_display(&self.titles);
-        self.publish(vec![projection::named_layout(
-            &self.metadata.layout(),
-            &self.titles,
-        )]);
+
+        let display = self.metadata.display();
+        let mut status = display.program_statuses.get(&location.pane).cloned();
+        let mut directory = display.reported_directories.get(&location.pane).cloned();
+        let mut context = display.execution_contexts.get(&location.pane).cloned();
+        let mut user_vars = display
+            .user_vars
+            .get(&location.pane)
+            .cloned()
+            .unwrap_or_default();
+
+        if !obs.program_status_transitions.is_empty() {
+            for item in &obs.program_status_transitions {
+                self.agents
+                    .record_program_status(id, location, item.as_ref());
+            }
+            self.sync_user_var_session(id, location, context.as_ref(), &user_vars);
+            for item in &obs.program_status_transitions {
+                if let Some(status_ref) = item.as_ref()
+                    && let Some(sid) = status_ref
+                        .session_id
+                        .as_deref()
+                        .filter(|sid| corvid_core::agent::valid_session_id(sid))
+                    && let Some(provider_id) = self
+                        .agents
+                        .provider_id_for_terminal(id)
+                        .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
+                {
+                    self.agents.record_session_id(
+                        id,
+                        location,
+                        Some(provider_id.clone()),
+                        Some(sid.to_owned()),
+                    );
+                    if self.can_persist_provider_session(
+                        context.as_ref(),
+                        &provider_id,
+                        Some(status_ref.osc_7501),
+                    ) {
+                        self.metadata.observe_provider_session(
+                            location,
+                            Some((provider_id, sid.to_owned())),
+                        );
+                    }
+                }
+            }
+            status = obs.program_status_transitions.into_iter().last().flatten();
+            self.metadata
+                .publish_program_status(location.pane, status.clone());
+            emit_terminal = true;
+        }
+
+        if let Some(dir) = obs.reported_directory {
+            self.metadata
+                .publish_reported_directory(location.pane, dir.clone());
+            directory = dir;
+            emit_terminal = true;
+        }
+
+        if let Some(ctx) = obs.execution_context {
+            self.metadata
+                .publish_execution_context(location.pane, ctx.clone());
+            context = ctx;
+            emit_terminal = true;
+        }
+
+        if let Some(vars) = obs.user_vars {
+            self.metadata.publish_user_vars(location.pane, vars.clone());
+            self.sync_user_var_session(id, location, context.as_ref(), &vars);
+            user_vars = vars;
+            emit_terminal = true;
+        }
+
+        if let Some(cwd) = obs.cwd {
+            self.record_cwd(id, &cwd, CwdSource::ProcessDirectory);
+        }
+
+        let notif_changed = !obs.notifications.is_empty()
+            && self
+                .agents
+                .record_terminal_notifications(id, location, &obs.notifications);
+
+        if emit_layout || emit_terminal || notif_changed {
+            let mut projections = Vec::new();
+            if emit_layout {
+                projections.push(projection::named_layout(
+                    &self.metadata.layout(),
+                    &self.titles,
+                ));
+            }
+            if emit_terminal {
+                let (host_version, host_outdated) =
+                    self.terminal_hosts.get(&id).cloned().unwrap_or_default();
+                projections.push(terminal_projection(
+                    id,
+                    location,
+                    status,
+                    directory,
+                    context,
+                    user_vars,
+                    host_version,
+                    host_outdated,
+                ));
+            }
+            self.publish(projections);
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn record_program_status(
         &mut self,
         id: Uuid,
@@ -1507,6 +1361,7 @@ impl Registry {
         self.record_program_status_transitions(id, vec![status]);
     }
 
+    #[cfg(test)]
     pub(crate) fn record_program_status_transitions(
         &mut self,
         id: Uuid,
@@ -1575,60 +1430,13 @@ impl Registry {
         )]);
     }
 
-    pub(crate) fn record_terminal_notifications(
-        &mut self,
-        id: Uuid,
-        notifications: Vec<corvid_protocol::wire::TerminalNotification>,
-    ) {
-        let Some(&location) = self.terminals.get(&id) else {
-            return;
-        };
-        if self
-            .agents
-            .record_terminal_notifications(id, location, &notifications)
-        {
-            self.publish(Vec::new());
-        }
-    }
-
     pub(crate) fn record_terminal_input(&mut self, id: Uuid) {
         if self.terminals.contains_key(&id) && self.agents.record_terminal_input(id) {
             self.publish(Vec::new());
         }
     }
 
-    pub(crate) fn record_reported_directory(
-        &mut self,
-        id: Uuid,
-        directory: Option<corvid_protocol::wire::ReportedDirectory>,
-    ) {
-        let Some(&location) = self.terminals.get(&id) else {
-            return;
-        };
-        let display = self.metadata.display();
-        let status = display.program_statuses.get(&location.pane).cloned();
-        let context = display.execution_contexts.get(&location.pane).cloned();
-        let user_vars = display
-            .user_vars
-            .get(&location.pane)
-            .cloned()
-            .unwrap_or_default();
-        self.metadata
-            .publish_reported_directory(location.pane, directory.clone());
-        let (host_version, host_outdated) =
-            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-        self.publish(vec![terminal_projection(
-            id,
-            location,
-            status,
-            directory,
-            context,
-            user_vars,
-            host_version,
-            host_outdated,
-        )]);
-    }
-
+    #[cfg(test)]
     pub(crate) fn record_execution_context(
         &mut self,
         id: Uuid,
@@ -1661,6 +1469,7 @@ impl Registry {
         )]);
     }
 
+    #[cfg(test)]
     pub(crate) fn record_user_vars(
         &mut self,
         id: Uuid,
@@ -1967,183 +1776,34 @@ impl Registry {
         }
     }
 
-    fn sweep(&mut self) {
-        self.retired.retain(|worker| !worker.is_finished());
-        let inactive: Vec<_> = self
-            .slots
-            .iter()
-            .filter_map(|(pane, slot)| {
-                (!slot.reserved && !slot.terminal.has_live_terminal() && !slot.terminal.has_view())
-                    .then_some(*pane)
-            })
-            .collect();
-        for pane in inactive {
-            if let Some(slot) = self.slots.remove(&pane) {
-                self.retired.push(slot.task);
-            }
-        }
-    }
-
-    fn check_attach(&self, location: Location, keymap: Keymap) -> Reply<()> {
-        self.check_not_closing(location)?;
-        if self.claims.contains_key(&location.workspace)
-            || if keymap.pane_writer {
-                self.pane_claims.contains_key(&location.pane)
-            } else {
-                self.has_shared_writer_or_reservation(location.workspace)
-            }
-        {
-            return Err(busy());
-        }
-        Ok(())
-    }
-
     pub(crate) fn live_tab(&self, layout: &Layout, workspace: Uuid, tab: Uuid) -> Option<Location> {
         layout
             .panes(workspace, tab)
             .into_iter()
             .find(|pane| self.has_live_at(*pane))
     }
+}
 
-    fn require_writer(&self, client: Uuid, workspace: Uuid) -> Reply<u64> {
-        let claim = self.claims.get(&workspace).ok_or_else(writer_required)?;
-        if claim.client != client {
-            return Err(busy());
-        }
-        Ok(claim.generation)
-    }
+#[derive(Default)]
+pub(crate) struct RegistryObservation {
+    pub(crate) title: Option<String>,
+    pub(crate) program_status_transitions: Vec<Option<corvid_protocol::wire::ProgramStatus>>,
+    pub(crate) reported_directory: Option<Option<corvid_protocol::wire::ReportedDirectory>>,
+    pub(crate) execution_context: Option<Option<corvid_protocol::wire::ExecutionContext>>,
+    pub(crate) user_vars: Option<Vec<corvid_protocol::wire::UserVar>>,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+}
 
-    fn has_shared_writer_or_reservation(&self, workspace: Uuid) -> bool {
-        self.slots.iter().any(|(pane, slot)| {
-            slot.workspace == workspace && (slot.reserved || self.pane_claims.contains_key(pane))
-        })
-    }
-
-    fn writer_at(&self, location: Location) -> Option<&Claim> {
-        self.claims
-            .get(&location.workspace)
-            .or_else(|| self.pane_claims.get(&location.pane))
-    }
-
-    fn writer_view(&self, workspace: Uuid) -> Option<&ClientView> {
-        self.clients
-            .values()
-            .filter_map(|client| client.view.as_ref())
-            .filter(|view| view.location.workspace == workspace)
-            .max_by_key(|view| view.route.connection_generation)
-    }
-
-    fn takeover_source(&self, location: Location) -> Reply<Option<InputRoute>> {
-        self.check_not_closing(location)?;
-        let Some(claim) = self.writer_at(location) else {
-            return Ok(None);
-        };
-        self.clients
-            .get(&claim.client)
-            .and_then(|client| client.view.as_ref())
-            .filter(|view| view.location == location)
-            .map(|view| Some(view.route))
-            .ok_or_else(busy)
-    }
-
-    fn resume_source(&self, location: Location, token: Option<Uuid>) -> Reply<Option<InputRoute>> {
-        self.check_not_closing(location)?;
-        let Some(claim) = self.writer_at(location) else {
-            return Ok(None);
-        };
-        let token = token.ok_or_else(busy)?;
-        self.clients
-            .get(&claim.client)
-            .filter(|client| client.resume_token == Some(token))
-            .and_then(|client| client.view.as_ref())
-            .filter(|view| {
-                view.location == location && view.route.writer_lease_generation == claim.generation
-            })
-            .map(|view| Some(view.route))
-            .ok_or_else(busy)
-    }
-
-    fn require_pane_writer(&self, client: Uuid, location: Location) -> Reply<u64> {
-        let claim = self.writer_at(location).ok_or_else(writer_required)?;
-        if claim.client != client {
-            return Err(busy());
-        }
-        Ok(claim.generation)
-    }
-
-    fn check_workspace_writer(&self, client: Uuid, workspace: Uuid) -> Reply<()> {
-        if self
-            .claims
-            .get(&workspace)
-            .is_some_and(|claim| claim.client != client)
-        {
-            return Err(busy());
-        }
-        Ok(())
-    }
-
-    fn check_not_closing(&self, location: Location) -> Reply<()> {
-        if self.closing.iter().any(|target| target.contains(location)) {
-            return Err(input_busy());
-        }
-        Ok(())
-    }
-
-    fn check_pane_available(&self, client: Uuid, location: Location) -> Reply<()> {
-        self.check_not_closing(location)?;
-        if self
-            .writer_at(location)
-            .is_some_and(|claim| claim.client != client)
-        {
-            return Err(busy());
-        }
-        Ok(())
-    }
-
-    fn insert_claim(&mut self, location: Location, keymap: Keymap, client: Uuid, generation: u64) {
-        let claim = Claim { client, generation };
-        if keymap.pane_writer {
-            self.pane_claims.insert(location.pane, claim);
-        } else {
-            self.claims.insert(location.workspace, claim);
-        }
-    }
-
-    fn remove_pane_claim(&mut self, pane: Uuid, client: Uuid) {
-        if self
-            .pane_claims
-            .get(&pane)
-            .is_some_and(|claim| claim.client == client)
-        {
-            self.pane_claims.remove(&pane);
-        }
-    }
-
-    fn release_claims(&mut self, client: Uuid) {
-        self.claims.retain(|_, claim| claim.client != client);
-        self.pane_claims.retain(|_, claim| claim.client != client);
-    }
-
-    fn movable_terminal(&self, location: Location) -> Reply<Uuid> {
-        let slot = self.slots.get(&location.pane).ok_or_else(target_gone)?;
-        if slot.reserved || slot.terminal.has_view() {
-            return Err(ProtocolFault::new(
-                "InputBusy",
-                "select another tab before moving this terminal",
-            ));
-        }
-        if !slot.terminal.has_live_terminal() {
-            return Err(target_gone());
-        }
-        self.terminals
-            .iter()
-            .find_map(|(id, current)| (*current == location).then_some(*id))
-            .ok_or_else(target_gone)
-    }
-
-    fn next_generation(&mut self) -> Reply<u64> {
-        self.generation = self.generation.checked_add(1).ok_or_else(limit)?;
-        Ok(self.generation)
+impl RegistryObservation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.program_status_transitions.is_empty()
+            && self.reported_directory.is_none()
+            && self.execution_context.is_none()
+            && self.user_vars.is_none()
+            && self.cwd.is_none()
+            && self.notifications.is_empty()
     }
 }
 
@@ -2215,574 +1875,6 @@ async fn transition(
     })
 }
 
-fn resolve_switch(
-    registry: &Registry,
-    layout: &mut Arc<Layout>,
-    old: &View,
-    destination: Destination,
-    checked: Option<&CheckedCwd>,
-) -> Reservation<Option<(Location, Option<Launch>)>> {
-    match destination {
-        Destination::Exact(location) => {
-            if !layout.contains(location) {
-                return Err(target_gone().into());
-            }
-            Ok(Some((location, None)))
-        }
-        Destination::Open(location, provider) => {
-            if !layout.contains(location) {
-                return Err(target_gone().into());
-            }
-            let launch = if !registry.has_live_at(location) {
-                let mut launch = new_launch(provider);
-                launch.if_empty = true;
-                launch.cwd =
-                    CwdPaths::for_launch(layout, location, &launch, None).resolved(checked)?;
-                Some(launch)
-            } else {
-                None
-            };
-            Ok(Some((location, launch)))
-        }
-        Destination::Tab(TabCommand::Pane(pane)) => resolve_switch(
-            registry,
-            layout,
-            old,
-            Destination::Exact(Location {
-                pane,
-                ..old.location
-            }),
-            checked,
-        ),
-        Destination::Tab(TabCommand::SplitAt(pane, axis)) => resolve_switch(
-            registry,
-            layout,
-            old,
-            Destination::SplitPane(pane, axis, None),
-            checked,
-        ),
-        Destination::Tab(TabCommand::Workspace(workspace)) => {
-            let Some(target) = layout.workspaces.iter().find(|item| item.id == workspace) else {
-                return Err(target_gone().into());
-            };
-            let client = old.route.client_id;
-            let preferred = registry.clients[&client]
-                .workspaces
-                .get(&workspace)
-                .copied();
-            let available = |pane| {
-                layout.contains(pane)
-                    && registry.has_live_at(pane)
-                    && registry.check_pane_available(client, pane).is_ok()
-            };
-            let location = preferred
-                .filter(|pane| available(*pane))
-                .or_else(|| {
-                    target
-                        .tabs
-                        .iter()
-                        .flat_map(|tab| layout.panes(workspace, tab.id))
-                        .find(|pane| available(*pane))
-                })
-                .ok_or_else(|| {
-                    ProtocolFault::new("NoTerminal", "workspace has no available terminal")
-                })?;
-            Ok(Some((location, None)))
-        }
-        Destination::Tab(TabCommand::Create) => {
-            let workspace = layout
-                .workspaces
-                .iter()
-                .find(|item| item.id == old.location.workspace)
-                .ok_or_else(target_gone)?;
-            let label = format!("Shell {}", workspace.tabs.len() + 1);
-            let result = resolve_switch(
-                registry,
-                layout,
-                old,
-                Destination::CreateTab(label, None),
-                checked,
-            )?;
-            if let Some((location, _)) = &result {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
-        }
-        Destination::Tab(TabCommand::LaunchAgent(provider, axis)) => {
-            let destination = match axis {
-                Some(axis) => Destination::Split(axis, Some(provider)),
-                None => Destination::CreateTab(provider.label().to_owned(), Some(provider)),
-            };
-            let result = resolve_switch(registry, layout, old, destination, checked)?;
-            if axis.is_none()
-                && let Some((location, _)) = &result
-            {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
-        }
-        Destination::Tab(TabCommand::LaunchAgentId {
-            provider_id,
-            provider,
-            program,
-            label,
-            axis,
-        }) => {
-            let target = match axis {
-                Some(axis) => LaunchTarget::Split(axis),
-                None => LaunchTarget::CreateTab(String::new()),
-            };
-            let provider = provider.unwrap_or(Provider::Terminal);
-            let _ = provider_id;
-            let result = resolve_switch(
-                registry,
-                layout,
-                old,
-                Destination::LaunchAgentId {
-                    target,
-                    provider,
-                    program,
-                    label,
-                },
-                checked,
-            )?;
-            if axis.is_none()
-                && let Some((location, _)) = &result
-            {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
-        }
-        Destination::Tab(TabCommand::Split(axis)) => resolve_switch(
-            registry,
-            layout,
-            old,
-            Destination::Split(axis, None),
-            checked,
-        ),
-        Destination::Tab(TabCommand::NextPane) => {
-            let panes = layout.panes(old.location.workspace, old.location.tab);
-            let Some(index) = panes.iter().position(|pane| *pane == old.location) else {
-                return Err(target_gone().into());
-            };
-            let client = old.route.client_id;
-            Ok((1..panes.len())
-                .map(|offset| panes[(index + offset) % panes.len()])
-                .find(|pane| {
-                    registry.has_live_at(*pane)
-                        && registry.check_pane_available(client, *pane).is_ok()
-                })
-                .map(|pane| (pane, None)))
-        }
-        Destination::LaunchAgentId {
-            target,
-            provider,
-            program,
-            label,
-        } => {
-            let mut launch = new_launch(Some(provider));
-            launch.provider_program = Some(program);
-            launch.provider_label = Some(label.clone());
-            let inherited = saved_directory(layout, old.location);
-            let layout = Arc::make_mut(layout);
-            let location = match target {
-                LaunchTarget::CreateTab(tab_label) => {
-                    let resolved_label = if tab_label.is_empty() {
-                        label
-                    } else {
-                        tab_label
-                    };
-                    layout.add_tab(old.location.workspace, resolved_label)
-                }
-                LaunchTarget::Split(axis) => layout.split_pane(old.location, axis),
-                LaunchTarget::SplitPane(pane, axis) => layout.split_pane(
-                    Location {
-                        pane,
-                        ..old.location
-                    },
-                    axis,
-                ),
-                LaunchTarget::Open(loc) => {
-                    if !layout.contains(loc) {
-                        return Err(target_gone().into());
-                    }
-                    let mut launch = launch;
-                    launch.if_empty = true;
-                    launch.cwd =
-                        CwdPaths::for_launch(layout, loc, &launch, None).resolved(checked)?;
-                    return Ok(Some((loc, Some(launch))));
-                }
-            }
-            .map_err(|_| invalid_layout())?;
-            let fallback = inherited.map(CwdFallback::Inherited);
-            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
-            Ok(Some((location, Some(launch))))
-        }
-        Destination::Tab(command) => {
-            Ok(select_tab(registry, layout, old, command).map(|location| (location, None)))
-        }
-        creation => {
-            let provider = match &creation {
-                Destination::CreateWorkspace(_, _) => None,
-                Destination::CreateTab(_, provider)
-                | Destination::Split(_, provider)
-                | Destination::SplitPane(_, _, provider) => *provider,
-                _ => unreachable!("all other destinations have already been handled"),
-            };
-            let mut launch = new_launch(provider);
-            let inherited = saved_directory(layout, old.location);
-            let layout = Arc::make_mut(layout);
-            let location = match creation {
-                Destination::CreateWorkspace(label, directory) => {
-                    layout.add_workspace_in(label, "Shell".into(), directory)
-                }
-                Destination::CreateTab(label, provider) => {
-                    let label = if label.is_empty()
-                        && let Some(provider) = provider
-                    {
-                        provider.label().to_owned()
-                    } else {
-                        label
-                    };
-                    layout.add_tab(old.location.workspace, label)
-                }
-                Destination::Split(axis, _) => layout.split_pane(old.location, axis),
-                Destination::SplitPane(pane, axis, _) => layout.split_pane(
-                    Location {
-                        pane,
-                        ..old.location
-                    },
-                    axis,
-                ),
-                _ => unreachable!("all other destinations have already been handled"),
-            }
-            .map_err(|_| invalid_layout())?;
-            let fallback = inherited.map(CwdFallback::Inherited);
-            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
-            Ok(Some((location, Some(launch))))
-        }
-    }
-}
-
-fn new_launch(provider: Option<Provider>) -> Launch {
-    Launch {
-        argv: Vec::new(),
-        cwd: None,
-        provider,
-        if_empty: false,
-        ..Default::default()
-    }
-}
-
-fn select_tab(
-    registry: &Registry,
-    layout: &Layout,
-    active: &View,
-    command: TabCommand,
-) -> Option<Location> {
-    let old = active.location;
-    let client = active.route.client_id;
-    let select = |tab| {
-        let available = |pane| {
-            layout.contains(pane)
-                && registry.has_live_at(pane)
-                && registry.check_pane_available(client, pane).is_ok()
-        };
-        registry.clients[&client]
-            .tabs
-            .get(&tab)
-            .copied()
-            .filter(|pane| available(*pane))
-            .or_else(|| {
-                layout
-                    .panes(old.workspace, tab)
-                    .into_iter()
-                    .find(|pane| available(*pane))
-            })
-    };
-    let workspace = layout
-        .workspaces
-        .iter()
-        .find(|item| item.id == old.workspace)?;
-    match command {
-        TabCommand::Index(index) => {
-            let tab = workspace.tabs.get(index)?.id;
-            return select(tab).or_else(|| registry.live_tab(layout, old.workspace, tab));
-        }
-        TabCommand::Select(tab) => {
-            return select(tab).or_else(|| registry.live_tab(layout, old.workspace, tab));
-        }
-        TabCommand::Next | TabCommand::Previous => {}
-        TabCommand::Create
-        | TabCommand::LaunchAgent(_, _)
-        | TabCommand::LaunchAgentId { .. }
-        | TabCommand::Split(_)
-        | TabCommand::SplitAt(_, _)
-        | TabCommand::NextPane
-        | TabCommand::Pane(_)
-        | TabCommand::Workspace(_) => return None,
-    }
-
-    let index = workspace.tabs.iter().position(|tab| tab.id == old.tab)?;
-    let len = workspace.tabs.len();
-    (1..len).find_map(|offset| {
-        let index = if matches!(command, TabCommand::Next) {
-            (index + offset) % len
-        } else {
-            (index + len - offset) % len
-        };
-        select(workspace.tabs[index].id)
-    })
-}
-
-fn resolve(
-    registry: &Registry,
-    layout: &mut Arc<Layout>,
-    target: &AttachTarget,
-    prefer_available: bool,
-) -> Reply<Location> {
-    if (target.new_workspace.is_some() && (target.workspace.is_some() || target.tab.is_some()))
-        || (target.new_tab.is_some() && target.tab.is_some())
-        || (target.pane.is_some() && (target.tab.is_none() || target.workspace.is_none()))
-        || ((target.new_workspace.is_some() || target.new_tab.is_some()) && target.launch.is_none())
-        || (target.workspace_directory.is_some() && target.new_workspace.is_none())
-    {
-        return Err(ProtocolFault::new(
-            "InvalidMessage",
-            "conflicting workspace or tab selection",
-        ));
-    }
-    if let Some(label) = &target.new_workspace {
-        let manual = target
-            .new_tab
-            .as_ref()
-            .filter(|name| !name.is_empty())
-            .cloned();
-        let tab = manual.clone().unwrap_or_else(|| "Shell".to_owned());
-        let location = Arc::make_mut(layout)
-            .add_workspace_in(label.clone(), tab, target.workspace_directory.clone())
-            .map_err(|_| invalid_layout())?;
-        Arc::make_mut(layout)
-            .rename_tab(location, manual)
-            .map_err(|_| invalid_layout())?;
-        return Ok(location);
-    }
-    let location = layout
-        .locate(target.workspace, target.tab)
-        .ok_or_else(target_gone)?;
-    if let Some(pane) = target.pane {
-        let exact = Location { pane, ..location };
-        return layout
-            .contains(exact)
-            .then_some(exact)
-            .ok_or_else(target_gone);
-    }
-    if let Some(label) = &target.new_tab {
-        let automatic = label.is_empty();
-        let label = if automatic {
-            "Shell".to_owned()
-        } else {
-            label.clone()
-        };
-        let location = Arc::make_mut(layout)
-            .add_tab(location.workspace, label)
-            .map_err(|_| invalid_layout())?;
-        if automatic {
-            Arc::make_mut(layout)
-                .rename_tab(location, None)
-                .map_err(|_| invalid_layout())?;
-        }
-        return Ok(location);
-    }
-    if target.launch.as_ref().is_none_or(|launch| launch.if_empty) {
-        let workspace = layout
-            .workspaces
-            .iter()
-            .find(|item| item.id == location.workspace);
-        let mut live = workspace
-            .into_iter()
-            .flat_map(|item| &item.tabs)
-            .filter(|tab| target.tab.is_none_or(|id| id == tab.id))
-            .flat_map(|tab| layout.panes(location.workspace, tab.id))
-            .filter(|location| registry.has_live_at(*location));
-        if let Some(first) = live.next() {
-            if prefer_available && registry.check_attach(first, target.keymap).is_err() {
-                return Ok(live
-                    .find(|location| registry.check_attach(*location, target.keymap).is_ok())
-                    .unwrap_or(first));
-            }
-            return Ok(first);
-        }
-    }
-    Ok(location)
-}
-
-fn saved_directory(layout: &Layout, location: Location) -> Option<PathBuf> {
-    layout
-        .last_cwd(location)
-        .and_then(|cwd| crate::platform::decode_os_string(&cwd.path))
-        .map(PathBuf::from)
-}
-
-type Reservation<T> = Result<T, ReservationError>;
-
-enum ReservationError {
-    Fault(ProtocolFault),
-    Recovery(Box<corvid_protocol::wire::PaneRestoreResult>),
-    Check(CwdPaths),
-}
-
-impl From<ProtocolFault> for ReservationError {
-    fn from(fault: ProtocolFault) -> Self {
-        Self::Fault(fault)
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum CwdFallback {
-    Provided(PathBuf),
-    Inherited(PathBuf),
-}
-
-#[derive(PartialEq, Eq)]
-enum CwdPaths {
-    Explicit(PathBuf),
-    Defaults {
-        preferred: Option<PathBuf>,
-        workspace: Option<Vec<u8>>,
-        fallback: Option<CwdFallback>,
-    },
-}
-
-struct CheckedCwd {
-    paths: CwdPaths,
-    result: Reply<Option<PathBuf>>,
-}
-
-impl CwdPaths {
-    fn for_launch(
-        layout: &Layout,
-        location: Location,
-        launch: &Launch,
-        fallback: Option<PathBuf>,
-    ) -> Self {
-        if let Some(path) = &launch.cwd {
-            return Self::Explicit(path.clone());
-        }
-        let preferred = fallback
-            .is_none()
-            .then(|| saved_directory(layout, location))
-            .flatten();
-        Self::defaults(
-            layout,
-            location,
-            preferred,
-            fallback.map(CwdFallback::Provided),
-        )
-    }
-
-    fn defaults(
-        layout: &Layout,
-        location: Location,
-        preferred: Option<PathBuf>,
-        fallback: Option<CwdFallback>,
-    ) -> Self {
-        Self::Defaults {
-            preferred,
-            workspace: layout
-                .workspace_directory(location.workspace)
-                .map(<[u8]>::to_vec),
-            fallback,
-        }
-    }
-
-    fn resolved(self, checked: Option<&CheckedCwd>) -> Reservation<Option<PathBuf>> {
-        // Re-resolve under the registry after checking the filesystem. A concurrent
-        // layout edit can change the selected paths while the check is in flight.
-        if let Some(checked) = checked.filter(|checked| checked.paths == self) {
-            return Ok(checked.result.clone()?);
-        }
-        if matches!(
-            &self,
-            Self::Defaults {
-                preferred: None,
-                workspace: None,
-                fallback: None
-            }
-        ) {
-            return Ok(None);
-        }
-        Err(ReservationError::Check(self))
-    }
-
-    async fn validate(self) -> Reply<CheckedCwd> {
-        blocking(move || {
-            let result = self.check();
-            CheckedCwd {
-                paths: self,
-                result,
-            }
-        })
-        .await
-        .map_err(|_| {
-            ProtocolFault::new(
-                "DirectoryUnavailable",
-                "could not check the launch directory",
-            )
-        })
-    }
-
-    fn check(&self) -> Reply<Option<PathBuf>> {
-        match self {
-            Self::Explicit(path) => {
-                if !path.is_dir() {
-                    return Err(ProtocolFault::new(
-                        "InvalidMessage",
-                        "launch directory does not exist",
-                    ));
-                }
-                Ok(Some(path.clone()))
-            }
-            Self::Defaults {
-                preferred,
-                workspace,
-                fallback,
-            } => {
-                let directory = if let Some(path) = preferred.as_ref().filter(|path| path.is_dir())
-                {
-                    Some(path.clone())
-                } else if let Some(path) = workspace {
-                    let path = crate::platform::decode_os_string(path)
-                        .map(PathBuf::from)
-                        .ok_or_else(|| {
-                            ProtocolFault::new(
-                                "InvalidDirectory",
-                                "The saved workspace folder is invalid.",
-                            )
-                        })?;
-                    Some(path)
-                } else {
-                    match fallback {
-                        Some(CwdFallback::Provided(path)) => Some(path.clone()),
-                        Some(CwdFallback::Inherited(path)) if path.is_dir() => Some(path.clone()),
-                        _ => None,
-                    }
-                };
-                if let Some(path) = &directory {
-                    crate::directories::validate(path)?;
-                }
-                Ok(directory)
-            }
-        }
-    }
-}
-
 fn target_gone() -> ProtocolFault {
     ProtocolFault::new("TargetGone", "workspace or tab does not exist")
 }
@@ -2844,59 +1936,45 @@ fn extract_session_user_vars(
     Some((session, provider))
 }
 
-#[cfg(test)]
-mod directory_tests {
-    use super::{CwdFallback, CwdPaths};
-
-    #[test]
-    fn workspace_directory_takes_priority_over_the_source_pane_directory() {
-        let workspace = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let paths = CwdPaths::Defaults {
-            preferred: None,
-            workspace: Some(workspace.path().as_os_str().as_encoded_bytes().to_vec()),
-            fallback: Some(CwdFallback::Inherited(source.path().to_owned())),
-        };
-        assert_eq!(paths.check().unwrap().as_deref(), Some(workspace.path()));
-    }
-
-    #[test]
-    fn a_missing_inherited_directory_leaves_the_shell_default() {
-        let workspace = tempfile::tempdir().unwrap();
-        let paths = CwdPaths::Defaults {
-            preferred: None,
-            workspace: None,
-            fallback: Some(CwdFallback::Inherited(workspace.path().join("missing"))),
-        };
-        assert_eq!(paths.check().unwrap(), None);
+async fn shutdown_workers(workers: Vec<Task>, limit: Duration) -> Result<()> {
+    let mut pending: FuturesUnordered<_> = workers.into_iter().map(Task::finish).collect();
+    let drain = async {
+        while let Some(result) = pending.next().await {
+            result?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match timeout(limit, drain).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "workspace terminal shutdown timed out ({} worker(s) remaining)",
+            pending.len()
+        ),
     }
 }
 
 #[cfg(test)]
-mod title_tests {
+mod observation_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use corvid_core::agent::Provider;
     use corvid_core::layout::Layout;
-    use corvid_core::{InputRoute, Viewport};
+    use corvid_protocol::wire::{ProgramPhase, ProgramStatus};
     use uuid::Uuid;
 
-    use super::{Destination, Registry, View, projection, resolve_switch};
-    use crate::agents::Agents;
-    use crate::metadata::MetadataUpdates;
-    use crate::publication::Publication;
-    use crate::terminal::{TabCommand, TuiViewport};
-    use crate::workspaces::controllers::Controllers;
+    use super::{
+        Agents, Controllers, MetadataUpdates, Publication, Registry, RegistryObservation,
+        projection,
+    };
 
     #[test]
-    fn launched_agent_tab_follows_automatic_terminal_title() {
-        let mut layout = Arc::new(Layout::empty_terminal());
-        let initial = layout.primary().expect("initial pane");
-        let metadata = MetadataUpdates::in_memory((*layout).clone());
-        let registry = Registry {
+    fn batched_observation_updates_all_fields_in_one_sequence_bump() {
+        let layout = Layout::empty_terminal();
+        let location = layout.primary().expect("primary");
+        let metadata = MetadataUpdates::in_memory(layout.clone());
+        let mut registry = Registry {
             agents: Agents::default(),
-            metadata,
+            metadata: metadata.clone(),
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
@@ -2912,65 +1990,36 @@ mod title_tests {
             restores: HashMap::new(),
             epoch: Uuid::new_v4(),
         };
-        let old = View {
-            location: initial,
-            viewport: TuiViewport {
-                outer: Viewport::new(80, 24).expect("valid viewport"),
-                status_bar: false,
-                cell_width_px: 0,
-                cell_height_px: 0,
-            },
-            route: InputRoute {
-                client_id: Uuid::new_v4(),
-                connection_generation: 1,
-                view_revision: 1,
-                terminal_id: Uuid::new_v4(),
-                writer_lease_generation: 1,
-            },
-        };
+        let terminal_id = Uuid::new_v4();
+        registry.terminal_started(terminal_id, location, None, false);
+        let seq_before = registry.publication.sequence().unwrap();
 
-        let Ok(Some((location, launch))) = resolve_switch(
-            &registry,
-            &mut layout,
-            &old,
-            Destination::Tab(TabCommand::LaunchAgent(Provider::Claude, None)),
-            None,
-        ) else {
-            panic!("expected resolved launch for new agent tab");
+        let obs = RegistryObservation {
+            title: Some("Batched Title".to_owned()),
+            program_status_transitions: vec![Some(ProgramStatus {
+                phase: ProgramPhase::Working as i32,
+                app: "claude".to_owned(),
+                osc_7501: true,
+                ..Default::default()
+            })],
+            ..RegistryObservation::default()
         };
+        assert!(!obs.is_empty());
+        registry.record_terminal_observation(terminal_id, obs);
 
+        assert_eq!(registry.publication.sequence().unwrap(), seq_before + 1);
         assert_eq!(
-            launch.and_then(|item| item.provider),
-            Some(Provider::Claude)
+            registry.titles.get(&location.pane).map(String::as_str),
+            Some("Batched Title")
         );
-        let tab = layout.workspaces[0]
-            .tabs
-            .iter()
-            .find(|tab| tab.id == location.tab)
-            .expect("created agent tab");
-        assert_eq!(tab.manual_name, None);
-
-        let mut titles = HashMap::new();
-        titles.insert(location.pane, "✳ Working on task".to_owned());
-        let displayed = layout.display(&titles);
-        assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Working on task");
-    }
-}
-
-async fn shutdown_workers(workers: Vec<Task>, limit: Duration) -> Result<()> {
-    let mut pending: FuturesUnordered<_> = workers.into_iter().map(Task::finish).collect();
-    let drain = async {
-        while let Some(result) = pending.next().await {
-            result?;
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-    match timeout(limit, drain).await {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!(
-            "workspace terminal shutdown timed out ({} worker(s) remaining)",
-            pending.len()
-        ),
+        assert_eq!(
+            metadata
+                .display()
+                .program_statuses
+                .get(&location.pane)
+                .map(|s| s.app.as_str()),
+            Some("claude")
+        );
     }
 }
 
