@@ -228,7 +228,11 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
 #[test]
 fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let target = "x86_64-unknown-linux-musl";
+    let (target, bin_name) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "corvid-ai-agents.exe")
+    } else {
+        ("x86_64-unknown-linux-musl", "corvid-ai-agents")
+    };
     let dir = temp.path().join("daemon").join(target);
     std::fs::create_dir_all(&dir)?;
 
@@ -252,7 +256,7 @@ fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
         h2.set_size(bin_bytes.len() as u64);
         h2.set_mode(0o755);
         h2.set_cksum();
-        tar.append_data(&mut h2, "corvid-ai-agents", &bin_bytes[..])?;
+        tar.append_data(&mut h2, bin_name, &bin_bytes[..])?;
         tar.into_inner()?.finish()?;
     }
 
