@@ -15,7 +15,7 @@ use corvid_protocol::wire::{
 use corvid_protocol::{
     CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_REGISTRY_CAPABILITY, PeerRole, ProtocolFault, Session,
-    accept_hello_with_compatibility,
+    WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
 };
 use prost::Message;
 
@@ -38,6 +38,7 @@ const CAPABILITIES: &[&str] = &[
     WATCH_CAPABILITY,
     HISTORY_CAPABILITY,
     PROVIDER_REGISTRY_CAPABILITY,
+    WORKSPACE_MEDIATION_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     PAIR_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -139,6 +140,49 @@ impl Control<'_> {
                 Ok(body) => body,
                 Err(fault) => Body::Error(fault.into_wire()),
             },
+            Ok(Body::WorkspaceReadFileRequest(req)) => {
+                let req = req.clone();
+                let metadata = self.metadata.clone();
+                run_blocking_mediation(move || {
+                    let root =
+                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
+                    crate::workspace_io::read_workspace_file(&root, &req)
+                        .map(Body::WorkspaceReadFileResponse)
+                })
+                .await
+            }
+            Ok(Body::WorkspaceListDirRequest(req)) => {
+                let req = req.clone();
+                let metadata = self.metadata.clone();
+                run_blocking_mediation(move || {
+                    let root =
+                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
+                    crate::workspace_io::list_workspace_dir(&root, &req)
+                        .map(Body::WorkspaceListDirResponse)
+                })
+                .await
+            }
+            Ok(Body::WorkspaceGitQueryRequest(req)) => {
+                let req = req.clone();
+                let metadata = self.metadata.clone();
+                run_blocking_mediation(move || {
+                    let root =
+                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
+                    crate::workspace_io::query_workspace_git(&root, &req)
+                        .map(Body::WorkspaceGitQueryResponse)
+                })
+                .await
+            }
+            Ok(Body::ScmPrQueryRequest(req)) => {
+                let req = req.clone();
+                let metadata = self.metadata.clone();
+                run_blocking_mediation(move || {
+                    let root =
+                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
+                    crate::scm_pr::query_scm_pr(&root, &req).map(Body::ScmPrQueryResponse)
+                })
+                .await
+            }
             Ok(_) => Body::Error(
                 ProtocolFault::new("UnsupportedCapability", "unavailable control method")
                     .into_wire(),
@@ -253,6 +297,31 @@ fn inventory(metadata: &MetadataView) -> WorkspaceList {
         })
         .collect();
     WorkspaceList { workspaces }
+}
+
+async fn run_blocking_mediation(
+    op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
+) -> Body {
+    let (tx, rx) = async_channel::bounded(1);
+    if std::thread::Builder::new()
+        .name("corvid-workspace-io".into())
+        .spawn(move || {
+            let _ = tx.try_send(op());
+        })
+        .is_err()
+    {
+        return Body::Error(
+            ProtocolFault::new("Internal", "failed to spawn workspace mediation worker")
+                .into_wire(),
+        );
+    }
+    match rx.recv().await {
+        Ok(Ok(body)) => body,
+        Ok(Err(fault)) => Body::Error(fault.into_wire()),
+        Err(_) => Body::Error(
+            ProtocolFault::new("Internal", "workspace mediation worker stopped").into_wire(),
+        ),
+    }
 }
 
 type Connection = (Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>);

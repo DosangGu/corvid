@@ -5,16 +5,22 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_extension_host::{
-    ExecutableFingerprint, ExtensionHostEvent, ExtensionRegistry, ExtensionServer,
-    MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginManifest, PluginPermission, PluginScope,
-    PluginStoreState, PluginSupervisor, default_plugin_dirs, executable_fingerprint,
+    ExecutableFingerprint, ExtensionHostEvent, ExtensionHostMediator, ExtensionRegistry,
+    ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginManifest, PluginPermission,
+    PluginScope, PluginStoreState, PluginSupervisor, default_plugin_dirs, executable_fingerprint,
     primary_user_plugins_dir, resolve_entrypoint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
-use corvid_protocol::COMMAND_TIMEOUT;
+use corvid_protocol::wire::{
+    ScmPrQueryRequest, ScmPrQueryResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
+};
+use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
 use crate::identity::Identity;
+use crate::metadata::MetadataView;
 use crate::workspaces::Workspaces;
 
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
@@ -32,6 +38,7 @@ impl DaemonPlugins {
     pub(crate) async fn start(
         runtime_path: &Path,
         identity: &Identity,
+        metadata: MetadataView,
         workspaces: Arc<Workspaces>,
     ) -> Option<Self> {
         let current_exe = std::env::current_exe().ok();
@@ -40,6 +47,7 @@ impl DaemonPlugins {
         match Self::start_with_dirs_and_exe(
             runtime_path,
             identity,
+            metadata,
             workspaces,
             bundled_dirs,
             user_dirs,
@@ -58,9 +66,11 @@ impl DaemonPlugins {
     }
 
     #[cfg(all(test, unix))]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn start_with_dirs(
         runtime_path: &Path,
         identity: &Identity,
+        metadata: MetadataView,
         workspaces: Arc<Workspaces>,
         bundled_dirs: Vec<PathBuf>,
         user_dirs: Vec<PathBuf>,
@@ -70,6 +80,7 @@ impl DaemonPlugins {
         Self::start_with_dirs_and_exe(
             runtime_path,
             identity,
+            metadata,
             workspaces,
             bundled_dirs,
             user_dirs,
@@ -84,6 +95,7 @@ impl DaemonPlugins {
     async fn start_with_dirs_and_exe(
         runtime_path: &Path,
         identity: &Identity,
+        metadata: MetadataView,
         workspaces: Arc<Workspaces>,
         bundled_dirs: Vec<PathBuf>,
         user_dirs: Vec<PathBuf>,
@@ -117,6 +129,7 @@ impl DaemonPlugins {
         )?;
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_runtime_dir, current_registry.clone(), host_id, epoch)?;
+        ext_handle.set_mediator(Arc::new(DaemonMediator { metadata }));
 
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
         let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
@@ -391,6 +404,41 @@ struct PluginFingerprint {
     executable_fp: Option<ExecutableFingerprint>,
 }
 
+struct DaemonMediator {
+    metadata: MetadataView,
+}
+
+impl ExtensionHostMediator for DaemonMediator {
+    fn workspace_read_file(
+        &self,
+        req: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspace_io::read_workspace_file(&root, &req)
+    }
+
+    fn workspace_list_dir(
+        &self,
+        req: WorkspaceListDirRequest,
+    ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspace_io::list_workspace_dir(&root, &req)
+    }
+
+    fn workspace_git_query(
+        &self,
+        req: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspace_io::query_workspace_git(&root, &req)
+    }
+
+    fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
+        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::scm_pr::query_scm_pr(&root, &req)
+    }
+}
+
 fn has_agent_launcher(registry: &ExtensionRegistry) -> bool {
     registry.leader_commands().iter().any(|cmd| {
         cmd.leader_key.as_deref() == Some("a")
@@ -530,12 +578,13 @@ mod tests {
         let state = RuntimeDir::create_all(&state_path)?;
         let identity = Identity::load(&state)?;
         let lock = state.lock_storage()?;
-        let (_metadata, updates, saver) = metadata::start(state, lock)?;
+        let (metadata, updates, saver) = metadata::start(state, lock)?;
         let workspaces = Arc::new(Workspaces::new(updates));
 
         let plugins = DaemonPlugins::start_with_dirs(
             &runtime_path,
             &identity,
+            metadata,
             Arc::clone(&workspaces),
             Vec::new(),
             vec![plugins_dir.clone()],
@@ -661,12 +710,13 @@ mod tests {
         let state = RuntimeDir::create_all(&state_path)?;
         let identity = Identity::load(&state)?;
         let lock = state.lock_storage()?;
-        let (_metadata, updates, saver) = metadata::start(state, lock)?;
+        let (metadata, updates, saver) = metadata::start(state, lock)?;
         let workspaces = Arc::new(Workspaces::new(updates));
 
         let plugins = DaemonPlugins::start_with_dirs(
             &runtime_path,
             &identity,
+            metadata,
             Arc::clone(&workspaces),
             Vec::new(),
             vec![plugins_dir.clone()],

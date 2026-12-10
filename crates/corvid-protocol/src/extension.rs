@@ -5,6 +5,10 @@ pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_LAUNCHER_ITEMS: usize = 32;
 pub const MAX_HTTP_DOMAINS_PER_PLUGIN: usize = 8;
+pub const MAX_WORKSPACE_READ_BYTES: usize = 1024 * 1024;
+pub const MAX_WORKSPACE_DIR_ENTRIES: usize = 512;
+pub const MAX_GIT_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_SCM_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub fn valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
@@ -88,6 +92,25 @@ pub fn valid_http_domain(domain: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
+}
+
+pub fn valid_workspace_relative_path(path: &str, allow_empty: bool) -> bool {
+    if path.is_empty() {
+        return allow_empty;
+    }
+    if path.len() > 1024
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
@@ -214,5 +237,13 @@ mod tests {
         assert!(!valid_http_domain("API.github.com"));
         assert!(!valid_http_domain("api.github.com:443"));
         assert!(!valid_http_domain("https://api.github.com"));
+
+        assert!(valid_workspace_relative_path("src/main.rs", false));
+        assert!(valid_workspace_relative_path("", true));
+        assert!(!valid_workspace_relative_path("", false));
+        assert!(!valid_workspace_relative_path("/etc/passwd", false));
+        assert!(!valid_workspace_relative_path("../secret", false));
+        assert!(!valid_workspace_relative_path("a/../b", false));
+        assert!(!valid_workspace_relative_path("C:\\Windows", false));
     }
 }

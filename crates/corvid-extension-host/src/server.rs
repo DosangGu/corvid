@@ -10,8 +10,10 @@ use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AgentRestoreMode, InvokePluginAction, OpenPluginSurface, PluginRegistered, PluginStorageResult,
-    Pong, RetirePlugin, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
-    ServiceProviderChanged, ServiceRegistered, ServiceResponse,
+    Pong, RetirePlugin, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest,
+    ServiceEventBatch, ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
+    ServiceResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -173,9 +175,67 @@ struct PendingServiceCall {
     provider_generation: Uuid,
 }
 
+pub trait ExtensionHostMediator: Send + Sync {
+    fn workspace_read_file(
+        &self,
+        req: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, ProtocolFault>;
+    fn workspace_list_dir(
+        &self,
+        req: WorkspaceListDirRequest,
+    ) -> Result<WorkspaceListDirResponse, ProtocolFault>;
+    fn workspace_git_query(
+        &self,
+        req: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, ProtocolFault>;
+    fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault>;
+}
+
+pub struct UnavailableMediator;
+
+impl ExtensionHostMediator for UnavailableMediator {
+    fn workspace_read_file(
+        &self,
+        _req: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn workspace_list_dir(
+        &self,
+        _req: WorkspaceListDirRequest,
+    ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn workspace_git_query(
+        &self,
+        _req: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn scm_pr_query(&self, _req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+}
+
 struct ServerInner {
     registry: ExtensionRegistry,
     storage: Arc<PluginStorageStore>,
+    mediator: Arc<dyn ExtensionHostMediator>,
     peers: HashMap<String, PeerEntry>,
     pending_actions: HashMap<String, Vec<String>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -191,6 +251,10 @@ pub struct ExtensionServerHandle {
 }
 
 impl ExtensionServerHandle {
+    pub fn set_mediator(&self, mediator: Arc<dyn ExtensionHostMediator>) {
+        self.inner.lock().unwrap().mediator = mediator;
+    }
+
     pub fn with_registry<R>(&self, f: impl FnOnce(&mut ExtensionRegistry) -> R) -> R {
         let mut inner = self.inner.lock().unwrap();
         f(&mut inner.registry)
@@ -513,6 +577,7 @@ impl ExtensionServer {
             inner: Arc::new(Mutex::new(ServerInner {
                 registry,
                 storage,
+                mediator: Arc::new(UnavailableMediator),
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
                 service_providers: HashMap::new(),
@@ -1321,6 +1386,104 @@ async fn handle_rpc(
                 )),
             }
         }
+        Body::WorkspaceReadFileRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceFiles,
+                "read.workspace_files",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_files permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            run_mediator_call(move || {
+                mediator
+                    .workspace_read_file(req)
+                    .map(Body::WorkspaceReadFileResponse)
+            })
+            .await
+        }
+        Body::WorkspaceListDirRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceFiles,
+                "read.workspace_files",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_files permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            run_mediator_call(move || {
+                mediator
+                    .workspace_list_dir(req)
+                    .map(Body::WorkspaceListDirResponse)
+            })
+            .await
+        }
+        Body::WorkspaceGitQueryRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceGit,
+                "read.workspace_git",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_git permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            run_mediator_call(move || {
+                mediator
+                    .workspace_git_query(req)
+                    .map(Body::WorkspaceGitQueryResponse)
+            })
+            .await
+        }
+        Body::ScmPrQueryRequest(req) => {
+            let is_write = req.op == "review_comment";
+            if is_write && !req.confirmed {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "scm.pr write operation requires explicit confirmation",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let (perm, perm_name) = if is_write {
+                (PluginPermission::ScmPrWrite, "scm.pr.write")
+            } else {
+                (PluginPermission::ScmPrRead, "scm.pr.read")
+            };
+            let Some(mediator) = authorize_mediator(handle, plugin_id, granted, perm, perm_name)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        &format!("plugin lacks {perm_name} permission"),
+                    )
+                    .into_wire(),
+                ));
+            };
+            run_mediator_call(move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse))
+                .await
+        }
         Body::RegisterService(reg) => {
             if !granted.contains(&PluginPermission::ServiceProvide) {
                 return Some(Body::Error(
@@ -1829,6 +1992,47 @@ async fn send_reply<W: compio::io::AsyncWrite>(
         .await
         .context("ExtensionHost reply timed out")??;
     Ok(())
+}
+
+fn authorize_mediator(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+    _perm_name: &str,
+) -> Option<Arc<dyn ExtensionHostMediator>> {
+    if !granted.contains(&permission) {
+        return None;
+    }
+    let inner = handle.inner.lock().unwrap();
+    if !inner.registry.has_permission(plugin_id, permission) {
+        return None;
+    }
+    Some(Arc::clone(&inner.mediator))
+}
+
+async fn run_mediator_call(
+    op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
+) -> Option<Body> {
+    let (tx, rx) = async_channel::bounded(1);
+    if std::thread::Builder::new()
+        .name("corvid-workspace-mediator".into())
+        .spawn(move || {
+            let _ = tx.try_send(op());
+        })
+        .is_err()
+    {
+        return Some(Body::Error(
+            ProtocolFault::new("Internal", "failed to spawn workspace mediator").into_wire(),
+        ));
+    }
+    match rx.recv().await {
+        Ok(Ok(body)) => Some(body),
+        Ok(Err(fault)) => Some(Body::Error(fault.into_wire())),
+        Err(_) => Some(Body::Error(
+            ProtocolFault::new("Internal", "workspace mediator worker stopped").into_wire(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -2939,6 +3143,239 @@ mod tests {
         ));
 
         drop((w1, r1, w2, r2));
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
+        use corvid_protocol::wire::WorkspaceDirEntry;
+        use tempfile::tempdir;
+
+        struct MockMediator;
+        impl ExtensionHostMediator for MockMediator {
+            fn workspace_read_file(
+                &self,
+                req: WorkspaceReadFileRequest,
+            ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+                Ok(WorkspaceReadFileResponse {
+                    content: req.relative_path.into_bytes(),
+                    truncated: false,
+                    total_bytes: 7,
+                    is_binary: false,
+                })
+            }
+
+            fn workspace_list_dir(
+                &self,
+                _req: WorkspaceListDirRequest,
+            ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+                Ok(WorkspaceListDirResponse {
+                    entries: vec![WorkspaceDirEntry {
+                        name: "Cargo.toml".into(),
+                        is_dir: false,
+                        size_bytes: 120,
+                    }],
+                    truncated: false,
+                })
+            }
+
+            fn workspace_git_query(
+                &self,
+                req: WorkspaceGitQueryRequest,
+            ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+                Ok(WorkspaceGitQueryResponse {
+                    stdout: req.op.into_bytes(),
+                    truncated: false,
+                    exit_code: 0,
+                })
+            }
+
+            fn scm_pr_query(
+                &self,
+                req: ScmPrQueryRequest,
+            ) -> Result<ScmPrQueryResponse, ProtocolFault> {
+                Ok(ScmPrQueryResponse {
+                    stdout: req.op.into_bytes(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    truncated: false,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let plugins_dir = dir.path().join("plugins");
+        let storage_dir = dir.path().join("storage");
+        std::fs::create_dir_all(&runtime).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let p1_dir = plugins_dir.join("corvid.reviewer");
+        std::fs::create_dir_all(&p1_dir).unwrap();
+        std::fs::write(
+            p1_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.reviewer",
+                "name": "Reviewer",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "reviewer" },
+                "permissions": ["read.workspace_files", "read.workspace_git", "scm.pr.read"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
+            &runtime,
+            &storage_dir,
+            reg,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        handle.set_mediator(Arc::new(MockMediator));
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "hello-rev".into(),
+            Some("corvid.reviewer".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+        writer
+            .envelope(&session.envelope(
+                Some("reg".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.reviewer".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec![
+                        "read.workspace_files".into(),
+                        "read.workspace_git".into(),
+                        "scm.pr.read".into(),
+                    ],
+                }),
+            ))
+            .await
+            .unwrap();
+        let _ = reader.next_envelope().await.unwrap().unwrap();
+
+        // Allowed workspace file read round-trip.
+        writer
+            .envelope(&session.envelope(
+                Some("rf-1".into()),
+                Body::WorkspaceReadFileRequest(WorkspaceReadFileRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    relative_path: "src/lib.rs".into(),
+                    max_bytes: None,
+                    offset: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::WorkspaceReadFileResponse(r)) if r.content == b"src/lib.rs"
+        ));
+
+        // Allowed workspace dir listing round-trip.
+        writer
+            .envelope(&session.envelope(
+                Some("ld-1".into()),
+                Body::WorkspaceListDirRequest(WorkspaceListDirRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    relative_path: String::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::WorkspaceListDirResponse(r)) if r.entries.len() == 1
+        ));
+
+        // Allowed git query round-trip.
+        writer
+            .envelope(&session.envelope(
+                Some("git-1".into()),
+                Body::WorkspaceGitQueryRequest(WorkspaceGitQueryRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    op: "status".into(),
+                    args: Vec::new(),
+                    max_bytes: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::WorkspaceGitQueryResponse(r)) if r.stdout == b"status"
+        ));
+
+        // Allowed scm.pr.read round-trip.
+        writer
+            .envelope(&session.envelope(
+                Some("pr-1".into()),
+                Body::ScmPrQueryRequest(ScmPrQueryRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    op: "list".into(),
+                    pr_number: None,
+                    args: Vec::new(),
+                    body_text: None,
+                    confirmed: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::ScmPrQueryResponse(r)) if r.stdout == b"list"
+        ));
+
+        // Denied scm.pr.write without permission or confirmation.
+        writer
+            .envelope(&session.envelope(
+                Some("pr-write-denied".into()),
+                Body::ScmPrQueryRequest(ScmPrQueryRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    op: "review_comment".into(),
+                    pr_number: Some(12),
+                    args: Vec::new(),
+                    body_text: Some("hi".into()),
+                    confirmed: true,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        drop((writer, reader));
         drop(stop_tx);
         task.await.unwrap().unwrap();
     }

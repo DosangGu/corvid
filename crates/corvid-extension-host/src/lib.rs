@@ -56,9 +56,9 @@ pub use manifest::{
 pub use permissions::PluginPermission;
 #[cfg(feature = "plugin-runtime")]
 pub use server::{
-    ExtensionClientStream, ExtensionHostEvent, ExtensionServer, ExtensionServerHandle,
-    ExtensionServerStream, PluginLauncherItemState, PluginLauncherState, SessionRestoreRequest,
-    connect_extension,
+    ExtensionClientStream, ExtensionHostEvent, ExtensionHostMediator, ExtensionServer,
+    ExtensionServerHandle, ExtensionServerStream, PluginLauncherItemState, PluginLauncherState,
+    SessionRestoreRequest, UnavailableMediator, connect_extension,
 };
 pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]

@@ -12,5 +12,8 @@ pub use types::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionKey, AttentionReason, FocusTarget,
     HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
     LauncherItem, LauncherPresentation, PluginManifest, PluginPermission, PluginTrust,
-    RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent, ToolbarItem,
+    RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall,
+    ServiceEvent, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
+    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
 };

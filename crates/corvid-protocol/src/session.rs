@@ -315,7 +315,11 @@ impl Session {
                 | Body::PluginStorageGet(_)
                 | Body::PluginStorageSet(_)
                 | Body::PluginStorageDelete(_)
-                | Body::PluginHttpRequest(_),
+                | Body::PluginHttpRequest(_)
+                | Body::WorkspaceReadFileRequest(_)
+                | Body::WorkspaceListDirRequest(_)
+                | Body::WorkspaceGitQueryRequest(_)
+                | Body::ScmPrQueryRequest(_),
             )
             | (
                 PeerRole::Hub,
@@ -355,7 +359,11 @@ impl Session {
                 | Body::RegisterClientBinding(_)
                 | Body::UnregisterClientBinding(_)
                 | Body::AcknowledgeAttention(_)
-                | Body::FocusAgent(_),
+                | Body::FocusAgent(_)
+                | Body::WorkspaceReadFileRequest(_)
+                | Body::WorkspaceListDirRequest(_)
+                | Body::WorkspaceGitQueryRequest(_)
+                | Body::ScmPrQueryRequest(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {
                 match AttachRole::try_from(attach.requested_role) {
