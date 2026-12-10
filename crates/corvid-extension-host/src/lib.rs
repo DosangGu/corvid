@@ -31,6 +31,8 @@ pub use catalog::{
     is_first_party_github_owner, parse_github_repo, search_github_plugins, select_release_asset,
     validate_github_repo,
 };
+#[cfg(feature = "plugin-runtime")]
+pub use corvid_sandbox::{SandboxEnforceMode, SandboxStatus};
 pub use discovery::{
     DiscoveredPlugin, ENV_PLUGINS_DIR, default_plugin_dirs, discover_in_dirs,
     primary_user_plugins_dir, resolve_entrypoint,

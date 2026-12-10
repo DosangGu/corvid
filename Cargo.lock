@@ -1463,6 +1463,7 @@ dependencies = [
  "corvid-companion",
  "corvid-presentation",
  "corvid-protocol",
+ "corvid-sandbox",
  "flate2",
  "hex",
  "semver",
@@ -1547,6 +1548,16 @@ dependencies = [
  "unicode-width 0.2.3",
  "uuid",
  "vte",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "corvid-sandbox"
+version = "0.16.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

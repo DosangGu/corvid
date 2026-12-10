@@ -1,22 +1,27 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use corvid_sandbox::{
+    SandboxFallback, SandboxPolicy, SandboxProfile, SandboxStatus, SandboxedChild, spawn_sandboxed,
+};
 use sha2::{Digest, Sha256};
 
 use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
 use crate::installer::MAX_PLUGIN_ARCHIVE_BYTES;
-use crate::manifest::{PluginKind, PluginScope};
+use crate::manifest::{
+    PluginKind, PluginScope, PluginTrust, SandboxProfile as ManifestSandboxProfile,
+};
 use crate::permissions::PluginPermission;
 
 pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
 pub const ENV_PLUGIN_VERSION: &str = "CORVID_PLUGIN_VERSION";
 pub const ENV_EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
 pub const ENV_HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
+pub const ENV_PLUGIN_DATA_DIR: &str = "CORVID_PLUGIN_DATA_DIR";
 
 const MAX_CONSECUTIVE_CRASHES: u32 = 5;
 const INITIAL_CRASH_BACKOFF: Duration = Duration::from_secs(1);
@@ -114,7 +119,8 @@ struct CrashState {
 
 #[derive(Default)]
 pub struct PluginSupervisor {
-    children: HashMap<String, Child>,
+    children: HashMap<String, SandboxedChild>,
+    sandbox_statuses: HashMap<String, SandboxStatus>,
     crash_states: HashMap<String, CrashState>,
     spawned_meta: HashMap<String, SpawnedMeta>,
     dependency_blocked_reported: HashMap<String, String>,
@@ -154,6 +160,7 @@ impl PluginSupervisor {
                 Ok(None) => return Ok(()),
                 Ok(Some(status)) => {
                     self.children.remove(plugin_id);
+                    self.sandbox_statuses.remove(plugin_id);
                     if !status.success() {
                         let next_count = self
                             .crash_states
@@ -174,6 +181,7 @@ impl PluginSupervisor {
                 }
                 Err(err) => {
                     self.children.remove(plugin_id);
+                    self.sandbox_statuses.remove(plugin_id);
                     return Err(err).context("checking plugin process state");
                 }
             }
@@ -199,31 +207,87 @@ impl PluginSupervisor {
             .as_ref()
             .with_context(|| format!("plugin '{plugin_id}' has no executable entrypoint"))?;
 
-        let mut command = Command::new(executable);
-        #[cfg(windows)]
+        let plugin_data_dir = extension_runtime_dir
+            .join("plugin-data")
+            .join(&plugin.manifest.id);
+        std::fs::create_dir_all(&plugin_data_dir).with_context(|| {
+            format!(
+                "creating plugin data directory '{}'",
+                plugin_data_dir.display()
+            )
+        })?;
+        #[cfg(unix)]
         {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        if !plugin.root_dir.as_os_str().is_empty() {
-            command.current_dir(&plugin.root_dir);
-        }
-        command
-            .args(&plugin.manifest.entrypoint.args)
-            .env(ENV_PLUGIN_ID, &plugin.manifest.id)
-            .env(ENV_PLUGIN_VERSION, &plugin.manifest.version)
-            .env(ENV_EXTENSION_RUNTIME_DIR, extension_runtime_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        if let Some(hub_dir) = hub_runtime_dir {
-            command.env(ENV_HUB_RUNTIME_DIR, hub_dir);
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&plugin_data_dir, std::fs::Permissions::from_mode(0o700));
         }
 
+        let mut env = vec![
+            (ENV_PLUGIN_ID.to_owned(), plugin.manifest.id.clone()),
+            (
+                ENV_PLUGIN_VERSION.to_owned(),
+                plugin.manifest.version.clone(),
+            ),
+            (
+                ENV_EXTENSION_RUNTIME_DIR.to_owned(),
+                extension_runtime_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                ENV_PLUGIN_DATA_DIR.to_owned(),
+                plugin_data_dir.to_string_lossy().into_owned(),
+            ),
+        ];
+        let mut extra_rw_dirs = Vec::new();
+        if let Some(hub_dir) = hub_runtime_dir {
+            env.push((
+                ENV_HUB_RUNTIME_DIR.to_owned(),
+                hub_dir.to_string_lossy().into_owned(),
+            ));
+            extra_rw_dirs.push(hub_dir.to_path_buf());
+        }
+        let extra_ro_dirs = if plugin.manifest.id == crate::AI_AGENTS_PLUGIN_ID {
+            ai_agents_extra_ro_dirs()
+        } else {
+            Vec::new()
+        };
+
+        let profile = match plugin.manifest.effective_sandbox_profile() {
+            ManifestSandboxProfile::Strict => SandboxProfile::Strict,
+            ManifestSandboxProfile::UiSurface => SandboxProfile::UiSurface,
+        };
+        let fallback = match plugin.manifest.trust {
+            PluginTrust::Bundled => SandboxFallback::EnforceOrDegrade,
+            PluginTrust::User => SandboxFallback::FailClosed,
+        };
+        let install_dir = if !plugin.root_dir.as_os_str().is_empty() {
+            plugin.root_dir.clone()
+        } else {
+            executable
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        };
+        let policy = SandboxPolicy {
+            plugin_id: plugin.manifest.id.clone(),
+            profile,
+            fallback,
+            executable_path: executable.clone(),
+            args: plugin.manifest.entrypoint.args.clone(),
+            current_dir: (!plugin.root_dir.as_os_str().is_empty()).then(|| plugin.root_dir.clone()),
+            install_dir,
+            runtime_dir: extension_runtime_dir.to_path_buf(),
+            plugin_data_dir,
+            extra_ro_dirs,
+            extra_rw_dirs,
+            env,
+        };
+
         let meta = SpawnedMeta::capture(plugin, executable);
-        let child = command
-            .spawn()
-            .with_context(|| format!("spawning plugin '{plugin_id}'"))?;
+        let child =
+            spawn_sandboxed(&policy).with_context(|| format!("spawning plugin '{plugin_id}'"))?;
+        self.sandbox_statuses
+            .insert(plugin_id.clone(), child.status().clone());
         self.children.insert(plugin_id.clone(), child);
         self.spawned_meta.insert(plugin_id.clone(), meta);
         #[cfg(all(test, unix))]
@@ -348,6 +412,7 @@ impl PluginSupervisor {
         if let Some(mut child) = self.children.remove(plugin_id) {
             terminate_children(vec![&mut child], grace);
         }
+        self.sandbox_statuses.remove(plugin_id);
         self.crash_states.remove(plugin_id);
         self.spawned_meta.remove(plugin_id);
     }
@@ -422,6 +487,14 @@ impl PluginSupervisor {
         self.spawn_background_services(registry, extension_runtime_dir, hub_runtime_dir)
     }
 
+    pub fn sandbox_statuses(&self) -> HashMap<String, SandboxStatus> {
+        self.sandbox_statuses.clone()
+    }
+
+    pub fn sandbox_status(&self, plugin_id: &str) -> Option<&SandboxStatus> {
+        self.sandbox_statuses.get(plugin_id)
+    }
+
     pub fn is_running(&mut self, plugin_id: &str) -> bool {
         let Some(child) = self.children.get_mut(plugin_id) else {
             return false;
@@ -430,6 +503,7 @@ impl PluginSupervisor {
             Ok(None) => true,
             _ => {
                 self.children.remove(plugin_id);
+                self.sandbox_statuses.remove(plugin_id);
                 false
             }
         }
@@ -440,15 +514,37 @@ impl PluginSupervisor {
     }
 
     pub fn shutdown_all_graceful(&mut self, grace: Duration) {
-        let mut children: Vec<Child> = self.children.drain().map(|(_, child)| child).collect();
+        let mut children: Vec<SandboxedChild> =
+            self.children.drain().map(|(_, child)| child).collect();
+        self.sandbox_statuses.clear();
         self.spawned_meta.clear();
         self.crash_states.clear();
-        let refs: Vec<&mut Child> = children.iter_mut().collect();
+        let refs: Vec<&mut SandboxedChild> = children.iter_mut().collect();
         terminate_children(refs, grace);
     }
 }
 
-fn terminate_children(mut children: Vec<&mut Child>, grace: Duration) {
+fn ai_agents_extra_ro_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(xdg).join("corvid").join("providers");
+        if candidate.exists() {
+            dirs.push(candidate);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(home)
+            .join(".config")
+            .join("corvid")
+            .join("providers");
+        if candidate.exists() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn terminate_children(mut children: Vec<&mut SandboxedChild>, grace: Duration) {
     if children.is_empty() {
         return;
     }
@@ -487,7 +583,7 @@ mod tests {
         let plugin_dir = dir.path().join("plugins").join("dummy");
         std::fs::create_dir_all(&plugin_dir).unwrap();
 
-        let marker = plugin_dir.join("env.txt");
+        let marker = dir.path().join("ext").join("env.txt");
         let script = plugin_dir.join("run.sh");
         std::fs::write(
             &script,
@@ -554,7 +650,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plugin_dir = dir.path().join("plugins").join("dummy");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        let marker = plugin_dir.join("ver.txt");
+        let marker = dir.path().join("ext").join("ver.txt");
         let script = plugin_dir.join("run.sh");
         std::fs::write(
             &script,
@@ -625,7 +721,7 @@ mod tests {
         let make_plugin = |folder: &str, id: &str, scope_json: &str| -> PathBuf {
             let pdir = dir.path().join("plugins").join(folder);
             std::fs::create_dir_all(&pdir).unwrap();
-            let marker = pdir.join("ran.txt");
+            let marker = dir.path().join("ext").join(format!("{folder}.ran.txt"));
             let script = pdir.join("run.sh");
             std::fs::write(
                 &script,
@@ -691,7 +787,7 @@ mod tests {
         let plugin_dir = dir.path().join("plugins").join("dummy");
         std::fs::create_dir_all(&plugin_dir).unwrap();
 
-        let marker = plugin_dir.join("marker.txt");
+        let marker = dir.path().join("ext").join("marker.txt");
         let script = plugin_dir.join("run.sh");
         std::fs::write(
             &script,
@@ -793,7 +889,7 @@ mod tests {
         let plugin_dir = dir.path().join("plugins").join("crashy");
         std::fs::create_dir_all(&plugin_dir).unwrap();
 
-        let marker = plugin_dir.join("marker.txt");
+        let marker = dir.path().join("ext").join("marker.txt");
         let script = plugin_dir.join("run.sh");
         std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
@@ -881,7 +977,7 @@ mod tests {
         let plugin_dir = dir.path().join("plugins").join("perms");
         std::fs::create_dir_all(&plugin_dir).unwrap();
 
-        let marker = plugin_dir.join("pid.txt");
+        let marker = dir.path().join("ext").join("pid.txt");
         let script = plugin_dir.join("run.sh");
         std::fs::write(
             &script,
@@ -981,7 +1077,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let plugins_dir = dir.path().join("plugins");
-        let order_log = dir.path().join("order.log");
+        let order_log = dir.path().join("ext").join("order.log");
 
         let make_plugin = |folder: &str, id: &str, extra_json: &str| {
             let pdir = plugins_dir.join(folder);

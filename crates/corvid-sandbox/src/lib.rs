@@ -1,0 +1,281 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+use anyhow::Result;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxProfile {
+    Strict,
+    UiSurface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxFallback {
+    EnforceOrDegrade,
+    FailClosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxEnforceMode {
+    Enforced,
+    Degraded,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxStatus {
+    pub mode: SandboxEnforceMode,
+    pub backend: String,
+    pub detail: Option<String>,
+}
+
+impl SandboxStatus {
+    pub fn badge_label(&self) -> String {
+        match self.mode {
+            SandboxEnforceMode::Enforced => format!("Sandboxed ({})", self.backend),
+            SandboxEnforceMode::Degraded => format!("Degraded ({})", self.backend),
+            SandboxEnforceMode::Unsupported => format!("Unsandboxed ({})", self.backend),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxPolicy {
+    pub plugin_id: String,
+    pub profile: SandboxProfile,
+    pub fallback: SandboxFallback,
+    pub executable_path: PathBuf,
+    pub args: Vec<String>,
+    pub current_dir: Option<PathBuf>,
+    pub install_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub plugin_data_dir: PathBuf,
+    pub extra_ro_dirs: Vec<PathBuf>,
+    pub extra_rw_dirs: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+
+pub struct SandboxedChild {
+    child: Child,
+    status: SandboxStatus,
+    #[cfg(windows)]
+    _job_handle: Option<windows::JobHandle>,
+}
+
+impl SandboxedChild {
+    pub fn child(&self) -> &Child {
+        &self.child
+    }
+
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    pub fn status(&self) -> &SandboxStatus {
+        &self.status
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "WINDIR",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "OS",
+    #[cfg(windows)]
+    "PROCESSOR_ARCHITECTURE",
+    #[cfg(windows)]
+    "NUMBER_OF_PROCESSORS",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "PROGRAMDATA",
+    #[cfg(windows)]
+    "PROGRAMFILES",
+    #[cfg(windows)]
+    "PROGRAMFILES(X86)",
+    #[cfg(windows)]
+    "COMMONPROGRAMFILES",
+];
+
+const UI_SURFACE_ENV_ALLOWLIST: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "QT_QPA_PLATFORM",
+    "GDK_BACKEND",
+    "XAUTHORITY",
+];
+
+/// Builds a scrubbed environment containing only safe OS/runtime variables
+/// plus the explicit `policy.env` entries.
+pub fn build_scrubbed_env(policy: &SandboxPolicy) -> Vec<(OsString, OsString)> {
+    let mut result = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        let Some(key_str) = key.to_str() else {
+            continue;
+        };
+        let allowed = BASE_ENV_ALLOWLIST
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(key_str))
+            || (policy.profile == SandboxProfile::UiSurface
+                && UI_SURFACE_ENV_ALLOWLIST
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(key_str)));
+        if allowed {
+            result.push((key, value));
+        }
+    }
+    for (key, value) in &policy.env {
+        result.push((OsString::from(key), OsString::from(value)));
+    }
+    result
+}
+
+pub(crate) fn configure_base_command(cmd: &mut Command, policy: &SandboxPolicy) {
+    cmd.env_clear();
+    for (k, v) in build_scrubbed_env(policy) {
+        cmd.env(k, v);
+    }
+    if let Some(dir) = &policy.current_dir
+        && !dir.as_os_str().is_empty()
+    {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+}
+
+/// Spawns a plugin executable under the platform's OS process sandbox.
+pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::spawn(policy)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::spawn(policy)
+    }
+    #[cfg(windows)]
+    {
+        windows::spawn(policy)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        if policy.fallback == SandboxFallback::FailClosed {
+            anyhow::bail!(
+                "OS process sandboxing is unsupported on this platform for '{}'",
+                policy.plugin_id
+            );
+        }
+        let mut cmd = Command::new(&policy.executable_path);
+        cmd.args(&policy.args);
+        configure_base_command(&mut cmd, policy);
+        let child = cmd.spawn()?;
+        Ok(SandboxedChild {
+            child,
+            status: SandboxStatus {
+                mode: SandboxEnforceMode::Unsupported,
+                backend: "env-scrub-only".to_owned(),
+                detail: Some("OS process sandbox unsupported on this target".to_owned()),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_scrubbed_env_strips_secrets_and_scopes_ui_vars() {
+        unsafe {
+            std::env::set_var("GITHUB_TOKEN", "ghp_test");
+            std::env::set_var("OPENAI_API_KEY", "sk_test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws_test");
+            std::env::set_var("DISPLAY", ":99");
+        }
+
+        let base_policy = SandboxPolicy {
+            plugin_id: "corvid.test".to_owned(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: PathBuf::from("plugin"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: vec![("CORVID_PLUGIN_ID".to_owned(), "corvid.test".to_owned())],
+        };
+
+        let strict_env = build_scrubbed_env(&base_policy);
+        let strict_keys: Vec<String> = strict_env
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(!strict_keys.iter().any(|k| k == "GITHUB_TOKEN"));
+        assert!(!strict_keys.iter().any(|k| k == "OPENAI_API_KEY"));
+        assert!(!strict_keys.iter().any(|k| k == "AWS_SECRET_ACCESS_KEY"));
+        assert!(!strict_keys.iter().any(|k| k == "DISPLAY"));
+        assert!(strict_keys.iter().any(|k| k == "CORVID_PLUGIN_ID"));
+
+        let mut ui_policy = base_policy;
+        ui_policy.profile = SandboxProfile::UiSurface;
+        let ui_env = build_scrubbed_env(&ui_policy);
+        assert!(ui_env.iter().any(|(k, _)| k == "DISPLAY"));
+    }
+}

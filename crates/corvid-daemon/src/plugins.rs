@@ -472,8 +472,8 @@ mod tests {
         std::fs::create_dir_all(&runtime_path)?;
         std::fs::create_dir_all(&plugins_dir)?;
 
-        let remote_marker = dir.path().join("remote-marker.txt");
-        let local_marker = dir.path().join("local-marker.txt");
+        let remote_marker = runtime_path.join("ext").join("remote-marker.txt");
+        let local_marker = runtime_path.join("ext").join("local-marker.txt");
 
         let write_plugin = |folder: &str,
                             id: &str,
@@ -624,7 +624,7 @@ mod tests {
         std::fs::create_dir_all(&runtime_path)?;
         std::fs::create_dir_all(&plugin_dir)?;
 
-        let marker = dir.path().join("build-marker.txt");
+        let marker = runtime_path.join("ext").join("build-marker.txt");
         let script = plugin_dir.join("run.sh");
         let write_script = |build_tag: &str| -> Result<()> {
             std::fs::write(

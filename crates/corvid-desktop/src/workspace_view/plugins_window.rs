@@ -1088,6 +1088,11 @@ impl WorkspaceView {
                 )
             })
             .collect();
+        let sandbox_statuses = if self.plugins_state.target == PluginTargetHost::Local {
+            self.windows.sandbox_statuses()
+        } else {
+            HashMap::new()
+        };
 
         panel.children(self.plugins_state.installed.iter().map(|record| {
             let plugin_id = record.id.clone();
@@ -1105,6 +1110,14 @@ impl WorkspaceView {
             } else {
                 None
             };
+            let sandbox_badge = sandbox_statuses.get(&record.id).map(|status| {
+                let text_color = match status.mode {
+                    corvid_extension_host::SandboxEnforceMode::Enforced => theme.accent,
+                    corvid_extension_host::SandboxEnforceMode::Degraded
+                    | corvid_extension_host::SandboxEnforceMode::Unsupported => theme.attention,
+                };
+                (status.badge_label(), text_color)
+            });
 
             let scope_label = format_scope(&record.scope);
             let perms = if record.permissions.is_empty() {
@@ -1151,6 +1164,13 @@ impl WorkspaceView {
                                         label,
                                         theme.active_surface,
                                         theme.muted,
+                                    ))
+                                })
+                                .when_some(sandbox_badge, |row, (label, text_color)| {
+                                    row.child(pill_badge(
+                                        label,
+                                        theme.active_surface,
+                                        text_color,
                                     ))
                                 }),
                         )
@@ -1595,7 +1615,7 @@ fn notice_banner(message: String, bg: u32, border: u32, text: u32) -> Div {
         .child(message)
 }
 
-fn pill_badge(label: &'static str, bg: u32, text: u32) -> Div {
+fn pill_badge(label: impl Into<SharedString>, bg: u32, text: u32) -> Div {
     div()
         .px(ui_px(6.))
         .py(ui_px(2.))
@@ -1603,7 +1623,7 @@ fn pill_badge(label: &'static str, bg: u32, text: u32) -> Div {
         .bg(rgb(bg))
         .text_size(ui_px(11.))
         .text_color(rgb(text))
-        .child(label)
+        .child(label.into())
 }
 
 fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
