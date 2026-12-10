@@ -23,12 +23,16 @@ mod projection;
 mod provider;
 mod provider_registry;
 mod publication;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod scm_pr;
 mod snapshot;
 pub mod terminal;
 mod tui;
 mod upgrade;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod workspace_io;
 mod workspaces;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -122,8 +126,13 @@ async fn serve_daemon(
     if autostarted {
         handoff::recover(runtime.path(), &identity, &workspaces).await?;
     }
-    let plugins =
-        plugins::DaemonPlugins::start(runtime.path(), &identity, Arc::clone(&workspaces)).await;
+    let plugins = plugins::DaemonPlugins::start(
+        runtime.path(),
+        &identity,
+        metadata.clone(),
+        Arc::clone(&workspaces),
+    )
+    .await;
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
     let incoming_upgrade = upgrade::listen(upgrade_socket.as_ref(), &identity);

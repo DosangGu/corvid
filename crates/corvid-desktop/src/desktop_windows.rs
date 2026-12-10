@@ -66,6 +66,7 @@ struct PluginServices {
     extension_runtime_dir: PathBuf,
     supervisor: PluginSupervisor,
     host_endpoints: HashMap<Uuid, ControlEndpoint>,
+    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
 }
 
 type StorageOperation = Box<dyn FnOnce(&WindowRegistry) + Send>;
@@ -189,6 +190,13 @@ impl DesktopWindows {
             hub_id,
             epoch,
         )?;
+        let workspace_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
+            Uuid,
+            ControlEndpoint,
+        >::new()));
+        extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
+            workspace_endpoints: std::sync::Arc::clone(&workspace_endpoints),
+        }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         corvid_async::task::worker("corvid-ext-server", move |runtime| {
@@ -206,6 +214,7 @@ impl DesktopWindows {
             extension_runtime_dir: ext_runtime_dir,
             supervisor,
             host_endpoints: HashMap::new(),
+            workspace_endpoints,
         });
 
         let windows = self.clone();
@@ -262,7 +271,15 @@ impl DesktopWindows {
         let Some(services) = guard.as_mut() else {
             return;
         };
-        services.host_endpoints.insert(host_id, endpoint);
+        services.host_endpoints.insert(host_id, endpoint.clone());
+        {
+            let mut ws_map = services.workspace_endpoints.lock().unwrap();
+            for ws in &inventory.workspaces {
+                if let Ok(ws_id) = Uuid::parse_str(&ws.workspace_id) {
+                    ws_map.insert(ws_id, endpoint.clone());
+                }
+            }
+        }
         services.hub_handle.upsert_host_snapshot(
             host_id,
             label,
@@ -1213,6 +1230,98 @@ mod startup_plan_tests {
         assert_eq!(plan_restored_window(true, false, true), (None, false));
         assert_eq!(plan_restored_window(false, false, true), (None, true));
         assert_eq!(plan_restored_window(false, true, true), (None, false));
+    }
+}
+
+struct DesktopMediator {
+    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
+}
+
+impl DesktopMediator {
+    fn endpoint_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ControlEndpoint, corvid_protocol::ProtocolFault> {
+        let ws_uuid = Uuid::parse_str(workspace_id).map_err(|_| {
+            corvid_protocol::ProtocolFault::new("InvalidArgument", "invalid workspace_id")
+        })?;
+        self.workspace_endpoints
+            .lock()
+            .unwrap()
+            .get(&ws_uuid)
+            .cloned()
+            .ok_or_else(|| {
+                corvid_protocol::ProtocolFault::new("NotFound", "workspace host is not connected")
+            })
+    }
+
+    fn map_err(err: anyhow::Error) -> corvid_protocol::ProtocolFault {
+        if let Some(fault) = err.downcast_ref::<corvid_protocol::ProtocolFault>() {
+            return fault.clone();
+        }
+        corvid_protocol::ProtocolFault::new("Offline", &format!("{err:#}"))
+    }
+
+    fn run_on_endpoint<T>(
+        &self,
+        workspace_id: &str,
+        fut: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T, corvid_protocol::ProtocolFault> {
+        let _ = workspace_id;
+        let runtime = compio::runtime::Runtime::new().map_err(|err| {
+            corvid_protocol::ProtocolFault::new("Internal", &format!("runtime init failed: {err}"))
+        })?;
+        runtime.block_on(fut).map_err(Self::map_err)
+    }
+}
+
+impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
+    fn workspace_read_file(
+        &self,
+        req: corvid_protocol::wire::WorkspaceReadFileRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceReadFileResponse, corvid_protocol::ProtocolFault>
+    {
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
+        let ws_id = req.workspace_id.clone();
+        self.run_on_endpoint(
+            &ws_id,
+            async move { endpoint.workspace_read_file(req).await },
+        )
+    }
+
+    fn workspace_list_dir(
+        &self,
+        req: corvid_protocol::wire::WorkspaceListDirRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceListDirResponse, corvid_protocol::ProtocolFault>
+    {
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
+        let ws_id = req.workspace_id.clone();
+        self.run_on_endpoint(
+            &ws_id,
+            async move { endpoint.workspace_list_dir(req).await },
+        )
+    }
+
+    fn workspace_git_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceGitQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceGitQueryResponse, corvid_protocol::ProtocolFault>
+    {
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
+        let ws_id = req.workspace_id.clone();
+        self.run_on_endpoint(
+            &ws_id,
+            async move { endpoint.workspace_git_query(req).await },
+        )
+    }
+
+    fn scm_pr_query(
+        &self,
+        req: corvid_protocol::wire::ScmPrQueryRequest,
+    ) -> Result<corvid_protocol::wire::ScmPrQueryResponse, corvid_protocol::ProtocolFault> {
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
+        let ws_id = req.workspace_id.clone();
+        self.run_on_endpoint(&ws_id, async move { endpoint.scm_pr_query(req).await })
     }
 }
 

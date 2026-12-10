@@ -156,6 +156,14 @@ message Envelope {
     PresentPluginLauncher present_plugin_launcher = 259;
     RequestSessionRestore request_session_restore = 260;
 
+    // Host-mediated workspace file/git and SCM PR queries (tags 261..=266, 273..=274)
+    WorkspaceReadFileRequest workspace_read_file_request = 261;
+    WorkspaceReadFileResponse workspace_read_file_response = 262;
+    WorkspaceListDirRequest workspace_list_dir_request = 263;
+    WorkspaceListDirResponse workspace_list_dir_response = 264;
+    WorkspaceGitQueryRequest workspace_git_query_request = 265;
+    WorkspaceGitQueryResponse workspace_git_query_response = 266;
+
     // Host-mediated private plugin storage and domain-allowlisted HTTP proxy (tags 267..=272)
     PluginStorageGet plugin_storage_get = 267;
     PluginStorageSet plugin_storage_set = 268;
@@ -163,6 +171,9 @@ message Envelope {
     PluginStorageResult plugin_storage_result = 270;
     PluginHttpRequest plugin_http_request = 271;
     PluginHttpResponse plugin_http_response = 272;
+
+    ScmPrQueryRequest scm_pr_query_request = 273;
+    ScmPrQueryResponse scm_pr_query_response = 274;
   }
 }
 
@@ -1925,4 +1936,63 @@ message PluginHttpResponse {
   uint32 status = 1;
   repeated PluginHttpHeader headers = 2;
   bytes body = 3;
+}
+
+message WorkspaceReadFileRequest {
+  string workspace_id = 1;
+  string relative_path = 2;
+  optional uint32 max_bytes = 3;
+  optional uint64 offset = 4;
+}
+
+message WorkspaceReadFileResponse {
+  bytes content = 1;
+  bool truncated = 2;
+  uint64 total_bytes = 3;
+  bool is_binary = 4;
+}
+
+message WorkspaceDirEntry {
+  string name = 1;
+  bool is_dir = 2;
+  uint64 size_bytes = 3;
+}
+
+message WorkspaceListDirRequest {
+  string workspace_id = 1;
+  string relative_path = 2;
+}
+
+message WorkspaceListDirResponse {
+  repeated WorkspaceDirEntry entries = 1;
+  bool truncated = 2;
+}
+
+message WorkspaceGitQueryRequest {
+  string workspace_id = 1;
+  string op = 2;
+  repeated string args = 3;
+  optional uint32 max_bytes = 4;
+}
+
+message WorkspaceGitQueryResponse {
+  bytes stdout = 1;
+  bool truncated = 2;
+  int32 exit_code = 3;
+}
+
+message ScmPrQueryRequest {
+  string workspace_id = 1;
+  string op = 2;
+  optional uint32 pr_number = 3;
+  repeated string args = 4;
+  optional string body_text = 5;
+  bool confirmed = 6;
+}
+
+message ScmPrQueryResponse {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  int32 exit_code = 3;
+  bool truncated = 4;
 }

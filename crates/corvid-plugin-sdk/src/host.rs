@@ -9,8 +9,11 @@ use corvid_protocol::wire::{
     AgentRestoreMode, CallService, FocusDesktopTarget, PluginHttpHeader, PluginHttpRequest,
     PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
     PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent, RegisterPlugin,
-    RegisterService, RemoveToolbarItem, RequestSessionRestore, ServiceResponse, SubscribeService,
-    UpsertToolbarItem,
+    RegisterService, RemoveToolbarItem, RequestSessionRestore,
+    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SubscribeService,
+    UpsertToolbarItem, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    WorkspaceListDirRequest as WireWorkspaceListDirRequest,
+    WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -23,7 +26,10 @@ use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
     FocusTarget, HostEvent, HttpHeader, HttpRequest, HttpResponse, LauncherPresentation,
-    RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent, ToolbarItem,
+    RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall,
+    ServiceEvent, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
+    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
@@ -36,6 +42,10 @@ enum PendingReply {
     StorageSet(ReplyTx<()>),
     StorageDelete(ReplyTx<bool>),
     Http(ReplyTx<HttpResponse>),
+    WorkspaceReadFile(ReplyTx<WorkspaceReadFileResponse>),
+    WorkspaceListDir(ReplyTx<WorkspaceListDirResponse>),
+    WorkspaceGitQuery(ReplyTx<WorkspaceGitQueryResponse>),
+    ScmPrQuery(ReplyTx<ScmPrQueryResponse>),
 }
 
 impl PendingReply {
@@ -61,6 +71,18 @@ impl PendingReply {
                 let _ = tx.send(Err(err)).await;
             }
             Self::Http(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::WorkspaceReadFile(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::WorkspaceListDir(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::WorkspaceGitQuery(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::ScmPrQuery(tx) => {
                 let _ = tx.send(Err(err)).await;
             }
         }
@@ -133,6 +155,23 @@ enum HostCommand {
     HttpRequest {
         request: HttpRequest,
         reply: ReplyTx<HttpResponse>,
+    },
+    WorkspaceReadFile {
+        request: WorkspaceReadFileRequest,
+        reply: ReplyTx<WorkspaceReadFileResponse>,
+    },
+    WorkspaceListDir {
+        workspace_id: Uuid,
+        relative_path: String,
+        reply: ReplyTx<WorkspaceListDirResponse>,
+    },
+    WorkspaceGitQuery {
+        request: WorkspaceGitQueryRequest,
+        reply: ReplyTx<WorkspaceGitQueryResponse>,
+    },
+    ScmPrQuery {
+        request: ScmPrQueryRequest,
+        reply: ReplyTx<ScmPrQueryResponse>,
     },
 }
 
@@ -551,6 +590,75 @@ impl HostClient {
             .await
     }
 
+    pub fn workspace_read_file(
+        &self,
+        request: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, SdkError> {
+        self.call_sync(|reply| HostCommand::WorkspaceReadFile { request, reply })
+    }
+
+    pub async fn workspace_read_file_async(
+        &self,
+        request: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, SdkError> {
+        self.call_async(|reply| HostCommand::WorkspaceReadFile { request, reply })
+            .await
+    }
+
+    pub fn workspace_list_dir(
+        &self,
+        workspace_id: Uuid,
+        relative_path: &str,
+    ) -> Result<WorkspaceListDirResponse, SdkError> {
+        let relative_path = relative_path.to_owned();
+        self.call_sync(|reply| HostCommand::WorkspaceListDir {
+            workspace_id,
+            relative_path,
+            reply,
+        })
+    }
+
+    pub async fn workspace_list_dir_async(
+        &self,
+        workspace_id: Uuid,
+        relative_path: &str,
+    ) -> Result<WorkspaceListDirResponse, SdkError> {
+        let relative_path = relative_path.to_owned();
+        self.call_async(|reply| HostCommand::WorkspaceListDir {
+            workspace_id,
+            relative_path,
+            reply,
+        })
+        .await
+    }
+
+    pub fn workspace_git_query(
+        &self,
+        request: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, SdkError> {
+        self.call_sync(|reply| HostCommand::WorkspaceGitQuery { request, reply })
+    }
+
+    pub async fn workspace_git_query_async(
+        &self,
+        request: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, SdkError> {
+        self.call_async(|reply| HostCommand::WorkspaceGitQuery { request, reply })
+            .await
+    }
+
+    pub fn scm_pr_query(&self, request: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, SdkError> {
+        self.call_sync(|reply| HostCommand::ScmPrQuery { request, reply })
+    }
+
+    pub async fn scm_pr_query_async(
+        &self,
+        request: ScmPrQueryRequest,
+    ) -> Result<ScmPrQueryResponse, SdkError> {
+        self.call_async(|reply| HostCommand::ScmPrQuery { request, reply })
+            .await
+    }
+
     pub fn publish_service_event_json<T: serde::Serialize>(
         &self,
         service_id: &str,
@@ -809,6 +917,97 @@ async fn run_host_session(
                             };
                             let _ = tx.send(res).await;
                         }
+                        PendingReply::WorkspaceReadFile(tx) => {
+                            let res = match env.body {
+                                Some(Body::WorkspaceReadFileResponse(r)) => {
+                                    Ok(WorkspaceReadFileResponse {
+                                        content: r.content,
+                                        truncated: r.truncated,
+                                        total_bytes: r.total_bytes,
+                                        is_binary: r.is_binary,
+                                    })
+                                }
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!(
+                                        "expected WorkspaceReadFileResponse, got {other:?}"
+                                    ),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::WorkspaceListDir(tx) => {
+                            let res = match env.body {
+                                Some(Body::WorkspaceListDirResponse(r)) => {
+                                    Ok(WorkspaceListDirResponse {
+                                        entries: r
+                                            .entries
+                                            .into_iter()
+                                            .map(|e| WorkspaceDirEntry {
+                                                name: e.name,
+                                                is_dir: e.is_dir,
+                                                size_bytes: e.size_bytes,
+                                            })
+                                            .collect(),
+                                        truncated: r.truncated,
+                                    })
+                                }
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!(
+                                        "expected WorkspaceListDirResponse, got {other:?}"
+                                    ),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::WorkspaceGitQuery(tx) => {
+                            let res = match env.body {
+                                Some(Body::WorkspaceGitQueryResponse(r)) => {
+                                    Ok(WorkspaceGitQueryResponse {
+                                        stdout: r.stdout,
+                                        truncated: r.truncated,
+                                        exit_code: r.exit_code,
+                                    })
+                                }
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!(
+                                        "expected WorkspaceGitQueryResponse, got {other:?}"
+                                    ),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::ScmPrQuery(tx) => {
+                            let res = match env.body {
+                                Some(Body::ScmPrQueryResponse(r)) => Ok(ScmPrQueryResponse {
+                                    stdout: r.stdout,
+                                    stderr: r.stderr,
+                                    exit_code: r.exit_code,
+                                    truncated: r.truncated,
+                                }),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!(
+                                        "expected ScmPrQueryResponse, got {other:?}"
+                                    ),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
                     }
                     continue;
                 }
@@ -1054,6 +1253,46 @@ async fn run_host_session(
                         }),
                         PendingReply::Http(reply),
                     ),
+                    HostCommand::WorkspaceReadFile { request, reply } => (
+                        Body::WorkspaceReadFileRequest(WireWorkspaceReadFileRequest {
+                            workspace_id: request.workspace_id.to_string(),
+                            relative_path: request.relative_path,
+                            max_bytes: request.max_bytes,
+                            offset: request.offset,
+                        }),
+                        PendingReply::WorkspaceReadFile(reply),
+                    ),
+                    HostCommand::WorkspaceListDir {
+                        workspace_id,
+                        relative_path,
+                        reply,
+                    } => (
+                        Body::WorkspaceListDirRequest(WireWorkspaceListDirRequest {
+                            workspace_id: workspace_id.to_string(),
+                            relative_path,
+                        }),
+                        PendingReply::WorkspaceListDir(reply),
+                    ),
+                    HostCommand::WorkspaceGitQuery { request, reply } => (
+                        Body::WorkspaceGitQueryRequest(WireWorkspaceGitQueryRequest {
+                            workspace_id: request.workspace_id.to_string(),
+                            op: request.op,
+                            args: request.args,
+                            max_bytes: request.max_bytes,
+                        }),
+                        PendingReply::WorkspaceGitQuery(reply),
+                    ),
+                    HostCommand::ScmPrQuery { request, reply } => (
+                        Body::ScmPrQueryRequest(WireScmPrQueryRequest {
+                            workspace_id: request.workspace_id.to_string(),
+                            op: request.op,
+                            pr_number: request.pr_number,
+                            args: request.args,
+                            body_text: request.body_text,
+                            confirmed: request.confirmed,
+                        }),
+                        PendingReply::ScmPrQuery(reply),
+                    ),
                     HostCommand::RespondServiceCall { .. } => unreachable!(),
                 };
                 pending.insert(req_id.clone(), reply);
@@ -1089,6 +1328,18 @@ async fn run_host_session(
                 let _ = tx.send(Err(SdkError::Closed)).await;
             }
             PendingReply::Http(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::WorkspaceReadFile(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::WorkspaceListDir(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::WorkspaceGitQuery(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::ScmPrQuery(tx) => {
                 let _ = tx.send(Err(SdkError::Closed)).await;
             }
         }

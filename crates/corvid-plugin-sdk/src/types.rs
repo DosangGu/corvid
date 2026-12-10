@@ -354,6 +354,68 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReadFileRequest {
+    pub workspace_id: Uuid,
+    pub relative_path: String,
+    pub max_bytes: Option<u32>,
+    pub offset: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReadFileResponse {
+    pub content: Vec<u8>,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub is_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListDirResponse {
+    pub entries: Vec<WorkspaceDirEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitQueryRequest {
+    pub workspace_id: Uuid,
+    pub op: String,
+    pub args: Vec<String>,
+    pub max_bytes: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitQueryResponse {
+    pub stdout: Vec<u8>,
+    pub truncated: bool,
+    pub exit_code: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScmPrQueryRequest {
+    pub workspace_id: Uuid,
+    pub op: String,
+    pub pr_number: Option<u32>,
+    pub args: Vec<String>,
+    pub body_text: Option<String>,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScmPrQueryResponse {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     ActionInvoked {

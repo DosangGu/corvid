@@ -359,6 +359,91 @@ impl ControlEndpoint {
             }
         }
     }
+
+    async fn request_workspace_mediation(&self, body: Body) -> Result<Body> {
+        let mut conn = self
+            .connect(corvid_protocol::WORKSPACE_MEDIATION_CAPABILITY, None)
+            .await?;
+        ensure!(
+            conn.wire
+                .session
+                .capabilities
+                .iter()
+                .any(|cap| cap == corvid_protocol::WORKSPACE_MEDIATION_CAPABILITY),
+            ProtocolFault::new(
+                "UnsupportedCapability",
+                "target host daemon does not support workspace mediation"
+            )
+        );
+        let req_id = Uuid::new_v4().to_string();
+        let env = conn.wire.session.envelope(Some(req_id.clone()), body);
+        timeout(COMMAND_TIMEOUT, conn.wire.writer.envelope(&env)).await??;
+        let reply = timeout(COMMAND_TIMEOUT, conn.wire.reader.next_envelope())
+            .await??
+            .ok_or_else(|| ProtocolFault::new("Offline", "daemon closed control connection"))?;
+        conn.wire.session.validate_scope(&reply)?;
+        ensure!(
+            reply.request_id.as_deref() == Some(req_id.as_str()),
+            "workspace mediation response ID mismatch"
+        );
+        match reply.body {
+            Some(Body::Error(err)) => Err(ProtocolFault::from_wire(&err).into()),
+            Some(other) => Ok(other),
+            None => bail!("empty workspace mediation response"),
+        }
+    }
+
+    pub async fn workspace_read_file(
+        &self,
+        req: corvid_protocol::wire::WorkspaceReadFileRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceReadFileResponse> {
+        match self
+            .request_workspace_mediation(Body::WorkspaceReadFileRequest(req))
+            .await?
+        {
+            Body::WorkspaceReadFileResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to WorkspaceReadFileRequest"),
+        }
+    }
+
+    pub async fn workspace_list_dir(
+        &self,
+        req: corvid_protocol::wire::WorkspaceListDirRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceListDirResponse> {
+        match self
+            .request_workspace_mediation(Body::WorkspaceListDirRequest(req))
+            .await?
+        {
+            Body::WorkspaceListDirResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to WorkspaceListDirRequest"),
+        }
+    }
+
+    pub async fn workspace_git_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceGitQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceGitQueryResponse> {
+        match self
+            .request_workspace_mediation(Body::WorkspaceGitQueryRequest(req))
+            .await?
+        {
+            Body::WorkspaceGitQueryResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to WorkspaceGitQueryRequest"),
+        }
+    }
+
+    pub async fn scm_pr_query(
+        &self,
+        req: corvid_protocol::wire::ScmPrQueryRequest,
+    ) -> Result<corvid_protocol::wire::ScmPrQueryResponse> {
+        match self
+            .request_workspace_mediation(Body::ScmPrQueryRequest(req))
+            .await?
+        {
+            Body::ScmPrQueryResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to ScmPrQueryRequest"),
+        }
+    }
 }
 
 fn relay_failure(diagnostic: &[u8]) -> ProtocolFault {
