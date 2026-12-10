@@ -1,4 +1,4 @@
-use corvid_core::agent::Provider;
+use corvid_core::agent::{Provider, ProviderId};
 use corvid_core::layout::{Axis, CloseTarget, Location};
 use corvid_core::shortcuts::dubeolsik_key;
 use uuid::Uuid;
@@ -27,12 +27,19 @@ pub(crate) enum InputMode {
     Command,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum TabCommand {
     Next,
     Previous,
     Create,
     LaunchAgent(Provider, Option<Axis>),
+    LaunchAgentId {
+        provider_id: ProviderId,
+        provider: Option<Provider>,
+        program: String,
+        label: String,
+        axis: Option<Axis>,
+    },
     Split(Axis),
     NextPane,
     Pane(Uuid),

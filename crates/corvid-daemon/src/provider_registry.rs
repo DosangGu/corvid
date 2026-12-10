@@ -22,6 +22,14 @@ const SHELL_WRAPPERS: &[&str] = &[
     "pwsh",
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchableProvider {
+    pub(crate) id: ProviderId,
+    pub(crate) label: String,
+    pub(crate) program: String,
+    pub(crate) known: Option<Provider>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderRegistry {
     providers: Vec<ProviderDescriptor>,
@@ -109,6 +117,39 @@ impl ProviderRegistry {
             .iter()
             .find(|descriptor| &descriptor.id == id && descriptor.launchable)
             .and_then(|descriptor| descriptor.command_names.first().map(String::as_str))
+    }
+
+    pub(crate) fn launchable_providers(&self) -> Vec<LaunchableProvider> {
+        let mut list = Vec::new();
+        for &known in Provider::LAUNCHABLE {
+            let id = ProviderId::from_provider(known);
+            if let Some(descriptor) = self.providers.iter().find(|d| d.id == id && d.launchable)
+                && let Some(program) = descriptor.command_names.first()
+            {
+                list.push(LaunchableProvider {
+                    id,
+                    label: descriptor.display_name.clone(),
+                    program: program.clone(),
+                    known: Some(known),
+                });
+            }
+        }
+        let mut custom: Vec<_> = self
+            .providers
+            .iter()
+            .filter(|d| {
+                d.launchable && !d.command_names.is_empty() && d.id.into_known_provider().is_none()
+            })
+            .map(|d| LaunchableProvider {
+                id: d.id.clone(),
+                label: d.display_name.clone(),
+                program: d.command_names[0].clone(),
+                known: None,
+            })
+            .collect();
+        custom.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        list.extend(custom);
+        list
     }
 
     pub(crate) fn display_name(&self, id: &ProviderId) -> Option<&str> {

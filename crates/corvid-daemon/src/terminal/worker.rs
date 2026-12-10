@@ -105,6 +105,14 @@ impl LaunchScope {
             })
             .flatten()
     }
+
+    fn launchable_providers(&self) -> Vec<crate::provider_registry::LaunchableProvider> {
+        self.registry
+            .request(|registry| registry.agents.providers().launchable_providers())
+            .unwrap_or_else(|| {
+                crate::provider_registry::ProviderRegistry::builtin().launchable_providers()
+            })
+    }
 }
 
 pub(crate) struct AttachSpec {
@@ -1202,7 +1210,17 @@ impl Worker {
                     }
                     Some(KeyCommand::Browse(kind)) => {
                         let display = display.expect("workspace navigation has a layout");
-                        lease.overlay = Some(Overlay::open(kind, &display.layout, lease.location));
+                        let providers = if matches!(kind, super::navigation::Kind::Agents) {
+                            self.scope.launchable_providers()
+                        } else {
+                            Vec::new()
+                        };
+                        lease.overlay = Some(Overlay::open(
+                            kind,
+                            &display.layout,
+                            lease.location,
+                            providers,
+                        ));
                     }
                     Some(KeyCommand::PreviousCommand) => {
                         let rows = lease.history_rows();

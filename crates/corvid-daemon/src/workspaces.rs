@@ -2090,6 +2090,40 @@ fn resolve_switch(
             }
             Ok(result)
         }
+        Destination::Tab(TabCommand::LaunchAgentId {
+            provider_id,
+            provider,
+            program,
+            label,
+            axis,
+        }) => {
+            let target = match axis {
+                Some(axis) => LaunchTarget::Split(axis),
+                None => LaunchTarget::CreateTab(String::new()),
+            };
+            let provider = provider.unwrap_or(Provider::Terminal);
+            let _ = provider_id;
+            let result = resolve_switch(
+                registry,
+                layout,
+                old,
+                Destination::LaunchAgentId {
+                    target,
+                    provider,
+                    program,
+                    label,
+                },
+                checked,
+            )?;
+            if axis.is_none()
+                && let Some((location, _)) = &result
+            {
+                Arc::make_mut(layout)
+                    .rename_tab(*location, None)
+                    .map_err(|_| target_gone())?;
+            }
+            Ok(result)
+        }
         Destination::Tab(TabCommand::Split(axis)) => resolve_switch(
             registry,
             layout,
@@ -2252,6 +2286,7 @@ fn select_tab(
         TabCommand::Next | TabCommand::Previous => {}
         TabCommand::Create
         | TabCommand::LaunchAgent(_, _)
+        | TabCommand::LaunchAgentId { .. }
         | TabCommand::Split(_)
         | TabCommand::SplitAt(_, _)
         | TabCommand::NextPane
