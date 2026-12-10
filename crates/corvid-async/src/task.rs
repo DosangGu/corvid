@@ -169,7 +169,7 @@ pub fn worker(
     Ok(worker)
 }
 
-type Work = Box<dyn FnOnce() + Send>;
+type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub struct SharedWorker(crate::mpsc::UnboundedSender<Work>);
 
@@ -178,8 +178,22 @@ impl SharedWorker {
         let (send, mut requests) = crate::mpsc::unbounded_channel::<Work>();
         worker(name, move |runtime| {
             runtime.block_on(async {
-                while let Some(start) = requests.recv().await {
-                    start();
+                let mut tasks = JoinSet::new();
+                loop {
+                    crate::select! {
+                        next = requests.recv() => match next {
+                            Some(future) => tasks.spawn(future),
+                            None => break,
+                        },
+                        _ = tasks.join_next(), if !tasks.is_empty() => {}
+                    }
+                }
+                if !tasks.is_empty() {
+                    let _ = compio::time::timeout(std::time::Duration::from_millis(250), async {
+                        while tasks.join_next().await.is_some() {}
+                    })
+                    .await;
+                    tasks.shutdown().await;
                 }
             });
         })?;
@@ -187,9 +201,7 @@ impl SharedWorker {
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let _ = self
-            .0
-            .send(Box::new(move || compio::runtime::spawn(task).detach()));
+        let _ = self.0.send(Box::pin(task));
     }
 }
 
@@ -232,5 +244,17 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn shared_worker_drains_short_task_on_drop() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = SharedWorker::new("test-drain").unwrap();
+        worker.spawn(async move {
+            crate::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+        drop(worker);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
     }
 }

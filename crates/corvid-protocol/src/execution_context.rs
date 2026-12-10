@@ -51,6 +51,25 @@ pub fn parse_osc3008(raw: &str) -> Option<ContextCommand> {
     }))
 }
 
+pub fn is_nested_remote(context: Option<&ExecutionContext>, local_host: Option<&str>) -> bool {
+    let Some(context) = context else {
+        return false;
+    };
+    context.entries.iter().any(|entry| {
+        entry
+            .container
+            .as_deref()
+            .is_some_and(|container| !container.is_empty())
+            || entry.host.as_deref().is_some_and(|host| {
+                !host.is_empty() && local_host.is_none_or(|local| !host.eq_ignore_ascii_case(local))
+            })
+            || matches!(
+                entry.kind.to_ascii_lowercase().as_str(),
+                "ssh" | "container" | "remote" | "vm"
+            )
+    })
+}
+
 pub fn format_execution_context(
     context: Option<&ExecutionContext>,
     directory: Option<&ReportedDirectory>,
@@ -181,5 +200,18 @@ mod tests {
         let formatted =
             format_execution_context(Some(&ctx), Some(&dir), Some("local-box"), 48).unwrap();
         assert_eq!(formatted, "deploy@prod-box → api · prod-box:/srv/app");
+        assert!(is_nested_remote(Some(&ctx), Some("local-box")));
+        assert!(!is_nested_remote(None, Some("local-box")));
+
+        let local_only = ExecutionContext {
+            entries: vec![ExecutionContextEntry {
+                id: "1".into(),
+                kind: "shell".into(),
+                user: None,
+                host: Some("local-box".into()),
+                container: None,
+            }],
+        };
+        assert!(!is_nested_remote(Some(&local_only), Some("local-box")));
     }
 }

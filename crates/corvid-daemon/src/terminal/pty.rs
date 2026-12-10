@@ -232,9 +232,11 @@ impl TerminalPty {
                         .is_some_and(|fd| send_pidfd_signal(fd, nix::libc::SIGHUP));
                     #[cfg(not(target_os = "linux"))]
                     let sent = false;
-                    if !sent && adopted_child_alive(*child_pid, *child_birth) {
+                    if adopted_child_alive(*child_pid, *child_birth) {
                         let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGHUP);
-                        let _ = kill(Pid::from_raw(raw_pid), Signal::SIGHUP);
+                        if !sent {
+                            let _ = kill(Pid::from_raw(raw_pid), Signal::SIGHUP);
+                        }
                     }
                     let deadline = Instant::now() + Duration::from_millis(100);
                     while Instant::now() < deadline {
@@ -255,9 +257,11 @@ impl TerminalPty {
                         .is_some_and(|fd| send_pidfd_signal(fd, nix::libc::SIGKILL));
                     #[cfg(not(target_os = "linux"))]
                     let killed = false;
-                    if !killed && adopted_child_alive(*child_pid, *child_birth) {
+                    if adopted_child_alive(*child_pid, *child_birth) {
                         let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGKILL);
-                        let _ = kill(Pid::from_raw(raw_pid), Signal::SIGKILL);
+                        if !killed {
+                            let _ = kill(Pid::from_raw(raw_pid), Signal::SIGKILL);
+                        }
                     }
                 }
                 *exited = true;

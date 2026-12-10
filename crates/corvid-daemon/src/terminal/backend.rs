@@ -201,7 +201,7 @@ impl Backend {
                 session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
             }
             Self::Hosted(client) => {
-                client.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+                client.resize_with_cell_size(viewport, cell_width_px, cell_height_px, false)
             }
         }
     }
@@ -239,13 +239,17 @@ impl Backend {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        if let Self::Local(session) = self {
-            session.complete_input_write()?;
-            session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
-            session.input.fence();
-            return Ok(());
+        match self {
+            Self::Local(session) => {
+                session.complete_input_write()?;
+                session.resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
+                session.input.fence();
+                Ok(())
+            }
+            Self::Hosted(client) => {
+                client.resize_with_cell_size(viewport, cell_width_px, cell_height_px, true)
+            }
         }
-        self.resize_with_cell_size(viewport, cell_width_px, cell_height_px)
     }
 
     pub(super) fn preview(&mut self) -> Result<(Viewport, Vec<u8>)> {
@@ -347,6 +351,14 @@ impl Backend {
         match self {
             Self::Local(session) => session.pid(),
             Self::Hosted(client) => client.pid,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn expected_parent_pid(&self) -> Option<u32> {
+        match self {
+            Self::Local(_) => Some(std::process::id()),
+            Self::Hosted(client) => client.host_pid,
         }
     }
 

@@ -91,7 +91,11 @@ impl Agents {
         self.osc.record_terminal_input(terminal_id, None)
     }
 
-    pub(crate) fn retire_osc_terminal(&mut self, terminal_id: Uuid) {
-        self.osc.retire_terminal(terminal_id);
+    pub(crate) fn retire_osc_terminal(
+        &mut self,
+        terminal_id: Uuid,
+        epoch: Uuid,
+    ) -> Option<crate::history::RunRecord> {
+        self.osc.retire_terminal(terminal_id, epoch)
     }
 }

@@ -725,6 +725,38 @@ mod tests {
         assert_eq!(saved7501.key.provider_session_id, "ses_7501_live");
         assert!(saved7501.verified);
 
+        // Nested remote ExecutionContext blocks OSC 7501 from overwriting SavedSession.
+        workspaces
+            .registry
+            .request(move |registry| {
+                registry.record_execution_context(
+                    term1,
+                    Some(corvid_protocol::wire::ExecutionContext {
+                        entries: vec![corvid_protocol::wire::ExecutionContextEntry {
+                            id: "ssh-1".into(),
+                            kind: "ssh".into(),
+                            user: Some("alice".into()),
+                            host: Some("remote-box.example".into()),
+                            container: None,
+                        }],
+                    }),
+                );
+                registry.record_program_status(
+                    term1,
+                    Some(corvid_protocol::wire::ProgramStatus {
+                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                        app: "codex".into(),
+                        osc_7501: true,
+                        session_id: Some("ses_remote_spoof".into()),
+                        ..Default::default()
+                    }),
+                );
+            })
+            .await;
+        let still_local = metadata.saved_session(first.pane).unwrap();
+        assert_eq!(still_local.resolved_provider_id().as_str(), "claude");
+        assert_eq!(still_local.key.provider_session_id, "ses_7501_live");
+
         workspaces.shutdown().await.unwrap();
     }
 }

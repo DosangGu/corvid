@@ -707,8 +707,20 @@ impl Limits {
     }
 }
 
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn validate_label(label: &str) -> Result<(), InvalidLayout> {
-    if label.is_empty() || label.len() > MAX_LABEL || label.chars().any(char::is_control) {
+    if label.is_empty()
+        || label.len() > MAX_LABEL
+        || label
+            .chars()
+            .any(|ch| char::is_control(ch) || is_bidi_format_char(ch))
+    {
         return Err(InvalidLayout);
     }
     Ok(())
@@ -838,5 +850,8 @@ mod tests {
         assert_eq!(clean_title(" x;한글🦀 e\u{301} "), " x;한글🦀 e\u{301} ");
         assert_eq!(clean_title("a\n\x1b\u{202e}b"), "ab");
         assert_eq!(clean_title(&"한".repeat(400)).len(), 1023);
+        assert!(validate_label("tab\u{202e}evil").is_err());
+        assert!(validate_label("tab\u{2066}evil").is_err());
+        assert!(validate_label("normal-tab").is_ok());
     }
 }

@@ -22,6 +22,7 @@ pub(super) struct Programs {
     awaiting_st: Option<Command>,
     records: Vec<(String, Report)>,
     received_status: bool,
+    synthetic_summary: bool,
     last_summary: Option<ProgramStatus>,
     transitions: VecDeque<Option<ProgramStatus>>,
 }
@@ -97,6 +98,7 @@ impl Programs {
             Some(Event::Reset) => {
                 self.records.clear();
                 self.received_status = false;
+                self.synthetic_summary = false;
                 self.record_transition();
             }
             None => {}
@@ -181,6 +183,10 @@ impl Programs {
             self.records.clear();
             self.received_status = true;
         }
+        if self.synthetic_summary {
+            self.records.retain(|(existing, _)| !existing.is_empty());
+            self.synthetic_summary = false;
+        }
     }
 
     fn replace(&mut self, id: String, report: Report) {
@@ -214,6 +220,7 @@ impl Programs {
                 .and_then(|value| u8::try_from(value).ok())
                 .map(|value| value.min(100));
             programs.received_status = status.osc_7501;
+            programs.synthetic_summary = status.osc_7501;
             programs.records.push((
                 String::new(),
                 Report {

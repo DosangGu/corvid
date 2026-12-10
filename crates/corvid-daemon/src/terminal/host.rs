@@ -96,6 +96,8 @@ struct Request {
     now_ms: u64,
     #[prost(bool, tag = "15")]
     allow_file_transfer: bool,
+    #[prost(bool, tag = "16")]
+    fence: bool,
 }
 
 #[derive(Message)]
@@ -187,6 +189,8 @@ pub(super) struct Response {
     pub(super) host_capabilities: Vec<String>,
     #[prost(bytes = "vec", tag = "41")]
     handoff_meta: Vec<u8>,
+    #[prost(uint32, optional, tag = "42")]
+    pub(super) host_pid: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -224,6 +228,8 @@ pub(super) struct Client {
     connection: native::ClientConnection,
     pub(super) host_id: Uuid,
     pub(super) pid: Option<u32>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) host_pid: Option<u32>,
     #[cfg(windows)]
     pub(super) process_key: Option<crate::native_process::ProcessKey>,
     pub(super) host_version: Option<String>,
@@ -397,6 +403,8 @@ impl Client {
             connection,
             host_id,
             pid: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            host_pid: None,
             #[cfg(windows)]
             process_key: None,
             host_version: None,
@@ -416,6 +424,10 @@ impl Client {
             "incompatible terminal host"
         );
         client.pid = response.pid;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            client.host_pid = response.host_pid;
+        }
         #[cfg(windows)]
         if let Some((pid, created)) = response.pid.zip(response.process_created) {
             client.process_key = Some(crate::native_process::ProcessKey { pid, created });
@@ -572,6 +584,7 @@ impl Client {
         viewport: Viewport,
         cell_width_px: u32,
         cell_height_px: u32,
+        fence: bool,
     ) -> Result<()> {
         let response = self.call(Request {
             operation: Operation::Resize as i32,
@@ -579,6 +592,7 @@ impl Client {
             cols: viewport.cols.get().into(),
             cell_width_px,
             cell_height_px,
+            fence,
             ..Default::default()
         })?;
         ensure!(!response.rejected, "terminal host could not resize the PTY");
@@ -773,25 +787,45 @@ pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     )?;
     let session = TerminalSession::from_adopted(pty, screen);
 
-    compio::runtime::Runtime::new()?.block_on(async {
-        let runtime = RuntimeDir::create(&path)?;
-        let instance = runtime.lock_instance()?;
-        let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
-        bootstrap.write_all(b"READY")?;
-        bootstrap.flush()?;
-        drop(bootstrap);
-        let mut host = Host::from_adopted(&path, id, session);
-        serve_unix_loop(&listener, &mut host).await
-    })
+    let (retain, commit_exit, result) = compio::runtime::Runtime::new()?.block_on(async {
+        let mut retain = false;
+        let mut commit_exit = false;
+        let result: Result<()> = async {
+            let runtime = RuntimeDir::create(&path)?;
+            let instance = runtime.lock_instance()?;
+            let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
+            bootstrap.write_all(b"READY")?;
+            bootstrap.flush()?;
+            drop(bootstrap);
+            let mut host = Host::from_adopted(&path, id, session);
+            let result = serve_unix_loop(&listener, &mut host).await;
+            retain = host.retain;
+            commit_exit = host.commit_exit;
+            result
+        }
+        .await;
+        (retain, commit_exit, result)
+    });
+    if !retain && !commit_exit {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    result
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<()> {
-    let runtime = RuntimeDir::create(path)?;
-    let instance = runtime.lock_instance()?;
-    let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
-    let mut host = Host::new(path, id, command, size)?;
-    serve_unix_loop(&listener, &mut host).await
+    let (retain, commit_exit, result) = {
+        let runtime = RuntimeDir::create(path)?;
+        let instance = runtime.lock_instance()?;
+        let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
+        let mut host = Host::new(path, id, command, size)?;
+        let result = serve_unix_loop(&listener, &mut host).await;
+        (host.retain, host.commit_exit, result)
+    };
+    if !retain && !commit_exit {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    result
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -818,20 +852,29 @@ async fn serve_unix_loop(listener: &crate::platform::Listener<'_>, host: &mut Ho
 
 #[cfg(windows)]
 async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<()> {
-    let runtime = StateDirectory::create_all(path)?;
-    let _instance = runtime.lock_instance()?;
-    let listener = crate::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
-    let mut host = Host::new(path, id, command, size)?;
-    loop {
-        let stream = host.wait(listener.accept()).await?;
-        match host.attached(stream).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(_) if host.retain => {}
-            Err(error) => return Err(error),
-        }
+    let (retain, commit_exit, result) = {
+        let runtime = StateDirectory::create_all(path)?;
+        let _instance = runtime.lock_instance()?;
+        let listener = crate::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
+        let mut host = Host::new(path, id, command, size)?;
+        let result = loop {
+            let stream = match host.wait(listener.accept()).await {
+                Ok(stream) => stream,
+                Err(error) => break Err(error),
+            };
+            match host.attached(stream).await {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(_) if host.retain => {}
+                Err(error) => break Err(error),
+            }
+        };
+        (host.retain, host.commit_exit, result)
+    };
+    if !retain && !commit_exit {
+        let _ = std::fs::remove_dir_all(path);
     }
-    Ok(())
+    result
 }
 
 struct Host {
@@ -932,6 +975,7 @@ impl Host {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             response.pid = self.session.pid();
+            response.host_pid = Some(std::process::id());
         }
         #[cfg(windows)]
         if let Some(process) = self.session.process_key() {
@@ -1070,13 +1114,17 @@ impl Host {
             }
             Operation::Resize => {
                 ensure!(!self.session.input.paste_pending(), "paste is pending");
-                self.session.complete_input_write()?;
+                if request.fence {
+                    self.session.complete_input_write()?;
+                }
                 self.session.resize_with_cell_size(
                     viewport(request.cols, request.rows)?,
                     request.cell_width_px,
                     request.cell_height_px,
                 )?;
-                self.session.input.fence();
+                if request.fence {
+                    self.session.input.fence();
+                }
             }
             Operation::Keys => ensure!(
                 self.session.input.user(request.bytes),
@@ -1197,6 +1245,19 @@ impl Host {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn export_handoff(&mut self, token: &[u8]) -> Result<Vec<u8>> {
+        self.migrating = true;
+        match self.export_handoff_inner(token) {
+            Ok(meta) => Ok(meta),
+            Err(error) => {
+                let _ = std::fs::remove_file(self.host_dir.join(MIGRATE_SOCKET));
+                self.migrating = false;
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn export_handoff_inner(&mut self, token: &[u8]) -> Result<Vec<u8>> {
         use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
         use std::os::fd::AsRawFd as _;
@@ -1207,11 +1268,7 @@ impl Host {
         ensure!(!self.session.input.paste_pending(), "paste is pending");
         ensure!(token.len() == 32, "invalid migration token");
 
-        self.migrating = true;
-        if let Err(error) = self.session.fence_input() {
-            self.migrating = false;
-            return Err(error);
-        }
+        self.session.fence_input()?;
 
         let snap_path = self
             .host_dir
@@ -1229,13 +1286,7 @@ impl Host {
             written: 0,
             limit: MAX_SNAPSHOT_BYTES,
         };
-        let handoff = match self.session.screen.export_handoff(&mut writer) {
-            Ok(handoff) => handoff,
-            Err(error) => {
-                self.migrating = false;
-                return Err(error);
-            }
-        };
+        let handoff = self.session.screen.export_handoff(&mut writer)?;
         let snapshot_len = writer.written;
         snap_file.flush()?;
         snap_file.seek(SeekFrom::Start(0))?;

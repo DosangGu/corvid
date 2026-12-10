@@ -116,7 +116,8 @@ async fn serve_daemon(
     } else {
         None
     };
-    let workspaces = Workspaces::new(updates);
+    let epoch = uuid::Uuid::parse_str(&identity.epoch).unwrap_or_else(|_| uuid::Uuid::new_v4());
+    let workspaces = Workspaces::new_with_epoch(updates, epoch);
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime.path())?
     } else {

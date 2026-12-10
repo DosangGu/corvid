@@ -39,16 +39,32 @@ impl DynamicColors {
         effective_colors: Option<TerminalColors>,
     ) -> Self {
         let mut colors = Self {
-            base_colors,
+            base_colors: base_colors.clone(),
             ..Default::default()
         };
         if let Some(effective) = effective_colors {
-            colors.foreground_rgb = effective.foreground_rgb;
-            colors.background_rgb = effective.background_rgb;
-            colors.cursor_rgb = effective.cursor_rgb;
+            if effective.foreground_rgb != base_colors.as_ref().and_then(|base| base.foreground_rgb)
+            {
+                colors.foreground_rgb = effective.foreground_rgb;
+            }
+            if effective.background_rgb != base_colors.as_ref().and_then(|base| base.background_rgb)
+            {
+                colors.background_rgb = effective.background_rgb;
+            }
+            if effective.cursor_rgb != base_colors.as_ref().and_then(|base| base.cursor_rgb) {
+                colors.cursor_rgb = effective.cursor_rgb;
+            }
             if effective.ansi_palette.len() == 16 {
+                let base_palette = base_colors
+                    .as_ref()
+                    .filter(|base| base.ansi_palette.len() == 16)
+                    .map_or(DEFAULT_ANSI_PALETTE_16.as_slice(), |base| {
+                        base.ansi_palette.as_slice()
+                    });
                 for (index, rgb) in effective.ansi_palette.into_iter().enumerate() {
-                    colors.palette_overrides[index] = Some(rgb);
+                    if rgb != base_palette[index] {
+                        colors.palette_overrides[index] = Some(rgb);
+                    }
                 }
             }
         }

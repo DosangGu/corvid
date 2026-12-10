@@ -372,7 +372,7 @@ impl TerminalHandle {
         self.commands
             .try_send(Command::Transfer(route, spec, send))
             .map_err(|_| overloaded())?;
-        receive.await.map_err(|_| overloaded())?
+        timeout_reply(receive).await
     }
 
     pub(crate) fn screen_version(&self) -> watch::Receiver<u64> {
@@ -859,6 +859,7 @@ impl Worker {
         let route = if let Some(lease) = &mut self.lease {
             lease.route.terminal_id = new_id;
             lease.previous = None;
+            lease.in_flight = None;
             lease.status = None;
             lease.sent_images.entries.clear();
             lease.pending_image_upload = None;
@@ -1645,13 +1646,35 @@ impl Worker {
     fn revoke(&mut self) {
         self.lease = None;
         self.viewing.store(false, Ordering::Release);
-        if let Some(terminal) = &mut self.terminal
-            && terminal.fence_input().is_err()
-        {
-            self.terminal = None;
-            self.live.store(false, Ordering::Release);
+        if let Some(terminal) = &mut self.terminal {
+            terminal.sync_kitty_graphics_policy(false);
+            if terminal.fence_input().is_err() {
+                self.terminal = None;
+                self.live.store(false, Ordering::Release);
+            }
         }
     }
+}
+
+fn local_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                nix::unistd::gethostname()
+                    .ok()
+                    .and_then(|name| name.into_string().ok())
+                    .filter(|name| !name.is_empty())
+            }
+            #[cfg(windows)]
+            {
+                std::env::var("COMPUTERNAME")
+                    .ok()
+                    .filter(|name| !name.is_empty())
+            }
+        })
+        .as_deref()
 }
 
 struct Running {
@@ -1660,7 +1683,7 @@ struct Running {
     session: Backend,
     shell: bool,
     dirty: bool,
-    kitty_graphics_enabled: bool,
+    kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy,
     reported_title: String,
     reported_program_status: Option<corvid_protocol::wire::ProgramStatus>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
@@ -1691,6 +1714,24 @@ impl Running {
         self.session.fence()
     }
 
+    fn sync_kitty_graphics_policy(&mut self, enabled: bool) {
+        let desired = if !enabled {
+            corvid_vt::KittyGraphicsPolicy::disabled()
+        } else if corvid_protocol::execution_context::is_nested_remote(
+            self.reported_execution_context.as_ref(),
+            local_hostname(),
+        ) {
+            corvid_vt::KittyGraphicsPolicy::remote()
+        } else {
+            corvid_vt::KittyGraphicsPolicy::local()
+        };
+        if self.kitty_graphics_policy != desired
+            && self.session.set_kitty_graphics_policy(desired).is_ok()
+        {
+            self.kitty_graphics_policy = desired;
+        }
+    }
+
     fn spawn(launch: Launch, viewport: Viewport, scope: &LaunchScope) -> Result<Self> {
         let id = Uuid::new_v4();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1719,7 +1760,7 @@ impl Running {
             session,
             shell,
             dirty: true,
-            kitty_graphics_enabled: false,
+            kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
@@ -1791,7 +1832,7 @@ impl Running {
             session,
             shell: saved.shell,
             dirty: true,
-            kitty_graphics_enabled: false,
+            kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
             reported_title: String::new(),
             reported_program_status: None,
             reported_directory: None,
@@ -1847,6 +1888,9 @@ impl Running {
             let context = self.reported_execution_context.clone();
             self.registry
                 .request(move |registry| registry.record_execution_context(id, context));
+            if self.kitty_graphics_policy.enabled {
+                self.sync_kitty_graphics_policy(true);
+            }
         }
         if tick.user_vars != self.reported_user_vars {
             self.reported_user_vars = tick.user_vars;
@@ -1927,10 +1971,16 @@ impl TerminalProcess {
     }
 
     fn started(session: &Backend, scope: &LaunchScope, terminal: Uuid) -> Self {
-        let probe = session
-            .pid()
-            .zip(scope.boot_id)
-            .map(|(pid, boot)| Probe::new(Arc::clone(&scope.probes), pid, boot, terminal));
+        let expected_parent_pid = session.expected_parent_pid();
+        let probe = session.pid().zip(scope.boot_id).map(|(pid, boot)| {
+            Probe::new(
+                Arc::clone(&scope.probes),
+                pid,
+                expected_parent_pid,
+                boot,
+                terminal,
+            )
+        });
         Self { probe }
     }
 
@@ -1987,26 +2037,10 @@ impl Launch {
             self.provider,
             argv.as_slice().is_empty(),
         ) {
-            (Some(name), _, _) => std::env::var_os("PATH")
-                .as_ref()
-                .into_iter()
-                .flat_map(std::env::split_paths)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(name))
-                .find(|candidate| candidate.is_file())
-                .ok_or_else(|| anyhow::anyhow!("{name} is not on the daemon PATH"))?
-                .into_os_string(),
+            (Some(name), _, _) => resolve_windows_program(name)?.into_os_string(),
             (None, Some(provider), _) => {
                 let name = crate::provider::program(provider);
-                std::env::var_os("PATH")
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(std::env::split_paths)
-                    .filter(|directory| directory.is_absolute())
-                    .map(|directory| directory.join(name))
-                    .find(|candidate| candidate.is_file())
-                    .ok_or_else(|| anyhow::anyhow!("{name} is not on the daemon PATH"))?
-                    .into_os_string()
+                resolve_windows_program(name)?.into_os_string()
             }
             (None, None, false) => argv.next().expect("first argument"),
             (None, None, true) => {
@@ -2017,8 +2051,11 @@ impl Launch {
                     .into_os_string()
             }
         };
+        let is_exe = std::path::Path::new(&program)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
         let mut command = CommandBuilder::new(program);
-        if self.provider.is_some() {
+        if self.provider.is_some() && is_exe {
             // The child handle must identify the native executable. Do not
             // fall back to a shell script through PATHEXT.
             command.env("PATHEXT", ".EXE");
@@ -2033,6 +2070,49 @@ impl Launch {
         command.env("TERM_PROGRAM_VERSION", corvid_vt::GHOSTTY_COMPAT_VERSION);
         Ok(command)
     }
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(name: &str) -> Result<PathBuf> {
+    let raw_exts = std::env::var_os("PATHEXT")
+        .filter(|val| !val.is_empty())
+        .unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+    let mut exts: Vec<String> = vec![".exe".to_owned()];
+    for ext in raw_exts
+        .to_string_lossy()
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| ext.starts_with('.') && ext.len() > 1)
+    {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(lower.as_str(), ".exe" | ".cmd" | ".bat" | ".com") && !exts.contains(&lower) {
+            exts.push(lower);
+        }
+    }
+    let has_known_ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            let dotted = format!(".{}", ext.to_ascii_lowercase());
+            exts.contains(&dotted)
+        });
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for directory in std::env::split_paths(&path_var).filter(|dir| dir.is_absolute()) {
+        if has_known_ext {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        } else {
+            for ext in &exts {
+                let candidate = directory.join(format!("{name}{ext}"));
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    anyhow::bail!("{name} is not on the daemon PATH")
 }
 
 struct Flight {
@@ -2639,26 +2719,17 @@ impl Lease {
         if !self.armed || self.frozen || self.in_flight.is_some() || now < self.next_frame {
             return Ok(());
         }
-        if self.keymap.kitty_graphics {
-            if !terminal.kitty_graphics_enabled
-                && terminal
-                    .session
-                    .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy::local())
-                    .is_ok()
+        terminal.sync_kitty_graphics_policy(self.keymap.kitty_graphics);
+        if self.keymap.kitty_graphics && self.next_animation_due.is_some_and(|due| now >= due) {
+            let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
+            if terminal
+                .session
+                .tick_kitty_animations(now_ms)
+                .ok()
+                .flatten()
+                .is_some()
             {
-                terminal.kitty_graphics_enabled = true;
-            }
-            if self.next_animation_due.is_some_and(|due| now >= due) {
-                let now_ms = now.saturating_duration_since(self.anim_epoch).as_millis() as u64;
-                if terminal
-                    .session
-                    .tick_kitty_animations(now_ms)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    terminal.dirty = true;
-                }
+                terminal.dirty = true;
             }
         }
         let Some((ansi, painted)) = self.paint(terminal, scope, now)? else {

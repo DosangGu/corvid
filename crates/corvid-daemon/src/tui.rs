@@ -1132,6 +1132,9 @@ impl TuiConnection<'_> {
             return Err(invalid("invalid terminal colors"));
         }
         self.active.terminal_colors = Some(Box::new(colors.clone()));
+        self.workspaces
+            .set_client_colors(self.active.route.client_id, colors.clone())
+            .await;
         self.active
             .terminal
             .set_colors(self.active.route, colors.clone())

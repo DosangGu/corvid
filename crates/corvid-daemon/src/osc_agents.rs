@@ -320,16 +320,19 @@ impl OscAgents {
         false
     }
 
-    pub(crate) fn retire_terminal(&mut self, terminal_id: Uuid) -> bool {
+    pub(crate) fn retire_terminal(
+        &mut self,
+        terminal_id: Uuid,
+        epoch: Uuid,
+    ) -> Option<crate::history::RunRecord> {
         self.states.remove(&terminal_id);
-        let Some(run) = self.runs.get_mut(&terminal_id) else {
-            return false;
-        };
+        let run = self.runs.get_mut(&terminal_id)?;
         if !run.terminal_available && matches!(run.run.lifecycle.value, Lifecycle::Ended(_)) {
-            return false;
+            return None;
         }
         run.terminal_available = false;
         run.run.retire_osc(osc_evidence());
+        let record = crate::history::RunRecord::capture(epoch, &run.run, run.location);
         self.dirty.insert(terminal_id);
         if !self.retired.contains(&terminal_id) {
             self.retired.push_back(terminal_id);
@@ -340,7 +343,7 @@ impl OscAgents {
                 self.dirty.insert(oldest);
             }
         }
-        true
+        Some(record)
     }
 
     pub(crate) fn providers(&self) -> &ProviderRegistry {
@@ -766,7 +769,7 @@ mod tests {
         let att_id = *osc.runs[&term].run.attention.keys().next().unwrap();
         assert!(osc.acknowledge(term, att_id).is_some());
 
-        assert!(osc.retire_terminal(term));
+        assert!(osc.retire_terminal(term, Uuid::new_v4()).is_some());
         assert_eq!(osc.focus_terminal(term), None);
         assert_eq!(osc.runs[&term].run.badge(), Badge::Ended);
     }

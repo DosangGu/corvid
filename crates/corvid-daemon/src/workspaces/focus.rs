@@ -118,10 +118,24 @@ impl Workspaces {
             }
             Prepared::Move(destination, reserved) => (destination, *reserved),
         };
-        let result = self.switch_focus(old, target, destination, reserved).await;
+        let mut reservation = reserved.reservation;
+        let result = self
+            .switch_focus(
+                old,
+                target,
+                destination,
+                (
+                    reserved.location,
+                    reserved.terminal,
+                    reserved.spec,
+                    reserved.events,
+                ),
+            )
+            .await;
         let client = old.route.client_id;
         self.registry
             .request(move |registry| {
+                reservation.disarm();
                 if let Some(slot) = registry.slots.get_mut(&destination.location.pane) {
                     slot.reserved = false;
                 }
@@ -160,13 +174,19 @@ impl Workspaces {
         old: &Active,
         target: &FocusTarget,
         destination: FocusDestination,
-        reserved: ReservedSwitch,
+        reserved_parts: (
+            Location,
+            crate::terminal::TerminalHandle,
+            crate::terminal::AttachSpec,
+            corvid_async::mpsc::Receiver<crate::terminal::Event>,
+        ),
     ) -> Result<Focused, Box<FocusRejected>> {
+        let (reserved_location, reserved_terminal, reserved_spec, reserved_events) = reserved_parts;
         let next = open_pane(
-            reserved.terminal,
-            reserved.location,
-            reserved.spec,
-            reserved.events,
+            reserved_terminal,
+            reserved_location,
+            reserved_spec,
+            reserved_events,
         )
         .await?;
         if next.route.terminal_id != destination.terminal {
