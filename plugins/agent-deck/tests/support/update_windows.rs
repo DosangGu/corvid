@@ -118,6 +118,7 @@ async fn checks() -> Result<()> {
             &config,
             true,
             None,
+            None,
         )
     );
     first?;
@@ -134,6 +135,7 @@ async fn checks() -> Result<()> {
             &settings.pipe_instance,
             &wrong_host,
             true,
+            None,
             None,
         )
         .await
