@@ -40,6 +40,7 @@ pub async fn ensure_current(
     config: &Config,
     start_if_missing: bool,
     extension_runtime_dir: Option<&Path>,
+    extension_auth_token: Option<&str>,
 ) -> Result<Option<Client>> {
     // Serialize startup sweeps and Agents clicks from multiple Desktop windows.
     // This is separate from the Deck's own lifetime lock.
@@ -81,6 +82,32 @@ pub async fn ensure_current(
     }
 
     let mut command = Command::new(executable);
+    command.env_clear();
+    for var in [
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            command.env(var, val);
+        }
+    }
     command
         .arg("--state-dir")
         .arg(state)
@@ -99,6 +126,9 @@ pub async fn ensure_current(
             .arg("--extension-runtime-dir")
             .arg(dir)
             .env("CORVID_EXTENSION_RUNTIME_DIR", dir);
+    }
+    if let Some(token) = extension_auth_token {
+        command.env("CORVID_PLUGIN_AUTH_TOKEN", token);
     }
     let mut child = command
         .spawn()

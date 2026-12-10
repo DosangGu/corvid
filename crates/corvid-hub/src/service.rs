@@ -17,12 +17,17 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use crate::extract::HostSnapshot;
-use crate::state::{HostConnectionState, HubAgentKey, HubAttentionKey, HubEvent, HubState};
+use crate::state::{
+    HostConnectionState, HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey,
+    HubAttentionRecord, HubEvent, HubState,
+};
 use crate::transport::{self, HubRuntime, ServerStream};
 use crate::wire;
 
 const MAX_PEERS: usize = 32;
 const SUBSCRIBER_QUEUE_LIMIT: usize = 64;
+pub const MAX_HUB_EVENTS_PER_BATCH: usize = 256;
+const MAX_HUB_LIST_ITEMS: usize = 1024;
 
 pub trait HubActionHandler: Send + Sync {
     fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)>;
@@ -53,9 +58,15 @@ impl HubActionHandler for UnavailableActions {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum SubscriberEvent {
+    Batch(Vec<HubEvent>),
+    Overflowed,
+}
+
 struct Subscriber {
     topics: BTreeSet<i32>,
-    tx: async_channel::Sender<Vec<HubEvent>>,
+    tx: async_channel::Sender<SubscriberEvent>,
 }
 
 struct HubInner {
@@ -104,11 +115,23 @@ impl HubHandle {
         }
     }
 
-    fn subscribe(
+    pub fn hosts(&self) -> Vec<HostRecord> {
+        self.inner.lock().unwrap().state.hosts()
+    }
+
+    pub fn agents(&self, host_id: Option<Uuid>) -> Vec<HubAgentRecord> {
+        self.inner.lock().unwrap().state.agents(host_id)
+    }
+
+    pub fn attention(&self, host_id: Option<Uuid>) -> Vec<HubAttentionRecord> {
+        self.inner.lock().unwrap().state.attention(host_id)
+    }
+
+    pub fn subscribe(
         &self,
         topics: &[i32],
         replay_initial: bool,
-    ) -> (u64, async_channel::Receiver<Vec<HubEvent>>, Vec<HubEvent>) {
+    ) -> (u64, async_channel::Receiver<SubscriberEvent>, Vec<HubEvent>) {
         let topic_set: BTreeSet<i32> = if topics.is_empty() {
             [
                 HubTopic::Hosts as i32,
@@ -167,7 +190,7 @@ impl HubHandle {
         (id, rx, initial)
     }
 
-    fn unsubscribe(&self, id: u64) {
+    pub fn unsubscribe(&self, id: u64) {
         self.inner.lock().unwrap().subscribers.remove(&id);
     }
 }
@@ -188,7 +211,17 @@ fn broadcast(subscribers: &mut HashMap<u64, Subscriber>, events: &[HubEvent]) {
         if filtered.is_empty() {
             return !sub.tx.is_closed();
         }
-        sub.tx.try_send(filtered).is_ok()
+        for chunk in filtered.chunks(MAX_HUB_EVENTS_PER_BATCH) {
+            if sub
+                .tx
+                .try_send(SubscriberEvent::Batch(chunk.to_vec()))
+                .is_err()
+            {
+                let _ = sub.tx.try_send(SubscriberEvent::Overflowed);
+                return false;
+            }
+        }
+        true
     });
 }
 
@@ -265,8 +298,18 @@ async fn serve_peer(
     actions: Arc<dyn HubActionHandler>,
 ) -> Result<()> {
     let (read, write) = stream.split();
-    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
-    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+    let mut writer = timeout(
+        COMMAND_TIMEOUT,
+        CompioFrameWriter::start(write, FrameRole::StructuredOnly),
+    )
+    .await
+    .context("Hub writer preamble timed out")??;
+    let mut reader = timeout(
+        COMMAND_TIMEOUT,
+        CompioFrameReader::start(read, FrameRole::StructuredOnly),
+    )
+    .await
+    .context("Hub reader preamble timed out")??;
     let request = timeout(COMMAND_TIMEOUT, reader.next_envelope())
         .await
         .context("Hub Hello timed out")??
@@ -348,7 +391,7 @@ async fn serve_peer(
                     },
                     None => None,
                 };
-                let agents = handle
+                let mut agents: Vec<_> = handle
                     .inner
                     .lock()
                     .unwrap()
@@ -357,6 +400,9 @@ async fn serve_peer(
                     .iter()
                     .map(wire::agent_to_wire)
                     .collect();
+                if agents.len() > MAX_HUB_LIST_ITEMS {
+                    agents.truncate(MAX_HUB_LIST_ITEMS);
+                }
                 send_reply(
                     &session,
                     &mut writer,
@@ -383,7 +429,7 @@ async fn serve_peer(
                     },
                     None => None,
                 };
-                let attention = handle
+                let mut attention: Vec<_> = handle
                     .inner
                     .lock()
                     .unwrap()
@@ -392,6 +438,9 @@ async fn serve_peer(
                     .iter()
                     .map(wire::attention_to_wire)
                     .collect();
+                if attention.len() > MAX_HUB_LIST_ITEMS {
+                    attention.truncate(MAX_HUB_LIST_ITEMS);
+                }
                 send_reply(
                     &session,
                     &mut writer,
@@ -466,32 +515,84 @@ async fn serve_peer(
             }
             Body::SubscribeHubEvents(sub) => {
                 let (sub_id, rx, initial) = handle.subscribe(&sub.topics, sub.replay_initial);
-                let initial_batch = HubEventBatch {
-                    events: initial.iter().map(wire::event_to_wire).collect(),
-                };
-                if send_reply(
-                    &session,
-                    &mut writer,
-                    request_id,
-                    Body::HubEventBatch(initial_batch),
-                )
-                .await
-                .is_err()
-                {
-                    handle.unsubscribe(sub_id);
-                    return Ok(());
-                }
-                while let Ok(batch) = rx.recv().await {
-                    let wire_batch = HubEventBatch {
-                        events: batch.iter().map(wire::event_to_wire).collect(),
-                    };
-                    if send_reply(&session, &mut writer, None, Body::HubEventBatch(wire_batch))
+                if initial.is_empty() {
+                    if send_reply(
+                        &session,
+                        &mut writer,
+                        request_id.clone(),
+                        Body::HubEventBatch(HubEventBatch { events: Vec::new() }),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        handle.unsubscribe(sub_id);
+                        return Ok(());
+                    }
+                } else {
+                    for (idx, chunk) in initial.chunks(MAX_HUB_EVENTS_PER_BATCH).enumerate() {
+                        let wire_batch = HubEventBatch {
+                            events: chunk.iter().map(wire::event_to_wire).collect(),
+                        };
+                        let chunk_req_id = if idx == 0 { request_id.clone() } else { None };
+                        if send_reply(
+                            &session,
+                            &mut writer,
+                            chunk_req_id,
+                            Body::HubEventBatch(wire_batch),
+                        )
                         .await
                         .is_err()
-                    {
-                        break;
+                        {
+                            handle.unsubscribe(sub_id);
+                            return Ok(());
+                        }
                     }
                 }
+                let (eof_tx, eof_rx) = async_channel::bounded::<()>(1);
+                let reader_task = corvid_async::task::spawn(async move {
+                    while matches!(reader.next_envelope().await, Ok(Some(_))) {}
+                    let _ = eof_tx.send(()).await;
+                });
+                loop {
+                    corvid_async::select! {
+                        _ = eof_rx.recv() => {
+                            break;
+                        }
+                        event = rx.recv() => {
+                            let Ok(sub_event) = event else {
+                                break;
+                            };
+                            match sub_event {
+                                SubscriberEvent::Batch(batch) => {
+                                    let wire_batch = HubEventBatch {
+                                        events: batch.iter().map(wire::event_to_wire).collect(),
+                                    };
+                                    if send_reply(&session, &mut writer, None, Body::HubEventBatch(wire_batch))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                SubscriberEvent::Overflowed => {
+                                    let fault = ProtocolFault::new(
+                                        "ResyncRequired",
+                                        "hub subscriber queue overflowed",
+                                    );
+                                    let _ = send_reply(
+                                        &session,
+                                        &mut writer,
+                                        None,
+                                        Body::Error(fault.into_wire()),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                reader_task.abort();
                 handle.unsubscribe(sub_id);
                 return Ok(());
             }

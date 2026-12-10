@@ -436,4 +436,5 @@ pub enum HostEvent {
         available: bool,
         provider_plugin_id: Option<String>,
     },
+    HubEvents(Vec<HubEvent>),
 }

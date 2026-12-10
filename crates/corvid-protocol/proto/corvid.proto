@@ -1766,6 +1766,7 @@ message RegisterPlugin {
   string plugin_id = 1;
   string plugin_version = 2;
   repeated string requested_permissions = 3;
+  optional string auth_token = 4;
 }
 
 message PluginRegistered {

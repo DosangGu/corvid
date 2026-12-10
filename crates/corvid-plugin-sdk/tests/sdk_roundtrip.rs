@@ -484,3 +484,135 @@ fn sdk_service_bus_roundtrip_handles_calls_events_and_provider_lifecycle() {
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join("ext");
+    let hub_dir = dir.path().join("hub");
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("hub-consumer");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.hub-consumer",
+            "name": "Hub Consumer",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.13.0",
+            "entrypoint": { "unix": "hub-consumer" },
+            "permissions": ["read.hosts", "read.agents", "ui.toolbar"]
+        }"#,
+    )
+    .unwrap();
+
+    let actions = Arc::new(RecordingActions::default());
+    let hub_id = Uuid::new_v4();
+    let hub_epoch = Uuid::new_v4();
+    let (hub_server, hub_handle) =
+        HubServer::new(&hub_dir, hub_id, hub_epoch, Arc::clone(&actions) as _).unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx)))
+    });
+    hub_ready_rx.recv_blocking().unwrap();
+
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let agent = sample_agent(host_id, epoch, run_id);
+    hub_handle.upsert_host_snapshot(
+        host_id,
+        "proxied-box".into(),
+        HostSnapshot {
+            epoch,
+            sequence: 1,
+            agents: BTreeMap::from([(agent.key, agent)]),
+            attention: BTreeMap::new(),
+        },
+    );
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, ext_handle, _ext_events) =
+        ExtensionServer::new(&ext_dir, registry, hub_id, hub_epoch).unwrap();
+    ext_handle.set_hub(hub_handle.clone(), Arc::clone(&actions) as _);
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+    });
+    ext_ready_rx.recv_blocking().unwrap();
+
+    let (client, events) = HostClient::connect(
+        &ext_dir,
+        "community.hub-consumer",
+        "0.1.0",
+        &[
+            PluginPermission::ReadHosts,
+            PluginPermission::ReadAgents,
+            PluginPermission::UiToolbar,
+        ],
+    )
+    .unwrap();
+
+    let hosts = client.list_hosts().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].label, "proxied-box");
+    let agents = client.list_agents(Some(host_id)).unwrap();
+    assert_eq!(agents.len(), 1);
+
+    let initial = client
+        .subscribe_hub_events(&[HubTopic::Hosts, HubTopic::Agents], true)
+        .unwrap();
+    assert_eq!(initial.len(), 2);
+
+    // Flood >64 unread push events without draining `events`, then verify sync RPC still completes.
+    for i in 0..80 {
+        let _ = ext_handle.invoke_or_queue_action("community.hub-consumer", format!("act-{i}"));
+    }
+    client
+        .upsert_toolbar_item(ToolbarItem {
+            item_id: "badge".into(),
+            label: "Ok".into(),
+            badge_count: 1,
+            highlighted: false,
+            action_id: "open".into(),
+        })
+        .unwrap();
+
+    // Live Hub event arrives via HostEvent::HubEvents.
+    let host_b = Uuid::new_v4();
+    hub_handle.set_host_connection(host_b, "second".into(), HostConnectionState::Ready);
+    let mut saw_hub_batch = false;
+    for _ in 0..100 {
+        match events.next() {
+            Some(HostEvent::HubEvents(batch))
+                if batch.iter().any(
+                    |ev| matches!(ev, HubEvent::HostStateChanged(h) if h.host_id == host_b),
+                ) =>
+            {
+                saw_hub_batch = true;
+                break;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    assert!(saw_hub_batch, "expected HostEvent::HubEvents for host_b");
+
+    drop(client);
+    drop(events);
+    drop(ext_stop_tx);
+    drop(hub_stop_tx);
+    ext_thread.join().unwrap().unwrap();
+    hub_thread.join().unwrap().unwrap();
+}

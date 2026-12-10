@@ -599,6 +599,7 @@ fn extension_role_accepts_extension_rpcs_and_rejects_pty_input_and_attach() {
                     plugin_id: "corvid.agent-deck".into(),
                     plugin_version: "0.13.3".into(),
                     requested_permissions: vec!["ui.toolbar".into()],
+                    auth_token: None,
                 }),
             ))
             .is_ok()

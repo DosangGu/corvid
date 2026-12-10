@@ -56,6 +56,9 @@ fn main() -> Result<()> {
     let extension_runtime_dir = options
         .extension_runtime_dir
         .or_else(|| std::env::var_os("CORVID_EXTENSION_RUNTIME_DIR").map(PathBuf::from));
+    let extension_auth_token = std::env::var("CORVID_PLUGIN_AUTH_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
     let root = corvid_protocol::paths::state_directory(
         corvid_protocol::paths::StateRole::AgentDeck,
         options.state_dir,
@@ -93,6 +96,7 @@ fn main() -> Result<()> {
             &profile,
             Some(scope),
             extension_runtime_dir.as_deref(),
+            extension_auth_token.as_deref(),
         ));
     }
     if !options.managed_start {
@@ -113,6 +117,7 @@ fn main() -> Result<()> {
             &config,
             false,
             extension_runtime_dir.as_deref(),
+            extension_auth_token.as_deref(),
         ))?;
         return Ok(());
     }
@@ -125,6 +130,7 @@ fn main() -> Result<()> {
             &config,
             false,
             extension_runtime_dir.as_deref(),
+            extension_auth_token.as_deref(),
         ))?
     {
         if !options.background {
@@ -142,6 +148,7 @@ fn main() -> Result<()> {
                 &config,
                 false,
                 extension_runtime_dir.as_deref(),
+                extension_auth_token.as_deref(),
             ))?
     {
         if !options.background {

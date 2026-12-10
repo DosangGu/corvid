@@ -139,6 +139,11 @@ impl DesktopWindows {
                 .settings
                 .clone()
                 .with_extension_runtime_dir(services.extension_runtime_dir.clone())
+                .with_extension_auth_token(
+                    services
+                        .extension_handle
+                        .get_or_issue_plugin_token(corvid_extension_host::AGENT_DECK_PLUGIN_ID),
+                )
         } else {
             self.0.settings.clone()
         }
@@ -164,14 +169,15 @@ impl DesktopWindows {
         if self.0.plugins.borrow().is_some() {
             return Ok(());
         }
-        let hub_runtime_dir = corvid_protocol::paths::hub_runtime(None)?.prepare()?;
-        let ext_runtime_dir = corvid_protocol::paths::extension_runtime(None)?.prepare()?;
+        let hub_runtime_dir = corvid_protocol::paths::desktop_hub_runtime(None)?.prepare()?;
+        let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
         let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
         let hub_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
-        let (hub_server, hub_handle) = HubServer::new(&hub_runtime_dir, hub_id, epoch, actions)?;
+        let (hub_server, hub_handle) =
+            HubServer::new(&hub_runtime_dir, hub_id, epoch, actions.clone())?;
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
         let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
         corvid_async::task::worker("corvid-hub-server", move |runtime| {
@@ -181,7 +187,8 @@ impl DesktopWindows {
         })?;
 
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
-        let supervisor = PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
+        let mut supervisor =
+            PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
         let storage_dir = self.0.settings.state_dir().join("plugin-storage");
         let (ext_server, extension_handle, ext_events) = ExtensionServer::new_with_storage_dir(
             &ext_runtime_dir,
@@ -190,6 +197,8 @@ impl DesktopWindows {
             hub_id,
             epoch,
         )?;
+        extension_handle.set_hub(hub_handle.clone(), actions);
+        supervisor.set_extension_handle(extension_handle.clone());
         let workspace_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
             Uuid,
             (Uuid, ControlEndpoint),
@@ -222,6 +231,9 @@ impl DesktopWindows {
             let hub_ok = hub_ready_rx.recv().await.is_ok();
             let ext_ok = ext_ready_rx.recv().await.is_ok();
             if !hub_ok || !ext_ok {
+                cx.update(|_| {
+                    *windows.0.plugins.borrow_mut() = None;
+                });
                 return;
             }
             cx.update(|_| {

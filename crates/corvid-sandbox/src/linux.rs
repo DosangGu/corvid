@@ -62,6 +62,7 @@ struct SockFprog {
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 
 const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
@@ -106,47 +107,74 @@ fn open_path_fd(path: &Path) -> Option<(OwnedFd, bool)> {
 
 fn build_seccomp_filter() -> Option<Vec<SockFilter>> {
     #[cfg(target_arch = "x86_64")]
-    const ARCH_NR: Option<(u32, u32, u32)> = Some((0xC000_003E, 41, 101)); // AUDIT_ARCH_X86_64, SYS_socket, SYS_ptrace
+    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = Some((0xC000_003E, 41, 101, 310, 311)); // AUDIT_ARCH_X86_64, socket, ptrace, process_vm_readv, process_vm_writev
     #[cfg(target_arch = "aarch64")]
-    const ARCH_NR: Option<(u32, u32, u32)> = Some((0xC000_00B7, 198, 117)); // AUDIT_ARCH_AARCH64, SYS_socket, SYS_ptrace
+    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = Some((0xC000_00B7, 198, 117, 270, 271)); // AUDIT_ARCH_AARCH64, socket, ptrace, process_vm_readv, process_vm_writev
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const ARCH_NR: Option<(u32, u32, u32)> = None;
+    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = None;
 
-    let (audit_arch, sys_socket, sys_ptrace) = ARCH_NR?;
+    const SYS_IO_URING_SETUP: u32 = 425;
+    const SYS_IO_URING_ENTER: u32 = 426;
+    const SYS_PIDFD_GETFD: u32 = 438;
+
+    let (audit_arch, sys_socket, sys_ptrace, sys_vm_readv, sys_vm_writev) = ARCH_NR?;
     let errno_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0xFFFF);
     let errno_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xFFFF);
 
-    Some(vec![
-        // [0] Load arch (seccomp_data.arch at offset 4)
+    let mut filter = vec![
+        // Load arch (seccomp_data.arch at offset 4)
         bpf_stmt(BPF_LD_W_ABS, 4),
-        // [1] Verify arch, else kill
+        // Verify arch, else kill
         bpf_jump(BPF_JMP_JEQ_K, audit_arch, 1, 0),
-        // [2] Kill mismatched arch
         bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_THREAD),
-        // [3] Load syscall nr (seccomp_data.nr at offset 0)
+        // Load syscall nr (seccomp_data.nr at offset 0)
         bpf_stmt(BPF_LD_W_ABS, 0),
-        // [4] If ptrace -> deny with EPERM
-        bpf_jump(BPF_JMP_JEQ_K, sys_ptrace, 0, 1),
-        // [5] Deny ptrace
-        bpf_stmt(BPF_RET_K, errno_eperm),
-        // [6] If socket -> check domain, else allow
-        bpf_jump(BPF_JMP_JEQ_K, sys_socket, 0, 4),
-        // [7] Load args[0] (socket domain at offset 16)
+    ];
+
+    // On x86_64, reject x32 ABI syscalls (bit 0x4000_0000) so they cannot bypass nr checks.
+    #[cfg(target_arch = "x86_64")]
+    {
+        filter.push(bpf_jump(BPF_JMP_JSET_K, 0x4000_0000, 0, 1));
+        filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_THREAD));
+    }
+
+    for blocked in [
+        sys_ptrace,
+        sys_vm_readv,
+        sys_vm_writev,
+        SYS_IO_URING_SETUP,
+        SYS_IO_URING_ENTER,
+        SYS_PIDFD_GETFD,
+    ] {
+        filter.push(bpf_jump(BPF_JMP_JEQ_K, blocked, 0, 1));
+        filter.push(bpf_stmt(BPF_RET_K, errno_eperm));
+    }
+
+    filter.extend([
+        // If socket -> check domain, else allow
+        bpf_jump(BPF_JMP_JEQ_K, sys_socket, 0, 6),
+        // Load args[0] (socket domain at offset 16)
         bpf_stmt(BPF_LD_W_ABS, 16),
-        // [8] Block AF_INET (2)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET as u32, 3, 0),
-        // [9] Block AF_INET6 (10)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET6 as u32, 2, 0),
-        // [10] Block AF_PACKET (17)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_PACKET as u32, 1, 0),
-        // [11] Allow other syscalls / socket domains (e.g. AF_UNIX)
+        // Block AF_INET (2)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET as u32, 5, 0),
+        // Block AF_INET6 (10)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET6 as u32, 4, 0),
+        // Block AF_PACKET (17)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_PACKET as u32, 3, 0),
+        // Block AF_NETLINK (16)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_NETLINK as u32, 2, 0),
+        // Block AF_VSOCK (40)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_VSOCK as u32, 1, 0),
+        // Allow other syscalls / socket domains (e.g. AF_UNIX)
         bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
-        // [12] Deny blocked socket domain with EACCES
+        // Deny blocked socket domain with EACCES
         bpf_stmt(BPF_RET_K, errno_eacces),
-    ])
+    ]);
+
+    Some(filter)
 }
 
-fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let mut ro = vec![
         PathBuf::from("/usr"),
         PathBuf::from("/lib"),
@@ -167,13 +195,14 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
     ro.extend(policy.extra_ro_dirs.iter().cloned());
 
     let mut rw = vec![
-        policy.runtime_dir.clone(),
         policy.plugin_data_dir.clone(),
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/urandom"),
         PathBuf::from("/dev/zero"),
     ];
     rw.extend(policy.extra_rw_dirs.iter().cloned());
+
+    let mut sock_dirs = vec![policy.runtime_dir.clone()];
 
     if policy.profile == SandboxProfile::UiSurface {
         ro.extend([
@@ -200,14 +229,19 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
             PathBuf::from("/dev/dri"),
             PathBuf::from("/dev/shm"),
         ]);
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
-            && !xdg.is_empty()
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty())
+            && let Some(wayland) = std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .filter(|w| !w.is_empty() && !w.contains('/') && !w.contains(".."))
         {
-            rw.push(PathBuf::from(xdg));
+            let sock = PathBuf::from(xdg).join(wayland);
+            if sock.exists() {
+                sock_dirs.push(sock);
+            }
         }
     }
 
-    (ro, rw)
+    (ro, rw, sock_dirs)
 }
 
 pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
@@ -280,11 +314,14 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     // Pre-open path fds before fork so `pre_exec` stays allocation-free.
     let mut ro_fds: Vec<(OwnedFd, bool)> = Vec::new();
     let mut rw_fds: Vec<(OwnedFd, bool)> = Vec::new();
+    let mut sock_fds: Vec<(OwnedFd, bool)> = Vec::new();
     let mut handled_fs = 0u64;
     let mut ro_dir_access = 0u64;
     let mut ro_file_access = 0u64;
     let mut rw_dir_access = 0u64;
     let mut rw_file_access = 0u64;
+    let sock_access =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
 
     if use_landlock {
         let abi = landlock_abi.unwrap_or(1);
@@ -323,13 +360,15 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             rw_dir_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
         }
 
-        let (ro_paths, rw_paths) = collect_landlock_paths(policy);
+        let (ro_paths, rw_paths, sock_paths) = collect_landlock_paths(policy);
         ro_fds = ro_paths.iter().filter_map(|p| open_path_fd(p)).collect();
         rw_fds = rw_paths.iter().filter_map(|p| open_path_fd(p)).collect();
+        sock_fds = sock_paths.iter().filter_map(|p| open_path_fd(p)).collect();
     }
 
     let raw_ro_fds: Vec<(RawFd, bool)> = ro_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
     let raw_rw_fds: Vec<(RawFd, bool)> = rw_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
+    let raw_sock_fds: Vec<RawFd> = sock_fds.iter().map(|(f, _)| f.as_raw_fd()).collect();
     let seccomp_vec = if use_seccomp { seccomp_filter } else { None };
 
     let mut cmd = Command::new(&policy.executable_path);
@@ -338,6 +377,13 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
 
     unsafe {
         cmd.pre_exec(move || {
+            // Mark any inherited non-CLOEXEC descriptors from parent as CLOEXEC before exec.
+            let _ = libc::syscall(
+                436, /* SYS_close_range */
+                3usize,
+                usize::MAX,
+                4usize, /* CLOSE_RANGE_CLOEXEC */
+            );
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -364,6 +410,25 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                         } else {
                             ro_file_access
                         },
+                        parent_fd: fd,
+                    };
+                    if libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule as *const LandlockPathBeneathAttr,
+                        0u32,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        libc::close(ruleset_fd);
+                        return Err(err);
+                    }
+                }
+
+                for &fd in &raw_sock_fds {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: sock_access,
                         parent_fd: fd,
                     };
                     if libc::syscall(
@@ -439,6 +504,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     // Drop parent-side O_PATH descriptors now that the child has been forked.
     drop(ro_fds);
     drop(rw_fds);
+    drop(sock_fds);
 
     Ok(SandboxedChild { child, status })
 }

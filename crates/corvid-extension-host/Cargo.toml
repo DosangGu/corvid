@@ -18,6 +18,7 @@ plugin-runtime = [
     "dep:async-channel",
     "dep:compio",
     "dep:corvid-async",
+    "dep:corvid-hub",
     "dep:corvid-sandbox",
     "corvid-protocol/compio",
 ]
@@ -37,6 +38,7 @@ corvid-agent-deck = { workspace = true, optional = true }
 corvid-async = { workspace = true, optional = true }
 corvid-client = { workspace = true, optional = true }
 corvid-companion = { workspace = true, optional = true }
+corvid-hub = { workspace = true, optional = true }
 corvid-presentation = { workspace = true, optional = true }
 corvid-protocol.workspace = true
 corvid-sandbox = { workspace = true, optional = true }

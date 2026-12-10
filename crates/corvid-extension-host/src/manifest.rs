@@ -174,8 +174,19 @@ impl PluginManifest {
         );
         semver::Version::parse(&self.version)
             .with_context(|| format!("invalid plugin version '{}'", self.version))?;
-        semver::Version::parse(&self.min_corvid_version)
+        let min_ver = semver::Version::parse(&self.min_corvid_version)
             .with_context(|| format!("invalid min_corvid_version '{}'", self.min_corvid_version))?;
+        let current_ver = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("CARGO_PKG_VERSION must be valid SemVer");
+        let min_core = (min_ver.major, min_ver.minor, min_ver.patch);
+        let cur_core = (current_ver.major, current_ver.minor, current_ver.patch);
+        ensure!(
+            min_core <= cur_core,
+            "plugin '{}' requires Corvid >= {} (current: {})",
+            self.id,
+            self.min_corvid_version,
+            env!("CARGO_PKG_VERSION")
+        );
         ensure!(!self.kind.is_empty(), "plugin kind must not be empty");
         if self.kind.contains(&PluginKind::UiSurface) {
             ensure!(
@@ -652,5 +663,12 @@ pub(crate) mod tests {
             ),
         );
         assert!(write("too-many-http-domains.json", &too_many_domains).is_err());
+
+        // min_corvid_version > current crate version rejected.
+        let future_min = valid_consumer.replace(
+            r#""min_corvid_version": "0.15.0""#,
+            r#""min_corvid_version": "99.0.0""#,
+        );
+        assert!(write("future-min.json", &future_min).is_err());
     }
 }

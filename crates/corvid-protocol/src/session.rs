@@ -319,7 +319,13 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
-                | Body::ScmPrQueryRequest(_),
+                | Body::ScmPrQueryRequest(_)
+                | Body::SubscribeHubEvents(_)
+                | Body::ListHubHosts(_)
+                | Body::ListHubAgents(_)
+                | Body::ListHubAttention(_)
+                | Body::HubFocusAgent(_)
+                | Body::HubAcknowledgeAttention(_),
             )
             | (
                 PeerRole::Hub,

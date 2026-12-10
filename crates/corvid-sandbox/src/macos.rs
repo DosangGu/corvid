@@ -30,23 +30,38 @@ fn canonical_or_orig(path: &Path) -> std::path::PathBuf {
 }
 
 fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
+    let install_dir = canonical_or_orig(&policy.install_dir);
+    let runtime_dir = canonical_or_orig(&policy.runtime_dir);
+    let plugin_data_dir = canonical_or_orig(&policy.plugin_data_dir);
+    let canonical_exe = canonical_or_orig(&policy.executable_path);
     let mut sbpl = String::from(
         "(version 1)\n\
          (deny default)\n\
-         (allow process*)\n\
+         (allow process-fork)\n\
+         (allow process-info-pidinfo (target self))\n\
+         (allow process-info-dirtycontrol (target self))\n\
+         (allow process-info-setcontrol (target self))\n\
          (allow sysctl-read)\n\
          (allow file-read-metadata)\n\
          (allow signal (target self))\n\
          (allow mach-lookup\n\
            (global-name \"com.apple.system.logger\")\n\
            (global-name \"com.apple.system.notification_center\")\n\
-           (global-name \"com.apple.CoreServices.coreservicesd\")\n\
-           (global-name \"com.apple.SecurityServer\"))\n",
+           (global-name \"com.apple.CoreServices.coreservicesd\"))\n",
+    );
+    let _ = writeln!(
+        sbpl,
+        "(allow process-exec\n  (literal \"{}\")\n  (literal \"{}\")\n  (subpath \"{}\"))",
+        escape_sbpl_string(&canonical_exe),
+        escape_sbpl_string(&policy.executable_path),
+        escape_sbpl_string(&install_dir)
     );
 
     if policy.profile == SandboxProfile::UiSurface {
         sbpl.push_str(
-            "(allow mach-lookup\n\
+            "(allow process-info*)\n\
+             (allow mach-lookup\n\
+               (global-name \"com.apple.SecurityServer\")\n\
                (global-name \"com.apple.windowserver.active\")\n\
                (global-name \"com.apple.dock.server\")\n\
                (global-name \"com.apple.fonts\")\n\
@@ -73,9 +88,6 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
            (subpath \"/dev\")\n",
     );
 
-    let install_dir = canonical_or_orig(&policy.install_dir);
-    let runtime_dir = canonical_or_orig(&policy.runtime_dir);
-    let plugin_data_dir = canonical_or_orig(&policy.plugin_data_dir);
     let mut ro_paths = vec![
         install_dir.clone(),
         runtime_dir.clone(),
@@ -113,7 +125,6 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n",
     );
-    let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(&runtime_dir));
     let _ = writeln!(
         sbpl,
         "  (subpath \"{}\")",
@@ -125,9 +136,23 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     sbpl.push_str(")\n");
 
-    // Allow local Unix domain socket IPC to ExtensionHost/Hub, deny all IP networking.
+    // Allow local Unix domain socket IPC only to ExtensionHost runtime & explicit RW dirs, deny all IP networking.
+    sbpl.push_str("(allow network-outbound\n");
+    let _ = writeln!(
+        sbpl,
+        "  (remote unix-socket (subpath \"{}\"))",
+        escape_sbpl_string(&runtime_dir)
+    );
+    for p in &policy.extra_rw_dirs {
+        let p = canonical_or_orig(p);
+        let _ = writeln!(
+            sbpl,
+            "  (remote unix-socket (subpath \"{}\"))",
+            escape_sbpl_string(&p)
+        );
+    }
     sbpl.push_str(
-        "(allow network-outbound (local unix-socket))\n\
+        ")\n\
          (deny network-outbound (remote ip))\n\
          (deny network-inbound (local ip))\n",
     );

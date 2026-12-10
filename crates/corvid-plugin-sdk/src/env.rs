@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use corvid_extension_host::{
-    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
+    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_ID,
+    ENV_PLUGIN_VERSION,
 };
 
 use crate::error::SdkError;
@@ -12,6 +13,7 @@ pub struct PluginEnv {
     pub plugin_version: String,
     pub extension_runtime_dir: PathBuf,
     pub hub_runtime_dir: Option<PathBuf>,
+    pub auth_token: Option<String>,
 }
 
 impl PluginEnv {
@@ -31,11 +33,15 @@ impl PluginEnv {
         let hub_runtime_dir = std::env::var_os(ENV_HUB_RUNTIME_DIR)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let auth_token = std::env::var(ENV_PLUGIN_AUTH_TOKEN)
+            .ok()
+            .filter(|v| !v.is_empty());
         Ok(Self {
             plugin_id,
             plugin_version,
             extension_runtime_dir,
             hub_runtime_dir,
+            auth_token,
         })
     }
 }

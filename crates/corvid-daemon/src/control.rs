@@ -53,9 +53,9 @@ pub(crate) async fn serve(
     metadata: &MetadataView,
     workspaces: &Workspaces,
 ) -> Result<()> {
-    let Some((session, reader, writer)) = timeout(
+    let Some((session, reader, writer, mediation_negotiated)) = timeout(
         COMMAND_TIMEOUT,
-        handshake(stream, identity, PeerRole::Control, CAPABILITIES),
+        handshake_control(stream, identity, CAPABILITIES),
     )
     .await??
     else {
@@ -67,6 +67,7 @@ pub(crate) async fn serve(
         writer,
         metadata,
         workspaces,
+        mediation_negotiated,
     }
     .run(reader)
     .await
@@ -77,6 +78,7 @@ struct Control<'a> {
     writer: FrameWriter<WriteHalf>,
     metadata: &'a MetadataView,
     workspaces: &'a Workspaces,
+    mediation_negotiated: bool,
 }
 
 impl Control<'_> {
@@ -141,47 +143,95 @@ impl Control<'_> {
                 Err(fault) => Body::Error(fault.into_wire()),
             },
             Ok(Body::WorkspaceReadFileRequest(req)) => {
-                let req = req.clone();
-                let metadata = self.metadata.clone();
-                run_blocking_mediation(move || {
-                    let root =
-                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
-                    crate::workspace_io::read_workspace_file(&root, &req)
-                        .map(Body::WorkspaceReadFileResponse)
-                })
-                .await
+                if !self.mediation_negotiated {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "workspace mediation was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    let req = req.clone();
+                    let metadata = self.metadata.clone();
+                    run_blocking_mediation(move || {
+                        let root = crate::workspace_io::resolve_workspace_root(
+                            &metadata,
+                            &req.workspace_id,
+                        )?;
+                        crate::workspace_io::read_workspace_file(&root, &req)
+                            .map(Body::WorkspaceReadFileResponse)
+                    })
+                    .await
+                }
             }
             Ok(Body::WorkspaceListDirRequest(req)) => {
-                let req = req.clone();
-                let metadata = self.metadata.clone();
-                run_blocking_mediation(move || {
-                    let root =
-                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
-                    crate::workspace_io::list_workspace_dir(&root, &req)
-                        .map(Body::WorkspaceListDirResponse)
-                })
-                .await
+                if !self.mediation_negotiated {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "workspace mediation was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    let req = req.clone();
+                    let metadata = self.metadata.clone();
+                    run_blocking_mediation(move || {
+                        let root = crate::workspace_io::resolve_workspace_root(
+                            &metadata,
+                            &req.workspace_id,
+                        )?;
+                        crate::workspace_io::list_workspace_dir(&root, &req)
+                            .map(Body::WorkspaceListDirResponse)
+                    })
+                    .await
+                }
             }
             Ok(Body::WorkspaceGitQueryRequest(req)) => {
-                let req = req.clone();
-                let metadata = self.metadata.clone();
-                run_blocking_mediation(move || {
-                    let root =
-                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
-                    crate::workspace_io::query_workspace_git(&root, &req)
-                        .map(Body::WorkspaceGitQueryResponse)
-                })
-                .await
+                if !self.mediation_negotiated {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "workspace mediation was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    let req = req.clone();
+                    let metadata = self.metadata.clone();
+                    run_blocking_mediation(move || {
+                        let root = crate::workspace_io::resolve_workspace_root(
+                            &metadata,
+                            &req.workspace_id,
+                        )?;
+                        crate::workspace_io::query_workspace_git(&root, &req)
+                            .map(Body::WorkspaceGitQueryResponse)
+                    })
+                    .await
+                }
             }
             Ok(Body::ScmPrQueryRequest(req)) => {
-                let req = req.clone();
-                let metadata = self.metadata.clone();
-                run_blocking_mediation(move || {
-                    let root =
-                        crate::workspace_io::resolve_workspace_root(&metadata, &req.workspace_id)?;
-                    crate::scm_pr::query_scm_pr(&root, &req).map(Body::ScmPrQueryResponse)
-                })
-                .await
+                if !self.mediation_negotiated {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "workspace mediation was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    let req = req.clone();
+                    let metadata = self.metadata.clone();
+                    run_blocking_mediation(move || {
+                        let root = crate::workspace_io::resolve_workspace_root(
+                            &metadata,
+                            &req.workspace_id,
+                        )?;
+                        crate::scm_pr::query_scm_pr(&root, &req).map(Body::ScmPrQueryResponse)
+                    })
+                    .await
+                }
             }
             Ok(_) => Body::Error(
                 ProtocolFault::new("UnsupportedCapability", "unavailable control method")
@@ -299,9 +349,37 @@ fn inventory(metadata: &MetadataView) -> WorkspaceList {
     WorkspaceList { workspaces }
 }
 
+fn mediation_pool() -> &'static (async_channel::Sender<()>, async_channel::Receiver<()>) {
+    static POOL: std::sync::OnceLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = async_channel::bounded(4);
+        for _ in 0..4 {
+            let _ = tx.try_send(());
+        }
+        (tx, rx)
+    })
+}
+
+struct MediationPermit(&'static async_channel::Sender<()>);
+
+impl Drop for MediationPermit {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 async fn run_blocking_mediation(
     op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
 ) -> Body {
+    let (tx_pool, rx_pool) = mediation_pool();
+    let Ok(Ok(())) = timeout(COMMAND_TIMEOUT, rx_pool.recv()).await else {
+        return Body::Error(
+            ProtocolFault::new("ResourceExhausted", "workspace mediation is busy").into_wire(),
+        );
+    };
+    let _permit = MediationPermit(tx_pool);
+
     let (tx, rx) = async_channel::bounded(1);
     if std::thread::Builder::new()
         .name("corvid-workspace-io".into())
@@ -332,6 +410,25 @@ pub(crate) async fn handshake(
     role: PeerRole,
     capabilities: &[&str],
 ) -> Result<Option<Connection>> {
+    Ok(handshake_inner(stream, identity, role, capabilities)
+        .await?
+        .map(|(session, reader, writer, _)| (session, reader, writer)))
+}
+
+async fn handshake_control(
+    stream: Stream,
+    identity: &Identity,
+    capabilities: &[&str],
+) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
+    handshake_inner(stream, identity, PeerRole::Control, capabilities).await
+}
+
+async fn handshake_inner(
+    stream: Stream,
+    identity: &Identity,
+    role: PeerRole,
+    capabilities: &[&str],
+) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
     let (read, write) = crate::platform::split(stream);
     let (input, output) = match role {
         PeerRole::Control
@@ -348,6 +445,7 @@ pub(crate) async fn handshake(
         .next_envelope()
         .await?
         .context("missing control Hello")?;
+    let mediation_requested = requests_workspace_mediation(&request);
     let profiles = &[];
     match accept_hello_with_compatibility(
         &request,
@@ -361,7 +459,7 @@ pub(crate) async fn handshake(
     ) {
         Ok((session, reply)) => {
             writer.envelope(&reply).await?;
-            Ok(Some((session, reader, writer)))
+            Ok(Some((session, reader, writer, mediation_requested)))
         }
         Err(error) => {
             writer
@@ -372,6 +470,17 @@ pub(crate) async fn handshake(
     }
 }
 
+fn requests_workspace_mediation(request: &Envelope) -> bool {
+    matches!(
+        &request.body,
+        Some(Body::Hello(hello))
+            if hello
+                .required_capabilities
+                .iter()
+                .any(|cap| cap == WORKSPACE_MEDIATION_CAPABILITY)
+    )
+}
+
 fn bootstrap_error(request_id: Option<String>, error: ProtocolFault) -> Envelope {
     Envelope {
         protocol_major: PROTOCOL_MAJOR,
@@ -379,5 +488,24 @@ fn bootstrap_error(request_id: Option<String>, error: ProtocolFault) -> Envelope
         request_id: request_id.filter(|id| id.len() <= 256 && !id.chars().any(char::is_control)),
         body: Some(Body::Error(error.into_wire())),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_protocol::hello;
+
+    #[test]
+    fn mediation_capability_requires_explicit_hello_negotiation() {
+        let without_cap = hello("h1".into(), None, vec!["snapshot.v1".into()]);
+        assert!(!requests_workspace_mediation(&without_cap));
+
+        let with_cap = hello(
+            "h2".into(),
+            None,
+            vec!["snapshot.v1".into(), WORKSPACE_MEDIATION_CAPABILITY.into()],
+        );
+        assert!(requests_workspace_mediation(&with_cap));
     }
 }
