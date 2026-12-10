@@ -1189,50 +1189,6 @@ fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) 
     }
 }
 
-#[cfg(test)]
-mod startup_plan_tests {
-    use super::*;
-
-    #[test]
-    fn normal_startup_always_opens_local_direct_without_picker() {
-        assert_eq!(
-            plan_new_window(false),
-            (Some(Destination::DirectLocal), false)
-        );
-        assert_eq!(
-            plan_restored_window(true, false, false),
-            (Some(Destination::DirectLocal), false)
-        );
-        assert_eq!(
-            plan_restored_window(false, true, false),
-            (Some(Destination::DirectLocal), false)
-        );
-        assert_eq!(
-            plan_restored_window(false, false, false),
-            (Some(Destination::DirectLocal), false)
-        );
-    }
-
-    #[test]
-    fn update_restore_preserves_saved_daemon_view_and_falls_back_to_local_direct() {
-        assert_eq!(plan_reclaimed_window(true, false), (None, false));
-        assert_eq!(
-            plan_reclaimed_window(false, false),
-            (Some(Destination::DirectLocal), false)
-        );
-        assert_eq!(plan_reclaimed_window(true, true), (None, false));
-        assert_eq!(plan_reclaimed_window(false, true), (None, true));
-    }
-
-    #[test]
-    fn daemon_env_preserves_picker_and_restore_semantics() {
-        assert_eq!(plan_new_window(true), (None, true));
-        assert_eq!(plan_restored_window(true, false, true), (None, false));
-        assert_eq!(plan_restored_window(false, false, true), (None, true));
-        assert_eq!(plan_restored_window(false, true, true), (None, false));
-    }
-}
-
 struct DesktopMediator {
     workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
 }
@@ -1322,6 +1278,50 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
         let ws_id = req.workspace_id.clone();
         self.run_on_endpoint(&ws_id, async move { endpoint.scm_pr_query(req).await })
+    }
+}
+
+#[cfg(test)]
+mod startup_plan_tests {
+    use super::*;
+
+    #[test]
+    fn normal_startup_always_opens_local_direct_without_picker() {
+        assert_eq!(
+            plan_new_window(false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(true, false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(false, true, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(
+            plan_restored_window(false, false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+    }
+
+    #[test]
+    fn update_restore_preserves_saved_daemon_view_and_falls_back_to_local_direct() {
+        assert_eq!(plan_reclaimed_window(true, false), (None, false));
+        assert_eq!(
+            plan_reclaimed_window(false, false),
+            (Some(Destination::DirectLocal), false)
+        );
+        assert_eq!(plan_reclaimed_window(true, true), (None, false));
+        assert_eq!(plan_reclaimed_window(false, true), (None, true));
+    }
+
+    #[test]
+    fn daemon_env_preserves_picker_and_restore_semantics() {
+        assert_eq!(plan_new_window(true), (None, true));
+        assert_eq!(plan_restored_window(true, false, true), (None, false));
+        assert_eq!(plan_restored_window(false, false, true), (None, true));
+        assert_eq!(plan_restored_window(false, true, true), (None, false));
     }
 }
 
