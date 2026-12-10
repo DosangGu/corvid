@@ -1,9 +1,9 @@
-use std::fs::{self, File, Metadata, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
-#[cfg(target_os = "linux")]
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
+#[cfg(all(feature = "compio", target_os = "linux"))]
 use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "compio")]
 use std::time::Duration;
@@ -13,7 +13,6 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag, openat};
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::geteuid;
-use tempfile::NamedTempFile;
 
 const DIRECTORY_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -154,33 +153,69 @@ impl RuntimeDir {
     }
 
     pub fn replace_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let destination = self.private_file_path(name)?;
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) => {
+        validate_private_file_name(name)?;
+        match openat(
+            &self.directory,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let existing = File::from(fd);
+                let metadata = existing.metadata()?;
                 self.check_private_file(name, &metadata)?;
                 #[cfg(target_os = "macos")]
-                macos_acl::check_private_path(&destination, name)?;
+                macos_acl::check_private(existing.as_fd(), name)?;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(Errno::ENOENT) => {}
             Err(error) => return Err(error).with_context(|| format!("examining {name}")),
         }
-        let mut temporary = NamedTempFile::new_in(&self.path)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(destination)
+
+        let temp_name = format!(".corvid-{}.tmp", uuid::Uuid::new_v4().simple());
+        struct TempUnlinkGuard<'a> {
+            dir: BorrowedFd<'a>,
+            name: &'a str,
+            armed: bool,
+        }
+        impl Drop for TempUnlinkGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = rustix::fs::unlinkat(self.dir, self.name, rustix::fs::AtFlags::empty());
+                }
+            }
+        }
+
+        let temp_fd = rustix::fs::openat(
+            &self.directory,
+            &temp_name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .with_context(|| format!("creating temporary file for {name}"))?;
+        let mut guard = TempUnlinkGuard {
+            dir: self.directory.as_fd(),
+            name: &temp_name,
+            armed: true,
+        };
+        let mut file = File::from(temp_fd);
+        rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)
+            .with_context(|| format!("protecting temporary file for {name}"))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rustix::fs::renameat(&self.directory, &temp_name, &self.directory, name)
             .with_context(|| format!("publishing {name}"))?;
+        guard.armed = false;
         self.directory.sync_all()?;
         Ok(())
     }
 
     fn private_file_path(&self, name: &str) -> Result<PathBuf> {
-        let path = Path::new(name);
-        ensure!(
-            path.file_name() == Some(name.as_ref()),
-            "invalid private file name"
-        );
-        Ok(self.path.join(path))
+        validate_private_file_name(name)?;
+        Ok(self.path.join(name))
     }
 
     fn check_private_file(&self, name: &str, metadata: &Metadata) -> Result<()> {
@@ -241,27 +276,43 @@ impl RuntimeDir {
 
     #[cfg(feature = "compio")]
     fn checked_socket_path(&self, role: SocketRole) -> Result<PathBuf> {
-        let path = self.socket_path(role)?;
-        let metadata = fs::symlink_metadata(&path).context("opening daemon socket")?;
-        check_socket(&metadata, self.uid)?;
-        Ok(path)
+        let stat = rustix::fs::statat(
+            &self.directory,
+            role.name(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(io::Error::from)
+        .context("opening daemon socket")?;
+        check_socket_stat(&stat, self.uid)?;
+        #[cfg(target_os = "macos")]
+        {
+            let dir_stat =
+                rustix::fs::fstat(&self.directory).context("checking runtime directory")?;
+            let path_stat = rustix::fs::stat(&self.path).context("checking runtime path")?;
+            ensure!(
+                stat_identity(&path_stat) == stat_identity(&dir_stat),
+                "runtime directory changed on disk"
+            );
+        }
+        self.socket_path(role)
     }
 
     #[cfg(feature = "compio")]
     fn socket_path(&self, role: SocketRole) -> Result<PathBuf> {
         #[cfg(target_os = "linux")]
-        if matches!(role, SocketRole::TerminalHost) {
-            // Address the open private directory without extending the runtime pathname.
-            return Ok(PathBuf::from(format!(
+        {
+            Ok(PathBuf::from(format!(
                 "/proc/self/fd/{}/{}",
                 self.directory.as_raw_fd(),
                 role.name()
-            )));
+            )))
         }
-        let path = self.path.join(role.name());
         #[cfg(target_os = "macos")]
-        validate_socket_path(&path)?;
-        Ok(path)
+        {
+            let path = self.path.join(role.name());
+            validate_socket_path(&path)?;
+            Ok(path)
+        }
     }
 }
 
@@ -361,12 +412,22 @@ fn check_parent(metadata: &Metadata, uid: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "compio")]
-fn check_socket(metadata: &Metadata, uid: u32) -> Result<()> {
+fn validate_private_file_name(name: &str) -> Result<()> {
+    let mut components = Path::new(name).components();
     ensure!(
-        metadata.file_type().is_socket()
-            && metadata.uid() == uid
-            && metadata.mode() & 0o777 == 0o600,
+        matches!(components.next(), Some(Component::Normal(c)) if c == name)
+            && components.next().is_none(),
+        "invalid private file name"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "compio")]
+fn check_socket_stat(stat: &rustix::fs::Stat, uid: u32) -> Result<()> {
+    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    let mode = rustix::fs::Mode::from_raw_mode(stat.st_mode).bits() & 0o777;
+    ensure!(
+        file_type == rustix::fs::FileType::Socket && stat.st_uid == uid && mode == 0o600,
         "daemon socket must be owned by this UID and have mode 0600"
     );
     Ok(())
@@ -400,8 +461,78 @@ impl Instance<'_> {
 
     #[cfg(feature = "compio")]
     pub async fn bind_compio(&self, role: SocketRole) -> Result<CompioBoundSocket<'_>> {
-        let socket_path = self.runtime.socket_path(role)?;
-        remove_stale(&socket_path, self.runtime.uid, async {
+        let (listener, name, device, inode) = self.runtime.bind_compio_raw(role).await?;
+        Ok(SocketListener {
+            instance: self,
+            listener,
+            name,
+            device,
+            inode,
+        })
+    }
+}
+
+#[cfg(feature = "compio")]
+pub(crate) struct OwnedCompioSocket {
+    // Field drop order is significant: unlink the socket while `_lock` and
+    // `runtime.directory` are still open.
+    listener: compio::net::UnixListener,
+    name: &'static str,
+    device: u64,
+    inode: u64,
+    _lock: Flock<File>,
+    runtime: RuntimeDir,
+}
+
+#[cfg(feature = "compio")]
+impl OwnedCompioSocket {
+    pub(crate) async fn bind(dir: &Path, role: SocketRole) -> Result<Self> {
+        let runtime = RuntimeDir::create_all(dir)?;
+        let lock = runtime.lock_file("daemon.lock")?;
+        let (listener, name, device, inode) = runtime.bind_compio_raw(role).await?;
+        Ok(Self {
+            listener,
+            name,
+            device,
+            inode,
+            _lock: lock,
+            runtime,
+        })
+    }
+
+    pub(crate) async fn accept(&self) -> Result<Option<compio::net::UnixStream>> {
+        let (stream, _) = self
+            .listener
+            .accept()
+            .await
+            .context("accepting Unix peer")?;
+        if authenticate(&stream, self.runtime.uid).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(stream))
+    }
+}
+
+#[cfg(feature = "compio")]
+impl Drop for OwnedCompioSocket {
+    fn drop(&mut self) {
+        let _ = unlink_if_same(
+            self.runtime.directory.as_fd(),
+            self.name,
+            self.device,
+            self.inode,
+        );
+    }
+}
+
+#[cfg(feature = "compio")]
+impl RuntimeDir {
+    async fn bind_compio_raw(
+        &self,
+        role: SocketRole,
+    ) -> Result<(compio::net::UnixListener, &'static str, u64, u64)> {
+        let socket_path = self.socket_path(role)?;
+        remove_stale(self.directory.as_fd(), role.name(), self.uid, async {
             compio::time::timeout(SOCKET_PROBE_TIMEOUT, async {
                 loop {
                     // A pending completion-based accept can keep a socket alive
@@ -418,79 +549,129 @@ impl Instance<'_> {
             .map_err(|_| ())
         })
         .await?;
+
         // Publish only after setting the socket mode. The staged pathname is
         // shorter than every public name so it also fits on macOS.
-        let staging = tempfile::Builder::new()
-            .prefix(".")
-            .rand_bytes(4)
-            .tempdir_in(socket_path.parent().context("socket has no parent")?)?;
-        let staged = staging.path().join("s");
-        let listener = compio::net::UnixListener::bind(&staged)
+        let (staging_name, staging_fd) = create_staging_dir(self.directory.as_fd())?;
+        struct StagingGuard<'a> {
+            parent: BorrowedFd<'a>,
+            name: &'a str,
+            dir_fd: File,
+        }
+        impl Drop for StagingGuard<'_> {
+            fn drop(&mut self) {
+                let _ = rustix::fs::unlinkat(&self.dir_fd, "s", rustix::fs::AtFlags::empty());
+                let _ =
+                    rustix::fs::unlinkat(self.parent, self.name, rustix::fs::AtFlags::REMOVEDIR);
+            }
+        }
+        let staging = StagingGuard {
+            parent: self.directory.as_fd(),
+            name: &staging_name,
+            dir_fd: staging_fd,
+        };
+
+        #[cfg(target_os = "linux")]
+        let staged_bind_path =
+            PathBuf::from(format!("/proc/self/fd/{}/s", staging.dir_fd.as_raw_fd()));
+        #[cfg(target_os = "macos")]
+        let staged_bind_path = self.path.join(&staging_name).join("s");
+
+        let listener = compio::net::UnixListener::bind(&staged_bind_path)
             .await
             .context("binding daemon socket")?;
-        fs::set_permissions(&staged, Permissions::from_mode(0o600))
-            .context("protecting daemon socket")?;
-        let metadata = fs::symlink_metadata(&staged).context("reading bound socket identity")?;
+        rustix::fs::chmodat(
+            &staging.dir_fd,
+            "s",
+            rustix::fs::Mode::from_raw_mode(0o600),
+            rustix::fs::AtFlags::empty(),
+        )
+        .context("protecting daemon socket")?;
+        let stat = rustix::fs::statat(&staging.dir_fd, "s", rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .context("reading bound socket identity")?;
         rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &staged,
-            rustix::fs::CWD,
-            &socket_path,
+            &staging.dir_fd,
+            "s",
+            &self.directory,
+            role.name(),
             rustix::fs::RenameFlags::NOREPLACE,
         )
         .context("publishing daemon socket")?;
-        Ok(SocketListener {
-            instance: self,
-            listener,
-            path: self.runtime.path.join(role.name()),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+        let (device, inode) = stat_identity(&stat);
+        Ok((listener, role.name(), device, inode))
     }
 }
 
 #[cfg(feature = "compio")]
+fn create_staging_dir(parent: BorrowedFd<'_>) -> Result<(String, File)> {
+    for _ in 0..8 {
+        let bytes = uuid::Uuid::new_v4();
+        let b = bytes.as_bytes();
+        let name = format!(".{:02x}{:02x}", b[0], b[1]);
+        match rustix::fs::mkdirat(parent, &name, rustix::fs::Mode::from_raw_mode(0o700)) {
+            Ok(()) => {
+                let fd = openat(parent, name.as_str(), DIRECTORY_FLAGS, Mode::empty())
+                    .context("opening staged socket directory")?;
+                return Ok((name, File::from(fd)));
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => return Err(error).context("creating staged socket directory"),
+        }
+    }
+    bail!("could not allocate staged socket directory")
+}
+
+#[cfg(feature = "compio")]
 async fn remove_stale<S>(
-    path: &Path,
+    dir: BorrowedFd<'_>,
+    name: &str,
     uid: u32,
     connect: impl Future<Output = std::result::Result<io::Result<S>, ()>>,
 ) -> Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("examining existing socket path"),
+    let stat = match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => {
+            return Err(io::Error::from(error)).context("examining existing socket path");
+        }
     };
-    check_socket(&metadata, uid)?;
+    check_socket_stat(&stat, uid)?;
 
     match connect.await {
-        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
-            unlink_if_same(path, metadata.dev(), metadata.ino())?;
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            let (device, inode) = stat_identity(&stat);
+            unlink_if_same(dir, name, device, inode)?;
             Ok(())
         }
-        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => bail!("socket may belong to a live daemon"),
     }
 }
 
-fn unlink_if_same(path: &Path, device: u64, inode: u64) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata)
-            if metadata.file_type().is_socket()
-                && metadata.dev() == device
-                && metadata.ino() == inode =>
+#[allow(clippy::unnecessary_cast)]
+fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn unlink_if_same(dir: BorrowedFd<'_>, name: &str, device: u64, inode: u64) -> io::Result<()> {
+    match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                == rustix::fs::FileType::Socket
+                && stat_identity(&stat) == (device, inode) =>
         {
-            fs::remove_file(path)
+            rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()).map_err(io::Error::from)
         }
         Ok(_) => Err(io::Error::other("socket path identity changed")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(io::Error::from(error)),
     }
 }
 
 pub struct SocketListener<'a, L> {
     instance: &'a Instance<'a>,
     listener: L,
-    path: PathBuf,
+    name: &'static str,
     device: u64,
     inode: u64,
 }
@@ -516,19 +697,22 @@ impl CompioBoundSocket<'_> {
 
 impl<L> Drop for SocketListener<'_, L> {
     fn drop(&mut self) {
-        let _ = unlink_if_same(&self.path, self.device, self.inode);
+        let _ = unlink_if_same(
+            self.instance.runtime.directory.as_fd(),
+            self.name,
+            self.device,
+            self.inode,
+        );
     }
 }
 
 #[cfg(target_os = "macos")]
 mod macos_acl {
-    use std::ffi::{CString, c_int, c_void};
+    use std::ffi::{c_int, c_void};
     use std::io;
     use std::os::fd::{AsRawFd, BorrowedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
 
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Result, bail};
     use nix::errno::Errno;
 
     type AclT = *mut c_void;
@@ -559,7 +743,6 @@ mod macos_acl {
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: c_int, acl_type: AclTypeT) -> AclT;
-        fn acl_get_link_np(path_p: *const std::ffi::c_char, acl_type: AclTypeT) -> AclT;
         fn acl_get_entry(acl: AclT, entry_id: c_int, entry_p: *mut AclEntryT) -> c_int;
         fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut AclTagT) -> c_int;
         fn acl_get_permset(entry_d: AclEntryT, permset_p: *mut AclPermsetT) -> c_int;
@@ -582,17 +765,6 @@ mod macos_acl {
 
     pub(super) fn check_private(fd: BorrowedFd<'_>, context: &str) -> Result<()> {
         let Some(acl) = fetch_fd_acl(fd, context)? else {
-            return Ok(());
-        };
-        inspect_entries(acl.0, false, context)
-    }
-
-    pub(super) fn check_private_path(path: &Path, context: &str) -> Result<()> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .with_context(|| format!("invalid path for {context}"))?;
-        // SAFETY: `c_path` is NUL-terminated; `ACL_TYPE_EXTENDED` is valid on macOS.
-        let raw = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
-        let Some(acl) = wrap_acl(raw, context)? else {
             return Ok(());
         };
         inspect_entries(acl.0, false, context)

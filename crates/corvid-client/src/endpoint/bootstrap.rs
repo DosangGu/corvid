@@ -8,8 +8,14 @@ use uuid::Uuid;
 
 use super::{RemoteHost, relay_failure};
 
-const MACOS_SCRIPT: &str = include_str!("bootstrap_macos.sh");
-const LINUX_SCRIPT: &str = include_str!("bootstrap.sh");
+const MACOS_SCRIPT: &str = concat!(
+    include_str!("bootstrap_macos.sh"),
+    include_str!("bootstrap_common.sh")
+);
+const LINUX_SCRIPT: &str = concat!(
+    include_str!("bootstrap_linux.sh"),
+    include_str!("bootstrap_common.sh")
+);
 const WINDOWS_SCRIPT: &str = include_str!("bootstrap_windows.ps1");
 const WINDOWS_INSTALL: &str = include_str!("install_windows.ps1");
 const WINDOWS_PROBE: &str = r#"
@@ -1096,5 +1102,34 @@ mod tests {
         assert!(validate_plugin_command_args(&["list", "; rm -rf /"]).is_err());
         assert!(validate_plugin_command_args(&["list", "$(whoami)"]).is_err());
         assert!(validate_plugin_command_args(&["list", "bad\narg"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bootstrap_scripts_pass_sh_syntax_check() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        for (name, script) in [("linux", LINUX_SCRIPT), ("macos", MACOS_SCRIPT)] {
+            let mut child = Command::new("sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{name} bootstrap script failed sh -n: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

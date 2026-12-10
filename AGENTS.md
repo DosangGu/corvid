@@ -9,6 +9,11 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-daemon/`: PTYs and daemon services.
 - `crates/corvid-client/`: IPC and TTY client.
 - `crates/corvid-core/`: domain types.
+- `crates/corvid-vt/`: virtual terminal wrapper and sidecar OSC framers.
+- `crates/corvid-hub/`: local plugin Hub JSON/NDJSON bridge.
+- `crates/corvid-extension-host/`: plugin process host and permissions.
+- `crates/corvid-plugin-sdk/`: Rust SDK for external Corvid plugins.
+- `crates/corvid-sandbox/`: sandbox helpers for plugin and tool execution.
 - `crates/corvid-companion/`: controller state.
 - `crates/corvid-presentation/`: shared presentation clients.
 - `crates/corvid-protocol/`: Protobuf schemas and local transport.
@@ -17,6 +22,7 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-desktop/`: Corvid Desktop GUI.
 - `crates/corvid-agent-deck/` & `crates/corvid-agent-deck-core/`: Agent Deck UI and core state.
 - `plugins/agent-deck/`: separately launched Corvid Agent Deck binary.
+- `plugins/ai-agents/`: bundled AI agents plugin.
 - `deploy/cargo-desktop/`: Desktop/installer packaging helper.
 - `spikes/terminal/`: VT engine benchmark helper.
 
@@ -80,6 +86,7 @@ Read the relevant guide before making changes in that area:
 | IPC, Protobuf schema, SSH transport, or snapshot/watch sync | [docs/architecture/protocol.md](docs/architecture/protocol.md) |
 | PTYs, terminal emulation, rendering, input, or overload | [docs/architecture/terminal-runtime.md](docs/architecture/terminal-runtime.md) |
 | Provider adapters, hooks, AgentMonitor, or WezTerm focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
+| Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/guides/plugins.md](docs/guides/plugins.md) |
 | Rust style, naming, testing conventions, or acceptance matrix | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
 | Commits, PRs, TODO-to-issue format, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
 | Desktop or TUI user-facing workflows and UX parity | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |

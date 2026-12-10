@@ -1,15 +1,24 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, ensure};
-use corvid_async::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use compio::io::util::Splittable;
+use compio::io::{AsyncRead, AsyncWrite};
 use corvid_async::task::JoinSet;
 use corvid_async::time::timeout;
 use corvid_async::{mpsc, oneshot};
+#[cfg(windows)]
+use corvid_protocol::local::connect_named;
+#[cfg(not(windows))]
+use corvid_protocol::local::connect_presentation;
+use corvid_protocol::local::{
+    AcceptOptions, LocalClientStream, LocalListener, accept_session, client_peer_pid,
+};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{DesktopAgentFocused, FocusDesktopAgent, PresentedRunKey};
 use corvid_protocol::{
-    COMMAND_TIMEOUT, FrameReader, FrameRole, FrameWriter, PeerRole, ProtocolFault, accept_hello,
+    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, PeerRole, ProtocolFault,
     check_hello_result, hello,
 };
-use std::time::Duration;
 use uuid::Uuid;
 
 const CAPABILITY: &str = "desktop_focus.v1";
@@ -20,10 +29,6 @@ const PIPE_PREFIX: &str = "corvid-desktop-focus-v1";
 #[cfg(windows)]
 const ROUTED_PREFIX: &str = "corvid-desktop-route-v1";
 const MAX_PEERS: usize = 4;
-
-trait Duplex: AsyncRead + AsyncWrite + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Unpin> Duplex for T {}
-type Stream = Box<dyn Duplex>;
 
 pub struct FocusRequest {
     pub run: PresentedRunKey,
@@ -84,15 +89,20 @@ impl FocusFailure {
     }
 }
 
-async fn frames(
-    stream: Stream,
+async fn frames<S>(
+    stream: S,
 ) -> Result<(
-    FrameReader<ReadHalf<Stream>>,
-    FrameWriter<WriteHalf<Stream>>,
-)> {
-    let (read, write) = corvid_async::io::split(stream);
-    let writer = FrameWriter::start(write, FrameRole::StructuredOnly).await?;
-    let reader = FrameReader::start(read, FrameRole::StructuredOnly).await?;
+    CompioFrameReader<S::ReadHalf>,
+    CompioFrameWriter<S::WriteHalf>,
+)>
+where
+    S: Splittable,
+    S::ReadHalf: AsyncRead,
+    S::WriteHalf: AsyncWrite,
+{
+    let (read, write) = stream.split();
+    let writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
+    let reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
     Ok((reader, writer))
 }
 
@@ -157,13 +167,18 @@ fn missing_endpoint(error: &anyhow::Error) -> bool {
     })
 }
 
-async fn request_on_stream(
-    stream: Stream,
+async fn request_on_stream<S>(
+    stream: S,
     controller: Uuid,
     run: PresentedRunKey,
     routed: bool,
     handoff: impl Future<Output = ()>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: Splittable,
+    S::ReadHalf: AsyncRead,
+    S::WriteHalf: AsyncWrite,
+{
     let (mut reader, mut writer) = frames(stream).await?;
     let capability = if routed {
         ROUTED_CAPABILITY
@@ -216,38 +231,32 @@ async fn request_on_stream(
 }
 
 #[cfg(windows)]
-async fn connect(controller: Uuid, routed: bool) -> Result<(Stream, Option<u32>)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+async fn connect(controller: Uuid, routed: bool) -> Result<(LocalClientStream, Option<u32>)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     let prefix = if routed { ROUTED_PREFIX } else { PIPE_PREFIX };
-    let pipe =
-        corvid_protocol::windows::open_scoped(prefix, &controller.simple().to_string()).await?;
-    let mut pid = 0;
-    ensure!(
-        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0 && pid != 0,
-        "could not identify the Desktop process"
-    );
+    let pipe = connect_named(
+        std::path::Path::new(""),
+        prefix,
+        &controller.simple().to_string(),
+    )
+    .await?;
+    let pid = client_peer_pid(&pipe).context("could not identify the Desktop process")?;
     // On a click, Deck can pass its foreground permission to the private
     // endpoint's actual owner. The Desktop UI reports any refusal to activate.
     unsafe { AllowSetForegroundWindow(pid) };
-    Ok((Box::new(corvid_async::io::adapt(pipe)), Some(pid)))
+    Ok((pipe, Some(pid)))
 }
 
 #[cfg(not(windows))]
-async fn connect(controller: Uuid, routed: bool) -> Result<(Stream, Option<u32>)> {
-    use corvid_protocol::unix::{RuntimeDir, SocketRole, peer_pid};
-
+async fn connect(controller: Uuid, routed: bool) -> Result<(LocalClientStream, Option<u32>)> {
     let path = socket(controller, routed)?;
     if !path.try_exists()? {
         return Err(EndpointUnavailable.into());
     }
-    let stream = RuntimeDir::open(&path)?
-        .connect(SocketRole::Presentation)
-        .await?;
-    let pid = peer_pid(&stream).ok();
-    Ok((Box::new(corvid_async::io::adapt(stream)), pid))
+    let stream = connect_presentation(&path, "").await?;
+    let pid = client_peer_pid(&stream).ok();
+    Ok((stream, pid))
 }
 
 #[cfg(not(windows))]
@@ -300,41 +309,35 @@ async fn serve_scope(
     listening: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
     #[cfg(windows)]
-    let mut listener = corvid_protocol::windows::PipeListener::bind_scoped(
+    let listener = LocalListener::bind_named(
+        std::path::Path::new(""),
         if routed { ROUTED_PREFIX } else { PIPE_PREFIX },
         &controller.simple().to_string(),
-    )?;
+    )
+    .await?;
     #[cfg(not(windows))]
-    use corvid_protocol::unix::{RuntimeDir, SocketRole};
-    #[cfg(not(windows))]
-    let directory = RuntimeDir::create_all(&socket(controller, routed)?)?;
-    #[cfg(not(windows))]
-    let instance = directory.lock_instance()?;
-    #[cfg(not(windows))]
-    let listener = instance.bind(SocketRole::Presentation).await?;
+    let listener = LocalListener::bind_presentation(&socket(controller, routed)?, "").await?;
     if let Some(listening) = listening {
         let _ = listening.send(());
     }
     let mut peers = JoinSet::new();
+    let mut incoming = std::pin::pin!(listener.accept());
     loop {
         corvid_async::select! {
             _ = focus.closed() => return Ok(()),
             _ = peers.join_next() if !peers.is_empty() => {}
-            connected = listener.accept() if peers.len() < MAX_PEERS => {
-                #[cfg(windows)]
+            connected = &mut incoming if peers.len() < MAX_PEERS => {
+                incoming.set(listener.accept());
                 let stream = connected?;
-                #[cfg(not(windows))]
-                let Some(stream) = connected? else { continue };
                 #[cfg(target_os = "macos")]
-                let peer_pid = corvid_protocol::unix::peer_pid(&stream).ok();
+                let peer_pid = corvid_protocol::local::server_peer_pid(&stream).ok();
                 #[cfg(not(target_os = "macos"))]
                 let peer_pid = None;
                 let focus = focus.clone();
                 peers.spawn(async move {
                     let wait = if routed { ROUTED_TIMEOUT } else { COMMAND_TIMEOUT };
                     let _ = timeout(wait, exchange(
-                        Box::new(corvid_async::io::adapt(stream)), host, controller, epoch, routed, focus,
-                        peer_pid,
+                        stream, host, controller, epoch, routed, focus, peer_pid,
                     )).await;
                 });
             }
@@ -342,36 +345,34 @@ async fn serve_scope(
     }
 }
 
-async fn exchange(
-    stream: Stream,
+async fn exchange<S>(
+    stream: S,
     host: Uuid,
     controller: Uuid,
     epoch: Uuid,
     routed: bool,
     focus: mpsc::Sender<FocusRequest>,
     peer_pid: Option<u32>,
-) -> Result<()> {
-    let (mut reader, mut writer) = frames(stream).await?;
-    let greeting = reader
-        .next_envelope()
-        .await?
-        .context("missing Desktop focus Hello")?;
-    let (session, reply) = accept_hello(
-        &greeting,
-        PeerRole::Presentation,
-        &host.to_string(),
-        &epoch.to_string(),
-        &[if routed {
-            ROUTED_CAPABILITY
-        } else {
-            CAPABILITY
-        }],
-    )?;
-    ensure!(
-        session.controller_id.as_deref() == Some(controller.to_string().as_str()),
-        "wrong controller"
-    );
-    writer.envelope(&reply).await?;
+) -> Result<()>
+where
+    S: Splittable,
+    S::ReadHalf: AsyncRead,
+    S::WriteHalf: AsyncWrite,
+{
+    let host_str = host.to_string();
+    let epoch_str = epoch.to_string();
+    let controller_str = controller.to_string();
+    let caps = [if routed {
+        ROUTED_CAPABILITY
+    } else {
+        CAPABILITY
+    }];
+    let mut options = AcceptOptions::new(PeerRole::Presentation, &host_str, &epoch_str, &caps);
+    options.expected_controller_id = Some(&controller_str);
+    let accepted = accept_session(stream, options).await?;
+    let session = accepted.session;
+    let mut reader = accepted.reader;
+    let mut writer = accepted.writer;
     let request = reader
         .next_envelope()
         .await?
@@ -425,6 +426,14 @@ async fn exchange(
 mod tests {
     use super::*;
 
+    async fn tcp_pair() -> Result<(compio::net::TcpStream, compio::net::TcpStream)> {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (client, (server, _)) =
+            corvid_async::try_join!(compio::net::TcpStream::connect(addr), listener.accept())?;
+        Ok((client, server))
+    }
+
     #[compio::test]
     async fn routed_focus_carries_the_requested_daemon_epoch_to_desktop() -> Result<()> {
         let host = Uuid::new_v4();
@@ -434,10 +443,10 @@ mod tests {
             remote_epoch: Uuid::new_v4().to_string(),
             agent_run_id: Uuid::new_v4().to_string(),
         };
-        let (client, server) = corvid_async::io::fixture_pair().unwrap();
+        let (client, server) = tcp_pair().await?;
         let (send, mut received) = mpsc::channel(1);
         let listen = corvid_async::task::spawn(exchange(
-            Box::new(server),
+            server,
             host,
             controller,
             controller,
@@ -445,7 +454,7 @@ mod tests {
             send,
             Some(123),
         ));
-        let request = request_on_stream(Box::new(client), controller, run.clone(), true, async {});
+        let request = request_on_stream(client, controller, run.clone(), true, async {});
         let confirm = async {
             let request = received.recv().await.expect("missing routed request");
             assert_eq!(request.run, run);
@@ -479,18 +488,11 @@ mod tests {
             remote_epoch: epoch.to_string(),
             agent_run_id: Uuid::new_v4().to_string(),
         };
-        let (client, server) = corvid_async::io::fixture_pair().unwrap();
+        let (client, server) = tcp_pair().await?;
         let (send, mut received) = mpsc::channel(1);
-        let listen = corvid_async::task::spawn(exchange(
-            Box::new(server),
-            host,
-            controller,
-            epoch,
-            false,
-            send,
-            None,
-        ));
-        let request = request_on_stream(Box::new(client), controller, run.clone(), false, async {});
+        let listen =
+            corvid_async::task::spawn(exchange(server, host, controller, epoch, false, send, None));
+        let request = request_on_stream(client, controller, run.clone(), false, async {});
         let confirm = async {
             let request = received.recv().await.context("missing focus request")?;
             assert_eq!(request.run, run);
@@ -503,24 +505,17 @@ mod tests {
         .await??;
         listen.await??;
 
-        let (client, server) = corvid_async::io::fixture_pair().unwrap();
+        let (client, server) = tcp_pair().await?;
         let (send, mut received) = mpsc::channel(1);
-        let listen = corvid_async::task::spawn(exchange(
-            Box::new(server),
-            host,
-            controller,
-            epoch,
-            false,
-            send,
-            None,
-        ));
+        let listen =
+            corvid_async::task::spawn(exchange(server, host, controller, epoch, false, send, None));
         let mismatched = PresentedRunKey {
             host_id: Uuid::new_v4().to_string(),
             ..run
         };
         let error = timeout(
             COMMAND_TIMEOUT,
-            request_on_stream(Box::new(client), controller, mismatched, false, async {}),
+            request_on_stream(client, controller, mismatched, false, async {}),
         )
         .await?
         .expect_err("another host's identically keyed agent must not focus");

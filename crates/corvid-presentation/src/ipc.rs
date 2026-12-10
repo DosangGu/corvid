@@ -8,7 +8,9 @@ use corvid_async::{mpsc, oneshot, watch};
 use corvid_companion::{PresentationAddress, PresentationClient};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{GetPresentationSlots, LocalActivation, PresentedBinding};
+use corvid_protocol::wire::{
+    GetPresentationSlots, LocalActivation, Ping, PresentedBinding, WaitPresentationChange,
+};
 use uuid::Uuid;
 
 use crate::model::Snapshot;
@@ -16,6 +18,8 @@ use crate::model::Snapshot;
 const REFRESH: Duration = Duration::from_millis(700);
 const RETRY: Duration = Duration::from_secs(1);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const WATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const PRESENTATION_WATCH_CAPABILITY: &str = "presentation_watch.v1";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Link {
@@ -138,7 +142,7 @@ impl Worker {
     async fn run(&mut self, address: &PresentationAddress) {
         loop {
             let error = match PresentationClient::connect(address).await {
-                Ok(client) => match self.follow(client).await {
+                Ok(client) => match self.follow(address, client).await {
                     Ok(()) => return,
                     Err(error) => error,
                 },
@@ -149,44 +153,122 @@ impl Worker {
         }
     }
 
-    async fn follow(&mut self, mut client: PresentationClient) -> Result<()> {
+    async fn follow(
+        &mut self,
+        address: &PresentationAddress,
+        mut client: PresentationClient,
+    ) -> Result<()> {
         let link = Uuid::new_v4();
-        self.refresh(&mut client, link).await?;
-        let mut refresh_at = Instant::now() + REFRESH;
-        loop {
-            let periodic = async {
-                {
+        let supports_watch = client
+            .session()
+            .capabilities
+            .iter()
+            .any(|cap| cap == PRESENTATION_WATCH_CAPABILITY);
+        if supports_watch {
+            let watch_client = timeout(QUERY_TIMEOUT, PresentationClient::connect(address))
+                .await
+                .context("connecting presentation watch client timed out")??;
+            ensure!(
+                watch_client.session().host_id == client.session().host_id
+                    && watch_client.session().server_epoch == client.session().server_epoch,
+                "companion session changed during watch setup"
+            );
+            let (watch_client, initial_rev) =
+                wait_presentation_change(watch_client, 0, QUERY_TIMEOUT).await;
+            let mut revision = initial_rev.context("initial presentation revision probe")?;
+            self.refresh(&mut client, link).await?;
+
+            let mut wait = std::pin::pin!(wait_presentation_change(
+                watch_client,
+                revision,
+                WATCH_WAIT_TIMEOUT
+            ));
+            loop {
+                let mut should_refresh = false;
+                let completion = corvid_async::select! {
+                    command = self.commands.recv() => {
+                        let Some(command) = command else { return Ok(()) };
+                        should_refresh = true;
+                        if !self.display.borrow().accepts(&command) || *self.page.borrow() != command.page {
+                            Some(Completion {
+                                id: command.id,
+                                message: "Display changed. Review the updated slots and try again.".to_owned(),
+                                failed: true,
+                                paired: None,
+                            })
+                        } else {
+                            Some(self.execute(&mut client, command).await?)
+                        }
+                    }
+                    change = self.page.changed() => {
+                        if change.is_err() {
+                            return Ok(());
+                        }
+                        should_refresh = true;
+                        None
+                    }
+                    (watch_client, changed) = &mut wait => {
+                        let next_rev = changed?;
+                        if next_rev > revision {
+                            revision = next_rev;
+                            should_refresh = true;
+                        } else {
+                            let ping = timeout(QUERY_TIMEOUT, client.request(Body::Ping(Ping {})))
+                                .await
+                                .context("presentation keepalive ping timed out")??;
+                            ensure!(matches!(ping, Body::Pong(_)), "unexpected ping response");
+                            if next_rev == 0 {
+                                sleep(REFRESH).await;
+                            }
+                        }
+                        wait.set(wait_presentation_change(watch_client, revision, WATCH_WAIT_TIMEOUT));
+                        None
+                    }
+                };
+                if should_refresh {
+                    let refreshed = self.refresh(&mut client, link).await;
+                    if let Some(completion) = completion {
+                        self.publish(|display| display.completion = Some(completion));
+                    }
+                    refreshed?;
+                }
+            }
+        } else {
+            self.refresh(&mut client, link).await?;
+            let mut refresh_at = Instant::now() + REFRESH;
+            loop {
+                let periodic = async {
                     sleep_until(refresh_at).await;
                     refresh_at = Instant::now() + REFRESH;
-                }
-            };
-            let completion = corvid_async::select! {
-                command = self.commands.recv() => {
-                    let Some(command) = command else { return Ok(()) };
-                    if !self.display.borrow().accepts(&command) || *self.page.borrow() != command.page {
-                        Some(Completion {
-                            id: command.id,
-                            message: "Display changed. Review the updated slots and try again.".to_owned(),
-                            failed: true,
-                            paired: None,
-                        })
-                    } else {
-                        Some(self.execute(&mut client, command).await?)
+                };
+                let completion = corvid_async::select! {
+                    command = self.commands.recv() => {
+                        let Some(command) = command else { return Ok(()) };
+                        if !self.display.borrow().accepts(&command) || *self.page.borrow() != command.page {
+                            Some(Completion {
+                                id: command.id,
+                                message: "Display changed. Review the updated slots and try again.".to_owned(),
+                                failed: true,
+                                paired: None,
+                            })
+                        } else {
+                            Some(self.execute(&mut client, command).await?)
+                        }
                     }
-                }
-                change = self.page.changed() => {
-                    if change.is_err() {
-                        return Ok(());
+                    change = self.page.changed() => {
+                        if change.is_err() {
+                            return Ok(());
+                        }
+                        None
                     }
-                    None
+                    _ = periodic => None,
+                };
+                let refreshed = self.refresh(&mut client, link).await;
+                if let Some(completion) = completion {
+                    self.publish(|display| display.completion = Some(completion));
                 }
-                _ = periodic => None,
-            };
-            let refreshed = self.refresh(&mut client, link).await;
-            if let Some(completion) = completion {
-                self.publish(|display| display.completion = Some(completion));
+                refreshed?;
             }
-            refreshed?;
         }
     }
 
@@ -257,7 +339,10 @@ pub async fn execute_presentation_command(
     body: Body,
 ) -> Result<Completion> {
     let expected = Expected::for_request(&body)?;
-    let result = match client.request(body).await {
+    let reply = timeout(QUERY_TIMEOUT, client.request(body))
+        .await
+        .context("presentation command timed out")?;
+    let result = match reply {
         Ok(reply) => {
             let paired = match &reply {
                 Body::ClientBindingRegistered(binding) => Some(PresentedBinding {
@@ -289,6 +374,27 @@ pub async fn execute_presentation_command(
         failed: false,
         paired,
     })
+}
+
+async fn wait_presentation_change(
+    mut client: PresentationClient,
+    after_revision: u64,
+    wait_timeout: Duration,
+) -> (PresentationClient, Result<u64>) {
+    let result = match timeout(
+        wait_timeout,
+        client.request(Body::WaitPresentationChange(WaitPresentationChange {
+            after_revision,
+        })),
+    )
+    .await
+    {
+        Ok(Ok(Body::PresentationChanged(changed))) => Ok(changed.revision),
+        Ok(Ok(_)) => Err(anyhow::anyhow!("unexpected presentation watch response")),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(anyhow::anyhow!("presentation watch timed out")),
+    };
+    (client, result)
 }
 
 pub fn failed_link(error: &anyhow::Error) -> Link {

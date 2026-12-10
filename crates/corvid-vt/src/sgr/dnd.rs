@@ -1,9 +1,8 @@
-use std::collections::VecDeque;
-
 use corvid_protocol::dnd::{MAX_DND_MIME_BYTES, MAX_DND_MIMES};
 use corvid_protocol::wire::TerminalDndRequest;
 
-const FRAME_LIMIT: usize = 4096;
+use super::framer::OscFramer;
+
 const MAX_PENDING_REQUESTS: usize = 16;
 const MAX_CHUNK_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -15,8 +14,7 @@ pub(super) enum Event {
 
 #[derive(Default)]
 pub(super) struct DndState {
-    tail: VecDeque<u8>,
-    awaiting_st: Option<Osc72Frame>,
+    framer: OscFramer<Osc72Frame>,
     chunk_meta: Option<String>,
     chunk_payload: String,
     accept_mimes: Vec<String>,
@@ -41,41 +39,22 @@ enum DndCommand {
 
 impl DndState {
     pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(frame) = self.awaiting_st.take()
-            && bytes.first() == Some(&b'\\')
-        {
+        let osc = matches!(event, Some(Event::Osc));
+        let (prefix, suffix) = self.framer.advance(bytes, osc, decode_osc72_frame);
+        if let Some(frame) = prefix {
             self.apply_frame(frame);
         }
-
-        let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
-        let excess = (self.tail.len() + bytes.len()).saturating_sub(FRAME_LIMIT);
-        self.tail.drain(..excess);
-        self.tail.extend(bytes);
-
-        match event {
-            Some(Event::Osc) => {
-                let Some((frame, complete)) = self.decode() else {
-                    return;
-                };
-                if complete {
-                    self.apply_frame(frame);
-                } else {
-                    self.awaiting_st = Some(frame);
-                }
-            }
-            Some(Event::Reset) => {
-                self.awaiting_st = None;
-                self.chunk_meta = None;
-                self.chunk_payload.clear();
-                self.accept_mimes.clear();
-                self.machine_id = None;
-                self.last_offer_op = None;
-                self.pending_requests.clear();
-            }
-            None => {}
+        if let Some(frame) = suffix {
+            self.apply_frame(frame);
+        }
+        if matches!(event, Some(Event::Reset)) {
+            self.framer.reset();
+            self.chunk_meta = None;
+            self.chunk_payload.clear();
+            self.accept_mimes.clear();
+            self.machine_id = None;
+            self.last_offer_op = None;
+            self.pending_requests.clear();
         }
     }
 
@@ -92,32 +71,6 @@ impl DndState {
 
     pub(super) fn take_requests(&mut self) -> Vec<TerminalDndRequest> {
         std::mem::take(&mut self.pending_requests)
-    }
-
-    fn decode(&mut self) -> Option<(Osc72Frame, bool)> {
-        let (terminator, body) = self.tail.make_contiguous().split_last()?;
-        let complete = match terminator {
-            b'\x07' => true,
-            b'\x1b' => false,
-            _ => return None,
-        };
-        let start = body.iter().rposition(|byte| *byte == b'\x1b')?;
-        let body = body[start..].strip_prefix(b"\x1b]")?;
-        if body.len() + 4 > FRAME_LIMIT {
-            return None;
-        }
-        let raw = std::str::from_utf8(body).ok()?;
-        let rest = raw.strip_prefix("72;")?;
-        let (meta, payload) = rest.split_once(';').unwrap_or((rest, ""));
-        let more = meta.split(':').any(|pair| pair == "m=1");
-        Some((
-            Osc72Frame {
-                meta: meta.to_owned(),
-                payload: payload.to_owned(),
-                more,
-            },
-            complete,
-        ))
     }
 
     fn apply_frame(&mut self, frame: Osc72Frame) {
@@ -171,6 +124,18 @@ impl DndState {
             }
         }
     }
+}
+
+fn decode_osc72_frame(body: &[u8]) -> Option<Osc72Frame> {
+    let raw = std::str::from_utf8(body).ok()?;
+    let rest = raw.strip_prefix("72;")?;
+    let (meta, payload) = rest.split_once(';').unwrap_or((rest, ""));
+    let more = meta.split(':').any(|pair| pair == "m=1");
+    Some(Osc72Frame {
+        meta: meta.to_owned(),
+        payload: payload.to_owned(),
+        more,
+    })
 }
 
 fn parse_osc72(meta: &str, payload: &str) -> Option<DndCommand> {

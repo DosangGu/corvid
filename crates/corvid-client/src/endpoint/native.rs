@@ -294,11 +294,11 @@ async fn serve(request: ConnectRequest) {
         Target::Presentation(address) => {
             let negotiate = compio::time::timeout(COMMAND_TIMEOUT, async {
                 #[cfg(unix)]
-                let stream = compio_connection::open(&address, SocketRole::Presentation)
+                let stream = corvid_protocol::local::connect_presentation(&address, "")
                     .await
                     .context("CompanionUnavailable")?;
                 #[cfg(windows)]
-                let stream = corvid_protocol::windows::open_compio_pipe(&address)
+                let stream = corvid_protocol::local::connect_presentation(Path::new(""), &address)
                     .await
                     .context("CompanionUnavailable")?;
                 LocalConnection::establish(stream, peer, capabilities, controller).await

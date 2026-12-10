@@ -556,18 +556,32 @@ pub fn pane_name(id: Uuid, index: usize, titles: &HashMap<Uuid, String>) -> Stri
         .unwrap_or_else(|| format!("Pane {}", index + 1))
 }
 
-pub fn clean_title(text: &str) -> String {
+pub fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control() || is_bidi_format_char(ch)
+}
+
+pub fn sanitize_for_terminal_display(text: &str, max_bytes: Option<usize>) -> String {
     let mut result = String::new();
-    for ch in text.chars().filter(|ch| {
-        !ch.is_control()
-            && !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }) {
-        if result.len() + ch.len_utf8() > MAX_LABEL {
+    for ch in text.chars().filter(|ch| !is_unsafe_display_char(*ch)) {
+        if let Some(limit) = max_bytes
+            && result.len() + ch.len_utf8() > limit
+        {
             break;
         }
         result.push(ch);
     }
     result
+}
+
+pub fn clean_title(text: &str) -> String {
+    sanitize_for_terminal_display(text, Some(MAX_LABEL))
 }
 
 impl Node {
@@ -707,20 +721,8 @@ impl Limits {
     }
 }
 
-fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn validate_label(label: &str) -> Result<(), InvalidLayout> {
-    if label.is_empty()
-        || label.len() > MAX_LABEL
-        || label
-            .chars()
-            .any(|ch| char::is_control(ch) || is_bidi_format_char(ch))
-    {
+    if label.is_empty() || label.len() > MAX_LABEL || label.chars().any(is_unsafe_display_char) {
         return Err(InvalidLayout);
     }
     Ok(())

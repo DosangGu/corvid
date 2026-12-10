@@ -84,11 +84,11 @@ impl Agents {
         notifications: &[TerminalNotification],
     ) -> bool {
         self.osc
-            .record_terminal_notifications(terminal_id, location, notifications, None, false)
+            .record_terminal_notifications(terminal_id, location, notifications)
     }
 
     pub(crate) fn record_terminal_input(&mut self, terminal_id: Uuid) -> bool {
-        self.osc.record_terminal_input(terminal_id, None)
+        self.osc.record_terminal_input(terminal_id)
     }
 
     pub(crate) fn retire_osc_terminal(

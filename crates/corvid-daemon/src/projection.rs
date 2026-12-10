@@ -2,7 +2,7 @@ use corvid_core::agent::{
     Activity, Attention, AttentionCause, Confidence, EndReason, Evidence, Lifecycle,
     ProcessLiveness, Provider, RequestKind, RequestStatus, Source,
 };
-use corvid_core::agent::{AgentRun, PromptObservation, ResponseOutcome};
+use corvid_core::agent::{AgentRun, ResponseOutcome};
 use corvid_core::layout::{Axis, Layout, Location, Node};
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
@@ -12,7 +12,7 @@ use corvid_protocol::wire::{
     InputRequestKind, InputRequestStatus, LayoutNodeState, SnapshotEntity, SplitAxis, SplitState,
     TabState, ViewSelection, WorkspaceState,
 };
-use corvid_protocol::wire::{AgentInfo, AgentResponse, AgentState, RequestState};
+use corvid_protocol::wire::{AgentInfo, AgentResponse, AgentState};
 
 use crate::publication::{Group, Projection};
 
@@ -99,25 +99,11 @@ pub(crate) fn selection(location: Location) -> ViewSelection {
 }
 
 pub(crate) fn agent(run: &AgentRun, summary: AgentInfo) -> Vec<SnapshotEntity> {
-    let mut entries = Vec::with_capacity(1 + run.requests.len() + run.attention.len());
+    let mut entries = Vec::with_capacity(1 + run.attention.len());
     let run_id = &summary.agent_run_id;
-    for request in run.requests.values() {
-        entries.push(entry(Body::Request(RequestState {
-            agent_run_id: run_id.clone(),
-            request_id: request.id.to_string(),
-            kind: request_kind(request.kind) as i32,
-            status: request_status(request.state.value) as i32,
-            evidence: Some(evidence(&request.state.evidence)),
-        })));
-    }
     for record in run.attention.values() {
         let mut state = attention(record, run_id);
-        if record
-            .request_id
-            .is_some_and(|id| !run.requests.contains_key(&id))
-        {
-            state.request_id = None;
-        }
+        state.request_id = None;
         entries.push(entry(Body::Attention(state)));
     }
     entries.push(entry(Body::Agent(Box::new(agent_state(run, summary)))));
@@ -203,19 +189,6 @@ pub(crate) fn attention(record: &Attention, run: &str) -> AttentionState {
     }
 }
 
-pub(crate) fn prompt_observation(run: &AgentRun) -> i32 {
-    use corvid_protocol::wire::PromptObservation as Wire;
-
-    (match run.prompt_observation() {
-        Some(PromptObservation::Submitted) => Wire::Submitted,
-        Some(PromptObservation::Responded) => Wire::Responded,
-        Some(PromptObservation::ModelRequested) => Wire::ModelRequested,
-        Some(PromptObservation::ModelAttemptFinished) => Wire::ModelAttemptFinished,
-        Some(PromptObservation::ToolExecuted) => Wire::ToolExecuted,
-        None => Wire::Unspecified,
-    }) as i32
-}
-
 fn agent_state(run: &AgentRun, summary: AgentInfo) -> AgentState {
     let response = match run
         .recent_response
@@ -241,10 +214,10 @@ fn agent_state(run: &AgentRun, summary: AgentInfo) -> AgentState {
             .recent_response
             .as_ref()
             .map(|response| evidence(&response.evidence)),
-        active_turns: run.active_turns.len() as u32,
-        active_work_items: run.work.len() as u32,
+        active_turns: 0,
+        active_work_items: 0,
         response: response as i32,
-        parent_run_id: run.identity.parent_run_id.map(|id| id.to_string()),
+        parent_run_id: None,
     }
 }
 

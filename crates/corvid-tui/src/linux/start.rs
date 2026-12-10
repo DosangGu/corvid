@@ -48,5 +48,3 @@ pub(crate) async fn upgrade(path: &Path) -> Result<()> {
 pub(crate) async fn desktop_handoff(path: &Path, host: Uuid, epoch: Uuid) -> Result<()> {
     unix::desktop_handoff(path, host, epoch, |_| crate::local_daemon_executable()).await
 }
-
-pub(super) use unix::upgrade_managed;

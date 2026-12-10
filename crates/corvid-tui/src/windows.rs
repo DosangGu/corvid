@@ -1,61 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::Result;
-use clap::{Subcommand, ValueEnum};
-use corvid_client::{AttachOptions, check_tty, host, ping, runtime_path};
+use corvid_client::{AttachOptions, check_tty};
 use uuid::Uuid;
 
 use corvid_client::daemon_control::{state_path, windows as daemon};
 pub(crate) use daemon::daemon_image;
-
-#[derive(Subcommand)]
-pub(super) enum Command {
-    /// Run a local Corvid daemon in the foreground.
-    Daemon {
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        autostarted: bool,
-    },
-    /// Start or reuse the local background daemon.
-    EnsureDaemon {
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        ssh: bool,
-    },
-    /// Replace the background daemon while preserving hosted terminals.
-    Upgrade {
-        #[arg(long, hide = true)]
-        managed_ssh_from: Option<String>,
-        #[arg(long)]
-        expected_host: Option<Uuid>,
-        #[arg(long, hide = true)]
-        ssh: bool,
-    },
-    /// Attach to a terminal workspace.
-    Attach {
-        #[command(flatten)]
-        common: crate::attach_args::CommonAttachArgs,
-    },
-    /// Query the local daemon.
-    Control {
-        #[arg(long, conflicts_with = "request")]
-        stdio: bool,
-        #[arg(value_enum, required_unless_present = "stdio")]
-        request: Option<ControlRequest>,
-    },
-    /// Relay the interactive protocol over SSH stdio.
-    #[command(hide = true)]
-    TerminalRelay,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub(super) enum ControlRequest {
-    Host,
-    Ping,
-}
 
 pub(super) async fn start(runtime: Option<PathBuf>) -> Result<u32> {
     start_attach(
@@ -66,100 +16,6 @@ pub(super) async fn start(runtime: Option<PathBuf>) -> Result<u32> {
         },
     )
     .await
-}
-
-pub(super) fn dispatch(
-    command: Command,
-    runtime: Option<PathBuf>,
-    _started: Instant,
-) -> Result<u32> {
-    match command {
-        Command::Daemon {
-            state_dir,
-            autostarted,
-        } => {
-            let runtime = runtime_path(runtime)?;
-            let state = state_path(state_dir)?;
-            crate::daemon_bootstrap::foreground(&runtime, &state, autostarted)
-        }
-        Command::Control {
-            stdio: false,
-            request: Some(ControlRequest::Ping),
-        } => crate::compio_ping(runtime),
-        Command::Control { stdio: true, .. } => {
-            let runtime = runtime_path(runtime)?;
-            crate::run_compio(corvid_client::compio_relay(&runtime))
-        }
-        Command::TerminalRelay => {
-            let runtime = runtime_path(runtime)?;
-            crate::run_compio(corvid_client::compio_relay_tui(&runtime))
-        }
-        other => super::execute(move || execute(other, runtime)),
-    }
-}
-
-async fn execute(command: Command, runtime: Option<PathBuf>) -> Result<u32> {
-    let runtime = if matches!(command, Command::Attach { .. }) {
-        corvid_client::tui_runtime(runtime).await?
-    } else {
-        runtime_path(runtime)?
-    };
-    match command {
-        Command::Daemon { .. } => unreachable!("Compio daemon dispatched before the CLI executor"),
-        Command::EnsureDaemon { state_dir, ssh } => {
-            let state = state_path(state_dir)?;
-            crate::daemon_bootstrap::ensure_with_install(|| {
-                ensure_daemon(&runtime, &state, ssh, None)
-            })
-            .await?;
-        }
-        Command::Upgrade {
-            managed_ssh_from: Some(managed_ssh_from),
-            expected_host,
-            ssh,
-        } => daemon::upgrade_managed(&runtime, &managed_ssh_from, expected_host, ssh).await?,
-        Command::Upgrade { .. } => {
-            crate::daemon_bootstrap::require_cli_daemon().await?;
-            upgrade_local_daemon(&runtime, false).await?;
-        }
-        Command::Attach { mut common } => {
-            let workspace = super::workspace_cli::attach_target(
-                &runtime,
-                common.target.take(),
-                common.workspace.take(),
-            )
-            .await?;
-            let workspace_directory = if common.browse_directory {
-                check_tty()?;
-                crate::daemon_bootstrap::ensure_cli(&runtime).await?;
-                super::directory_picker::pick(&runtime).await?
-            } else {
-                common.workspace_directory.take()
-            };
-            if common.browse_directory && workspace_directory.is_none() {
-                return Ok(0);
-            }
-            let options = common.into_attach_options(workspace, workspace_directory);
-            return super::workspace_cli::attach_existing(&runtime, options).await;
-        }
-        Command::Control { stdio, request } => match (stdio, request) {
-            (true, _) => unreachable!("stdio relay dispatched before the CLI executor"),
-            (_, Some(ControlRequest::Host)) => {
-                let host = host(&runtime).await?;
-                println!(
-                    "host_id={} server_epoch={}",
-                    host.host_id, host.server_epoch
-                );
-            }
-            (_, Some(ControlRequest::Ping)) => {
-                ping(&runtime).await?;
-                println!("pong");
-            }
-            _ => unreachable!("Clap requires a control request or --stdio"),
-        },
-        Command::TerminalRelay => unreachable!("terminal relay dispatched before the CLI executor"),
-    }
-    Ok(0)
 }
 
 pub(super) async fn start_attach(runtime: PathBuf, mut options: AttachOptions) -> Result<u32> {
@@ -185,11 +41,20 @@ pub(super) async fn upgrade_local_daemon(runtime: &Path, desktop: bool) -> Resul
     daemon::upgrade(runtime, desktop, crate::local_daemon_executable).await
 }
 
+pub(super) async fn upgrade_managed(
+    runtime: &Path,
+    previous_version: &str,
+    expected_host: Option<Uuid>,
+    ssh: bool,
+) -> Result<()> {
+    daemon::upgrade_managed(runtime, previous_version, expected_host, ssh).await
+}
+
 pub(super) async fn desktop_handoff(runtime: &Path, host_id: Uuid, epoch: Uuid) -> Result<()> {
     daemon::desktop_handoff(runtime, host_id, epoch, crate::local_daemon_executable).await
 }
 
-async fn ensure_daemon(
+pub(super) async fn ensure_daemon(
     runtime: &Path,
     state: &Path,
     ssh: bool,

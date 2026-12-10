@@ -2,10 +2,8 @@ mod start;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Subcommand, ValueEnum};
 use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
 use corvid_protocol::snapshot::{HISTORY_CAPABILITY, SynchronizedSnapshot};
 use corvid_protocol::wire::envelope::Body;
@@ -19,355 +17,129 @@ use corvid_protocol::wire::{
 };
 use uuid::Uuid;
 
-use crate::runtime_path;
-
+use crate::cli_common::{ControlRequest, ControllerAction};
 use crate::read_pairing_code;
 
 pub(super) use start::{desktop_handoff, ensure, start, upgrade};
 
-#[derive(Subcommand)]
-pub(super) enum Command {
-    /// Run the daemon in the foreground.
-    Daemon {
-        /// Override the private directory containing daemon metadata.
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        autostarted: bool,
-    },
-    /// Start the background daemon if needed without attaching a terminal.
-    EnsureDaemon,
-    /// Replace the background daemon and preserve hosted terminals.
-    Upgrade {
-        #[arg(long, hide = true)]
-        managed_ssh_from: Option<String>,
-        #[arg(long, hide = true, requires = "managed_ssh_from")]
-        expected_host: Option<Uuid>,
-    },
-    /// Attach to the live terminal, or start one explicitly.
-    Attach {
-        #[command(flatten)]
-        common: crate::attach_args::CommonAttachArgs,
-        /// Explicitly claim an additional unowned workspace for this TUI.
-        #[arg(long, value_name = "WORKSPACE_ID", conflicts_with = "take_over")]
-        claim_workspace: Vec<Uuid>,
-        /// Move a hidden live tab from the attached workspace.
-        #[arg(
-            long,
-            value_name = "TAB_ID",
-            requires_all = ["to_workspace", "claim_workspace"],
-            conflicts_with_all = ["new", "take_over", "agent", "new_workspace", "new_tab", "argv"]
-        )]
-        move_tab: Option<Uuid>,
-        /// Destination for --move-tab. Claim it with --claim-workspace.
-        #[arg(long, value_name = "WORKSPACE_ID", requires = "move_tab")]
-        to_workspace: Option<Uuid>,
-        /// Start the shell in the last recorded directory if it still exists.
-        #[arg(long, requires = "new")]
-        restore_cwd: bool,
-        /// Milliseconds to wait for a fragmented escape sequence.
-        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=2000))]
-        escape_delay_ms: u64,
-    },
-    /// Send a read-only command or relay the control protocol over stdio.
-    Control {
-        #[arg(long, conflicts_with = "request")]
-        stdio: bool,
-        #[arg(value_enum)]
-        request: Option<ControlRequest>,
-    },
-    /// Relay the interactive writer protocol over a non-PTY SSH connection.
-    #[command(hide = true)]
-    TerminalRelay,
-    /// Manage an explicit controller registration or acknowledge an alert.
-    Controller {
-        #[arg(long)]
-        controller_id: String,
-        #[arg(long)]
-        host_id: String,
-        #[arg(long)]
-        server_epoch: String,
-        /// Reuse this ID only to obtain the result of the same command.
-        #[arg(long)]
-        request_id: Option<String>,
-        #[command(subcommand)]
-        action: ControllerAction,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub(super) enum ControlRequest {
-    Host,
-    /// Show control features and release-qualified provider profiles.
-    Capabilities,
-    Ping,
-    Status,
-    Workspaces,
-    Agents,
-    /// Show recorded runs and requests from earlier daemon epochs.
-    History,
-    Attention,
-    Clients,
-    Snapshot,
-    Watch,
-}
-
-#[derive(Subcommand)]
-pub(super) enum ControllerAction {
-    /// Read the attached TUI's single-use pairing code from stdin.
-    Pair,
-    Unpair {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-    },
-    Ack {
-        #[arg(long)]
-        run_id: Uuid,
-        #[arg(long)]
-        attention_id: Uuid,
-    },
-    /// Select the exact managed agent in an existing registered client.
-    Focus {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-        #[arg(long)]
-        run_id: Uuid,
-    },
-}
-
-pub(super) fn execute(
-    command: Command,
-    runtime_dir: Option<PathBuf>,
-    _started: Instant,
-) -> Result<u32> {
-    match command {
-        Command::Daemon {
-            state_dir,
-            autostarted,
-        } => {
-            let runtime = runtime_path(runtime_dir)?;
-            let state = state_path(state_dir)?;
-            crate::daemon_bootstrap::foreground(&runtime, &state, autostarted)
+pub(super) async fn run_control_request(runtime: PathBuf, request: ControlRequest) -> Result<u32> {
+    match request {
+        ControlRequest::Host | ControlRequest::Ping => {
+            unreachable!("host and ping are handled in cli_common")
         }
-        Command::Control {
-            stdio: false,
-            request: Some(ControlRequest::Ping),
-        } => crate::compio_ping(runtime_dir),
-        Command::Control { stdio: true, .. } => {
-            let runtime = runtime_path(runtime_dir)?;
-            crate::run_compio(corvid_client::compio_relay(&runtime))
+        ControlRequest::Capabilities => {
+            let capabilities = ControlEndpoint::Local(runtime).capabilities().await?;
+            print_capabilities(capabilities)?;
+            Ok(0)
         }
-        Command::TerminalRelay => {
-            let runtime = runtime_path(runtime_dir)?;
-            crate::run_compio(corvid_client::compio_relay_tui(&runtime))
-        }
-        command => crate::execute(move || run(command, runtime_dir)),
-    }
-}
-
-async fn run(command: Command, runtime_dir: Option<PathBuf>) -> Result<u32> {
-    let runtime = if matches!(command, Command::Attach { .. }) {
-        corvid_client::tui_runtime(runtime_dir).await?
-    } else {
-        runtime_path(runtime_dir)?
-    };
-    match command {
-        Command::Daemon { .. } => unreachable!("Compio daemon dispatched before the CLI executor"),
-        Command::EnsureDaemon => crate::daemon_bootstrap::ensure_cli(&runtime)
-            .await
-            .map(|()| 0),
-        Command::Upgrade {
-            managed_ssh_from: Some(version),
-            expected_host,
-        } => start::upgrade_managed(&runtime, &version, expected_host)
-            .await
-            .map(|()| 0),
-        Command::Upgrade { .. } => {
-            crate::daemon_bootstrap::require_cli_daemon().await?;
-            start::upgrade(&runtime).await.map(|()| 0)
-        }
-        Command::Attach {
-            mut common,
-            restore_cwd,
-            escape_delay_ms,
-            claim_workspace,
-            move_tab,
-            to_workspace,
-        } => {
-            let workspace = super::workspace_cli::attach_target(
-                &runtime,
-                common.target.take(),
-                common.workspace.take(),
-            )
-            .await?;
-            let workspace_directory = if common.browse_directory {
-                corvid_client::check_tty()?;
-                crate::daemon_bootstrap::ensure_cli(&runtime).await?;
-                super::directory_picker::pick(&runtime).await?
-            } else {
-                common.workspace_directory.take()
+        ControlRequest::Status => {
+            let status = corvid_client::status(&runtime).await?;
+            let persistence = match PersistenceState::try_from(status.persistence) {
+                Ok(PersistenceState::Saved) => "saved",
+                Ok(PersistenceState::Pending) => "pending",
+                Ok(PersistenceState::Failed) => "failed",
+                _ => bail!("unknown persistence status"),
             };
-            if common.browse_directory && workspace_directory.is_none() {
-                return Ok(0);
-            }
-            let mut options = common.into_attach_options(workspace, workspace_directory);
-            options.restore_cwd = restore_cwd;
-            options.escape_delay = Duration::from_millis(escape_delay_ms);
-            options.claim_workspaces = claim_workspace;
-            options.move_tab = move_tab.zip(to_workspace);
-            super::workspace_cli::attach_existing(&runtime, options).await
-        }
-        Command::Controller {
-            controller_id,
-            host_id,
-            server_epoch,
-            request_id,
-            action,
-        } => {
-            let scope = ControllerScope {
-                controller_id,
-                host_id,
-                server_epoch,
+            let recovery = match LayoutRecovery::try_from(status.layout_recovery) {
+                Ok(LayoutRecovery::Normal) => "normal",
+                Ok(LayoutRecovery::Backup) => "backup",
+                Ok(LayoutRecovery::Fresh) => "fresh",
+                _ => bail!("unknown layout recovery state"),
             };
-            controller_action(&runtime, &scope, request_id, action).await
+            println!(
+                "terminal_live={}\npersistence={persistence}\nlayout_recovery={recovery}",
+                status.terminal_live
+            );
+            Ok(0)
         }
-        Command::Control { stdio: true, .. } => {
-            unreachable!("stdio relay dispatched before the CLI executor")
-        }
-        Command::TerminalRelay => unreachable!("terminal relay dispatched before the CLI executor"),
-        Command::Control { request, .. } => match request.unwrap_or(ControlRequest::Host) {
-            ControlRequest::Host => {
-                let host = corvid_client::host(&runtime).await?;
-                println!(
-                    "host_id={}\nserver_epoch={}",
-                    host.host_id, host.server_epoch
-                );
-                Ok(0)
-            }
-            ControlRequest::Ping => {
-                corvid_client::ping(&runtime).await?;
-                println!("pong");
-                Ok(0)
-            }
-            ControlRequest::Capabilities => {
-                let capabilities = ControlEndpoint::Local(runtime).capabilities().await?;
-                print_capabilities(capabilities)?;
-                Ok(0)
-            }
-            ControlRequest::Status => {
-                let status = corvid_client::status(&runtime).await?;
-                let persistence = match PersistenceState::try_from(status.persistence) {
-                    Ok(PersistenceState::Saved) => "saved",
-                    Ok(PersistenceState::Pending) => "pending",
-                    Ok(PersistenceState::Failed) => "failed",
-                    _ => bail!("unknown persistence status"),
-                };
-                let recovery = match LayoutRecovery::try_from(status.layout_recovery) {
-                    Ok(LayoutRecovery::Normal) => "normal",
-                    Ok(LayoutRecovery::Backup) => "backup",
-                    Ok(LayoutRecovery::Fresh) => "fresh",
-                    _ => bail!("unknown layout recovery state"),
-                };
-                println!(
-                    "terminal_live={}\npersistence={persistence}\nlayout_recovery={recovery}",
-                    status.terminal_live
-                );
-                Ok(0)
-            }
-            ControlRequest::Workspaces => {
-                let list = corvid_client::workspaces(&runtime).await?;
-                for workspace in list.workspaces {
-                    println!("workspace {} {}", workspace.workspace_id, workspace.label);
-                    for tab in workspace.tabs {
-                        println!("  tab {} {}", tab.tab_id, tab.label);
-                        for pane in tab.pane_ids {
-                            println!("    pane {pane}");
-                        }
+        ControlRequest::Workspaces => {
+            let list = corvid_client::workspaces(&runtime).await?;
+            for workspace in list.workspaces {
+                println!("workspace {} {}", workspace.workspace_id, workspace.label);
+                for tab in workspace.tabs {
+                    println!("  tab {} {}", tab.tab_id, tab.label);
+                    for pane in tab.pane_ids {
+                        println!("    pane {pane}");
                     }
                 }
-                Ok(0)
             }
-            ControlRequest::Agents => {
-                let list = corvid_client::agents(&runtime).await?;
-                for agent in list.agents {
-                    print_agent(agent);
+            Ok(0)
+        }
+        ControlRequest::Agents => {
+            let list = corvid_client::agents(&runtime).await?;
+            for agent in list.agents {
+                print_agent(agent);
+            }
+            Ok(0)
+        }
+        ControlRequest::History => {
+            print_history(&corvid_client::snapshot(&runtime).await?)?;
+            Ok(0)
+        }
+        ControlRequest::Attention => {
+            let cache = corvid_client::snapshot(&runtime).await?;
+            print_attention(&cache);
+            Ok(0)
+        }
+        ControlRequest::Clients => {
+            for client in corvid_client::clients(&runtime).await?.clients {
+                print!(
+                    "{} generation={}",
+                    client.client_id, client.connection_generation
+                );
+                if let Some(terminal) = client.active_terminal() {
+                    print!(" terminal={terminal}");
                 }
-                Ok(0)
-            }
-            ControlRequest::History => {
-                print_history(&corvid_client::snapshot(&runtime).await?)?;
-                Ok(0)
-            }
-            ControlRequest::Attention => {
-                let cache = corvid_client::snapshot(&runtime).await?;
-                print_attention(&cache);
-                Ok(0)
-            }
-            ControlRequest::Clients => {
-                for client in corvid_client::clients(&runtime).await?.clients {
+                let pane_view = client.pane_writer_view.as_ref();
+                if let Some(revision) = pane_view
+                    .map(|view| view.view_revision)
+                    .or(client.view_revision)
+                {
+                    print!(" view_revision={revision}");
+                }
+                if let Some(mode) = pane_view.map(|view| view.input_mode).or(client.input_mode) {
+                    let mode = TuiInputMode::try_from(mode)?;
+                    print!(" mode={mode:?}");
+                }
+                if let Some(keymap) = client.keymap {
                     print!(
-                        "{} generation={}",
-                        client.client_id, client.connection_generation
+                        " keymap_tabs={} keymap_pairing={}",
+                        keymap.tabs, keymap.pairing
                     );
-                    if let Some(terminal) = client.active_terminal() {
-                        print!(" terminal={terminal}");
-                    }
-                    let pane_view = client.pane_writer_view.as_ref();
-                    if let Some(revision) = pane_view
-                        .map(|view| view.view_revision)
-                        .or(client.view_revision)
-                    {
-                        print!(" view_revision={revision}");
-                    }
-                    if let Some(mode) = pane_view.map(|view| view.input_mode).or(client.input_mode)
-                    {
-                        let mode = TuiInputMode::try_from(mode)?;
-                        print!(" mode={mode:?}");
-                    }
-                    if let Some(keymap) = client.keymap {
-                        print!(
-                            " keymap_tabs={} keymap_pairing={}",
-                            keymap.tabs, keymap.pairing
-                        );
-                    }
-                    for lease in client.writer_leases {
-                        print!(" writer={}/{}", lease.workspace_id, lease.generation);
-                    }
-                    if let Some(view) = pane_view
-                        && let Some(location) = &view.selection
-                    {
-                        print!(
-                            " pane-writer={}/{}",
-                            location.pane_id, view.lease_generation
-                        );
-                    }
-                    for binding in client.bindings {
-                        print!(
-                            " binding={}/{}",
-                            binding.controller_id, binding.binding_revision
-                        );
-                    }
-                    println!();
                 }
-                Ok(0)
+                for lease in client.writer_leases {
+                    print!(" writer={}/{}", lease.workspace_id, lease.generation);
+                }
+                if let Some(view) = pane_view
+                    && let Some(location) = &view.selection
+                {
+                    print!(
+                        " pane-writer={}/{}",
+                        location.pane_id, view.lease_generation
+                    );
+                }
+                for binding in client.bindings {
+                    print!(
+                        " binding={}/{}",
+                        binding.controller_id, binding.binding_revision
+                    );
+                }
+                println!();
             }
-            ControlRequest::Snapshot => {
-                print_snapshot(&corvid_client::snapshot(&runtime).await?);
-                Ok(0)
-            }
-            ControlRequest::Watch => {
-                let mut watch = corvid_client::watch_snapshot(&runtime).await?;
+            Ok(0)
+        }
+        ControlRequest::Snapshot => {
+            print_snapshot(&corvid_client::snapshot(&runtime).await?);
+            Ok(0)
+        }
+        ControlRequest::Watch => {
+            let mut watch = corvid_client::watch_snapshot(&runtime).await?;
+            print_snapshot(watch.state());
+            loop {
+                watch.next_change().await?;
                 print_snapshot(watch.state());
-                loop {
-                    watch.next_change().await?;
-                    print_snapshot(watch.state());
-                }
             }
-        },
+        }
     }
 }
 
@@ -463,7 +235,7 @@ fn print_attention(cache: &SynchronizedSnapshot) {
     }
 }
 
-async fn controller_action(
+pub(super) async fn controller_action(
     runtime: &std::path::Path,
     scope: &ControllerScope,
     request_id: Option<String>,
@@ -658,11 +430,4 @@ fn print_agent(agent: AgentInfo) {
         );
     }
     println!();
-}
-
-pub(super) fn state_path(override_path: Option<PathBuf>) -> Result<PathBuf> {
-    corvid_protocol::paths::state_directory(
-        corvid_protocol::paths::StateRole::Daemon,
-        override_path,
-    )
 }

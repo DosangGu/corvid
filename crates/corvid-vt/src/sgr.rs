@@ -4,6 +4,7 @@ mod clipboard;
 mod colors;
 mod context;
 mod dnd;
+mod framer;
 mod notifications;
 mod pointer;
 mod program_status;

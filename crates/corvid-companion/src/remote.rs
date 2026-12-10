@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use corvid_protocol::ProtocolFault;
-use corvid_protocol::snapshot::SynchronizedSnapshot;
-use corvid_protocol::wire::layout_node_state::Body as NodeBody;
+use corvid_protocol::snapshot::{
+    ProjectedAgent, SynchronizedSnapshot, is_attention_unlinked_input, project_snapshot,
+};
 use corvid_protocol::wire::snapshot_entity::Body;
 use corvid_protocol::wire::{
-    AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentLifecycle, AgentProcessState,
-    AgentState, AttentionReason, EvidenceConfidence, InputRequestStatus, PresentedAttention,
-    PresentedRun, PresentedRunKey, PromptObservation, RequestState, RunAvailability,
+    AgentActivity, AgentBadge, AgentCollection, AttentionReason, EvidenceConfidence,
+    PresentedAttention, PresentedRun, PresentedRunKey, PromptObservation, RunAvailability,
 };
 use uuid::Uuid;
 
@@ -40,205 +40,114 @@ impl Remote {
         cache: &SynchronizedSnapshot,
         controller: &str,
     ) -> Result<Self, ProtocolFault> {
-        let host = parse_id(&cache.session().host_id)?;
-        let epoch = parse_id(&cache.session().server_epoch)?;
-        let snapshot = cache.snapshot();
+        let projection = project_snapshot(cache)?;
+        let host = projection.host_id;
+        let epoch = projection.epoch;
         let mut remote = Self {
             epoch,
-            sequence: snapshot.sequence(),
+            sequence: projection.sequence,
             bindings: BTreeMap::new(),
             runs: BTreeMap::new(),
-            panes: BTreeSet::new(),
+            panes: projection.panes.clone(),
             attention: Vec::new(),
             omitted_attention: 0,
         };
-        let mut pane_titles = BTreeMap::new();
-        let mut program_statuses = BTreeMap::new();
-        let mut run_terminals = BTreeMap::new();
-        for entry in snapshot.entities() {
-            match &entry.body {
-                Some(Body::Workspace(workspace)) => {
-                    for tab in &workspace.tabs {
-                        for node in &tab.nodes {
-                            if let Some(NodeBody::PaneId(pane)) = &node.body {
-                                let title = if tab.nodes.len() == 1 {
-                                    tab.manual_name.as_deref().unwrap_or(&node.title)
-                                } else {
-                                    &node.title
-                                };
-                                pane_titles.insert(parse_id(pane)?, title.trim());
-                            }
-                        }
-                    }
-                }
-                Some(Body::Agent(agent)) if agent.parent_run_id.is_none() => {
-                    let summary = agent.summary.as_ref().ok_or_else(invalid)?;
-                    let key = RunKey {
-                        host,
-                        epoch,
-                        run: parse_id(&summary.agent_run_id)?,
-                    };
-                    run_terminals.insert(key, summary.terminal_id.as_str());
-                    remote.runs.insert(key, ObservedRun::new(key, agent));
-                }
-                Some(Body::Terminal(terminal)) => {
-                    if let Some(status) = &terminal.program_status {
-                        program_statuses.insert(terminal.terminal_id.as_str(), status);
-                    }
-                }
-                Some(Body::Client(client)) if client.active_selection().is_some() => {
-                    if let Some(binding) = client
-                        .bindings
-                        .iter()
-                        .find(|binding| binding.controller_id == controller)
-                    {
-                        remote
-                            .bindings
-                            .insert(parse_id(&client.client_id)?, binding.binding_revision);
-                    }
-                }
-                _ => {}
-            }
-        }
-        remote.panes.extend(pane_titles.keys().copied());
-        for (key, run) in &mut remote.runs {
-            let title = run
-                .observation
-                .pane
-                .and_then(|pane| pane_titles.get(&pane).copied());
-            run.observation.eligible = title.is_some() && !run.retire;
-            run.display.session_title = title.filter(|title| !title.is_empty()).map(str::to_owned);
-            if run.observation.navigable && title.is_some() {
-                run.display.program_status = run_terminals
-                    .get(key)
-                    .and_then(|id| program_statuses.get(id))
-                    .map(|status| (*status).clone());
-            }
-        }
-        // Keep at most one eligible run per pane so superseded or stale runs
-        // do not linger as orphan cards alongside a newer run in the same pane.
-        type PaneRank = (bool, bool, bool, u64, RunKey);
-        let mut pane_winner: BTreeMap<Uuid, (RunKey, PaneRank)> = BTreeMap::new();
-        for (&key, run) in &remote.runs {
-            if run.observation.eligible
-                && let Some(pane) = run.observation.pane
+        for entry in cache.snapshot().entities() {
+            if let Some(Body::Client(client)) = &entry.body
+                && client.active_selection().is_some()
+                && let Some(binding) = client
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.controller_id == controller)
             {
-                let rank = (
-                    run.observation.navigable,
-                    !run.observation.ended,
-                    run.display.last_badge != AgentBadge::Unknown as i32,
-                    run.observation.created_sequence.unwrap_or(0),
-                    key,
-                );
-                pane_winner
-                    .entry(pane)
-                    .and_modify(|current| {
-                        if rank > current.1 {
-                            *current = (key, rank);
-                        }
-                    })
-                    .or_insert((key, rank));
+                remote
+                    .bindings
+                    .insert(parse_id(&client.client_id)?, binding.binding_revision);
             }
         }
-        for (&key, run) in &mut remote.runs {
-            if run.observation.eligible
-                && let Some(pane) = run.observation.pane
-                && pane_winner
-                    .get(&pane)
-                    .is_some_and(|(winner, _)| *winner != key)
-            {
-                run.observation.eligible = false;
-                run.retire = true;
+        let winners = projection.pane_winners();
+        for (agent_run_id, agent) in &projection.agents {
+            let key = RunKey {
+                host,
+                epoch,
+                run: *agent_run_id,
+            };
+            let superseded = agent.pane_present
+                && !agent.retire
+                && agent
+                    .location
+                    .as_ref()
+                    .and_then(|loc| winners.get(&loc.pane_id))
+                    .is_some_and(|winner| winner != agent_run_id);
+            let mut observed = ObservedRun::from_projected(key, agent);
+            if superseded {
+                observed.observation.eligible = false;
+                observed.retire = true;
             }
+            remote.runs.insert(key, observed);
         }
-        let requests: BTreeMap<_, _> = snapshot
-            .entities()
-            .filter_map(|entry| match &entry.body {
-                Some(Body::Request(request)) => Some((
-                    (request.agent_run_id.as_str(), request.request_id.as_str()),
-                    request,
-                )),
-                _ => None,
-            })
-            .collect();
-        for entry in snapshot.entities() {
-            match &entry.body {
-                Some(Body::Attention(alert)) => {
-                    let key = RunKey {
-                        host,
-                        epoch,
-                        run: parse_id(&alert.agent_run_id)?,
-                    };
-                    if let Some(run) = remote.runs.get_mut(&key) {
-                        let request = alert
-                            .request_id
-                            .as_deref()
-                            .and_then(|id| requests.get(&(alert.agent_run_id.as_str(), id)));
-                        match AttentionReason::try_from(alert.reason) {
-                            Ok(AttentionReason::Input)
-                                if request.is_some_and(|request| pending(request)) =>
-                            {
-                                run.note_pending_since(alert.created_unix_ms);
-                            }
-                            Ok(AttentionReason::Input)
-                                if alert.request_id.is_none()
-                                    && run.display.last_badge == AgentBadge::NeedsInput as i32
-                                    && alert.created_unix_ms != 0 =>
-                            {
-                                run.latest_unlinked_input =
-                                    run.latest_unlinked_input.max(Some(alert.created_unix_ms));
-                            }
-                            Ok(AttentionReason::Response | AttentionReason::Failure) => {
-                                run.latest_result = run.latest_result.max(Some((
-                                    alert.created_unix_ms,
-                                    alert.acknowledged_unix_ms.is_some(),
-                                )));
-                            }
-                            _ => {}
-                        }
-                        if alert.acknowledged_unix_ms.is_some() {
-                            continue;
-                        }
-                        remote.attention.push(PresentedAttention {
-                            run: Some(key.into()),
-                            attention_id: alert.attention_id.clone(),
-                            reason: alert.reason,
-                            created_unix_ms: alert.created_unix_ms,
-                            provider: run.display.provider,
-                            request_status: request.map(|request| request.status),
-                            request_kind: request.map(|request| request.kind),
-                            session_title: run.display.session_title.clone(),
-                            provider_id: run.display.provider_id.clone(),
-                        });
-                        run.display.unseen_attention += 1;
-                        let latest = (alert.created_unix_ms, alert.attention_id.clone());
-                        if run.latest_alert.as_ref().is_none_or(|old| *old < latest) {
-                            run.display.latest_unseen_attention_id = Some(latest.1.clone());
-                            run.latest_alert = Some(latest);
-                        }
+        for alert in &projection.attention {
+            let key = RunKey {
+                host,
+                epoch,
+                run: alert.agent_run_id,
+            };
+            if let Some(run) = remote.runs.get_mut(&key) {
+                match AttentionReason::try_from(alert.reason) {
+                    Ok(AttentionReason::Input) if alert.request_pending_confirmed => {
+                        run.note_pending_since(alert.created_unix_ms);
                     }
-                }
-                Some(Body::Request(request)) => {
-                    let key = RunKey {
-                        host,
-                        epoch,
-                        run: parse_id(&request.agent_run_id)?,
-                    };
-                    if let Some(run) = remote.runs.get_mut(&key)
-                        && let Some(evidence) = &request.evidence
+                    Ok(AttentionReason::Input)
+                        if is_attention_unlinked_input(alert, run.display.last_badge) =>
                     {
-                        let time = evidence.observed_unix_ms;
-                        run.display.last_observed_unix_ms = run
-                            .display
-                            .last_observed_unix_ms
-                            .max((time != 0).then_some(time));
-                        if pending(request) {
-                            run.note_pending_since(time);
-                            run.display.confidence = evidence.confidence;
-                        }
+                        run.latest_unlinked_input =
+                            run.latest_unlinked_input.max(Some(alert.created_unix_ms));
                     }
+                    Ok(AttentionReason::Response | AttentionReason::Failure) => {
+                        run.latest_result = run.latest_result.max(Some((
+                            alert.created_unix_ms,
+                            alert.acknowledged_unix_ms.is_some(),
+                        )));
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if alert.acknowledged_unix_ms.is_some() {
+                    continue;
+                }
+                remote.attention.push(PresentedAttention {
+                    run: Some(key.into()),
+                    attention_id: alert.attention_id.clone(),
+                    reason: alert.reason,
+                    created_unix_ms: alert.created_unix_ms,
+                    provider: run.display.provider,
+                    request_status: alert.request_status,
+                    request_kind: alert.request_kind,
+                    session_title: run.display.session_title.clone(),
+                    provider_id: run.display.provider_id.clone(),
+                });
+                run.display.unseen_attention += 1;
+                let latest = (alert.created_unix_ms, alert.attention_id.clone());
+                if run.latest_alert.as_ref().is_none_or(|old| *old < latest) {
+                    run.display.latest_unseen_attention_id = Some(latest.1.clone());
+                    run.latest_alert = Some(latest);
+                }
+            }
+        }
+        for req in &projection.requests {
+            let key = RunKey {
+                host,
+                epoch,
+                run: req.agent_run_id,
+            };
+            if let Some(run) = remote.runs.get_mut(&key) {
+                run.display.last_observed_unix_ms = run
+                    .display
+                    .last_observed_unix_ms
+                    .max((req.observed_unix_ms != 0).then_some(req.observed_unix_ms));
+                if req.pending_confirmed {
+                    run.note_pending_since(req.observed_unix_ms);
+                    run.display.confidence = req.confidence;
+                }
             }
         }
         remote.attention.sort_unstable_by(|a, b| {
@@ -276,14 +185,6 @@ impl Remote {
     }
 }
 
-fn pending(request: &RequestState) -> bool {
-    request.status == InputRequestStatus::Pending as i32
-        && request
-            .evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.confidence == EvidenceConfidence::Confirmed as i32)
-}
-
 impl ObservedRun {
     #[cfg(test)]
     pub(crate) fn for_test(observation: RunObservation, display: PresentedRun) -> Self {
@@ -304,13 +205,9 @@ impl ObservedRun {
         }
     }
 
-    fn new(key: RunKey, agent: &AgentState) -> Self {
-        let summary = agent.summary.as_ref().expect("validated agent summary");
-        let process_exited = summary.process == AgentProcessState::Exited as i32;
-        let context_replaced = summary.end_reason == AgentEndReason::ContextReplaced as i32;
-        let ended = agent.lifecycle == AgentLifecycle::Ended as i32 || process_exited;
-        let navigable = summary.terminal_available && !ended;
-        let availability = if navigable {
+    fn from_projected(key: RunKey, agent: &ProjectedAgent) -> Self {
+        let summary = &agent.summary;
+        let availability = if agent.navigable {
             RunAvailability::Available
         } else {
             RunAvailability::CheckNeeded
@@ -320,17 +217,6 @@ impl ObservedRun {
         } else {
             agent.activity_evidence.as_ref()
         };
-        let last_observed_unix_ms = [
-            &agent.lifecycle_evidence,
-            &agent.process_evidence,
-            &agent.activity_evidence,
-            &agent.collection_evidence,
-            &agent.response_evidence,
-        ]
-        .into_iter()
-        .filter_map(|item| item.as_ref().map(|evidence| evidence.observed_unix_ms))
-        .max()
-        .filter(|time| *time != 0);
         let (last_badge, confidence) = if summary.badge == AgentBadge::Unknown as i32
             && summary.collection == AgentCollection::Degraded as i32
             && summary.pending_requests == 0
@@ -371,13 +257,10 @@ impl ObservedRun {
         Self {
             observation: RunObservation {
                 created_sequence: agent.created_sequence,
-                pane: summary
-                    .location
-                    .as_ref()
-                    .and_then(|location| Uuid::parse_str(&location.pane_id).ok()),
-                navigable,
-                eligible: false,
-                ended,
+                pane: agent.location.as_ref().map(|loc| loc.pane_id),
+                navigable: agent.navigable,
+                eligible: agent.pane_present && !agent.retire,
+                ended: agent.ended,
             },
             display: PresentedRun {
                 key: Some(key.into()),
@@ -391,11 +274,17 @@ impl ObservedRun {
                 pending_requests: summary.pending_requests,
                 unverified_requests: summary.unverified_requests,
                 last_response_unix_ms: summary.response_observed_unix_ms,
-                last_observed_unix_ms,
+                last_observed_unix_ms: agent.max_evidence_observed_unix_ms,
                 provider_id: summary.provider_id.clone(),
+                session_title: agent.session_title.clone(),
+                program_status: if agent.navigable && agent.pane_present {
+                    agent.program_status.clone()
+                } else {
+                    None
+                },
                 ..Default::default()
             },
-            retire: process_exited || context_replaced,
+            retire: agent.retire,
             latest_alert: None,
             latest_result: None,
             latest_unlinked_input: None,

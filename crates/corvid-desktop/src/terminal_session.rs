@@ -293,7 +293,7 @@ pub struct Inventory {
     pub agents: Vec<AgentInfo>,
     pub clients: Vec<ClientState>,
     pub attention: Vec<corvid_protocol::wire::AttentionState>,
-    pub sequence: u64,
+    pub hub_snapshot: Option<corvid_hub::HostSnapshot>,
 }
 
 impl Inventory {
@@ -317,10 +317,7 @@ impl Inventory {
     }
 
     pub fn read(state: &SynchronizedSnapshot) -> Self {
-        let mut inventory = Self {
-            sequence: state.snapshot().sequence(),
-            ..Self::default()
-        };
+        let mut inventory = Self::default();
         for entity in state.snapshot().entities() {
             match &entity.body {
                 Some(EntityBody::Workspace(workspace)) => {
@@ -337,6 +334,7 @@ impl Inventory {
                 _ => {}
             }
         }
+        inventory.hub_snapshot = corvid_hub::extract_host_snapshot(state).ok();
         inventory
     }
 
@@ -1088,39 +1086,7 @@ struct Requests {
     wake_monitor: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouseButtonCode {
-    Left,
-    Middle,
-    Right,
-}
-
-impl MouseButtonCode {
-    fn code(self) -> u8 {
-        match self {
-            Self::Left => 0,
-            Self::Middle => 1,
-            Self::Right => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouseAction {
-    Press,
-    Drag,
-    Move,
-    Release,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MouseEventReport {
-    pub button: MouseButtonCode,
-    pub action: MouseAction,
-    pub cell: (u16, u16),
-    pub pixel: Option<(u16, u16)>,
-    pub modifiers: u8,
-}
+pub use corvid_vt::mouse::{MouseAction, MouseButtonCode, MouseEventReport};
 
 impl Session {
     pub fn start(
@@ -4044,62 +4010,7 @@ fn mouse_report_with_pixels(
     sgr_pixels: bool,
     report: MouseEventReport,
 ) -> Option<Vec<u8>> {
-    let (x, y) = if encoding == WheelEncoding::Sgr && sgr_pixels {
-        if let Some((px_x, px_y)) = report.pixel {
-            (u32::from(px_x.max(1)), u32::from(px_y.max(1)))
-        } else {
-            (u32::from(report.cell.1) + 1, u32::from(report.cell.0) + 1)
-        }
-    } else {
-        (u32::from(report.cell.1) + 1, u32::from(report.cell.0) + 1)
-    };
-    let mods = report.modifiers & (4 | 8 | 16);
-    match encoding {
-        WheelEncoding::Disabled => None,
-        WheelEncoding::Sgr => {
-            let (cb, suffix) = match report.action {
-                MouseAction::Press => (report.button.code() | mods, 'M'),
-                MouseAction::Drag => (report.button.code() | 32 | mods, 'M'),
-                MouseAction::Move => (35 | mods, 'M'),
-                MouseAction::Release => (report.button.code() | mods, 'm'),
-            };
-            Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
-        }
-        WheelEncoding::Legacy => {
-            if x > 223 || y > 223 {
-                return None;
-            }
-            let cb = match report.action {
-                MouseAction::Press => report.button.code() | mods,
-                MouseAction::Drag => report.button.code() | 32 | mods,
-                MouseAction::Move => 35 | mods,
-                MouseAction::Release => 3 | mods,
-            };
-            Some(vec![
-                0x1b,
-                b'[',
-                b'M',
-                cb + 32,
-                (x + 32) as u8,
-                (y + 32) as u8,
-            ])
-        }
-        WheelEncoding::Utf8 => {
-            if x > 2015 || y > 2015 {
-                return None;
-            }
-            let cb = match report.action {
-                MouseAction::Press => report.button.code() | mods,
-                MouseAction::Drag => report.button.code() | 32 | mods,
-                MouseAction::Move => 35 | mods,
-                MouseAction::Release => 3 | mods,
-            };
-            let cb = char::from(cb + 32);
-            let x = char::from_u32(x + 32).expect("bounded mouse column");
-            let y = char::from_u32(y + 32).expect("bounded mouse row");
-            Some(format!("\x1b[M{cb}{x}{y}").into_bytes())
-        }
-    }
+    corvid_vt::mouse::encode_mouse_report(encoding, sgr_pixels, report)
 }
 
 #[cfg(test)]
@@ -4115,39 +4026,12 @@ fn wheel_report(
 fn wheel_report_with_pixels(
     encoding: WheelEncoding,
     sgr_pixels: bool,
-    (row, col): (u16, u16),
+    cell: (u16, u16),
     pixel: Option<(u16, u16)>,
     rows: isize,
     modifiers: u8,
 ) -> Option<Vec<u8>> {
-    let button = (if rows < 0 { 64 } else { 65 }) | modifiers;
-    let (x, y) = if encoding == WheelEncoding::Sgr && sgr_pixels {
-        if let Some((px_x, px_y)) = pixel {
-            (u32::from(px_x.max(1)), u32::from(px_y.max(1)))
-        } else {
-            (u32::from(col) + 1, u32::from(row) + 1)
-        }
-    } else {
-        (u32::from(col) + 1, u32::from(row) + 1)
-    };
-    let report = match encoding {
-        WheelEncoding::Disabled => return None,
-        WheelEncoding::Sgr => format!("\x1b[<{button};{x};{y}M").into_bytes(),
-        WheelEncoding::Legacy => vec![
-            0x1b,
-            b'[',
-            b'M',
-            button + 32,
-            (x.min(223) + 32) as u8,
-            (y.min(223) + 32) as u8,
-        ],
-        WheelEncoding::Utf8 => {
-            let x = char::from_u32(x.min(2015) + 32).unwrap();
-            let y = char::from_u32(y.min(2015) + 32).unwrap();
-            format!("\x1b[M{}{x}{y}", char::from(button + 32)).into_bytes()
-        }
-    };
-    Some(report.repeat(rows.unsigned_abs().min(32)))
+    corvid_vt::mouse::encode_wheel_report(encoding, sgr_pixels, cell, pixel, rows, modifiers)
 }
 
 fn validate_history(history: &TerminalHistory) -> Result<()> {

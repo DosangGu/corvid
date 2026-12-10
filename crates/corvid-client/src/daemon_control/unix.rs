@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use super::upgrade::{
+    ManagedUpgradeOps, daemon_needs_upgrade, daemon_ready, run_managed_upgrade,
+    validate_staged_binary, validated_legacy_binary_in, verify_replacement,
+};
 use crate as corvid_client;
-use crate::{UpgradeTarget, daemon_missing};
+use crate::UpgradeTarget;
 use anyhow::{Context, Result, bail, ensure};
 use async_process::Child;
 use corvid_async::time::{sleep, timeout};
@@ -84,6 +88,65 @@ async fn running_image(runtime: &RuntimeDir) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+struct UnixManagedUpgrade<'a> {
+    staged: PathBuf,
+    installed: PathBuf,
+    previous_same: PathBuf,
+    had_same_version: bool,
+    previous_running: Option<PathBuf>,
+    runtime: &'a RuntimeDir,
+}
+
+impl ManagedUpgradeOps for UnixManagedUpgrade<'_> {
+    async fn stop_for_upgrade(
+        &mut self,
+        expected_host: Option<Uuid>,
+    ) -> Result<Option<UpgradeTarget>> {
+        stop_for_upgrade(self.runtime, expected_host).await
+    }
+
+    async fn publish_staged(&mut self) -> Result<()> {
+        let _instance = try_lock(self.runtime.lock_instance())?.context(ProtocolFault::new(
+            "DaemonBusy",
+            "the Corvid daemon is still active",
+        ))?;
+        fs::rename(&self.staged, &self.installed).context("publishing the updated Corvid binary")
+    }
+
+    async fn start_new(&mut self, target: Option<&UpgradeTarget>) -> Result<()> {
+        finish_upgrade(self.runtime, target, &self.installed).await
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        if try_lock(self.runtime.lock_instance())?.is_some() {
+            if self.had_same_version {
+                fs::rename(&self.previous_same, &self.installed)
+                    .context("restoring the previous Corvid binary")?;
+            } else {
+                let _ = fs::remove_file(&self.installed);
+            }
+        }
+        Ok(())
+    }
+
+    async fn restart_previous(&mut self, target: Option<&UpgradeTarget>) -> Result<()> {
+        if target.is_some()
+            && let Some(ref previous_exe) = self.previous_running
+            && previous_exe.is_file()
+            && try_lock(self.runtime.lock_instance())?.is_some()
+        {
+            finish_upgrade(self.runtime, target, previous_exe)
+                .await
+                .context("restarting the previous Corvid daemon after the update failed")?;
+        }
+        Ok(())
+    }
+
+    async fn verify(&mut self, _target: Option<&UpgradeTarget>) -> Result<()> {
+        Ok(())
+    }
+}
+
 pub async fn upgrade_managed(
     path: &Path,
     previous_version: &str,
@@ -94,13 +157,7 @@ pub async fn upgrade_managed(
     let state = super::state_path(None)?;
     let store = state.join("daemon-bin");
     let install_dir = corvid_update::daemon::install_directory(&state, own_version)?;
-    ensure!(
-        staged.parent() == Some(install_dir.as_path())
-            && staged
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvidd.")),
-        "the managed upgrade must run from a staged Corvid binary"
-    );
+    validate_staged_binary(&staged, &install_dir, ".corvidd.")?;
     let _store_dir = RuntimeDir::open(&store)?;
     let _install_dir = RuntimeDir::open(&install_dir)?;
     let installed = install_dir.join(corvid_update::daemon::EXECUTABLE);
@@ -123,59 +180,27 @@ pub async fn upgrade_managed(
     if had_same_version {
         fs::hard_link(&installed, &previous_same).context("saving the previous Corvid binary")?;
     }
-    let target = stop_for_upgrade(&runtime, expected_host).await?;
-    if target.is_none()
-        && let Some(host) = expected_host
-    {
-        ensure!(
-            super::identity::stored_host_id(&state)? == Some(host),
-            ProtocolFault::new(
-                "HostMismatch",
-                "SSH alias points to a different Corvid host"
-            )
-        );
-    }
-    {
-        let _instance = try_lock(runtime.lock_instance())?.context(ProtocolFault::new(
-            "DaemonBusy",
-            "the Corvid daemon is still active",
-        ))?;
-        fs::rename(&staged, &installed).context("publishing the updated Corvid binary")?;
-    }
-    let result = finish_upgrade(&runtime, target.as_ref(), &installed).await;
-    if result.is_err() {
-        if let Some(_instance) = try_lock(runtime.lock_instance())? {
-            if had_same_version {
-                fs::rename(&previous_same, &installed)
-                    .context("restoring the previous Corvid binary")?;
-            } else {
-                let _ = fs::remove_file(&installed);
-            }
-            drop(_instance);
-            if target.is_some()
-                && let Some(ref previous_exe) = previous_running
-                && previous_exe.is_file()
-            {
-                finish_upgrade(&runtime, target.as_ref(), previous_exe)
-                    .await
-                    .context("restarting the previous Corvid daemon after the update failed")?;
-            }
-        }
-        return result;
-    }
+    let mut ops = UnixManagedUpgrade {
+        staged,
+        installed,
+        previous_same,
+        had_same_version,
+        previous_running,
+        runtime: &runtime,
+    };
+    run_managed_upgrade(&mut ops, expected_host, &state).await?;
     if let Some(legacy) = legacy_binary {
         let _ = fs::remove_file(&legacy);
     }
-    result
+    Ok(())
 }
 
 fn validated_legacy_binary() -> Option<PathBuf> {
     let home = env::var_os("HOME")?;
     let legacy_root = PathBuf::from(home).join(".corvid");
-    let _dir = RuntimeDir::open(&legacy_root).ok()?;
-    let candidate = legacy_root.join("corvid");
-    let meta = fs::symlink_metadata(&candidate).ok()?;
-    (meta.is_file() && !meta.file_type().is_symlink()).then_some(candidate)
+    validated_legacy_binary_in(&legacy_root, "corvid", |dir| {
+        RuntimeDir::open(dir).map(|_| ())
+    })
 }
 
 async fn upgrade_lock(runtime: &RuntimeDir) -> Result<Flock<File>> {
@@ -188,14 +213,8 @@ async fn stop_for_upgrade(
     runtime: &RuntimeDir,
     expected_host: Option<Uuid>,
 ) -> Result<Option<UpgradeTarget>> {
-    match daemon_ready(runtime.path()).await {
-        Ok(false) => return Ok(None),
-        Ok(true) => {}
-        Err(error)
-            if error
-                .downcast_ref::<ProtocolFault>()
-                .is_some_and(|fault| fault.code == "ProtocolMismatch") => {}
-        Err(error) => return Err(error),
+    if !daemon_needs_upgrade(runtime.path()).await? {
+        return Ok(None);
     }
     let target = corvid_client::prepare_upgrade_for(runtime, expected_host).await?;
     wait_for_upgrade_shutdown(runtime).await?;
@@ -258,12 +277,7 @@ async fn start_replacement(
         corvid_protocol::unix::peer_pid(&stream)? == pid,
         "another daemon took over the runtime during upgrade"
     );
-    let host = corvid_client::host(runtime.path()).await?;
-    ensure!(
-        host.host_id == target.host_id && host.server_epoch != target.server_epoch,
-        "replacement daemon did not reopen the previous host state"
-    );
-    Ok(())
+    verify_replacement(runtime.path(), Some(target)).await
 }
 
 async fn ensure_daemon_locked(
@@ -293,14 +307,6 @@ fn try_lock<T>(lock: Result<T>) -> Result<Option<T>> {
     match lock {
         Ok(guard) => Ok(Some(guard)),
         Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::EWOULDBLOCK) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-async fn daemon_ready(runtime: &Path) -> Result<bool> {
-    match corvid_client::ping(runtime).await {
-        Ok(()) => Ok(true),
-        Err(error) if daemon_missing(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }

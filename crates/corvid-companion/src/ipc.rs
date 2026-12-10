@@ -5,14 +5,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use corvid_async::{mpsc, oneshot};
 use corvid_client::ControlEndpoint;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Envelope, GetPresentationSlots, Pong, PresentationSlots};
-use corvid_protocol::{
-    COMMAND_TIMEOUT, FrameRole, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session,
-    accept_hello_with_profiles,
-};
+use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault, Session};
 use uuid::Uuid;
 
 use crate::Store;
@@ -48,7 +43,6 @@ const CAPABILITIES: &[&str] = &[
     #[cfg(windows)]
     WEZTERM_SELECTION_CAPABILITY,
 ];
-const ROLE: FrameRole = FrameRole::StructuredOnly;
 const MAX_PEERS: usize = 16;
 const MAX_CALLS: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,16 +117,10 @@ async fn serve_runtime(
     let mut service = Service::new(store, endpoint, changes);
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let (directory, instance);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let listener = {
-        directory = RuntimeDir::create_all(runtime)?;
-        instance = directory.lock_instance()?;
-        instance.bind_compio(SocketRole::Presentation).await?
-    };
+    let listener = corvid_protocol::local::LocalListener::bind_presentation(runtime, "").await?;
     #[cfg(windows)]
     let listener =
-        corvid_async::Mutex::new(corvid_protocol::windows::CompioPipeListener::bind(runtime)?);
+        corvid_protocol::local::LocalListener::bind_presentation(Path::new(""), runtime).await?;
     let (sender, calls) = mpsc::channel(MAX_CALLS);
 
     let incoming = native::accept(&listener, sender, watch_changes, &host, &epoch);
@@ -142,34 +130,6 @@ async fn serve_runtime(
         _ = shutdown => Ok(()),
     };
     result.and(service.flush_status())
-}
-
-fn negotiate_peer(
-    request: &Envelope,
-    host: &str,
-    epoch: &str,
-) -> Result<(Session, Envelope), ProtocolFault> {
-    accept_hello_with_profiles(
-        request,
-        PeerRole::Presentation,
-        host,
-        epoch,
-        CAPABILITIES,
-        &[],
-        Some(env!("CARGO_PKG_VERSION")),
-    )
-}
-
-fn rejection(request: Envelope, fault: &ProtocolFault) -> Envelope {
-    Envelope {
-        protocol_major: PROTOCOL_MAJOR,
-        protocol_minor: PROTOCOL_MINOR,
-        request_id: request
-            .request_id
-            .filter(|id| id.len() <= 256 && !id.chars().any(char::is_control)),
-        body: Some(Body::Error(fault.clone().into_wire())),
-        ..Default::default()
-    }
 }
 
 async fn reply(

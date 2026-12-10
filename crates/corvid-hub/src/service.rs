@@ -1,18 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use compio::io::util::Splittable;
 use compio::runtime::spawn;
 use compio::time::timeout;
+use corvid_protocol::local::{AcceptOptions, accept_session, ensure_runtime_dir};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList, HubTopic, Pong,
 };
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, HUB_ACTIONS_CAPABILITY,
-    HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault, Session, accept_hello,
+    COMMAND_TIMEOUT, CompioFrameWriter, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
+    ProtocolFault, Session,
 };
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use crate::state::{
     HostConnectionState, HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey,
     HubAttentionRecord, HubEvent, HubState,
 };
-use crate::transport::{self, HubRuntime, ServerStream};
+use crate::transport::{self, ServerStream};
 use crate::wire;
 
 const MAX_PEERS: usize = 32;
@@ -234,7 +234,7 @@ fn event_topic(event: &HubEvent) -> i32 {
 }
 
 pub struct HubServer {
-    runtime: HubRuntime,
+    runtime_dir: PathBuf,
     hub_id: Uuid,
     epoch: Uuid,
     actions: Arc<dyn HubActionHandler>,
@@ -248,10 +248,10 @@ impl HubServer {
         epoch: Uuid,
         actions: Arc<dyn HubActionHandler>,
     ) -> Result<(Self, HubHandle)> {
-        let runtime = HubRuntime::create_all(runtime_dir)?;
+        ensure_runtime_dir(runtime_dir)?;
         let handle = HubHandle::new();
         let server = Self {
-            runtime,
+            runtime_dir: runtime_dir.to_path_buf(),
             hub_id,
             epoch,
             actions,
@@ -270,7 +270,8 @@ impl HubServer {
         let actions = self.actions;
         let hub_id = self.hub_id.to_string();
         let epoch = self.epoch.to_string();
-        transport::accept_loop(&self.runtime, stop, ready, |stream| {
+        let listener = transport::bind(&self.runtime_dir).await?;
+        transport::accept_loop(&listener, stop, ready, |stream| {
             if active_peers.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PEERS {
                 return;
             }
@@ -297,44 +298,23 @@ async fn serve_peer(
     handle: HubHandle,
     actions: Arc<dyn HubActionHandler>,
 ) -> Result<()> {
-    let (read, write) = stream.split();
-    let mut writer = timeout(
-        COMMAND_TIMEOUT,
-        CompioFrameWriter::start(write, FrameRole::StructuredOnly),
+    let accepted = match accept_session(
+        stream,
+        AcceptOptions::new(
+            PeerRole::Hub,
+            hub_id,
+            epoch,
+            &[HUB_EVENTS_CAPABILITY, HUB_ACTIONS_CAPABILITY],
+        ),
     )
     .await
-    .context("Hub writer preamble timed out")??;
-    let mut reader = timeout(
-        COMMAND_TIMEOUT,
-        CompioFrameReader::start(read, FrameRole::StructuredOnly),
-    )
-    .await
-    .context("Hub reader preamble timed out")??;
-    let request = timeout(COMMAND_TIMEOUT, reader.next_envelope())
-        .await
-        .context("Hub Hello timed out")??
-        .context("missing Hub Hello")?;
-    let (session, reply) = match accept_hello(
-        &request,
-        PeerRole::Hub,
-        hub_id,
-        epoch,
-        &[HUB_EVENTS_CAPABILITY, HUB_ACTIONS_CAPABILITY],
-    ) {
+    {
         Ok(accepted) => accepted,
-        Err(fault) => {
-            let reply = corvid_protocol::wire::Envelope {
-                protocol_major: corvid_protocol::PROTOCOL_MAJOR,
-                protocol_minor: corvid_protocol::PROTOCOL_MINOR,
-                request_id: request.request_id,
-                body: Some(Body::Error(fault.into_wire())),
-                ..Default::default()
-            };
-            let _ = writer.envelope(&reply).await;
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
-    writer.envelope(&reply).await?;
+    let session = accepted.session;
+    let mut reader = accepted.reader;
+    let mut writer = accepted.writer;
 
     while let Some(request) = reader.next_envelope().await? {
         let request_id = request.request_id.clone();

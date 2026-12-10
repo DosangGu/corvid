@@ -1,44 +1,29 @@
 use std::path::{Path, PathBuf};
 
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::{
+    HubAcknowledgeAttention, HubFocusAgent, ListHubAgents, ListHubAttention, ListHubHosts, Ping,
+};
 use uuid::Uuid;
 
 use crate::error::SdkError;
+use crate::host::{decode_hub_agents, decode_hub_attention, decode_hub_hosts, decode_unit};
 use crate::types::{
     AgentInfo, AgentKey, AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
 
-enum HubCommand {
-    Ping {
-        reply: ReplyTx<()>,
-    },
-    ListHosts {
-        reply: ReplyTx<Vec<HostInfo>>,
-    },
-    ListAgents {
-        host_id: Option<Uuid>,
-        reply: ReplyTx<Vec<AgentInfo>>,
-    },
-    ListAttention {
-        host_id: Option<Uuid>,
-        reply: ReplyTx<Vec<AttentionInfo>>,
-    },
-    FocusAgent {
-        key: AgentKey,
-        reply: ReplyTx<()>,
-    },
-    AcknowledgeAttention {
-        key: AttentionKey,
-        reply: ReplyTx<()>,
-    },
+struct HubRequest {
+    body: Body,
+    reply: ReplyTx<Body>,
 }
 
 #[derive(Clone)]
 pub struct HubClient {
     runtime_dir: PathBuf,
     client_name: String,
-    tx: async_channel::Sender<HubCommand>,
+    tx: async_channel::Sender<HubRequest>,
 }
 
 impl HubClient {
@@ -53,7 +38,7 @@ impl HubClient {
     pub fn connect(runtime_dir: &Path, client_name: &str) -> Result<Self, SdkError> {
         let runtime_dir = runtime_dir.to_path_buf();
         let client_name = client_name.to_owned();
-        let (tx, rx) = async_channel::bounded::<HubCommand>(32);
+        let (tx, rx) = async_channel::bounded::<HubRequest>(32);
         let (ready_tx, ready_rx) = async_channel::bounded::<Result<(), SdkError>>(1);
 
         let worker_dir = runtime_dir.clone();
@@ -72,57 +57,12 @@ impl HubClient {
                         }
                     };
 
-                while let Ok(cmd) = rx.recv().await {
-                    match cmd {
-                        HubCommand::Ping { reply } => {
-                            let res = client
-                                .raw_call(corvid_protocol::wire::envelope::Body::Ping(
-                                    corvid_protocol::wire::Ping {},
-                                ))
-                                .await
-                                .map(|_| ())
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                        HubCommand::ListHosts { reply } => {
-                            let res = client
-                                .list_hosts()
-                                .await
-                                .map(|hosts| hosts.into_iter().map(Into::into).collect())
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                        HubCommand::ListAgents { host_id, reply } => {
-                            let res = client
-                                .list_agents(host_id)
-                                .await
-                                .map(|agents| agents.into_iter().map(Into::into).collect())
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                        HubCommand::ListAttention { host_id, reply } => {
-                            let res = client
-                                .list_attention(host_id)
-                                .await
-                                .map(|att| att.into_iter().map(Into::into).collect())
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                        HubCommand::FocusAgent { key, reply } => {
-                            let res = client
-                                .focus_agent(key.into())
-                                .await
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                        HubCommand::AcknowledgeAttention { key, reply } => {
-                            let res = client
-                                .acknowledge_attention(key.into())
-                                .await
-                                .map_err(SdkError::from_anyhow);
-                            let _ = reply.send(res).await;
-                        }
-                    }
+                while let Ok(req) = rx.recv().await {
+                    let res = client
+                        .raw_call(req.body)
+                        .await
+                        .map_err(SdkError::from_anyhow);
+                    let _ = req.reply.try_send(res);
                 }
             });
         })
@@ -136,83 +76,136 @@ impl HubClient {
         })
     }
 
-    fn call_sync<T>(&self, make: impl FnOnce(ReplyTx<T>) -> HubCommand) -> Result<T, SdkError> {
+    fn call_sync<T>(
+        &self,
+        body: Body,
+        decode: impl FnOnce(Body) -> Result<T, SdkError>,
+    ) -> Result<T, SdkError> {
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         self.tx
-            .send_blocking(make(reply_tx))
+            .send_blocking(HubRequest {
+                body,
+                reply: reply_tx,
+            })
             .map_err(|_| SdkError::Closed)?;
-        reply_rx.recv_blocking().map_err(|_| SdkError::Closed)?
+        let body = reply_rx.recv_blocking().map_err(|_| SdkError::Closed)??;
+        decode(body)
     }
 
     async fn call_async<T>(
         &self,
-        make: impl FnOnce(ReplyTx<T>) -> HubCommand,
+        body: Body,
+        decode: impl FnOnce(Body) -> Result<T, SdkError>,
     ) -> Result<T, SdkError> {
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         self.tx
-            .send(make(reply_tx))
+            .send(HubRequest {
+                body,
+                reply: reply_tx,
+            })
             .await
             .map_err(|_| SdkError::Closed)?;
-        reply_rx.recv().await.map_err(|_| SdkError::Closed)?
+        let body = reply_rx.recv().await.map_err(|_| SdkError::Closed)??;
+        decode(body)
     }
 
     pub fn ping(&self) -> Result<(), SdkError> {
-        self.call_sync(|reply| HubCommand::Ping { reply })
+        self.call_sync(Body::Ping(Ping {}), decode_unit)
     }
 
     pub async fn ping_async(&self) -> Result<(), SdkError> {
-        self.call_async(|reply| HubCommand::Ping { reply }).await
+        self.call_async(Body::Ping(Ping {}), decode_unit).await
     }
 
     pub fn list_hosts(&self) -> Result<Vec<HostInfo>, SdkError> {
-        self.call_sync(|reply| HubCommand::ListHosts { reply })
+        self.call_sync(Body::ListHubHosts(ListHubHosts {}), decode_hub_hosts)
     }
 
     pub async fn list_hosts_async(&self) -> Result<Vec<HostInfo>, SdkError> {
-        self.call_async(|reply| HubCommand::ListHosts { reply })
+        self.call_async(Body::ListHubHosts(ListHubHosts {}), decode_hub_hosts)
             .await
     }
 
     pub fn list_agents(&self, host_id: Option<Uuid>) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_sync(|reply| HubCommand::ListAgents { host_id, reply })
+        self.call_sync(
+            Body::ListHubAgents(ListHubAgents {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_agents,
+        )
     }
 
     pub async fn list_agents_async(
         &self,
         host_id: Option<Uuid>,
     ) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_async(|reply| HubCommand::ListAgents { host_id, reply })
-            .await
+        self.call_async(
+            Body::ListHubAgents(ListHubAgents {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_agents,
+        )
+        .await
     }
 
     pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_sync(|reply| HubCommand::ListAttention { host_id, reply })
+        self.call_sync(
+            Body::ListHubAttention(ListHubAttention {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_attention,
+        )
     }
 
     pub async fn list_attention_async(
         &self,
         host_id: Option<Uuid>,
     ) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_async(|reply| HubCommand::ListAttention { host_id, reply })
-            .await
+        self.call_async(
+            Body::ListHubAttention(ListHubAttention {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_attention,
+        )
+        .await
     }
 
     pub fn focus_agent(&self, key: AgentKey) -> Result<(), SdkError> {
-        self.call_sync(|reply| HubCommand::FocusAgent { key, reply })
+        self.call_sync(
+            Body::HubFocusAgent(HubFocusAgent {
+                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
+            }),
+            decode_unit,
+        )
     }
 
     pub async fn focus_agent_async(&self, key: AgentKey) -> Result<(), SdkError> {
-        self.call_async(|reply| HubCommand::FocusAgent { key, reply })
-            .await
+        self.call_async(
+            Body::HubFocusAgent(HubFocusAgent {
+                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
+            }),
+            decode_unit,
+        )
+        .await
     }
 
     pub fn acknowledge_attention(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_sync(|reply| HubCommand::AcknowledgeAttention { key, reply })
+        self.call_sync(
+            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
+                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
+            }),
+            decode_unit,
+        )
     }
 
     pub async fn acknowledge_attention_async(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_async(|reply| HubCommand::AcknowledgeAttention { key, reply })
-            .await
+        self.call_async(
+            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
+                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
+            }),
+            decode_unit,
+        )
+        .await
     }
 
     pub fn subscribe(

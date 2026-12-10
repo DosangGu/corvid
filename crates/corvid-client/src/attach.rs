@@ -947,7 +947,7 @@ fn format_tty_notification(notification: &corvid_protocol::wire::TerminalNotific
         (true, true) => String::new(),
     };
     raw.chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| !corvid_core::layout::is_unsafe_display_char(*ch))
         .take(200)
         .collect()
 }

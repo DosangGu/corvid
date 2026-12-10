@@ -13,8 +13,6 @@ restore_runtime_locale() {
 }
 
 root=${HOME:-}/.corvid
-wsl_bootstrap=${CORVID_WSL_BOOTSTRAP:-}
-unset CORVID_WSL_BOOTSTRAP
 
 safe_abs_path() {
     case ${1:-}/ in
@@ -23,17 +21,6 @@ safe_abs_path() {
         *) return 1 ;;
     esac
 }
-
-safe_parent_dir() (
-    parent=$1
-    uid=$2
-    [ -d "$parent" ] && [ ! -L "$parent" ] || return 1
-    metadata=$(stat -c %u:%a -- "$parent") || return 1
-    owner=${metadata%:*}
-    mode=${metadata#*:}
-    { [ "$owner" = 0 ] || [ "$owner" = "$uid" ]; } || return 1
-    [ "$((0$mode & 022))" -eq 0 ]
-)
 
 safe_parents() (
     parent=$1
@@ -64,45 +51,8 @@ safe_existing_ancestors() (
     return 1
 )
 
-safe_home() {
-    safe_abs_path "${HOME:-}" || return 1
-    user=$(id -u) || return 1
-    [ "$(stat -c %u -- "$HOME")" = "$user" ] || return 1
-    safe_parents "$HOME" "$user"
-}
-
-safe_xdg_runtime() (
-    uid=$(id -u) || return 1
-    safe_parents "$XDG_RUNTIME_DIR" "$uid" || return 1
-    runtime=$XDG_RUNTIME_DIR/corvid
-    [ ! -L "$runtime" ] || return 1
-    [ ! -e "$runtime" ] || {
-        [ -d "$runtime" ] && [ "$(stat -c %u:%a -- "$runtime")" = "$uid:700" ]
-    }
-)
-
-private_dir() {
-    [ -d "$1" ] && [ ! -L "$1" ] &&
-        [ "$(stat -c %u:%a -- "$1")" = "$user:700" ]
-}
-
-private_file() {
-    [ -f "$1" ] && [ ! -L "$1" ] &&
-        [ "$(stat -c %u:%a -- "$1")" = "$user:700" ]
-}
-
 private_root() {
     private_dir "$root"
-}
-
-state_dir() {
-    if [ -n "${XDG_STATE_HOME:-}" ]; then
-        safe_abs_path "$XDG_STATE_HOME" || return 1
-        printf '%s/corvid\n' "$XDG_STATE_HOME"
-    else
-        safe_abs_path "${HOME:-}" || return 1
-        printf '%s/.local/state/corvid\n' "$HOME"
-    fi
 }
 
 ensure_dir_step() {
@@ -243,14 +193,6 @@ ver_gt() {
     done
 }
 
-linux_target() {
-    case "$(uname -m)" in
-        x86_64) printf 'x86_64-unknown-linux-musl\n' ;;
-        aarch64|arm64) printf 'aarch64-unknown-linux-musl\n' ;;
-        *) return 1 ;;
-    esac
-}
-
 path_daemon() {
     command -v corvidd >/dev/null 2>&1 && printf 'corvidd\n'
 }
@@ -269,7 +211,7 @@ managed_daemon() {
         store="$sdir/daemon-bin"
         if [ -e "$store" ] || [ -L "$store" ]; then
             safe_parents "$sdir" "$user" && private_dir "$store" || exit 71
-            if arch=$(linux_target 2>/dev/null); then
+            if arch=$(host_target 2>/dev/null); then
                 best_ver=''
                 best_bin=''
                 for ver_dir in "$store"/*; do
@@ -301,29 +243,7 @@ managed_daemon() {
     return 1
 }
 
-prepare_runtime() {
-    if [ -n "${CORVID_RUNTIME_DIR:-}" ]; then return; fi
-    unset CORVID_RUNTIME_DIR
-    # WSLg can set XDG_RUNTIME_DIR below a writable shared mount.
-    if [ -n "${XDG_RUNTIME_DIR:-}" ] &&
-        { [ "$wsl_bootstrap" != 1 ] || safe_xdg_runtime; }; then
-        return
-    fi
-    safe_home || exit 71
-    IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 71
-    case "$boot" in ''|*[!a-f0-9-]*) exit 71 ;; esac
-    [ "${#boot}" -eq 36 ] || exit 71
-    # Keep the boot-scoped directory short enough for Unix socket paths.
-    export CORVID_RUNTIME_DIR="$root/r-$(printf '%.23s' "$boot")"
-}
-
-verify_payload() {
-    [ "$(wc -c < "$1")" -eq "$size" ] || return 1
-    digest=$(sha256sum < "$1") || return 1
-    [ "${digest%% *}" = "$sha" ]
-}
-
-# Persisted SSH and WSL endpoints can resolve either installation after reconnecting.
+# Persisted endpoints can resolve either installation after reconnecting.
 if [ "$1" = auto ]; then
     shift
     if path_daemon >/dev/null; then
@@ -340,7 +260,7 @@ fi
 
 case "$1" in
     probe)
-        [ "$(uname -s)" = Linux ] || exit 70
+        [ "$(uname -s)" = "$expected_os" ] || exit 70
         if path_daemon >/dev/null; then
             printf 'path\n'
         elif managed_daemon >/dev/null; then
@@ -348,12 +268,11 @@ case "$1" in
         elif path_cli >/dev/null; then
             printf 'path-cli\n'
         else
-            case "$(uname -m)" in x86_64|aarch64|arm64) printf 'missing\n' ;; *) exit 70 ;; esac
+            host_target >/dev/null && printf 'missing\n' || exit 70
         fi
         ;;
     install|upgrade)
-        [ "$(uname -s)" = Linux ] || exit 70
-        arch=$(linux_target) || exit 70
+        [ "$(uname -s)" = "$expected_os" ] && arch=$(host_target) || exit 70
         if path_daemon >/dev/null; then exit 74; fi
         target_version=${2:-}
         valid_semver "$target_version" || exit 72
@@ -371,7 +290,7 @@ case "$1" in
         trap 'rm -f -- "$stage"' 0
         trap 'exit 73' HUP INT TERM
         head -c "$size" > "$stage" && verify_payload "$stage" || exit 72
-        chmod 700 -- "$stage" || exit 73
+        chmod_private "$stage" || exit 73
         if [ "$1" = upgrade ]; then
             prepare_runtime
             version=$3
@@ -382,7 +301,7 @@ case "$1" in
             "$stage" "$@"
         else
             # Publish the verified inode without replacing another installation.
-            if ! ln -T -- "$stage" "$dest_dir/corvidd" 2>/dev/null; then
+            if ! publish_binary "$stage" "$dest_dir/corvidd"; then
                 private_file "$dest_dir/corvidd" && verify_payload "$dest_dir/corvidd" || exit 74
             fi
         fi

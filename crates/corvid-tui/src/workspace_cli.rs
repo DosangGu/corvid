@@ -11,7 +11,7 @@ pub(super) async fn list(runtime: Option<PathBuf>) -> Result<u32> {
         println!(
             "{}\t{}",
             workspace.workspace_id,
-            workspace.label.escape_debug()
+            corvid_core::layout::sanitize_for_terminal_display(&workspace.label, None)
         );
     }
     Ok(0)

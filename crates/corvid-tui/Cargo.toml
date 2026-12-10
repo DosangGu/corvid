@@ -26,6 +26,7 @@ corvid-client.workspace = true
 corvid-companion.workspace = true
 corvid-extension-host = { workspace = true, default-features = false }
 corvid-plugin-sdk.workspace = true
+corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
 corvid-update.workspace = true
 corvid-core.workspace = true

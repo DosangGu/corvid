@@ -313,20 +313,7 @@ fn notice(
 }
 
 fn sanitize_text(text: &str) -> Option<String> {
-    let cleaned: String = text
-        .chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    *ch,
-                    '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .collect();
+    let cleaned = corvid_core::layout::sanitize_for_terminal_display(text, None);
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

@@ -1,9 +1,7 @@
-use std::collections::VecDeque;
-
 use corvid_protocol::DEFAULT_ANSI_PALETTE_16;
 use corvid_protocol::wire::TerminalColors;
 
-const FRAME_LIMIT: usize = 4096;
+use super::framer::OscFramer;
 
 #[derive(Clone, Copy)]
 pub(super) enum Event {
@@ -13,8 +11,7 @@ pub(super) enum Event {
 
 #[derive(Default)]
 pub(super) struct DynamicColors {
-    tail: VecDeque<u8>,
-    awaiting_st: Option<ColorCommand>,
+    framer: OscFramer<ColorCommand>,
     base_colors: Option<TerminalColors>,
     foreground_rgb: Option<u32>,
     background_rgb: Option<u32>,
@@ -80,39 +77,23 @@ impl DynamicColors {
     }
 
     pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
-        if bytes.is_empty() {
-            return;
+        let osc = matches!(event, Some(Event::Osc));
+        let (prefix, suffix) = self.framer.advance(bytes, osc, |body| {
+            let raw = std::str::from_utf8(body).ok()?;
+            parse_color_command(raw)
+        });
+        if let Some(cmd) = prefix {
+            self.apply(cmd);
         }
-        if let Some(command) = self.awaiting_st.take()
-            && bytes.first() == Some(&b'\\')
-        {
-            self.apply(command);
+        if let Some(cmd) = suffix {
+            self.apply(cmd);
         }
-
-        let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
-        let excess = (self.tail.len() + bytes.len()).saturating_sub(FRAME_LIMIT);
-        self.tail.drain(..excess);
-        self.tail.extend(bytes);
-
-        match event {
-            Some(Event::Osc) => {
-                let Some((command, complete)) = self.decode() else {
-                    return;
-                };
-                if complete {
-                    self.apply(command);
-                } else {
-                    self.awaiting_st = Some(command);
-                }
-            }
-            Some(Event::Reset) => {
-                self.awaiting_st = None;
-                self.foreground_rgb = None;
-                self.background_rgb = None;
-                self.cursor_rgb = None;
-                self.palette_overrides = [None; 16];
-            }
-            None => {}
+        if matches!(event, Some(Event::Reset)) {
+            self.framer.reset();
+            self.foreground_rgb = None;
+            self.background_rgb = None;
+            self.cursor_rgb = None;
+            self.palette_overrides = [None; 16];
         }
     }
 
@@ -152,23 +133,6 @@ impl DynamicColors {
                 .cursor_rgb
                 .or_else(|| self.base_colors.as_ref().and_then(|c| c.cursor_rgb)),
         })
-    }
-
-    fn decode(&mut self) -> Option<(ColorCommand, bool)> {
-        let (terminator, body) = self.tail.make_contiguous().split_last()?;
-        let complete = match terminator {
-            b'\x07' => true,
-            b'\x1b' => false,
-            _ => return None,
-        };
-        let start = body.iter().rposition(|byte| *byte == b'\x1b')?;
-        let body = body[start..].strip_prefix(b"\x1b]")?;
-        if body.len() + 4 > FRAME_LIMIT {
-            return None;
-        }
-        let raw = std::str::from_utf8(body).ok()?;
-        let command = parse_color_command(raw)?;
-        Some((command, complete))
     }
 
     fn apply(&mut self, command: ColorCommand) {

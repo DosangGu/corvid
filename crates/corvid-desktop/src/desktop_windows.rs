@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -13,10 +13,7 @@ use corvid_extension_host::{
     DiscoveredPlugin, ExtensionHostEvent, ExtensionHostSettings, ExtensionRegistry,
     ExtensionServer, ExtensionServerHandle, PluginSupervisor,
 };
-use corvid_hub::{
-    HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord, HubAttentionKey,
-    HubAttentionRecord, HubHandle, HubServer, MAX_ATTENTION_PER_HOST,
-};
+use corvid_hub::{HubActionHandler, HubAgentKey, HubAttentionKey, HubHandle, HubServer};
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
@@ -356,7 +353,7 @@ impl DesktopWindows {
         &self,
         window_id: WindowId,
         host_id: Uuid,
-        epoch: Uuid,
+        _epoch: Uuid,
         label: String,
         endpoint: ControlEndpoint,
         inventory: &Inventory,
@@ -385,11 +382,11 @@ impl DesktopWindows {
                 }
             }
         }
-        services.hub_handle.upsert_host_snapshot(
-            host_id,
-            label,
-            inventory_to_hub_snapshot(host_id, epoch, inventory),
-        );
+        if let Some(snapshot) = inventory.hub_snapshot.clone() {
+            services
+                .hub_handle
+                .upsert_host_snapshot(host_id, label, snapshot);
+        }
     }
 
     pub fn clear_window_hub_host(&self, window_id: WindowId) {
@@ -1316,126 +1313,6 @@ fn prune_hub_host(services: &mut PluginServices, host_id: Uuid) {
         .retain(|_, (owner_host, _)| *owner_host != host_id);
 }
 
-fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) -> HostSnapshot {
-    let mut pane_titles: HashMap<Uuid, String> = HashMap::new();
-    for workspace in &inventory.workspaces {
-        for tab in &workspace.tabs {
-            for node in &tab.nodes {
-                if let Some(corvid_protocol::wire::layout_node_state::Body::PaneId(pane)) =
-                    &node.body
-                    && let Ok(pane_uuid) = Uuid::parse_str(pane)
-                {
-                    let title = if tab.nodes.len() == 1 {
-                        tab.manual_name.as_deref().unwrap_or(&node.title)
-                    } else {
-                        &node.title
-                    };
-                    let trimmed = title.trim();
-                    if !trimmed.is_empty() {
-                        pane_titles.insert(pane_uuid, trimmed.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    let mut agents = BTreeMap::new();
-    for agent in &inventory.agents {
-        if agent.parent_run_id.is_some() {
-            continue;
-        }
-        let Ok(agent_run_id) = Uuid::parse_str(&agent.agent_run_id) else {
-            continue;
-        };
-        let Ok(terminal_id) = Uuid::parse_str(&agent.terminal_id) else {
-            continue;
-        };
-        let Some(loc) = &agent.location else {
-            continue;
-        };
-        let (Ok(workspace_id), Ok(tab_id), Ok(pane_id)) = (
-            Uuid::parse_str(&loc.workspace_id),
-            Uuid::parse_str(&loc.tab_id),
-            Uuid::parse_str(&loc.pane_id),
-        ) else {
-            continue;
-        };
-        let program_status = inventory
-            .terminals
-            .iter()
-            .find(|t| t.terminal_id == agent.terminal_id)
-            .and_then(|t| t.program_status.clone());
-        let key = HubAgentKey {
-            host_id,
-            epoch,
-            agent_run_id,
-        };
-        agents.insert(
-            key,
-            HubAgentRecord {
-                key,
-                terminal_id,
-                workspace_id,
-                tab_id,
-                pane_id,
-                provider: agent.provider,
-                provider_id: agent.provider_id.clone(),
-                badge: agent.badge,
-                pending_requests: agent.pending_requests,
-                unverified_requests: agent.unverified_requests,
-                terminal_available: agent.terminal_available,
-                session_title: pane_titles.get(&pane_id).cloned(),
-                program_status,
-                last_observed_unix_ms: agent.prompt_observed_unix_ms,
-                response_observed_unix_ms: agent.response_observed_unix_ms,
-            },
-        );
-    }
-    let mut attention = BTreeMap::new();
-    for alert in &inventory.attention {
-        if attention.len() >= MAX_ATTENTION_PER_HOST {
-            break;
-        }
-        if alert.acknowledged_unix_ms.is_some() {
-            continue;
-        }
-        let Ok(agent_run_id) = Uuid::parse_str(&alert.agent_run_id) else {
-            continue;
-        };
-        let agent_key = HubAgentKey {
-            host_id,
-            epoch,
-            agent_run_id,
-        };
-        let Some(agent) = agents.get(&agent_key) else {
-            continue;
-        };
-        let key = HubAttentionKey {
-            host_id,
-            epoch,
-            agent_run_id,
-            attention_id: alert.attention_id.clone(),
-        };
-        attention.insert(
-            key.clone(),
-            HubAttentionRecord {
-                key,
-                reason: alert.reason,
-                created_unix_ms: alert.created_unix_ms,
-                provider: agent.provider,
-                provider_id: agent.provider_id.clone(),
-                session_title: agent.session_title.clone(),
-                acknowledged: false,
-            },
-        );
-    }
-    HostSnapshot {
-        epoch,
-        sequence: inventory.sequence,
-        agents,
-        attention,
-    }
-}
-
 struct DesktopMediator {
     workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
@@ -1643,33 +1520,41 @@ mod tests {
         let tab_id = Uuid::new_v4();
         let pane_id = Uuid::new_v4();
 
-        let inventory = Inventory {
-            workspaces: Vec::new(),
-            terminals: vec![corvid_protocol::wire::TerminalState {
-                terminal_id: terminal_id.to_string(),
-                ..Default::default()
-            }],
-            agents: vec![corvid_protocol::wire::AgentInfo {
-                agent_run_id: run_id.to_string(),
-                terminal_id: terminal_id.to_string(),
-                provider: corvid_protocol::wire::AgentProvider::Terminal as i32,
-                provider_id: Some("aider".into()),
-                badge: corvid_protocol::wire::AgentBadge::NeedsInput as i32,
-                pending_requests: 1,
-                terminal_available: true,
-                location: Some(corvid_protocol::wire::ViewSelection {
-                    workspace_id: workspace_id.to_string(),
-                    tab_id: tab_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                }),
-                ..Default::default()
-            }],
-            clients: Vec::new(),
-            attention: Vec::new(),
-            sequence: 0,
-        };
+        let entities = vec![
+            corvid_protocol::wire::SnapshotEntity {
+                body: Some(corvid_protocol::wire::snapshot_entity::Body::Terminal(
+                    corvid_protocol::wire::TerminalState {
+                        terminal_id: terminal_id.to_string(),
+                        ..Default::default()
+                    },
+                )),
+            },
+            corvid_protocol::wire::SnapshotEntity {
+                body: Some(corvid_protocol::wire::snapshot_entity::Body::Agent(
+                    Box::new(corvid_protocol::wire::AgentState {
+                        summary: Some(corvid_protocol::wire::AgentInfo {
+                            agent_run_id: run_id.to_string(),
+                            terminal_id: terminal_id.to_string(),
+                            provider: corvid_protocol::wire::AgentProvider::Terminal as i32,
+                            provider_id: Some("aider".into()),
+                            badge: corvid_protocol::wire::AgentBadge::NeedsInput as i32,
+                            pending_requests: 1,
+                            terminal_available: true,
+                            location: Some(corvid_protocol::wire::ViewSelection {
+                                workspace_id: workspace_id.to_string(),
+                                tab_id: tab_id.to_string(),
+                                pane_id: pane_id.to_string(),
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                )),
+            },
+        ];
 
-        let snapshot = inventory_to_hub_snapshot(host_id, epoch, &inventory);
+        let snapshot =
+            corvid_hub::extract_host_snapshot_from_entities(host_id, epoch, 0, &entities).unwrap();
         assert_eq!(snapshot.epoch, epoch);
         assert_eq!(snapshot.agents.len(), 1);
         let record = snapshot.agents.values().next().unwrap();

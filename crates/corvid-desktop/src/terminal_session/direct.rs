@@ -591,7 +591,7 @@ impl DirectWorkspace {
             agents: Vec::new(),
             clients: Vec::new(),
             attention: Vec::new(),
-            sequence: 0,
+            hub_snapshot: None,
         })
     }
 
