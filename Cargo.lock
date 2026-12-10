@@ -1471,6 +1471,7 @@ dependencies = [
  "sha2 0.11.1",
  "tar",
  "tempfile",
+ "url",
  "uuid",
  "zip",
 ]

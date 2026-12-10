@@ -109,10 +109,10 @@ pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub use extension::{
-    MAX_LAUNCHER_ITEMS, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
-    MAX_SERVICES_PER_PLUGIN, valid_item_id, valid_leader_key, valid_plugin_id,
-    valid_plugin_launcher, valid_service_id, valid_service_method, valid_service_topic,
-    valid_toolbar_item,
+    MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_LAUNCHER_ITEMS, MAX_SERVICE_PAYLOAD_BYTES,
+    MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, valid_http_domain, valid_item_id,
+    valid_leader_key, valid_plugin_id, valid_plugin_launcher, valid_service_id,
+    valid_service_method, valid_service_topic, valid_storage_key, valid_toolbar_item,
 };
 pub use provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;

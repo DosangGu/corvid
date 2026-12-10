@@ -3,7 +3,8 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{
-    MAX_SERVICES_PER_PLUGIN, valid_item_id, valid_leader_key, valid_plugin_id, valid_service_id,
+    MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_SERVICES_PER_PLUGIN, valid_http_domain, valid_item_id,
+    valid_leader_key, valid_plugin_id, valid_service_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +84,22 @@ pub struct PluginContributions {
     pub commands: Vec<CommandContribution>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxProfile {
+    #[default]
+    Strict,
+    UiSurface,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    #[serde(default)]
+    pub profile: Option<SandboxProfile>,
+    #[serde(default)]
+    pub allow_http_domains: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub schema_version: u32,
@@ -97,6 +114,8 @@ pub struct PluginManifest {
     pub min_corvid_version: String,
     pub entrypoint: PluginEntrypoint,
     #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
     pub provides: BTreeSet<String>,
     #[serde(default)]
     pub requires: BTreeSet<String>,
@@ -109,6 +128,17 @@ pub struct PluginManifest {
 impl PluginManifest {
     pub fn supports_scope(&self, scope: PluginScope) -> bool {
         self.scope.is_empty() || self.scope.contains(&scope)
+    }
+
+    pub fn effective_sandbox_profile(&self) -> SandboxProfile {
+        if let Some(profile) = self.sandbox.profile {
+            return profile;
+        }
+        if self.kind.contains(&PluginKind::UiSurface) {
+            SandboxProfile::UiSurface
+        } else {
+            SandboxProfile::Strict
+        }
     }
 
     pub fn load_from_file(path: &Path, expected_trust: PluginTrust) -> Result<Self> {
@@ -155,8 +185,41 @@ impl PluginManifest {
         }
 
         self.validate_entrypoint()?;
+        self.validate_sandbox()?;
         self.validate_services()?;
         self.validate_contributions()?;
+        Ok(())
+    }
+
+    fn validate_sandbox(&self) -> Result<()> {
+        if self.sandbox.profile == Some(SandboxProfile::UiSurface) {
+            ensure!(
+                self.kind.contains(&PluginKind::UiSurface),
+                "ui-surface sandbox profile requires ui-surface plugin kind"
+            );
+        }
+        ensure!(
+            self.sandbox.allow_http_domains.len() <= MAX_HTTP_DOMAINS_PER_PLUGIN,
+            "too many allow_http_domains entries (max {MAX_HTTP_DOMAINS_PER_PLUGIN})"
+        );
+        for domain in &self.sandbox.allow_http_domains {
+            ensure!(
+                valid_http_domain(domain),
+                "invalid sandbox allow_http_domains entry '{domain}'"
+            );
+        }
+        let has_net = self.permissions.contains(&PluginPermission::NetHttp);
+        if has_net {
+            ensure!(
+                !self.sandbox.allow_http_domains.is_empty(),
+                "net.http permission requires at least one sandbox.allow_http_domains entry"
+            );
+        } else {
+            ensure!(
+                self.sandbox.allow_http_domains.is_empty(),
+                "sandbox.allow_http_domains requires net.http permission"
+            );
+        }
         Ok(())
     }
 
@@ -548,5 +611,46 @@ pub(crate) mod tests {
                 .is_err()
             );
         }
+
+        // Sandbox validation: ui-surface profile requires ui-surface kind.
+        let strict_ui_mismatch = valid_consumer.replace(
+            r#""permissions": ["service.consume"]"#,
+            r#""permissions": ["service.consume"], "sandbox": { "profile": "ui-surface" }"#,
+        );
+        assert!(write("ui-profile-mismatch.json", &strict_ui_mismatch).is_err());
+
+        // Sandbox validation: net.http requires non-empty allow_http_domains.
+        let missing_domains = valid_consumer.replace(
+            r#""permissions": ["service.consume"]"#,
+            r#""permissions": ["service.consume", "net.http"]"#,
+        );
+        assert!(write("missing-http-domains.json", &missing_domains).is_err());
+
+        // Sandbox validation: allow_http_domains requires net.http permission.
+        let extra_domains = valid_consumer.replace(
+            r#""permissions": ["service.consume"]"#,
+            r#""permissions": ["service.consume"], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
+        );
+        assert!(write("extra-http-domains.json", &extra_domains).is_err());
+
+        // Sandbox validation: valid net.http + allow_http_domains succeeds.
+        let valid_http = valid_consumer.replace(
+            r#""permissions": ["service.consume"]"#,
+            r#""permissions": ["service.consume", "net.http"], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
+        );
+        let parsed = write("valid-http.json", &valid_http).unwrap();
+        assert_eq!(parsed.effective_sandbox_profile(), SandboxProfile::Strict);
+        assert_eq!(parsed.sandbox.allow_http_domains, vec!["api.github.com"]);
+
+        // Sandbox validation: > MAX_HTTP_DOMAINS_PER_PLUGIN rejected.
+        let nine_domains: Vec<String> = (0..9).map(|i| format!(r#""d{i}.example.com""#)).collect();
+        let too_many_domains = valid_consumer.replace(
+            r#""permissions": ["service.consume"]"#,
+            &format!(
+                r#""permissions": ["service.consume", "net.http"], "sandbox": {{ "allow_http_domains": [{}] }}"#,
+                nine_domains.join(", ")
+            ),
+        );
+        assert!(write("too-many-http-domains.json", &too_many_domains).is_err());
     }
 }

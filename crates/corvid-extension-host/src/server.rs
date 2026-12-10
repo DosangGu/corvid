@@ -9,9 +9,9 @@ use compio::runtime::spawn;
 use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, InvokePluginAction, OpenPluginSurface, PluginRegistered, Pong, RetirePlugin,
-    ServiceCallRequest, ServiceEventBatch, ServiceEventItem, ServiceProviderChanged,
-    ServiceRegistered, ServiceResponse,
+    AgentRestoreMode, InvokePluginAction, OpenPluginSurface, PluginRegistered, PluginStorageResult,
+    Pong, RetirePlugin, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
+    ServiceProviderChanged, ServiceRegistered, ServiceResponse,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -23,7 +23,9 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use crate::host::{ExtensionRegistry, ToolbarItemState};
+use crate::http_proxy::execute_http_proxy;
 use crate::permissions::PluginPermission;
+use crate::storage::PluginStorageStore;
 
 const MAX_PEERS: usize = 32;
 const OUTBOUND_QUEUE_LIMIT: usize = 32;
@@ -173,6 +175,7 @@ struct PendingServiceCall {
 
 struct ServerInner {
     registry: ExtensionRegistry,
+    storage: Arc<PluginStorageStore>,
     peers: HashMap<String, PeerEntry>,
     pending_actions: HashMap<String, Vec<String>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -480,11 +483,36 @@ impl ExtensionServer {
         ExtensionServerHandle,
         async_channel::Receiver<ExtensionHostEvent>,
     )> {
+        Self::new_with_storage_dir(
+            runtime_dir,
+            &runtime_dir.join("plugin-storage"),
+            registry,
+            host_id,
+            epoch,
+        )
+    }
+
+    pub fn new_with_storage_dir(
+        runtime_dir: &Path,
+        storage_dir: &Path,
+        registry: ExtensionRegistry,
+        host_id: Uuid,
+        epoch: Uuid,
+    ) -> Result<(
+        Self,
+        ExtensionServerHandle,
+        async_channel::Receiver<ExtensionHostEvent>,
+    )> {
         let runtime = ExtensionRuntime::create_all(runtime_dir)?;
+        let storage = Arc::new(
+            PluginStorageStore::new(storage_dir.to_path_buf())
+                .map_err(|fault| anyhow::anyhow!("{}", fault.message))?,
+        );
         let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_LIMIT);
         let handle = ExtensionServerHandle {
             inner: Arc::new(Mutex::new(ServerInner {
                 registry,
+                storage,
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
                 service_providers: HashMap::new(),
@@ -820,7 +848,9 @@ async fn serve_peer(
                     &granted_set,
                     request_id.clone(),
                     body.clone(),
-                ) {
+                )
+                .await
+                {
                     send_reply(&session, &mut writer, request_id, reply_body).await?;
                 }
             }
@@ -981,7 +1011,7 @@ fn cleanup_peer_services(
     outbound
 }
 
-fn handle_rpc(
+async fn handle_rpc(
     handle: &ExtensionServerHandle,
     plugin_id: &str,
     generation: Uuid,
@@ -1123,6 +1153,173 @@ fn handle_rpc(
                     pane_id,
                 });
             Some(Body::Pong(Pong {}))
+        }
+        Body::PluginStorageGet(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.get(plugin_id, &req.key) {
+                Ok(value) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found: value.is_some(),
+                    value,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginStorageSet(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.set(plugin_id, &req.key, &req.value) {
+                Ok(()) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found: true,
+                    value: None,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginStorageDelete(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.delete(plugin_id, &req.key) {
+                Ok(found) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found,
+                    value: None,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginHttpRequest(req) => {
+            if !granted.contains(&PluginPermission::NetHttp) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted net.http permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let allowed_domains = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::NetHttp)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new("PermissionDenied", "plugin lacks net.http permission")
+                            .into_wire(),
+                    ));
+                }
+                inner
+                    .registry
+                    .plugins()
+                    .iter()
+                    .find(|p| p.manifest.id == plugin_id)
+                    .map(|p| p.manifest.sandbox.allow_http_domains.clone())
+                    .unwrap_or_default()
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::Builder::new()
+                .name("corvid-http-proxy".into())
+                .spawn(move || {
+                    let result = execute_http_proxy(&req, &allowed_domains);
+                    let _ = tx.try_send(result);
+                })
+                .ok();
+            match rx.recv().await {
+                Ok(Ok(resp)) => Some(Body::PluginHttpResponse(resp)),
+                Ok(Err(fault)) => Some(Body::Error(fault.into_wire())),
+                Err(_) => Some(Body::Error(
+                    ProtocolFault::new("NetworkError", "HTTP proxy worker stopped").into_wire(),
+                )),
+            }
         }
         Body::RegisterService(reg) => {
             if !granted.contains(&PluginPermission::ServiceProvide) {
@@ -2524,6 +2721,224 @@ mod tests {
 
         drop(writer);
         drop(reader);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn storage_and_http_enforce_permissions_and_isolation() {
+        use corvid_protocol::wire::{
+            PluginHttpRequest, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
+        };
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let plugins_dir = dir.path().join("plugins");
+        let storage_dir = dir.path().join("storage");
+        std::fs::create_dir_all(&runtime).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let p1_dir = plugins_dir.join("corvid.storage-a");
+        std::fs::create_dir_all(&p1_dir).unwrap();
+        std::fs::write(
+            p1_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.storage-a",
+                "name": "Storage A",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "storage-a" },
+                "permissions": ["storage.private", "net.http"],
+                "sandbox": { "allow_http_domains": ["api.github.com"] }
+            }"#,
+        )
+        .unwrap();
+
+        let p2_dir = plugins_dir.join("corvid.storage-b");
+        std::fs::create_dir_all(&p2_dir).unwrap();
+        std::fs::write(
+            p2_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.storage-b",
+                "name": "Storage B",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "storage-b" },
+                "permissions": []
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, _handle, _events) = ExtensionServer::new_with_storage_dir(
+            &runtime,
+            &storage_dir,
+            reg,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let connect_and_register = |plugin_id: &str, perms: Vec<String>| {
+            let runtime = runtime.clone();
+            let plugin_id = plugin_id.to_owned();
+            async move {
+                let stream = connect_extension(&runtime).await.unwrap();
+                let (read, write) = stream.split();
+                let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let greeting = hello(
+                    format!("hello-{plugin_id}"),
+                    Some(plugin_id.clone()),
+                    vec![EXTENSION_HOST_CAPABILITY.into()],
+                );
+                writer.envelope(&greeting).await.unwrap();
+                let reply = reader.next_envelope().await.unwrap().unwrap();
+                let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+                writer
+                    .envelope(&session.envelope(
+                        Some("reg".into()),
+                        Body::RegisterPlugin(RegisterPlugin {
+                            plugin_id,
+                            plugin_version: "0.1.0".into(),
+                            requested_permissions: perms,
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                let _ = reader.next_envelope().await.unwrap().unwrap();
+                (session, writer, reader)
+            }
+        };
+
+        let (s1, mut w1, mut r1) = connect_and_register(
+            "corvid.storage-a",
+            vec!["storage.private".into(), "net.http".into()],
+        )
+        .await;
+        let (s2, mut w2, mut r2) = connect_and_register("corvid.storage-b", vec![]).await;
+
+        // Set + get + delete round-trip for plugin A.
+        w1.envelope(&s1.envelope(
+            Some("set-1".into()),
+            Body::PluginStorageSet(PluginStorageSet {
+                plugin_id: "corvid.storage-a".into(),
+                key: "token".into(),
+                value: b"secret-val".to_vec(),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r1.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::PluginStorageResult(r)) if r.found
+        ));
+
+        w1.envelope(&s1.envelope(
+            Some("get-1".into()),
+            Body::PluginStorageGet(PluginStorageGet {
+                plugin_id: "corvid.storage-a".into(),
+                key: "token".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r1.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::PluginStorageResult(r))
+                if r.found && r.value.as_deref() == Some(b"secret-val".as_slice())
+        ));
+
+        // Disallowed domain rejected for plugin A.
+        w1.envelope(&s1.envelope(
+            Some("http-bad".into()),
+            Body::PluginHttpRequest(PluginHttpRequest {
+                plugin_id: "corvid.storage-a".into(),
+                method: "GET".into(),
+                url: "https://evil.example.com/data".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout_ms: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r1.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        // Plugin B without storage.private or net.http is denied.
+        w2.envelope(&s2.envelope(
+            Some("get-denied".into()),
+            Body::PluginStorageGet(PluginStorageGet {
+                plugin_id: "corvid.storage-b".into(),
+                key: "token".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r2.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        w2.envelope(&s2.envelope(
+            Some("http-denied".into()),
+            Body::PluginHttpRequest(PluginHttpRequest {
+                plugin_id: "corvid.storage-b".into(),
+                method: "GET".into(),
+                url: "https://api.github.com/zen".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout_ms: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r2.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        // Delete round-trip for plugin A.
+        w1.envelope(&s1.envelope(
+            Some("del-1".into()),
+            Body::PluginStorageDelete(PluginStorageDelete {
+                plugin_id: "corvid.storage-a".into(),
+                key: "token".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r1.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::PluginStorageResult(r)) if r.found
+        ));
+
+        drop((w1, r1, w2, r2));
         drop(stop_tx);
         task.await.unwrap().unwrap();
     }
