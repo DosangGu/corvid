@@ -181,7 +181,20 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
             PathBuf::from("/var/cache/fontconfig"),
             PathBuf::from("/usr/share/fonts"),
             PathBuf::from("/usr/share/icons"),
+            PathBuf::from("/sys/dev/char"),
+            PathBuf::from("/sys/devices"),
+            PathBuf::from("/etc/vulkan"),
+            PathBuf::from("/usr/share/vulkan"),
+            PathBuf::from("/etc/glvnd"),
+            PathBuf::from("/usr/share/glvnd"),
+            PathBuf::from("/proc/cpuinfo"),
+            PathBuf::from("/etc/machine-id"),
         ]);
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home = PathBuf::from(home);
+            ro.push(home.join(".config").join("fontconfig"));
+            ro.push(home.join(".local").join("share").join("fonts"));
+        }
         rw.extend([
             PathBuf::from("/tmp/.X11-unix"),
             PathBuf::from("/dev/dri"),

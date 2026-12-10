@@ -37,6 +37,7 @@ pub(crate) struct DaemonPlugins {
 impl DaemonPlugins {
     pub(crate) async fn start(
         runtime_path: &Path,
+        state_path: &Path,
         identity: &Identity,
         metadata: MetadataView,
         workspaces: Arc<Workspaces>,
@@ -46,6 +47,7 @@ impl DaemonPlugins {
         let user_dir = primary_user_plugins_dir().ok();
         match Self::start_with_dirs_and_exe(
             runtime_path,
+            state_path,
             identity,
             metadata,
             workspaces,
@@ -69,6 +71,7 @@ impl DaemonPlugins {
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn start_with_dirs(
         runtime_path: &Path,
+        state_path: &Path,
         identity: &Identity,
         metadata: MetadataView,
         workspaces: Arc<Workspaces>,
@@ -79,6 +82,7 @@ impl DaemonPlugins {
     ) -> Result<Self> {
         Self::start_with_dirs_and_exe(
             runtime_path,
+            state_path,
             identity,
             metadata,
             workspaces,
@@ -94,6 +98,7 @@ impl DaemonPlugins {
     #[expect(clippy::too_many_arguments)]
     async fn start_with_dirs_and_exe(
         runtime_path: &Path,
+        state_path: &Path,
         identity: &Identity,
         metadata: MetadataView,
         workspaces: Arc<Workspaces>,
@@ -127,8 +132,14 @@ impl DaemonPlugins {
             epoch,
             Arc::new(UnavailableActions),
         )?;
-        let (ext_server, ext_handle, ext_events) =
-            ExtensionServer::new(&ext_runtime_dir, current_registry.clone(), host_id, epoch)?;
+        let storage_dir = state_path.join("plugin-storage");
+        let (ext_server, ext_handle, ext_events) = ExtensionServer::new_with_storage_dir(
+            &ext_runtime_dir,
+            &storage_dir,
+            current_registry.clone(),
+            host_id,
+            epoch,
+        )?;
         ext_handle.set_mediator(Arc::new(DaemonMediator { metadata }));
 
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
@@ -583,6 +594,7 @@ mod tests {
 
         let plugins = DaemonPlugins::start_with_dirs(
             &runtime_path,
+            &state_path,
             &identity,
             metadata,
             Arc::clone(&workspaces),
@@ -715,6 +727,7 @@ mod tests {
 
         let plugins = DaemonPlugins::start_with_dirs(
             &runtime_path,
+            &state_path,
             &identity,
             metadata,
             Arc::clone(&workspaces),

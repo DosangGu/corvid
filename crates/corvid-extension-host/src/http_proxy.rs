@@ -1,14 +1,16 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::{PluginHttpHeader, PluginHttpRequest, PluginHttpResponse};
+use corvid_protocol::{ProtocolFault, sanitize_fault_message};
 use url::Url;
 
-pub const MAX_HTTP_REQUEST_BODY_BYTES: usize = 512 * 1024;
-pub const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_HTTP_REQUEST_BODY_BYTES: usize = 192 * 1024;
+pub const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 192 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 32;
+pub const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 pub const DEFAULT_HTTP_TIMEOUT_MS: u32 = 10_000;
 pub const MAX_HTTP_TIMEOUT_MS: u32 = 15_000;
 
@@ -21,13 +23,20 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_non_public_v4(mapped);
             }
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
                 || v6.is_unique_local()
-                // Discard/documentation/reserved prefixes
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                // Documentation 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // NAT64 64:ff9b::/96
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                // 6to4 2002::/16
+                || seg[0] == 0x2002
+                // Teredo 2001:0000::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
         }
     }
 }
@@ -178,10 +187,12 @@ pub fn execute_http_proxy(
     let timeout_secs = timeout_ms.div_ceil(1000).to_string();
 
     let temp_dir = tempfile::tempdir().map_err(|err| {
-        ProtocolFault::new("NetworkError", &format!("failed to create temp dir: {err}"))
+        ProtocolFault::new(
+            "NetworkError",
+            &sanitize_fault_message(&format!("failed to create temp dir: {err}")),
+        )
     })?;
     let headers_path = temp_dir.path().join("headers.txt");
-    let body_path = temp_dir.path().join("body.bin");
 
     let resolve_pin = match pinned_ip {
         IpAddr::V4(v4) => format!("{host}:443:{v4}"),
@@ -197,6 +208,8 @@ pub fn execute_http_proxy(
     cmd.args([
         "--silent",
         "--show-error",
+        "--noproxy",
+        "*",
         "--proto",
         "=https",
         "--proto-redir",
@@ -205,19 +218,15 @@ pub fn execute_http_proxy(
         "0",
         "--max-time",
         &timeout_secs,
-        "--max-filesize",
-        &MAX_HTTP_RESPONSE_BODY_BYTES.to_string(),
         "--resolve",
         &resolve_pin,
         "--request",
         &req.method,
+        "--header",
+        "Expect:",
         "--dump-header",
     ])
-    .arg(&headers_path)
-    .arg("--output")
-    .arg(&body_path)
-    .arg("--write-out")
-    .arg("%{http_code}");
+    .arg(&headers_path);
 
     for h in &req.headers {
         cmd.arg("--header")
@@ -233,45 +242,99 @@ pub fn execute_http_proxy(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|err| {
-        ProtocolFault::new("NetworkError", &format!("failed to start curl: {err}"))
-    })?;
-    if !req.body.is_empty()
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(&req.body);
-    }
-    let output = child.wait_with_output().map_err(|err| {
         ProtocolFault::new(
             "NetworkError",
-            &format!("HTTP proxy execution failed: {err}"),
+            &sanitize_fault_message(&format!("failed to start curl: {err}")),
         )
     })?;
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(ProtocolFault::new(
-            "NetworkError",
-            if err_msg.is_empty() {
-                "HTTP request failed"
-            } else {
-                &err_msg
-            },
-        ));
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe
+                .take((MAX_HTTP_RESPONSE_BODY_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut out);
+        }
+        out
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.take(16 * 1024).read_to_end(&mut err);
+        }
+        err
+    });
+    let stdin_handle = if !req.body.is_empty() {
+        let stdin_pipe = child.stdin.take();
+        let req_body = req.body.clone();
+        Some(std::thread::spawn(move || {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&req_body);
+            }
+        }))
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64 + 2_000);
+    let child_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                return Err(ProtocolFault::new(
+                    "Timeout",
+                    "HTTP proxy request timed out",
+                ));
+            }
+            Err(err) => {
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                return Err(ProtocolFault::new(
+                    "NetworkError",
+                    &sanitize_fault_message(&format!("HTTP proxy wait failed: {err}")),
+                ));
+            }
+        }
+    };
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
     }
 
-    let status_str = String::from_utf8_lossy(&output.stdout);
-    let status: u32 = status_str
-        .trim()
-        .parse()
-        .map_err(|_| ProtocolFault::new("NetworkError", "invalid HTTP status code from proxy"))?;
-    let body = std::fs::read(&body_path).unwrap_or_default();
+    let body = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
     if body.len() > MAX_HTTP_RESPONSE_BODY_BYTES {
         return Err(ProtocolFault::new(
             "NetworkError",
             "HTTP response body exceeded limit",
         ));
     }
-    let raw_headers = std::fs::read_to_string(&headers_path).unwrap_or_default();
-    let headers = parse_response_headers(&raw_headers);
+    if !child_status.success() {
+        let err_msg = sanitize_fault_message(&String::from_utf8_lossy(&stderr_bytes));
+        return Err(ProtocolFault::new("NetworkError", &err_msg));
+    }
+
+    let header_file = std::fs::File::open(&headers_path).map_err(|err| {
+        ProtocolFault::new(
+            "NetworkError",
+            &sanitize_fault_message(&format!("failed to read HTTP response headers: {err}")),
+        )
+    })?;
+    let mut raw_headers_bytes = Vec::new();
+    let _ = header_file
+        .take(MAX_HTTP_RESPONSE_HEADER_BYTES as u64)
+        .read_to_end(&mut raw_headers_bytes);
+    let raw_headers = String::from_utf8_lossy(&raw_headers_bytes);
+    let (status, headers) = parse_final_http_response_headers(&raw_headers)?;
+
     Ok(PluginHttpResponse {
         status,
         headers,
@@ -279,10 +342,29 @@ pub fn execute_http_proxy(
     })
 }
 
-fn parse_response_headers(raw: &str) -> Vec<PluginHttpHeader> {
+fn parse_final_http_response_headers(
+    raw: &str,
+) -> Result<(u32, Vec<PluginHttpHeader>), ProtocolFault> {
+    let normalized = raw.replace("\r\n", "\n");
+    let final_block = normalized
+        .rsplit("\n\n")
+        .map(str::trim)
+        .find(|block| !block.is_empty() && block.starts_with("HTTP/"))
+        .ok_or_else(|| ProtocolFault::new("NetworkError", "missing HTTP status line from proxy"))?;
+
+    let mut lines = final_block.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ProtocolFault::new("NetworkError", "missing HTTP status line from proxy"))?;
+    let status: u32 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ProtocolFault::new("NetworkError", "invalid HTTP status code from proxy"))?;
+
     let mut headers = Vec::new();
-    for line in raw.lines().skip(1) {
-        let trimmed = line.trim_end_matches('\r');
+    for line in lines {
+        let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -296,7 +378,7 @@ fn parse_response_headers(raw: &str) -> Vec<PluginHttpHeader> {
             }
         }
     }
-    headers
+    Ok((status, headers))
 }
 
 #[cfg(test)]
@@ -322,7 +404,20 @@ mod tests {
         assert!(is_non_public_ip(IpAddr::V6(
             Ipv4Addr::new(169, 254, 169, 254).to_ipv6_mapped()
         )));
+        assert!(is_non_public_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_non_public_ip("2001::1".parse().unwrap()));
         assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn parses_final_response_headers_skipping_100_continue() {
+        let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 OK\r\nContent-Type: application/json\r\nX-Test: ok\r\n\r\n";
+        let (status, headers) = parse_final_http_response_headers(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].name, "Content-Type");
+        assert_eq!(headers[1].value, "ok");
     }
 
     #[test]

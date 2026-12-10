@@ -192,8 +192,14 @@ fn build_win_command_line(policy: &SandboxPolicy) -> Vec<u16> {
 }
 
 fn build_win_env_block(policy: &SandboxPolicy) -> Vec<u16> {
+    let mut vars = build_scrubbed_env(policy);
+    vars.sort_by(|a, b| {
+        a.0.to_string_lossy()
+            .to_uppercase()
+            .cmp(&b.0.to_string_lossy().to_uppercase())
+    });
     let mut block = Vec::new();
-    for (k, v) in build_scrubbed_env(policy) {
+    for (k, v) in vars {
         block.extend(k.encode_wide());
         block.push('=' as u16);
         block.extend(v.encode_wide());
@@ -333,5 +339,40 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 _job_handle: Some(job),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::SandboxProfile;
+
+    #[test]
+    fn win_env_block_is_sorted_case_insensitively_and_double_null_terminated() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.win-test".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: PathBuf::from("plugin.exe"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: vec![
+                ("CORVID_Z".into(), "1".into()),
+                ("corvid_a".into(), "2".into()),
+            ],
+        };
+        let block = build_win_env_block(&policy);
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16_lossy(&block);
+        let a_pos = decoded.find("corvid_a=2").unwrap();
+        let z_pos = decoded.find("CORVID_Z=1").unwrap();
+        assert!(a_pos < z_pos);
     }
 }

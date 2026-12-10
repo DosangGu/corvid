@@ -57,6 +57,7 @@ pub(crate) async fn serve_daemon(
     }
     let plugins = crate::plugins::DaemonPlugins::start(
         runtime_path,
+        state_path,
         &identity,
         metadata.clone(),
         Arc::clone(&workspaces),

@@ -5,10 +5,38 @@ pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_LAUNCHER_ITEMS: usize = 32;
 pub const MAX_HTTP_DOMAINS_PER_PLUGIN: usize = 8;
-pub const MAX_WORKSPACE_READ_BYTES: usize = 1024 * 1024;
+pub const MAX_WORKSPACE_READ_BYTES: usize = 192 * 1024;
 pub const MAX_WORKSPACE_DIR_ENTRIES: usize = 512;
-pub const MAX_GIT_OUTPUT_BYTES: usize = 1024 * 1024;
-pub const MAX_SCM_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_GIT_OUTPUT_BYTES: usize = 192 * 1024;
+pub const MAX_SCM_OUTPUT_BYTES: usize = 192 * 1024;
+
+pub fn sanitize_fault_message(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len().min(512));
+    let mut prev_space = false;
+    for ch in msg.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if ch == ' ' {
+            if out.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() + ch.len_utf8() > 512 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "operation failed".to_owned()
+    } else {
+        out
+    }
+}
 
 pub fn valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
