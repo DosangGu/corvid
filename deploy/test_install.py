@@ -88,11 +88,13 @@ def installer_lock(root):
         finally:
             process.communicate("\n", timeout=10)
     else:
-        path.mkdir()
-        try:
-            yield
-        finally:
-            path.rmdir()
+        import fcntl
+        with open(path, "w") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def main():

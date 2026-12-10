@@ -404,7 +404,9 @@ impl WorkspaceView {
                 self.switcher.query.pop();
                 self.filter_changed();
             }
-            "v" if key.modifiers.control => {
+            "v" if key.modifiers.control
+                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
+            {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.switcher.append_query(&text);
                     self.filter_changed();

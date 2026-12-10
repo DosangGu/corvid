@@ -213,7 +213,7 @@ impl WorkspaceView {
     }
 
     fn select_plugin_target(&mut self, target: PluginTargetHost, cx: &mut Context<Self>) {
-        if self.plugins_state.target == target {
+        if self.plugins_state.busy || self.plugins_state.target == target {
             return;
         }
         self.plugins_state.target = target;
@@ -232,6 +232,7 @@ impl WorkspaceView {
         }
 
         let Some(remote) = target.to_remote_host() else {
+            self.plugins_state.installed_task = None;
             self.plugins_state.installed_loading = false;
             self.plugins_state.remote_info = None;
             match load_local_inventory() {
@@ -263,6 +264,16 @@ impl WorkspaceView {
                         let records: Vec<PluginInventoryRecord> =
                             serde_json::from_slice(&stdout)
                                 .context("parsing remote plugin inventory")?;
+                        anyhow::ensure!(
+                            records.len() <= 256,
+                            "remote plugin inventory exceeds maximum size"
+                        );
+                        anyhow::ensure!(
+                            records
+                                .iter()
+                                .all(|record| corvid_protocol::valid_plugin_id(&record.id)),
+                            "remote plugin inventory contains an invalid plugin ID"
+                        );
                         Ok::<_, anyhow::Error>((platform, daemon, triple.to_owned(), records))
                     })
                 })
@@ -374,6 +385,8 @@ impl WorkspaceView {
                     target.label(),
                     deps_text.join("\n")
                 );
+                self.plugins_state.busy = true;
+                cx.notify();
                 let answer = window.prompt(
                     PromptLevel::Warning,
                     "Disable plugin with dependents?",
@@ -383,6 +396,10 @@ impl WorkspaceView {
                 );
                 self.plugins_state.action_task = Some(cx.spawn(async move |view, cx| {
                     if answer.await != Ok(0) {
+                        let _ = view.update(cx, |view, cx| {
+                            view.plugins_state.busy = false;
+                            cx.notify();
+                        });
                         return;
                     }
                     let _ = view.update(cx, |view, cx| {
@@ -450,15 +467,16 @@ impl WorkspaceView {
         };
         self.plugins_state.busy = true;
         let verb = if enable { "enable" } else { "disable" };
+        let captured_target = target.clone();
         self.plugins_state.action_task = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     compio::runtime::Runtime::new()?.block_on(async move {
                         let args: Vec<&str> = if force && !enable {
-                            vec![verb, &plugin_id, "--force", "--json"]
+                            vec![verb, "--force", "--json", "--", &plugin_id]
                         } else {
-                            vec![verb, &plugin_id, "--json"]
+                            vec![verb, "--json", "--", &plugin_id]
                         };
                         remote
                             .run_plugin_command(platform, daemon, &args, None)
@@ -471,11 +489,11 @@ impl WorkspaceView {
                 view.plugins_state.busy = false;
                 match result {
                     Ok(()) => {
-                        view.plugins_state.status_message = Some(format!(
-                            "Updated plugin on {}.",
-                            view.plugins_state.target.label()
-                        ));
-                        view.refresh_installed_plugins(false, cx);
+                        view.plugins_state.status_message =
+                            Some(format!("Updated plugin on {}.", captured_target.label()));
+                        if view.plugins_state.target == captured_target {
+                            view.refresh_installed_plugins(false, cx);
+                        }
                     }
                     Err(error) => {
                         view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -498,6 +516,7 @@ impl WorkspaceView {
             return;
         }
         let target = self.plugins_state.target.clone();
+        let captured_remote_info = self.plugins_state.remote_info.clone();
         let dependents = enabled_dependents_of(&self.plugins_state.installed, &plugin_id);
         let has_dependents = !dependents.is_empty();
         let detail = if has_dependents {
@@ -520,6 +539,8 @@ impl WorkspaceView {
                 target.label()
             )
         };
+        self.plugins_state.busy = true;
+        cx.notify();
         let answer = window.prompt(
             PromptLevel::Warning,
             "Remove plugin?",
@@ -529,10 +550,15 @@ impl WorkspaceView {
         );
         self.plugins_state.action_task = Some(cx.spawn(async move |view, cx| {
             if answer.await != Ok(0) {
+                let _ = view.update(cx, |view, cx| {
+                    view.plugins_state.busy = false;
+                    cx.notify();
+                });
                 return;
             }
             let Some(remote) = target.to_remote_host() else {
                 let _ = view.update(cx, |view, cx| {
+                    view.plugins_state.busy = false;
                     match primary_user_plugins_dir()
                         .and_then(|dir| uninstall_plugin(&dir, &plugin_id))
                     {
@@ -540,7 +566,9 @@ impl WorkspaceView {
                             let _ = view.windows.reload_plugins(cx);
                             view.plugins_state.status_message =
                                 Some(format!("Removed {plugin_id}."));
-                            view.refresh_installed_plugins(false, cx);
+                            if view.plugins_state.target == target {
+                                view.refresh_installed_plugins(false, cx);
+                            }
                         }
                         Err(error) => {
                             view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -551,15 +579,7 @@ impl WorkspaceView {
                 return;
             };
 
-            let remote_info = view
-                .update(cx, |view, cx| {
-                    view.plugins_state.busy = true;
-                    cx.notify();
-                    view.plugins_state.remote_info.clone()
-                })
-                .ok()
-                .flatten();
-            let Some((platform, daemon, _)) = remote_info else {
+            let Some((platform, daemon, _)) = captured_remote_info else {
                 let _ = view.update(cx, |view, cx| {
                     view.plugins_state.busy = false;
                     view.plugins_state.installed_error = Some("Remote host is not ready.".into());
@@ -573,9 +593,9 @@ impl WorkspaceView {
                 .spawn(async move {
                     compio::runtime::Runtime::new()?.block_on(async move {
                         let args: Vec<&str> = if has_dependents {
-                            vec!["remove", &remove_id, "--force", "--json"]
+                            vec!["remove", "--force", "--json", "--", &remove_id]
                         } else {
-                            vec!["remove", &remove_id, "--json"]
+                            vec!["remove", "--json", "--", &remove_id]
                         };
                         remote
                             .run_plugin_command(platform, daemon, &args, None)
@@ -588,11 +608,11 @@ impl WorkspaceView {
                 view.plugins_state.busy = false;
                 match result {
                     Ok(()) => {
-                        view.plugins_state.status_message = Some(format!(
-                            "Removed {plugin_id} from {}.",
-                            view.plugins_state.target.label()
-                        ));
-                        view.refresh_installed_plugins(false, cx);
+                        view.plugins_state.status_message =
+                            Some(format!("Removed {plugin_id} from {}.", target.label()));
+                        if view.plugins_state.target == target {
+                            view.refresh_installed_plugins(false, cx);
+                        }
                     }
                     Err(error) => {
                         view.plugins_state.installed_error = Some(format!("{error:#}"));
@@ -627,6 +647,19 @@ impl WorkspaceView {
         }
 
         let target = self.plugins_state.target.clone();
+        let captured_remote = match &target {
+            PluginTargetHost::Local => None,
+            _ => match &self.plugins_state.remote_info {
+                Some(info) => Some(info.clone()),
+                None => {
+                    self.plugins_state.catalog_error = Some(
+                        "Connect or refresh the selected remote host before installing.".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            },
+        };
         let target_triple = match &target {
             PluginTargetHost::Local => match current_plugin_target() {
                 Ok(t) => t.to_owned(),
@@ -636,16 +669,10 @@ impl WorkspaceView {
                     return;
                 }
             },
-            _ => match &self.plugins_state.remote_info {
-                Some((_, _, triple)) => triple.clone(),
-                None => {
-                    self.plugins_state.catalog_error = Some(
-                        "Connect or refresh the selected remote host before installing.".into(),
-                    );
-                    cx.notify();
-                    return;
-                }
-            },
+            _ => captured_remote
+                .as_ref()
+                .map(|(_, _, triple)| triple.clone())
+                .unwrap_or_default(),
         };
 
         let slug = parsed.slug();
@@ -711,11 +738,7 @@ impl WorkspaceView {
             }
 
             if let Some(remote) = target.to_remote_host() {
-                let remote_info = view
-                    .update(cx, |view, _| view.plugins_state.remote_info.clone())
-                    .ok()
-                    .flatten();
-                let Some((platform, daemon, _)) = remote_info else {
+                let Some((platform, daemon, _)) = captured_remote else {
                     let _ = view.update(cx, |view, cx| {
                         view.plugins_state.busy = false;
                         view.plugins_state.catalog_error = Some("Remote host is not ready.".into());
@@ -725,6 +748,15 @@ impl WorkspaceView {
                 };
 
                 let plugin_id = package.manifest.id.clone();
+                if !corvid_protocol::valid_plugin_id(&plugin_id) {
+                    let _ = view.update(cx, |view, cx| {
+                        view.plugins_state.busy = false;
+                        view.plugins_state.catalog_error =
+                            Some(format!("Invalid plugin ID: {plugin_id}"));
+                        cx.notify();
+                    });
+                    return;
+                }
                 let sha256 = package.sha256.clone();
                 let archive_bytes = package.archive_bytes;
                 let remote_res = cx
@@ -761,7 +793,9 @@ impl WorkspaceView {
                                 target.label()
                             ));
                             view.plugins_state.page = PluginPage::Installed;
-                            view.refresh_installed_plugins(false, cx);
+                            if view.plugins_state.target == target {
+                                view.refresh_installed_plugins(false, cx);
+                            }
                         }
                         Err(error) => {
                             view.plugins_state.status_message = None;
@@ -794,7 +828,9 @@ impl WorkspaceView {
                                 record.name, record.version
                             ));
                             view.plugins_state.page = PluginPage::Installed;
-                            view.refresh_installed_plugins(false, cx);
+                            if view.plugins_state.target == target {
+                                view.refresh_installed_plugins(false, cx);
+                            }
                         }
                         Err(error) => {
                             view.plugins_state.status_message = None;

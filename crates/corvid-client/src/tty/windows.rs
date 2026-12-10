@@ -28,6 +28,12 @@ pub(crate) struct Tty {
     input: RefCell<ConsoleInput>,
     input_handle: Arc<OwnedHandle>,
     input_wait: RefCell<Option<compio::runtime::Submit<WaitForConsoleInput>>>,
+    kitty_graphics: std::cell::Cell<bool>,
+    kitty_dnd: std::cell::Cell<bool>,
+    kitty_keyboard: std::cell::Cell<bool>,
+    focus_events: std::cell::Cell<bool>,
+    pointer_shape: std::cell::Cell<bool>,
+    alternate_screen: std::cell::Cell<bool>,
 }
 
 impl Tty {
@@ -48,15 +54,29 @@ impl Tty {
         Ok((Self::viewport()?, 0, 0))
     }
 
-    pub(crate) fn enable_kitty_graphics(&self) {}
+    pub(crate) fn enable_kitty_graphics(&self) {
+        self.kitty_graphics.set(true);
+    }
 
-    pub(crate) fn enable_kitty_dnd(&self) {}
+    pub(crate) fn enable_kitty_dnd(&self) {
+        self.kitty_dnd.set(true);
+    }
 
-    pub(crate) fn set_kitty_keyboard_active(&self, _active: bool) {}
+    pub(crate) fn set_kitty_keyboard_active(&self, active: bool) {
+        self.kitty_keyboard.set(active);
+    }
 
-    pub(crate) fn set_focus_events_active(&self, _active: bool) {}
+    pub(crate) fn set_focus_events_active(&self, active: bool) {
+        self.focus_events.set(active);
+    }
 
-    pub(crate) fn set_pointer_shape_active(&self, _active: bool) {}
+    pub(crate) fn set_pointer_shape_active(&self, active: bool) {
+        self.pointer_shape.set(active);
+    }
+
+    pub(crate) fn set_alternate_screen_active(&self, active: bool) {
+        self.alternate_screen.set(active);
+    }
 
     pub(crate) fn enter(mouse: bool) -> Result<Self> {
         let input_handle = Arc::new(io::stdin().as_handle().try_clone_to_owned()?);
@@ -76,6 +96,12 @@ impl Tty {
             input: RefCell::new(ConsoleInput::default()),
             input_handle,
             input_wait: RefCell::new(None),
+            kitty_graphics: std::cell::Cell::new(false),
+            kitty_dnd: std::cell::Cell::new(false),
+            kitty_keyboard: std::cell::Cell::new(false),
+            focus_events: std::cell::Cell::new(false),
+            pointer_shape: std::cell::Cell::new(false),
+            alternate_screen: std::cell::Cell::new(false),
         };
         enable_raw_mode()?;
         let input = io::stdin().as_raw_handle();
@@ -201,10 +227,31 @@ unsafe impl compio::driver::OpCode for WaitForConsoleInput {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        let mut output = io::stdout().lock();
-        let _ = output.write_all(
-            b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l",
+        let mut reset = Vec::with_capacity(128);
+        reset.extend_from_slice(b"\x1b\\\x1b[?2026l");
+        if self.kitty_graphics.get() {
+            reset.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
+        if self.kitty_dnd.get() {
+            reset.extend_from_slice(b"\x1b]72;t=A\x1b\\");
+        }
+        if self.kitty_keyboard.get() {
+            reset.extend_from_slice(b"\x1b[=0;1u");
+        }
+        if self.focus_events.get() {
+            reset.extend_from_slice(b"\x1b[?1004l");
+        }
+        if self.pointer_shape.get() {
+            reset.extend_from_slice(b"\x1b]22;\x1b\\");
+        }
+        reset.extend_from_slice(
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r",
         );
+        if self.alternate_screen.get() {
+            reset.extend_from_slice(b"\x1b[?1049l");
+        }
+        let mut output = io::stdout().lock();
+        let _ = output.write_all(&reset);
         let _ = output.flush();
         // The output handle remains owned by this process.
         let _ = unsafe { SetConsoleMode(io::stdout().as_raw_handle(), self.output_mode) };

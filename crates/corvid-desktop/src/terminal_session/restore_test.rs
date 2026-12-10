@@ -422,6 +422,7 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             host_id: selected.host_id.clone().unwrap(),
             pane_only: true,
             automatic_epoch: None,
+            mode: None,
         },
     )?;
     let ui = wait_disconnected(&empty.session).await?;
@@ -504,6 +505,7 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
             host_id: occupied.host_id.clone().unwrap(),
             pane_only: false,
             automatic_epoch: None,
+            mode: None,
         },
     )?;
     let rejected = wait_disconnected(&duplicate.session).await?;

@@ -71,6 +71,8 @@ pub struct SandboxedChild {
     #[cfg(windows)]
     child: windows::WinChild,
     status: SandboxStatus,
+    #[cfg(unix)]
+    reaped: bool,
     #[cfg(windows)]
     _job_handle: Option<windows::JobHandle>,
 }
@@ -85,15 +87,43 @@ impl SandboxedChild {
     }
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let status = self.child.try_wait()?;
+        #[cfg(unix)]
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
     }
 
     pub fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if !self.reaped {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                }
+                Ok(None) => {
+                    let pid = self.child.id() as libc::pid_t;
+                    if pid > 0 {
+                        // Safety: child has not been reaped and was placed in its own process group.
+                        unsafe {
+                            libc::killpg(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
         self.child.kill()
     }
 
     pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        self.child.wait()
+        let status = self.child.wait()?;
+        #[cfg(unix)]
+        {
+            self.reaped = true;
+        }
+        Ok(status)
     }
 }
 
@@ -219,6 +249,14 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         let mut cmd = Command::new(&policy.executable_path);
         cmd.args(&policy.args);
         configure_base_command(&mut cmd, policy);
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
         let child = cmd.spawn()?;
         Ok(SandboxedChild {
             #[cfg(not(windows))]
@@ -230,6 +268,8 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 backend: "env-scrub-only".to_owned(),
                 detail: Some("OS process sandbox unsupported on this target".to_owned()),
             },
+            #[cfg(unix)]
+            reaped: false,
             #[cfg(windows)]
             _job_handle: None,
         })

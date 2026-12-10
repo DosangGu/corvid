@@ -315,13 +315,16 @@ fn digest(app: &Path) -> Result<String> {
 }
 
 fn os_error(error: &anyhow::Error) -> Option<i32> {
-    error.downcast_ref::<io::Error>()?.raw_os_error()
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error())
 }
 
 fn replace(app: &Path, incoming: &Path, expected: &str) -> Result<()> {
+    let parent = app.parent().context("locating the app directory")?;
     let staging = tempfile::Builder::new()
         .prefix(".corvid-update-")
-        .tempdir_in(app)?;
+        .tempdir_in(parent)?;
     let staged_app = staging.path().join("Corvid.app");
     copy_bundle(incoming, &staged_app)?;
     verify(&staged_app)?;

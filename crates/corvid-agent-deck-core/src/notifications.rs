@@ -144,8 +144,24 @@ impl Ledger {
         let entries: Vec<_> = snapshot
             .attention
             .iter()
-            .map(|item| notice(host, host_label, epoch, item))
-            .collect::<Result<_>>()?;
+            .map(|item| {
+                let run = item
+                    .run
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("alert has no run"))?;
+                ensure!(
+                    id(&run.host_id)? == host && id(&run.remote_epoch)? == epoch,
+                    "alert belongs to another host or epoch"
+                );
+                let reason = AttentionReason::try_from(item.reason)
+                    .map_err(|_| anyhow::anyhow!("unknown notification reason"))?;
+                ensure!(
+                    reason != AttentionReason::Unspecified,
+                    "unknown notification reason"
+                );
+                Ok((item, notice(host, host_label, epoch, item)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         if baseline {
             if self.epochs.len() == 8 {
                 self.epochs.pop_front();
@@ -155,7 +171,10 @@ impl Ledger {
         let mut seen: BTreeSet<_> = self.seen.iter().cloned().collect();
         let mut fresh = Vec::new();
         let mut changed = baseline || self.schema_version != 1;
-        for (item, notice) in snapshot.attention.iter().zip(entries).rev() {
+        for (item, notice_result) in entries.into_iter().rev() {
+            let Ok(notice) = notice_result else {
+                continue;
+            };
             if !seen.insert(notice.key.clone()) {
                 continue;
             }
@@ -259,9 +278,11 @@ fn notice(
         run: id(&run.agent_run_id)?,
         attention: id(&item.attention_id)?,
     };
-    let provider = crate::provider::known_display_name(item.provider)
-        .ok_or_else(|| anyhow::anyhow!("unknown notification provider"))?;
-    let title = match AttentionReason::try_from(item.reason)? {
+    let provider =
+        crate::provider::known_display_name_with_id(item.provider_id.as_deref(), item.provider)
+            .and_then(sanitize_text)
+            .unwrap_or_else(|| "Agent".to_owned());
+    let raw_title = match AttentionReason::try_from(item.reason)? {
         AttentionReason::Input
             if item.request_status == Some(InputRequestStatus::Pending as i32) =>
         {
@@ -280,6 +301,7 @@ fn notice(
         AttentionReason::Failure => format!("{provider} reported an error"),
         _ => anyhow::bail!("unknown notification reason"),
     };
+    let title = truncate_bytes_with_ellipsis(&raw_title, MAX_TITLE);
     Ok(Notice {
         summary: false,
         body: format_notice_body(host, key.run, item.session_title.as_deref(), host_label),
@@ -579,5 +601,26 @@ mod tests {
             .unwrap()
             .notices;
         assert_eq!(local_notices[0].body, "Refactor auth");
+    }
+
+    #[test]
+    fn resolves_custom_provider_id_and_isolates_invalid_item_in_batch() {
+        let (host, mut attention) = snapshot();
+        let mut custom = alert(host, &attention, 1000);
+        custom.provider = AgentProvider::Terminal as i32;
+        custom.provider_id = Some("aider".into());
+
+        let mut malformed = alert(host, &attention, 1001);
+        malformed.request_status = Some(999);
+
+        let valid_claude = alert(host, &attention, 1002);
+
+        attention.attention = vec![valid_claude, malformed, custom];
+        let mut ledger = Ledger::default();
+        let observed = ledger.observe(host, &attention, 1002).unwrap();
+        assert_eq!(observed.notices.len(), 2);
+        assert!(observed.notices[0].title.starts_with("aider "));
+        assert!(observed.notices[1].title.starts_with("Claude "));
+        ledger.validate().unwrap();
     }
 }

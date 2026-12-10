@@ -116,8 +116,14 @@ impl WorkspaceView {
                 }
                 draft.selected = false;
             }
-            "a" if key.modifiers.control => draft.selected = true,
-            "v" if key.modifiers.control => {
+            "a" if key.modifiers.control
+                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
+            {
+                draft.selected = true
+            }
+            "v" if key.modifiers.control
+                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
+            {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     draft.append(&text);
                 }
@@ -246,7 +252,10 @@ impl EntityInputHandler for WorkspaceView {
             return;
         }
         if let Some(draft) = &mut self.naming {
-            draft.marked.clear();
+            let marked = std::mem::take(&mut draft.marked);
+            if !marked.is_empty() {
+                draft.append(&marked);
+            }
         }
         cx.notify();
     }

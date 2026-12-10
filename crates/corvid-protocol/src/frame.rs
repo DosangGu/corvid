@@ -259,6 +259,11 @@ fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), Fra
                 || !valid_id(&preview.pane_id)
                 || preview.viewport.is_none()
         })
+        || header.dnd_accept_mimes.len() > crate::dnd::MAX_DND_MIMES
+        || header
+            .dnd_accept_mimes
+            .iter()
+            .any(|mime| !crate::dnd::valid_dnd_mime(mime))
     {
         return Err(FrameError::RenderHeader);
     }

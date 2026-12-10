@@ -253,6 +253,12 @@ pub struct AgentStateEngine {
 }
 
 impl AgentStateEngine {
+    pub fn reset(&mut self) {
+        self.hosts.clear();
+        self.agents.clear();
+        self.attention.clear();
+    }
+
     pub fn apply_hub_events(&mut self, events: &[HubEvent]) -> bool {
         let mut changed = false;
         for event in events {

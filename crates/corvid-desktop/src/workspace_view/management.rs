@@ -137,7 +137,9 @@ impl WorkspaceView {
             self.connect_host(self.alias.clone(), window, cx);
         } else if key.key == "backspace" {
             self.alias.pop();
-        } else if key.modifiers.control && shortcuts::key(key) == "v" {
+        } else if (key.modifiers.control || (cfg!(target_os = "macos") && key.modifiers.platform))
+            && shortcuts::key(key) == "v"
+        {
             if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let value = value.trim();
                 if value.len() <= 253 && value.bytes().all(alias_byte) {
@@ -235,7 +237,7 @@ impl WorkspaceView {
     }
 
     fn terminal_clipboard_settings(cx: &mut Context<Self>) -> Div {
-        let enabled = cx.global::<TerminalFonts>().allows_clipboard_write();
+        let enabled = cx.global::<TerminalFonts>().allows_clipboard_write_cached();
         let label = if enabled {
             "☑ Allow terminal apps to copy to the clipboard"
         } else {
@@ -247,18 +249,37 @@ impl WorkspaceView {
             .gap(ui_px(6.))
             .child(button("terminal-clipboard-write", label, enabled).on_click(
                 cx.listener(move |_, _, window, cx| {
-                    match cx.global_mut::<TerminalFonts>().set_clipboard_write(!enabled) {
-                        Ok(()) => cx.refresh_windows(),
-                        Err(error) => {
-                            drop(window.prompt(
-                                PromptLevel::Warning,
-                                "Could not save the clipboard setting",
-                                Some(&format!("{error:#}")),
-                                &["OK"],
-                                cx,
-                            ));
+                    let next = !enabled;
+                    let (prev, store) = {
+                        let fonts = cx.global_mut::<TerminalFonts>();
+                        (fonts.apply_clipboard_write_local(next), fonts.store())
+                    };
+                    cx.refresh_windows();
+                    cx.spawn_in(window, async move |_, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                store.update(|preferences| {
+                                    preferences.allow_clipboard_write = next;
+                                })
+                            })
+                            .await;
+                        if let Err(error) = res {
+                            let _ = cx.update(|window, cx| {
+                                cx.global_mut::<TerminalFonts>()
+                                    .apply_clipboard_write_local(prev);
+                                cx.refresh_windows();
+                                drop(window.prompt(
+                                    PromptLevel::Warning,
+                                    "Could not save the clipboard setting",
+                                    Some(&format!("{error:#}")),
+                                    &["OK"],
+                                    cx,
+                                ));
+                            });
                         }
-                    }
+                    })
+                    .detach();
                 }),
             ))
             .child(description("Programs in the focused terminal pane, including SSH sessions, can copy text to this computer."))
@@ -418,18 +439,49 @@ fn size_setting(
 }
 
 fn set_terminal_font(family: Option<SharedString>, window: &mut Window, cx: &mut App) {
-    match cx.global_mut::<TerminalFonts>().select(family) {
-        Ok(()) => cx.refresh_windows(),
-        Err(error) => {
-            drop(window.prompt(
-                PromptLevel::Warning,
-                "Could not save the terminal font",
-                Some(&format!("{error:#}")),
-                &["OK"],
-                cx,
-            ));
+    let font_family = family.as_ref().map(ToString::to_string);
+    let (prev, store) = {
+        let fonts = cx.global_mut::<TerminalFonts>();
+        match fonts.apply_font_local(family) {
+            Ok(prev) => (prev, fonts.store()),
+            Err(error) => {
+                drop(window.prompt(
+                    PromptLevel::Warning,
+                    "Could not save the terminal font",
+                    Some(&format!("{error:#}")),
+                    &["OK"],
+                    cx,
+                ));
+                return;
+            }
         }
-    }
+    };
+    cx.refresh_windows();
+    let window_handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                store.update(|preferences| {
+                    preferences.font_family = font_family;
+                })
+            })
+            .await;
+        if let Err(error) = res {
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = cx.global_mut::<TerminalFonts>().apply_font_local(prev);
+                cx.refresh_windows();
+                drop(window.prompt(
+                    PromptLevel::Warning,
+                    "Could not save the terminal font",
+                    Some(&format!("{error:#}")),
+                    &["OK"],
+                    cx,
+                ));
+            });
+        }
+    })
+    .detach();
 }
 
 fn settings_page(title: &'static str) -> Div {

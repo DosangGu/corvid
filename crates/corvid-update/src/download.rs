@@ -1,11 +1,27 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+
+#[cfg(windows)]
+pub(crate) fn system_directory() -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut directory = [0u16; 1024];
+    let len =
+        unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
+    ensure!(
+        (1..directory.len()).contains(&len),
+        "Windows system directory is unavailable"
+    );
+    Ok(PathBuf::from(OsString::from_wide(&directory[..len])))
+}
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let command = Command::new(program);
@@ -19,9 +35,20 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+fn curl_command() -> Result<Command> {
+    #[cfg(windows)]
+    let program = system_directory()?.join("curl.exe");
+    #[cfg(not(windows))]
+    let program = PathBuf::from("curl");
+
+    let mut cmd = command(program);
+    cmd.arg("--disable");
+    Ok(cmd)
+}
+
 pub fn file(url: &str, destination: &Path, limit: u64) -> Result<()> {
     ensure!(url.starts_with("https://"), "downloads require HTTPS");
-    let output = command(if cfg!(windows) { "curl.exe" } else { "curl" })
+    let output = curl_command()?
         .args([
             "--fail",
             "--silent",

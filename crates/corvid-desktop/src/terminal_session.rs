@@ -95,6 +95,7 @@ pub enum AttachTarget {
         host_id: String,
         pane_only: bool,
         automatic_epoch: Option<String>,
+        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
     },
     Default,
     Direct {
@@ -291,6 +292,8 @@ pub struct Inventory {
     pub terminals: Vec<TerminalState>,
     pub agents: Vec<AgentInfo>,
     pub clients: Vec<ClientState>,
+    pub attention: Vec<corvid_protocol::wire::AttentionState>,
+    pub sequence: u64,
 }
 
 impl Inventory {
@@ -314,7 +317,10 @@ impl Inventory {
     }
 
     pub fn read(state: &SynchronizedSnapshot) -> Self {
-        let mut inventory = Self::default();
+        let mut inventory = Self {
+            sequence: state.snapshot().sequence(),
+            ..Self::default()
+        };
         for entity in state.snapshot().entities() {
             match &entity.body {
                 Some(EntityBody::Workspace(workspace)) => {
@@ -325,6 +331,9 @@ impl Inventory {
                     inventory.agents.extend(agent.summary.clone());
                 }
                 Some(EntityBody::Client(client)) => inventory.clients.push(client.clone()),
+                Some(EntityBody::Attention(attention)) => {
+                    inventory.attention.push(attention.clone());
+                }
                 _ => {}
             }
         }
@@ -742,6 +751,13 @@ impl Shared {
     }
 
     pub(super) fn update_inventory(&self, inventory: Arc<Inventory>, removed_panes: Vec<String>) {
+        if !removed_panes.is_empty()
+            && let Ok(mut cache) = self.images.lock()
+        {
+            for pane_id in &removed_panes {
+                cache.remove_pane(pane_id);
+            }
+        }
         self.edit(move |state| {
             Arc::make_mut(&mut state.ui).inventory = Some(inventory);
             if !removed_panes.is_empty() {
@@ -761,6 +777,9 @@ impl Shared {
 
     pub(super) fn publish_view(&self, edit: impl FnOnce(&mut Snapshot) + Send + 'static) {
         self.clipboard.send_replace(None);
+        if let Ok(mut queue) = self.dnd_requests.lock() {
+            queue.clear();
+        }
         self.edit(move |state| {
             edit(state);
             state.view_epoch = state.view_epoch.wrapping_add(1);
@@ -1435,6 +1454,22 @@ impl Session {
         }
     }
 
+    pub(super) fn view_epoch(&self) -> u64 {
+        self.shared.snapshot().view_epoch
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(crate) fn drain_all_images(&self) -> Vec<Arc<gpui::RenderImage>> {
+        self.shared
+            .images
+            .lock()
+            .map(|mut cache| cache.drain_all())
+            .unwrap_or_default()
+    }
+
     pub(super) fn dnd_request_changes(&self) -> watch::Receiver<u64> {
         self.shared.dnd_changed.subscribe()
     }
@@ -1946,6 +1981,7 @@ async fn run_reconnecting(
                     host_id: host.to_owned(),
                     pane_only: true,
                     automatic_epoch: Some(epoch.to_owned()),
+                    mode: None,
                 };
                 explicit = false;
                 requests.terminal = None;
@@ -2277,6 +2313,7 @@ async fn attach_session(
         view,
         pane_only,
         automatic_epoch,
+        mode: explicit_mode,
         ..
     } = &target
     {
@@ -2293,11 +2330,11 @@ async fn attach_session(
             ui.message = "Restoring saved agent sessions…".into();
         });
         let automatic = automatic_epoch.is_some();
-        let mode = if automatic {
+        let mode = explicit_mode.unwrap_or(if automatic {
             corvid_protocol::wire::AgentRestoreMode::Resume
         } else {
             corvid_protocol::wire::AgentRestoreMode::Retry
-        };
+        });
         let mut result = link
             .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
                 workspace_id: view.workspace_id.clone(),
@@ -2327,7 +2364,7 @@ async fn attach_session(
                     .clone()
                     .context("missing recovered terminal")?,
             );
-        } else if *pane_only {
+        } else if *pane_only && mode != corvid_protocol::wire::AgentRestoreMode::Inspect {
             result = link
                 .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
                     workspace_id: view.workspace_id.clone(),
@@ -3875,6 +3912,18 @@ impl Client<'_> {
                     self.route = route;
                 }
                 let terminal_id = reply.terminal_id;
+                let selected_pane = self
+                    .shared
+                    .snapshot()
+                    .ui
+                    .selected
+                    .as_ref()
+                    .map(|s| s.pane_id.clone());
+                if let Some(pane_id) = selected_pane
+                    && let Ok(mut cache) = self.shared.images.lock()
+                {
+                    cache.remove_pane(&pane_id);
+                }
                 self.shared.publish_view(move |state| {
                     let ui = Arc::make_mut(&mut state.ui);
                     ui.changing = false;

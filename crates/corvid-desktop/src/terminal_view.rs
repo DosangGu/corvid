@@ -74,59 +74,79 @@ pub struct TerminalView {
     _dnd: Task<()>,
 }
 
+const DND_DROP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_DND_DIR_HANDLES: usize = 64;
+
 struct ActiveDrop {
+    id: u64,
+    view_epoch: u64,
+    created_at: std::time::Instant,
     paths: Vec<std::path::PathBuf>,
     offered_mimes: Vec<String>,
     dir_handles: std::collections::HashMap<u32, Vec<(bool, String)>>,
 }
 
+enum PlannedDndOp {
+    Immediate(Option<Vec<u8>>),
+    ReadDir {
+        handle: u32,
+        dir: std::path::PathBuf,
+    },
+    ReadFile {
+        path: std::path::PathBuf,
+    },
+}
+
 impl ActiveDrop {
-    fn resolve_request(
+    fn is_expired(&self, current_epoch: u64) -> bool {
+        self.view_epoch != current_epoch || self.created_at.elapsed() >= DND_DROP_TTL
+    }
+
+    fn plan_request(
         &mut self,
         request: &corvid_protocol::wire::TerminalDndRequest,
-    ) -> Result<Option<Vec<u8>>, &'static str> {
+    ) -> Result<PlannedDndOp, &'static str> {
         if let Some(handle) = request.dir_handle {
             if request.mime_index == 0 {
                 self.dir_handles.remove(&handle);
-                return Ok(None);
+                return Ok(PlannedDndOp::Immediate(None));
             }
             if !self.dir_handles.contains_key(&handle) {
+                if self.dir_handles.len() >= MAX_DND_DIR_HANDLES {
+                    return Ok(PlannedDndOp::Immediate(Some(
+                        corvid_protocol::dnd::encode_dnd_dir_error(
+                            handle,
+                            request.mime_index,
+                            "EACCES",
+                        ),
+                    )));
+                }
                 let target_dir = if request.uri_index > 0 {
                     self.paths.get((request.uri_index - 1) as usize)
                 } else {
                     self.paths.iter().find(|p| p.is_dir())
                 };
                 let Some(dir) = target_dir.filter(|p| p.is_dir()) else {
-                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
-                        handle,
-                        request.mime_index,
-                        "ENOENT",
+                    return Ok(PlannedDndOp::Immediate(Some(
+                        corvid_protocol::dnd::encode_dnd_dir_error(
+                            handle,
+                            request.mime_index,
+                            "ENOENT",
+                        ),
                     )));
                 };
-                let Ok(read_dir) = std::fs::read_dir(dir) else {
-                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
-                        handle,
-                        request.mime_index,
-                        "ENOENT",
-                    )));
-                };
-                let mut entries: Vec<(bool, String)> = read_dir
-                    .filter_map(|entry| entry.ok())
-                    .filter_map(|entry| {
-                        let name = entry.file_name().to_str()?.to_owned();
-                        let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
-                        Some((is_dir, name))
-                    })
-                    .take(corvid_protocol::dnd::MAX_DND_DIR_ENTRIES)
-                    .collect();
-                entries.sort_by(|a, b| a.1.cmp(&b.1));
-                self.dir_handles.insert(handle, entries);
+                return Ok(PlannedDndOp::ReadDir {
+                    handle,
+                    dir: dir.clone(),
+                });
             }
             let Some(entries) = self.dir_handles.get(&handle) else {
-                return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
-                    handle,
-                    request.mime_index,
-                    "ENOENT",
+                return Ok(PlannedDndOp::Immediate(Some(
+                    corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    ),
                 )));
             };
             let Some((is_dir, name)) = request
@@ -134,17 +154,21 @@ impl ActiveDrop {
                 .checked_sub(1)
                 .and_then(|idx| entries.get(idx as usize))
             else {
-                return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
-                    handle,
-                    request.mime_index,
-                    "ENOENT",
+                return Ok(PlannedDndOp::Immediate(Some(
+                    corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    ),
                 )));
             };
-            return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_entry(
-                handle,
-                request.mime_index,
-                *is_dir,
-                name,
+            return Ok(PlannedDndOp::Immediate(Some(
+                corvid_protocol::dnd::encode_dnd_dir_entry(
+                    handle,
+                    request.mime_index,
+                    *is_dir,
+                    name,
+                ),
             )));
         }
 
@@ -157,38 +181,119 @@ impl ActiveDrop {
         };
         if mime == "text/uri-list" {
             let payload = corvid_protocol::dnd::encode_uri_list(&self.paths).into_bytes();
-            return Ok(Some(corvid_protocol::dnd::encode_dnd_data_chunks(
-                request.mime_index,
-                &payload,
+            return Ok(PlannedDndOp::Immediate(Some(
+                corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &payload),
             )));
         }
         let path = if request.uri_index > 0 {
-            self.paths.get((request.uri_index - 1) as usize)
+            self.paths
+                .get((request.uri_index - 1) as usize)
+                .filter(|p| corvid_protocol::dnd::infer_mime_type(p) == mime)
         } else {
             self.paths
                 .iter()
                 .find(|p| corvid_protocol::dnd::infer_mime_type(p) == mime)
-                .or_else(|| self.paths.first())
         };
         let Some(path) = path else {
             return Err("ENOENT");
         };
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES as u64
-        {
-            return Err("EFBIG");
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            return Err("ENOENT");
-        };
-        if bytes.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES {
-            return Err("EFBIG");
-        }
-        Ok(Some(corvid_protocol::dnd::encode_dnd_data_chunks(
-            request.mime_index,
-            &bytes,
-        )))
+        Ok(PlannedDndOp::ReadFile { path: path.clone() })
     }
+
+    #[cfg(test)]
+    fn resolve_request(
+        &mut self,
+        request: &corvid_protocol::wire::TerminalDndRequest,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        match self.plan_request(request)? {
+            PlannedDndOp::Immediate(bytes) => Ok(bytes),
+            PlannedDndOp::ReadDir { handle, dir } => {
+                let entries = read_dnd_dir(&dir);
+                let Some(entries) = entries else {
+                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    )));
+                };
+                self.dir_handles.insert(handle, entries);
+                let Some((is_dir, name)) = request
+                    .mime_index
+                    .checked_sub(1)
+                    .and_then(|idx| self.dir_handles.get(&handle)?.get(idx as usize))
+                else {
+                    return Ok(Some(corvid_protocol::dnd::encode_dnd_dir_error(
+                        handle,
+                        request.mime_index,
+                        "ENOENT",
+                    )));
+                };
+                Ok(Some(corvid_protocol::dnd::encode_dnd_dir_entry(
+                    handle,
+                    request.mime_index,
+                    *is_dir,
+                    name,
+                )))
+            }
+            PlannedDndOp::ReadFile { path } => {
+                let bytes = read_dnd_file(&path)?;
+                Ok(Some(corvid_protocol::dnd::encode_dnd_data_chunks(
+                    request.mime_index,
+                    &bytes,
+                )))
+            }
+        }
+    }
+}
+
+fn read_dnd_dir(dir: &std::path::Path) -> Option<Vec<(bool, String)>> {
+    let read_dir = std::fs::read_dir(dir).ok()?;
+    let mut entries: Vec<(bool, String)> = read_dir
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
+            Some((is_dir, name))
+        })
+        .take(corvid_protocol::dnd::MAX_DND_DIR_ENTRIES)
+        .collect();
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    Some(entries)
+}
+
+fn read_dnd_file(path: &std::path::Path) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read as _;
+    let Ok(pre_meta) = std::fs::metadata(path) else {
+        return Err("ENOENT");
+    };
+    if !pre_meta.is_file() {
+        return Err("ENOENT");
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Err("ENOENT");
+    };
+    let Ok(meta) = file.metadata() else {
+        return Err("ENOENT");
+    };
+    if !meta.is_file() {
+        return Err("ENOENT");
+    }
+    if meta.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES as u64 {
+        return Err("EFBIG");
+    }
+    let mut bytes =
+        Vec::with_capacity((meta.len() as usize).min(corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES));
+    if file
+        .take((corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Err("ENOENT");
+    }
+    if bytes.len() > corvid_protocol::dnd::MAX_DND_PAYLOAD_BYTES {
+        return Err("EFBIG");
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -626,19 +731,32 @@ impl TerminalView {
         let mut clipboard = session.clipboard_changes();
         let clipboard_task = cx.spawn_in(window, async move |view, cx| {
             while clipboard.changed().await.is_ok() {
-                let _ = cx.update(|window, cx| {
-                    if let Some(view) = view.upgrade() {
+                let pending = cx
+                    .update(|window, cx| {
+                        let view = view.upgrade()?;
                         let view = view.read(cx);
-                        let text = view.session.take_clipboard(&view.pane);
-                        if window.is_window_active()
-                            && view.focus.is_focused(window)
-                            && cx.global::<TerminalFonts>().allows_clipboard_write()
-                            && let Some(text) = text
-                        {
+                        let text = view.session.take_clipboard(&view.pane)?;
+                        if window.is_window_active() && view.focus.is_focused(window) {
+                            Some((text, cx.global::<TerminalFonts>().store()))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((text, store)) = pending {
+                    let allowed = cx
+                        .background_executor()
+                        .spawn(async move { store.allows_clipboard_write() })
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        cx.global::<TerminalFonts>()
+                            .sync_clipboard_write_cache(allowed);
+                        if allowed && window.is_window_active() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
-                    }
-                });
+                    });
+                }
             }
         });
         let mut notifications = session.notification_changes();
@@ -697,9 +815,9 @@ impl TerminalView {
             while dnd_requests.changed().await.is_ok() {
                 let _ = cx.update(|_, cx| {
                     if let Some(view) = view.upgrade() {
-                        view.update(cx, |view, _| {
+                        view.update(cx, |view, cx| {
                             while let Some(request) = view.session.take_dnd_request(&view.pane) {
-                                view.handle_dnd_request(request);
+                                view.handle_dnd_request(request, cx);
                             }
                         });
                     }
@@ -732,6 +850,14 @@ impl TerminalView {
                             {
                                 view.clear_history();
                                 view.clear_selection();
+                            }
+                            let current_epoch = view.session.view_epoch();
+                            if view
+                                .active_drop
+                                .as_ref()
+                                .is_some_and(|drop| drop.is_expired(current_epoch))
+                            {
+                                view.active_drop = None;
                             }
                             if view.history.is_none() && view.selection.is_none() {
                                 cx.notify();
@@ -796,7 +922,11 @@ impl TerminalView {
         }
     }
 
-    fn try_dispatch_pending_pane_pointer(&mut self, cx: &mut Context<Self>) -> bool {
+    fn try_dispatch_pending_pane_pointer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(pending) = self.pending_pane_pointer else {
             return false;
         };
@@ -971,7 +1101,7 @@ impl TerminalView {
             let release_cell = (release.inside && link_modifier(release.modifiers))
                 .then(|| hit_cell(bounds, metrics, release.position))
                 .flatten();
-            self.end_selection(release_cell, cx);
+            self.end_selection(release_cell, window, cx);
         } else {
             let drag_pos = pending.latest_position.unwrap_or(pending.position);
             self.drag_pointer = Some(drag_pos);
@@ -1407,6 +1537,7 @@ impl TerminalView {
         button: MouseButton,
         event: &MouseUpEvent,
         inside: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(pending) = self.pending_pane_pointer.as_mut()
@@ -1451,11 +1582,16 @@ impl TerminalView {
             } else {
                 None
             };
-            self.end_selection(release, cx);
+            self.end_selection(release, window, cx);
         }
     }
 
-    fn end_selection(&mut self, release: Option<CellPosition>, cx: &mut Context<Self>) {
+    fn end_selection(
+        &mut self,
+        release: Option<CellPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_autoscroll();
         let history_top = self.history.as_ref().map(|h| h.top(self.visible_rows()));
         let Some(selection) = self
@@ -1472,9 +1608,54 @@ impl TerminalView {
         cx.notify();
         if let Some(target) = link {
             match target {
-                links::LinkTarget::External(url)
-                | links::LinkTarget::LocalFile { uri: url, .. } => {
-                    cx.open_url(&url);
+                links::LinkTarget::External(url) => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        cx.open_url(&url);
+                    } else {
+                        let reply = window.prompt(
+                            gpui::PromptLevel::Warning,
+                            "Open external link?",
+                            Some(&format!(
+                                "Open this link with an external application?\n\n{url}"
+                            )),
+                            &[
+                                gpui::PromptButton::cancel("Cancel"),
+                                gpui::PromptButton::ok("Open"),
+                            ],
+                            cx,
+                        );
+                        cx.spawn(async move |_, cx| {
+                            if reply.await == Ok(1) {
+                                cx.update(|cx| cx.open_url(&url));
+                            }
+                        })
+                        .detach();
+                    }
+                }
+                links::LinkTarget::LocalFile { uri, display } => {
+                    let reply = window.prompt(
+                        gpui::PromptLevel::Info,
+                        "Open local file?",
+                        Some(&format!(
+                            "Target path:\n{display}\n\nReveal in folder is safer than opening directly."
+                        )),
+                        &[
+                            gpui::PromptButton::cancel("Cancel"),
+                            gpui::PromptButton::ok("Reveal in Folder"),
+                            gpui::PromptButton::new("Open"),
+                        ],
+                        cx,
+                    );
+                    cx.spawn(async move |_, cx| match reply.await {
+                        Ok(1) => {
+                            cx.update(|cx| cx.reveal_path(std::path::Path::new(&display)));
+                        }
+                        Ok(2) => {
+                            cx.update(|cx| cx.open_url(&uri));
+                        }
+                        _ => {}
+                    })
+                    .detach();
                 }
                 links::LinkTarget::RemoteFile { path, .. } => {
                     cx.write_to_clipboard(ClipboardItem::new_string(path));
@@ -2150,8 +2331,12 @@ impl TerminalView {
             }
             return;
         }
+        static NEXT_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (col, row, x_px, y_px) = self.drop_coordinates(window.mouse_position());
         self.active_drop = Some(ActiveDrop {
+            id: NEXT_DROP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            view_epoch: self.session.view_epoch(),
+            created_at: std::time::Instant::now(),
             paths: paths.to_vec(),
             offered_mimes: offered_mimes.clone(),
             dir_handles: std::collections::HashMap::new(),
@@ -2160,10 +2345,22 @@ impl TerminalView {
         self.session.send(&self.pane, bytes, false);
     }
 
-    fn handle_dnd_request(&mut self, request: corvid_protocol::wire::TerminalDndRequest) {
+    fn handle_dnd_request(
+        &mut self,
+        request: corvid_protocol::wire::TerminalDndRequest,
+        cx: &mut Context<Self>,
+    ) {
         if request.finish_op.is_some() {
             self.active_drop = None;
             return;
+        }
+        let current_epoch = self.session.view_epoch();
+        if self
+            .active_drop
+            .as_ref()
+            .is_some_and(|drop| drop.is_expired(current_epoch))
+        {
+            self.active_drop = None;
         }
         let Some(drop) = &mut self.active_drop else {
             let err = if let Some(handle) = request.dir_handle {
@@ -2174,11 +2371,78 @@ impl TerminalView {
             self.session.send(&self.pane, err, false);
             return;
         };
-        match drop.resolve_request(&request) {
-            Ok(Some(bytes)) => {
+        let drop_id = drop.id;
+        let drop_epoch = drop.view_epoch;
+        match drop.plan_request(&request) {
+            Ok(PlannedDndOp::Immediate(Some(bytes))) => {
                 self.session.send(&self.pane, bytes, false);
             }
-            Ok(None) => {}
+            Ok(PlannedDndOp::Immediate(None)) => {}
+            Ok(PlannedDndOp::ReadDir { handle, dir }) => {
+                let mime_index = request.mime_index;
+                cx.spawn(async move |view, cx| {
+                    let entries = cx
+                        .background_executor()
+                        .spawn(async move { read_dnd_dir(&dir) })
+                        .await;
+                    let _ = view.update(cx, |view, _| {
+                        let current_epoch = view.session.view_epoch();
+                        let Some(drop) = view.active_drop.as_mut().filter(|d| {
+                            d.id == drop_id
+                                && d.view_epoch == drop_epoch
+                                && !d.is_expired(current_epoch)
+                        }) else {
+                            return;
+                        };
+                        let reply = if let Some(entries) = entries {
+                            drop.dir_handles.insert(handle, entries);
+                            if let Some((is_dir, name)) = mime_index
+                                .checked_sub(1)
+                                .and_then(|idx| drop.dir_handles.get(&handle)?.get(idx as usize))
+                            {
+                                corvid_protocol::dnd::encode_dnd_dir_entry(
+                                    handle, mime_index, *is_dir, name,
+                                )
+                            } else {
+                                corvid_protocol::dnd::encode_dnd_dir_error(
+                                    handle, mime_index, "ENOENT",
+                                )
+                            }
+                        } else {
+                            corvid_protocol::dnd::encode_dnd_dir_error(handle, mime_index, "ENOENT")
+                        };
+                        view.session.send(&view.pane, reply, false);
+                    });
+                })
+                .detach();
+            }
+            Ok(PlannedDndOp::ReadFile { path }) => {
+                let mime_index = request.mime_index;
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { read_dnd_file(&path) })
+                        .await;
+                    let _ = view.update(cx, |view, _| {
+                        let current_epoch = view.session.view_epoch();
+                        if view.active_drop.as_ref().is_none_or(|d| {
+                            d.id != drop_id
+                                || d.view_epoch != drop_epoch
+                                || d.is_expired(current_epoch)
+                        }) {
+                            return;
+                        }
+                        let reply = match result {
+                            Ok(bytes) => {
+                                corvid_protocol::dnd::encode_dnd_data_chunks(mime_index, &bytes)
+                            }
+                            Err(code) => corvid_protocol::dnd::encode_dnd_error(mime_index, code),
+                        };
+                        view.session.send(&view.pane, reply, false);
+                    });
+                })
+                .detach();
+            }
             Err(code) => {
                 let err = corvid_protocol::dnd::encode_dnd_error(request.mime_index, code);
                 self.session.send(&self.pane, err, false);
@@ -2235,7 +2499,7 @@ impl Render for TerminalView {
                 self.session.send(&self.pane, seq.to_vec(), false);
             }
         }
-        self.try_dispatch_pending_pane_pointer(cx);
+        self.try_dispatch_pending_pane_pointer(window, cx);
         let palette = cx.global::<Appearance>().palette();
         let effective_bg = self
             .session
@@ -2395,36 +2659,38 @@ impl Render for TerminalView {
             .on_key_up(cx.listener(Self::key_up))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, event, _, cx| view.mouse_up(MouseButton::Left, event, true, cx)),
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Left, event, true, window, cx);
+                }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
-                cx.listener(|view, event, _, cx| {
-                    view.mouse_up(MouseButton::Middle, event, true, cx);
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Middle, event, true, window, cx);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|view, event, _, cx| {
-                    view.mouse_up(MouseButton::Right, event, true, cx);
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Right, event, true, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, event, _, cx| {
-                    view.mouse_up(MouseButton::Left, event, false, cx);
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Left, event, false, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Middle,
-                cx.listener(|view, event, _, cx| {
-                    view.mouse_up(MouseButton::Middle, event, false, cx);
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Middle, event, false, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Right,
-                cx.listener(|view, event, _, cx| {
-                    view.mouse_up(MouseButton::Right, event, false, cx);
+                cx.listener(|view, event, window, cx| {
+                    view.mouse_up(MouseButton::Right, event, false, window, cx);
                 }),
             )
             .when_some(self.history.as_ref(), |this, history| {
@@ -3089,6 +3355,9 @@ mod tests {
         std::fs::write(&file, b"hello dnd").unwrap();
 
         let mut drop = ActiveDrop {
+            id: 1,
+            view_epoch: 1,
+            created_at: std::time::Instant::now(),
             paths: vec![file.clone(), root.clone()],
             offered_mimes: vec!["text/uri-list".into(), "text/plain".into()],
             dir_handles: std::collections::HashMap::new(),
@@ -3180,6 +3449,40 @@ mod tests {
             .unwrap();
         assert_eq!(closed, None);
         assert!(!drop.dir_handles.contains_key(&7));
+
+        // 5. MIME mismatch on multi-file drop must be rejected (ENOENT).
+        let secret = root.join("secret.bin");
+        std::fs::write(&secret, b"secret").unwrap();
+        let mut mime_drop = ActiveDrop {
+            id: 2,
+            view_epoch: 5,
+            created_at: std::time::Instant::now(),
+            paths: vec![secret],
+            offered_mimes: vec!["image/png".into()],
+            dir_handles: std::collections::HashMap::new(),
+        };
+        assert_eq!(
+            mime_drop.resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 1,
+                uri_index: 1,
+                finish_op: None,
+                dir_handle: None,
+            }),
+            Err("ENOENT")
+        );
+        assert_eq!(
+            mime_drop.resolve_request(&corvid_protocol::wire::TerminalDndRequest {
+                pane_id: String::new(),
+                mime_index: 1,
+                uri_index: 0,
+                finish_op: None,
+                dir_handle: None,
+            }),
+            Err("ENOENT")
+        );
+        assert!(mime_drop.is_expired(6));
+        assert!(!mime_drop.is_expired(5));
 
         let _ = std::fs::remove_dir_all(&root);
     }

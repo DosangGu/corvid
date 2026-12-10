@@ -6,6 +6,7 @@ mod install;
 pub mod layout;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod signature;
 
 use anyhow::{Context, Result, ensure};
 use semver::Version;
@@ -114,6 +115,15 @@ pub fn check(requested: Option<&str>) -> Result<Release> {
         &format!("{RELEASES}/download/v{selected}/release-manifest.json"),
         MAX_METADATA,
     )?;
+    if let Some(public_key) = signature::configured_release_public_key()? {
+        let sig_bytes = download::bytes(
+            &format!("{RELEASES}/download/v{selected}/release-manifest.json.sig"),
+            1024,
+        )?;
+        let sig_hex =
+            std::str::from_utf8(&sig_bytes).context("reading release manifest signature")?;
+        signature::verify_manifest_signature(&bytes, sig_hex, &public_key)?;
+    }
     let manifest: Manifest = serde_json::from_slice(&bytes).context("reading release manifest")?;
     validate_manifest(&manifest, &selected)?;
     Ok(Release {

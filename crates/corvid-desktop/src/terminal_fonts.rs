@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
 use gpui::{Global, Pixels, SharedString, TextSystem, font, px};
@@ -20,6 +22,7 @@ pub struct TerminalFonts {
     available: Vec<SharedString>,
     default: SharedString,
     selected: Option<SharedString>,
+    allow_clipboard_write: Arc<AtomicBool>,
 }
 
 impl Global for TerminalFonts {}
@@ -53,6 +56,7 @@ impl TerminalFonts {
             available,
             default,
             selected,
+            allow_clipboard_write: Arc::new(AtomicBool::new(preference.allow_clipboard_write)),
         }
     }
 
@@ -72,6 +76,7 @@ impl TerminalFonts {
         &self.available
     }
 
+    #[allow(dead_code)]
     pub fn select(&mut self, family: Option<SharedString>) -> Result<()> {
         if self.selected == family {
             return Ok(());
@@ -90,15 +95,54 @@ impl TerminalFonts {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn allows_clipboard_write(&self) -> bool {
-        self.store.allows_clipboard_write()
+        let allowed = self.store.allows_clipboard_write();
+        self.allow_clipboard_write.store(allowed, Ordering::Release);
+        allowed
     }
 
+    #[allow(dead_code)]
     pub fn set_clipboard_write(&mut self, allowed: bool) -> Result<()> {
         self.store.update(|preferences| {
             preferences.allow_clipboard_write = allowed;
         })?;
+        self.allow_clipboard_write.store(allowed, Ordering::Release);
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn allows_clipboard_write_cached(&self) -> bool {
+        self.allow_clipboard_write.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn store(&self) -> PreferencesStore {
+        self.store.clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sync_clipboard_write_cache(&self, allowed: bool) {
+        self.allow_clipboard_write.store(allowed, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_clipboard_write_local(&mut self, allowed: bool) -> bool {
+        self.allow_clipboard_write.swap(allowed, Ordering::AcqRel)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_font_local(
+        &mut self,
+        family: Option<SharedString>,
+    ) -> Result<Option<SharedString>> {
+        ensure!(
+            family
+                .as_ref()
+                .is_none_or(|name| self.available.contains(name)),
+            "The selected terminal font is unavailable."
+        );
+        Ok(std::mem::replace(&mut self.selected, family))
     }
 }
 
@@ -128,6 +172,7 @@ mod tests {
             available: vec!["Other Mono".into()],
             default: DEFAULT_FONT.into(),
             selected: None,
+            allow_clipboard_write: Arc::new(AtomicBool::new(true)),
         };
         assert!(fonts.select(Some("Unavailable".into())).is_err());
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
@@ -161,12 +206,14 @@ mod tests {
             available: vec!["Other Mono".into()],
             default: DEFAULT_FONT.into(),
             selected: None,
+            allow_clipboard_write: Arc::new(AtomicBool::new(true)),
         };
         let mut process_b = TerminalFonts {
             store: store.clone(),
             available: vec!["Other Mono".into()],
             default: DEFAULT_FONT.into(),
             selected: None,
+            allow_clipboard_write: Arc::new(AtomicBool::new(true)),
         };
 
         process_a.set_clipboard_write(false)?;

@@ -31,10 +31,18 @@ pub async fn open_scoped(
     let name = pipe_name(prefix, &user, instance)?;
     let mut options = compio::fs::named_pipe::ClientOptions::new();
     options.security_qos_flags(SECURITY_IDENTIFICATION);
+    let deadline = std::time::Instant::now() + crate::session::COMMAND_TIMEOUT;
     let pipe = loop {
         match options.open(&name).await {
             Ok(pipe) => break pipe,
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for busy private pipe",
+                    ))
+                    .context("connecting to private pipe");
+                }
                 compio::time::sleep(Duration::from_millis(2)).await;
             }
             Err(error) => return Err(error).context("connecting to private pipe"),

@@ -371,6 +371,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             if kitty_dnd_enabled {
                 tty.enable_kitty_dnd();
             }
+            tty.set_alternate_screen_active(true);
             timeout(COMMAND_TIMEOUT, tty.write_all(b"\x1b[?1049h\x1b[?2004h")).await??;
             let mut client = Interactive::new(
                 connection,
@@ -453,13 +454,10 @@ fn can_use_saved_focus(options: &AttachOptions) -> bool {
 
 async fn confirm_recovery_shell(offer: &AttachRecovery) -> Result<bool> {
     let tty = Tty::enter(false)?;
-    let reason = offer
-        .pane
-        .error
-        .as_ref()
-        .map_or("Could not restore the saved agent conversation.", |error| {
-            error.message.as_str()
-        });
+    let reason = offer.pane.error.as_ref().map_or_else(
+        || "Could not restore the saved agent conversation.".to_owned(),
+        |error| corvid_protocol::sanitize_fault_message(&error.message),
+    );
     tty.write_all(format!("{reason}\r\n[S] Open shell  [Esc] Cancel\r\n").as_bytes())
         .await?;
     let mut key = [0];
