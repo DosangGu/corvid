@@ -120,6 +120,16 @@ impl Colors {
             },
         }
     }
+
+    pub fn status(self, color: corvid_agent_deck_core::status::StatusColor) -> Rgba {
+        match color {
+            corvid_agent_deck_core::status::StatusColor::Muted => self.muted,
+            corvid_agent_deck_core::status::StatusColor::Working => self.working,
+            corvid_agent_deck_core::status::StatusColor::Attention => self.attention,
+            corvid_agent_deck_core::status::StatusColor::Response => self.response,
+            corvid_agent_deck_core::status::StatusColor::Error => self.error,
+        }
+    }
 }
 
 fn load_ui_theme() -> Option<String> {

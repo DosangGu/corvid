@@ -1,5 +1,19 @@
-use super::*;
-use corvid_client::{DaemonInstallation, HostPlatform};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use corvid_async::mpsc;
+use corvid_async::time::timeout;
+use corvid_client::view_state::ViewStore;
+use corvid_client::{
+    ControlEndpoint, DaemonInstallation, HostPlatform, RemoteHost, WslDistribution,
+};
+use corvid_protocol::wire::create_view::Target;
+use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
+use uuid::Uuid;
+
+use super::{AttachTarget, Destination, ParkedConnections, Session, Ui};
+use crate::daemon_prompt::Prompt;
+use crate::remote_bootstrap;
 
 async fn wait_for(session: &Session, ready: impl Fn(&Ui) -> bool) -> Result<Ui> {
     let mut changes = session.changes();

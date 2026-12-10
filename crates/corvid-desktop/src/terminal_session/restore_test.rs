@@ -1,6 +1,18 @@
-use super::*;
-use corvid_protocol::{FrameReader, FrameRole, FrameWriter, PeerRole, accept_hello};
 use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use corvid_async::time::timeout;
+use corvid_client::view_state::ViewStore;
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::{
+    CLAIM_WORKSPACE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
+    FrameReader, FrameRole, FrameWriter, PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault,
+    accept_hello,
+};
+use uuid::Uuid;
+
+use super::*;
 
 #[test]
 fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {

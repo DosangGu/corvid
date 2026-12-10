@@ -1,4 +1,12 @@
-use super::*;
+use std::sync::Arc;
+use std::thread;
+
+use anyhow::Result;
+use corvid_async::oneshot;
+use corvid_client::ControlEndpoint;
+
+use super::model::Inventory;
+use super::state::{Changed, Shared};
 use crate::inventory_runtime;
 
 /// Keep metadata and its SSH connection independent of ANSI parsing and writer I/O.

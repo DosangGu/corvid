@@ -1,4 +1,31 @@
-use corvid_protocol::wire::AgentProvider;
+use corvid_protocol::wire::{AgentProvider, PresentedRun};
+
+/// Display label for a presented run, preferring an explicit resolved override.
+pub fn run_display_name<'a>(run: &'a PresentedRun, resolved_name: Option<&'a str>) -> &'a str {
+    if let Some(name) = resolved_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return name;
+    }
+    if let Some(name) = known_display_name_with_id(run.provider_id.as_deref(), run.provider) {
+        return name;
+    }
+    if let Some(app) = run
+        .program_status
+        .as_ref()
+        .map(|status| status.app.trim())
+        .filter(|app| !app.is_empty())
+    {
+        return app;
+    }
+    if let Some(title) = run
+        .session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title;
+    }
+    "Agent"
+}
 
 /// Returns the canonical display name for a known provider wire value.
 pub fn known_display_name(raw: i32) -> Option<&'static str> {
@@ -89,6 +116,37 @@ mod tests {
         assert_eq!(
             display_name_with_id(Some("custom"), AgentProvider::Claude as i32),
             "Claude"
+        );
+    }
+
+    #[test]
+    fn run_display_name_follows_precedence_and_ignores_blank_overrides() {
+        use corvid_protocol::wire::ProgramStatus;
+
+        let mut run = PresentedRun {
+            provider: AgentProvider::Terminal as i32,
+            ..Default::default()
+        };
+        assert_eq!(run_display_name(&run, None), "Agent");
+        assert_eq!(run_display_name(&run, Some("   ")), "Agent");
+
+        run.session_title = Some("  build  ".into());
+        assert_eq!(run_display_name(&run, None), "build");
+
+        run.program_status = Some(ProgramStatus {
+            app: "cargo".into(),
+            ..Default::default()
+        });
+        assert_eq!(run_display_name(&run, None), "cargo");
+
+        run.provider_id = Some("aider".into());
+        assert_eq!(run_display_name(&run, None), "aider");
+
+        run.provider = AgentProvider::Claude as i32;
+        assert_eq!(run_display_name(&run, None), "Claude");
+        assert_eq!(
+            run_display_name(&run, Some("  Custom Claude  ")),
+            "Custom Claude"
         );
     }
 }

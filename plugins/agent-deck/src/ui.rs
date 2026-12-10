@@ -1,6 +1,11 @@
 use crate::app::Session;
 use crate::ui_signal::Presentation;
 use corvid_agent_deck_core::notifications::{Notice, now_ms};
+use corvid_agent_deck_core::provider::run_display_name as provider;
+use corvid_agent_deck_core::status::{
+    StatusColor, binding_label, card_title, connection_text, evidence_label, observation_age,
+    placement_label, safe_code, short_id, status, working_with_unverified_input,
+};
 use corvid_agent_deck_core::{
     actions::{Actions, FocusAction},
     gesture::{Gesture, Input},
@@ -10,8 +15,7 @@ use corvid_presentation::ipc::{Display, Link};
 use corvid_presentation::model::Snapshot;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentBadge, AgentCollection, CompanionConnection, EvidenceConfidence, PresentedBinding,
-    PresentedRun, PresentedRunKey, PresentedSlot, PromptObservation, RunAvailability,
+    PresentedBinding, PresentedRun, PresentedRunKey, PresentedSlot, RunAvailability,
 };
 use gpui::{
     Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, MouseButton,
@@ -19,9 +23,9 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod card;
 mod chrome;
 mod colors;
 mod deck;
@@ -29,6 +33,7 @@ mod floating;
 #[cfg(windows)]
 #[path = "pairing.rs"]
 mod pairing;
+mod sections;
 pub(crate) use chrome::DeckAssets;
 use colors::Colors;
 use deck::{column, row};
@@ -388,121 +393,4 @@ impl Render for DeckView {
             .child(content)
             .children(self.menu_view(cx))
     }
-}
-
-fn observation_age(observed_unix_ms: u64) -> Option<String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let seconds = now
-        .checked_sub(Duration::from_millis(observed_unix_ms))?
-        .as_secs();
-    let (scale, unit) = [(86_400, "d"), (3600, "h"), (60, "m"), (1, "s")]
-        .into_iter()
-        .find(|&(scale, _)| seconds >= scale)
-        .unwrap_or((1, "s"));
-    Some(format!("{}{unit}", seconds / scale))
-}
-
-fn availability_label(availability: Option<RunAvailability>, cached: bool) -> Option<&'static str> {
-    match availability {
-        Some(RunAvailability::Available) => cached.then_some("Cached"),
-        Some(RunAvailability::Historical) => Some("Historical"),
-        Some(RunAvailability::Offline) => Some("Offline"),
-        _ => Some("Check needed"),
-    }
-}
-
-fn prompt_detail(run: &PresentedRun) -> Option<PromptObservation> {
-    if matches!(
-        AgentBadge::try_from(run.last_badge),
-        Ok(AgentBadge::Unknown | AgentBadge::Unspecified)
-    ) && run.collection == AgentCollection::Healthy as i32
-        && run.pending_requests == 0
-        && run.unverified_requests == 0
-    {
-        PromptObservation::try_from(run.prompt_observation).ok()
-    } else {
-        None
-    }
-}
-
-fn evidence_label(run: &PresentedRun) -> &'static str {
-    if run.collection == AgentCollection::Healthy as i32 {
-        match PromptObservation::try_from(run.prompt_observation).unwrap_or_default() {
-            PromptObservation::Submitted => return "Prompt submission observed",
-            PromptObservation::Responded => return "Response observed for this prompt",
-            PromptObservation::ModelRequested => return "Model request observed",
-            PromptObservation::ModelAttemptFinished => return "Model request attempt finished",
-            PromptObservation::ToolExecuted => return "Tool execution observed",
-            PromptObservation::Unspecified => {}
-        }
-    }
-    match AgentCollection::try_from(run.collection) {
-        Ok(AgentCollection::Healthy) => match EvidenceConfidence::try_from(run.confidence) {
-            Ok(EvidenceConfidence::Confirmed) => "Confirmed evidence",
-            Ok(EvidenceConfidence::Inferred) => "Inferred evidence",
-            _ => "Uncertain evidence",
-        },
-        Ok(AgentCollection::GapDetected) => "Collection gap",
-        Ok(AgentCollection::Degraded) => "Collection degraded",
-        Ok(AgentCollection::Unsupported) => "Unsupported collection",
-        Ok(AgentCollection::NotRegistered) => "Session hook not received",
-        _ => "Collection unavailable",
-    }
-}
-
-fn connection_text(display: &Display) -> Option<&'static str> {
-    Some(match display.link {
-        Link::Connecting => "Connecting to agents…",
-        Link::Unavailable => "Agent monitor unavailable",
-        Link::Incompatible => "Update Corvid to reconnect",
-        Link::Online => match display
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.data.connection)
-        {
-            Some(value) => match CompanionConnection::try_from(value) {
-                Ok(CompanionConnection::Ready)
-                    if display
-                        .snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.generation())
-                        .is_some() =>
-                {
-                    return None;
-                }
-                Ok(CompanionConnection::Connecting) => "Connecting to host…",
-                Ok(CompanionConnection::Syncing) => "Synchronizing agents…",
-                Ok(CompanionConnection::Offline) => "Host disconnected",
-                Ok(CompanionConnection::Incompatible) => "Update Corvid on the host to reconnect",
-                Ok(CompanionConnection::Error) => "Could not connect to host",
-                _ => "Waiting for agent status…",
-            },
-            None => "Loading agents…",
-        },
-    })
-}
-
-fn binding_label(binding: &PresentedBinding) -> String {
-    let client = Uuid::parse_str(&binding.client_id)
-        .map_or_else(|_| "unknown client".to_owned(), |id| id.to_string());
-    match &binding.wezterm {
-        Some(location) => format!(
-            "{} · WezTerm {} / window {} / pane {}",
-            client, location.gui_pid, location.window_id, location.pane_id
-        ),
-        None => format!("{client} · Manual switch"),
-    }
-}
-
-fn short_id(id: &str) -> String {
-    Uuid::parse_str(id)
-        .map(|id| id.as_hyphenated().to_string()[..8].to_owned())
-        .unwrap_or_else(|_| "unknown ID".to_owned())
-}
-
-fn safe_code(code: &str) -> bool {
-    (1..=64).contains(&code.len())
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }

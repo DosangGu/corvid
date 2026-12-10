@@ -1,0 +1,193 @@
+use std::io::{Read, Write};
+use std::path::Path;
+
+use anyhow::{Result, bail, ensure};
+use corvid_async::mpsc;
+use corvid_core::Viewport;
+use corvid_vt::{KittyGraphicsPolicy, TerminalScreen};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use uuid::Uuid;
+
+use super::super::model::{Destination, Grid};
+
+pub(super) enum PtyEvent {
+    Output(String, Vec<u8>),
+    Exited(String),
+}
+
+pub(super) struct DirectPane {
+    pub(super) pane_id: String,
+    pub(super) terminal_id: String,
+    pub(super) title: String,
+    pub(super) master: Box<dyn MasterPty + Send>,
+    writer_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    child: Box<dyn Child + Send + Sync>,
+    pub(super) screen: TerminalScreen,
+    pub(super) grid: Grid,
+}
+
+impl DirectPane {
+    pub(super) fn spawn(
+        pane_id: &str,
+        grid: Grid,
+        destination: &Destination,
+        directory: Option<&str>,
+        terminal_colors: Option<&corvid_protocol::wire::TerminalColors>,
+        events_tx: &mpsc::Sender<PtyEvent>,
+    ) -> Result<Self> {
+        let pty = native_pty_system();
+        let pair = pty.openpty(pty_size(grid))?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        std::thread::Builder::new()
+            .name("corvid-direct-pty-write".into())
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let id = pane_id.to_owned();
+        let tx = events_tx.clone();
+        std::thread::Builder::new()
+            .name("corvid-direct-pty".into())
+            .spawn(move || {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send_blocking(PtyEvent::Exited(id));
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx
+                                .send_blocking(PtyEvent::Output(id.clone(), buffer[..n].to_vec()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        let command = build_command(destination, directory)?;
+        let child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+
+        let title = match destination {
+            Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
+            #[cfg(windows)]
+            Destination::DirectWsl(distribution) => format!("wsl {}", distribution.as_str()),
+            _ => "Shell".into(),
+        };
+        let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
+        let mut screen = TerminalScreen::new(viewport)?;
+        if grid.cell_width_px > 0 && grid.cell_height_px > 0 {
+            let _ =
+                screen.resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
+        }
+        screen.set_kitty_graphics_policy(KittyGraphicsPolicy {
+            enabled: true,
+            allow_file_transfer: matches!(
+                destination,
+                Destination::Local | Destination::DirectLocal
+            ),
+        })?;
+        screen.configure_clipboard(true, true);
+        if let Some(colors) = terminal_colors {
+            let _ = screen.set_colors(colors);
+        }
+        Ok(Self {
+            pane_id: pane_id.to_owned(),
+            terminal_id: Uuid::new_v4().to_string(),
+            title,
+            master: pair.master,
+            writer_tx,
+            child,
+            screen,
+            grid,
+        })
+    }
+
+    pub(super) fn write_bytes(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let _ = self.writer_tx.try_send(bytes);
+        }
+    }
+
+    pub(super) fn resize(&mut self, grid: Grid) -> Result<()> {
+        if self.grid == grid {
+            return Ok(());
+        }
+        self.master.resize(pty_size(grid))?;
+        let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
+        let replies =
+            self.screen
+                .resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
+        if !replies.is_empty() {
+            self.write_bytes(replies);
+        }
+        self.grid = grid;
+        Ok(())
+    }
+
+    pub(super) fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+pub(super) fn pty_size(grid: Grid) -> PtySize {
+    let viewport = Viewport {
+        cols: grid.cols,
+        rows: grid.rows,
+    };
+    corvid_vt::shell::pty_size(viewport, grid.cell_width_px, grid.cell_height_px)
+}
+
+pub(super) fn build_command(
+    destination: &Destination,
+    directory: Option<&str>,
+) -> Result<CommandBuilder> {
+    let mut command = match destination {
+        Destination::DirectLocal => {
+            return Ok(corvid_vt::shell::default_shell_command(
+                directory.map(Path::new),
+            ));
+        }
+        Destination::DirectSsh(alias) => {
+            ensure!(
+                !alias.as_str().starts_with('-'),
+                "SSH host alias cannot begin with '-'"
+            );
+            let mut cmd = CommandBuilder::new("ssh");
+            cmd.arg(alias.as_str());
+            cmd
+        }
+        #[cfg(windows)]
+        Destination::DirectWsl(distribution) => {
+            ensure!(
+                !distribution.as_str().starts_with('-'),
+                "WSL distribution name cannot begin with '-'"
+            );
+            let mut cmd = CommandBuilder::new("wsl.exe");
+            cmd.arg("--distribution");
+            cmd.arg(distribution.as_str());
+            let target_dir = directory
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or("~");
+            cmd.arg("--cd");
+            cmd.arg(target_dir);
+            cmd
+        }
+        _ => bail!("direct backend requires a direct destination"),
+    };
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "ghostty");
+    command.env("TERM_PROGRAM_VERSION", corvid_vt::GHOSTTY_COMPAT_VERSION);
+    Ok(command)
+}

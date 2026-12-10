@@ -1,5 +1,14 @@
-use std::sync::mpsc as blocking;
+use std::sync::{Arc, mpsc as blocking};
+use std::time::Duration;
 
+use corvid_async::{mpsc, watch};
+use corvid_protocol::ansi_screen::{Decoder, Screen};
+use corvid_protocol::wire::{TerminalHistory, ViewSelection, WheelEncoding};
+
+use super::model::validate_history;
+use super::state::{
+    Changed, FrameModes, MAX_CACHED_PANE_SCREENS, cache_pane_screen, publish_attached_view,
+};
 use super::*;
 
 #[test]
@@ -667,8 +676,17 @@ fn reconnect_preserves_cached_screen_until_fresh_render_arrives() {
     let mut parser = Decoder::new(grid.rows, grid.cols);
     shared.publish_view({
         let selected = selected.clone();
+        let images = Arc::clone(&shared.images);
         move |state| {
-            publish_attached_view(state, selected, "term-1".into(), false, 1, Some((8, 16)));
+            publish_attached_view(
+                state,
+                &images,
+                selected,
+                "term-1".into(),
+                false,
+                1,
+                Some((8, 16)),
+            );
         }
     });
     shared.apply_ansi(
@@ -696,8 +714,17 @@ fn reconnect_preserves_cached_screen_until_fresh_render_arrives() {
     // Reattach to the same pane & terminal_id: cached screen stays visible until fresh frame arrives.
     shared.publish_view({
         let selected = selected.clone();
+        let images = Arc::clone(&shared.images);
         move |state| {
-            publish_attached_view(state, selected, "term-1".into(), false, 1, Some((8, 16)));
+            publish_attached_view(
+                state,
+                &images,
+                selected,
+                "term-1".into(),
+                false,
+                1,
+                Some((8, 16)),
+            );
         }
     });
     assert!(!session.ui().reconnecting);
@@ -726,8 +753,17 @@ fn reconnect_preserves_cached_screen_until_fresh_render_arrives() {
         ui.connected = false;
         ui.reconnecting = true;
     });
+    let images = Arc::clone(&shared.images);
     shared.publish_view(move |state| {
-        publish_attached_view(state, selected, "term-2".into(), false, 1, Some((8, 16)));
+        publish_attached_view(
+            state,
+            &images,
+            selected,
+            "term-2".into(),
+            false,
+            1,
+            Some((8, 16)),
+        );
     });
     assert_eq!(session.screen("pane-a", Screen::contents), None);
 }
