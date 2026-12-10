@@ -94,7 +94,7 @@ impl Control<'_> {
             };
             match self.workspaces.snapshot(watch).await {
                 Ok(capture) => {
-                    let history = include_history.then(|| self.metadata.history.clone());
+                    let history = include_history.then(|| self.metadata.history());
                     let live = snapshot::transfer(
                         capture,
                         history,

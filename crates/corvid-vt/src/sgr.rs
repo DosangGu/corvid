@@ -42,6 +42,7 @@ pub(super) struct Normalizer {
     user_vars: UserVars,
     dnd: DndState,
     pending_st_marker: Option<ShellMarker>,
+    pending_st_dir: Option<corvid_protocol::wire::ReportedDirectory>,
 }
 
 pub(super) enum Output<'a> {
@@ -58,12 +59,33 @@ impl Normalizer {
             ..Default::default()
         };
         while !bytes.is_empty() {
-            if let Some(marker) = self.pending_st_marker.take() {
+            if self.pending_st_marker.is_some() || self.pending_st_dir.is_some() {
                 let (first, rest) = bytes.split_at(1);
+                let pending_marker = self.pending_st_marker.take();
+                let pending_dir = self.pending_st_dir.take();
                 self.parser.advance(&mut sgr, first);
                 self.advance_sidecars(first, &mut sgr, &mut emit);
                 if first == b"\\" {
-                    emit(Output::ShellMarker(marker));
+                    if let Some(dir) = pending_dir {
+                        emit(Output::Directory(dir));
+                    }
+                    if let Some(marker) = pending_marker {
+                        emit(Output::ShellMarker(marker));
+                    }
+                }
+                if let Some((dir, awaiting_st)) = sgr.reported_directory.take() {
+                    if awaiting_st {
+                        self.pending_st_dir = Some(dir);
+                    } else {
+                        emit(Output::Directory(dir));
+                    }
+                }
+                if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
+                    if awaiting_st {
+                        self.pending_st_marker = Some(marker);
+                    } else {
+                        emit(Output::ShellMarker(marker));
+                    }
                 }
                 bytes = rest;
                 continue;
@@ -71,8 +93,12 @@ impl Normalizer {
             let consumed = self.parser.advance_until_terminated(&mut sgr, bytes);
             let (chunk, rest) = bytes.split_at(consumed);
             self.advance_sidecars(chunk, &mut sgr, &mut emit);
-            if let Some(dir) = sgr.reported_directory.take() {
-                emit(Output::Directory(dir));
+            if let Some((dir, awaiting_st)) = sgr.reported_directory.take() {
+                if awaiting_st {
+                    self.pending_st_dir = Some(dir);
+                } else {
+                    emit(Output::Directory(dir));
+                }
             }
             if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
                 if awaiting_st {
@@ -223,7 +249,7 @@ struct Sgr {
     user_var_event: Option<UserVarEvent>,
     dnd_event: Option<DndEvent>,
     shell_marker: Option<(ShellMarker, bool)>,
-    reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
+    reported_directory: Option<(corvid_protocol::wire::ReportedDirectory, bool)>,
 }
 
 impl vte::Perform for Sgr {
@@ -282,7 +308,7 @@ impl vte::Perform for Sgr {
                 .then_some(UserVarEvent::Osc);
         self.dnd_event = matches!(params, [b"72", ..]).then_some(DndEvent::Osc);
         if let Some(dir) = shell_markers::cwd_from_osc(params) {
-            self.reported_directory = Some(dir);
+            self.reported_directory = Some((dir, !bell_terminated));
         } else if let Some(marker) = ShellMarker::from_osc(params) {
             self.shell_marker = Some((marker, !bell_terminated));
         }

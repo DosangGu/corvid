@@ -73,6 +73,7 @@ pub(super) fn recv_message_with_fds(mut stream: &UnixStream) -> Result<(Vec<u8>,
             }
         }
         if msg.flags.contains(MsgFlags::MSG_CTRUNC) {
+            fds.clear();
             bail!("handoff control message truncated");
         }
         if msg.bytes == 0 {

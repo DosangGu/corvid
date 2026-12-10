@@ -17,8 +17,10 @@ const PROBE_OUTPUT_LIMIT: usize = 128 * 1024;
 const LOGIN_PATH_LIMIT: usize = 16 * 1024;
 const ENV_MARKER_START: &str = "__CORVID_ENV_START__";
 const ENV_MARKER_END: &str = "__CORVID_ENV_END__";
-const ENV_PROBE_SCRIPT: &str =
-    "printf '\\n__CORVID_ENV_START__\\n'; env; printf '\\n__CORVID_ENV_END__\\n'";
+const ENV_MARKER_NUL_START: &str = "__CORVID_ENV_NUL_START__";
+const ENV_MARKER_NUL_END: &str = "__CORVID_ENV_NUL_END__";
+const ENV_PROBE_SCRIPT_POSIX: &str = "printf '\\n__CORVID_ENV_NUL_START__\\n'; env -0 2>/dev/null || { printf '\\n__CORVID_ENV_START__\\n'; env; printf '\\n__CORVID_ENV_END__\\n'; }; printf '\\n__CORVID_ENV_NUL_END__\\n'";
+const ENV_PROBE_SCRIPT_FISH: &str = "printf '\\n__CORVID_ENV_NUL_START__\\n'; env -0 2>/dev/null; or begin; printf '\\n__CORVID_ENV_START__\\n'; env; printf '\\n__CORVID_ENV_END__\\n'; end; printf '\\n__CORVID_ENV_NUL_END__\\n'";
 
 pub(crate) fn installed_program_by_name(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
@@ -207,13 +209,16 @@ fn user_shell_env() -> Option<&'static ShellEnvironment> {
         .get_or_init(|| {
             let shell = env::var_os("SHELL").filter(|value| !value.is_empty())?;
             let shell_path = Path::new(&shell);
-            if supports_interactive_probe(shell_path) {
-                run_shell_env_probe(&shell, "-ilc", ENV_PROBE_SCRIPT, INTERACTIVE_ENV_TIMEOUT)
-                    .or_else(|| {
-                        run_shell_env_probe(&shell, "-lc", ENV_PROBE_SCRIPT, LOGIN_ENV_TIMEOUT)
-                    })
+            let script = if shell_path.file_name().and_then(OsStr::to_str) == Some("fish") {
+                ENV_PROBE_SCRIPT_FISH
             } else {
-                run_shell_env_probe(&shell, "-lc", ENV_PROBE_SCRIPT, LOGIN_ENV_TIMEOUT)
+                ENV_PROBE_SCRIPT_POSIX
+            };
+            if supports_interactive_probe(shell_path) {
+                run_shell_env_probe(&shell, "-ilc", script, INTERACTIVE_ENV_TIMEOUT)
+                    .or_else(|| run_shell_env_probe(&shell, "-lc", script, LOGIN_ENV_TIMEOUT))
+            } else {
+                run_shell_env_probe(&shell, "-lc", script, LOGIN_ENV_TIMEOUT)
             }
         })
         .as_ref()
@@ -239,51 +244,85 @@ fn run_shell_env_probe(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout
+            .by_ref()
+            .take(PROBE_OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes);
+        bytes
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
+            Ok(Some(_)) => {
+                let _ = reader.join();
+                return None;
+            }
             Ok(None) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(5));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     }
-    let mut bytes = Vec::new();
-    child
-        .stdout?
-        .take(PROBE_OUTPUT_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = reader.join().ok()?;
     extract_marked_env(&bytes)
 }
 
 fn extract_marked_env(bytes: &[u8]) -> Option<ShellEnvironment> {
-    if bytes.is_empty() || bytes.len() > PROBE_OUTPUT_LIMIT || bytes.contains(&0) {
+    if bytes.is_empty() || bytes.len() > PROBE_OUTPUT_LIMIT {
         return None;
     }
-    let start_marker = ENV_MARKER_START.as_bytes();
-    let end_marker = ENV_MARKER_END.as_bytes();
-    let start_idx = bytes
-        .windows(start_marker.len())
-        .rposition(|window| window == start_marker)?;
-    let value_start = start_idx + start_marker.len();
-    let rest = &bytes[value_start..];
-    let end_rel = rest
-        .windows(end_marker.len())
-        .position(|window| window == end_marker)?;
-    let text = std::str::from_utf8(&rest[..end_rel]).ok()?;
+    if let Some(nul_slice) = slice_between_markers(
+        bytes,
+        format!("{ENV_MARKER_NUL_START}\n").as_bytes(),
+        format!("\n{ENV_MARKER_NUL_END}").as_bytes(),
+    ) && nul_slice.contains(&0)
+        && !slice_has_text_markers(nul_slice)
+    {
+        return parse_env_entries(nul_slice.split(|&byte| byte == 0));
+    }
+    let line_slice = slice_between_markers(
+        bytes,
+        ENV_MARKER_START.as_bytes(),
+        ENV_MARKER_END.as_bytes(),
+    )?;
+    if line_slice.contains(&0) {
+        return None;
+    }
+    parse_env_entries(line_slice.split(|&byte| byte == b'\n'))
+}
 
+fn slice_has_text_markers(slice: &[u8]) -> bool {
+    let start = ENV_MARKER_START.as_bytes();
+    slice.windows(start.len()).any(|w| w == start)
+}
+
+fn slice_between_markers<'a>(bytes: &'a [u8], start: &[u8], end: &[u8]) -> Option<&'a [u8]> {
+    let start_idx = bytes
+        .windows(start.len())
+        .rposition(|window| window == start)?;
+    let rest = &bytes[start_idx + start.len()..];
+    let end_rel = rest.windows(end.len()).position(|window| window == end)?;
+    Some(&rest[..end_rel])
+}
+
+fn parse_env_entries<'a>(entries: impl Iterator<Item = &'a [u8]>) -> Option<ShellEnvironment> {
     let mut path = None;
     let mut vars: Vec<(OsString, OsString)> = Vec::new();
     let mut positions: HashMap<OsString, usize> = HashMap::new();
 
-    for line in text.split('\n') {
+    for raw in entries {
+        let Ok(line) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let line = line.strip_suffix('\r').unwrap_or(line);
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -642,6 +681,45 @@ mod tests {
         assert_eq!(
             probed.vars,
             vec![(OsString::from("NVM_DIR"), OsString::from("/custom/nvm"))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probes_large_banner_and_nul_multiline_env_without_deadlock() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let script_path = temp.path().join("mock-large-shell.sh");
+        // >96 KiB banner exceeds default 64 KiB Linux pipe buffer if stdout is not drained concurrently.
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\n\
+                 head -c 98304 /dev/zero | tr '\\0' 'A'\n\
+                 printf '\\n{ENV_MARKER_NUL_START}\\n'\n\
+                 printf 'PATH=/custom/nul/bin:/usr/bin\\0'\n\
+                 printf 'MULTI=line1\\nline2\\0'\n\
+                 printf 'SHLVL=2\\0'\n\
+                 printf '\\n{ENV_MARKER_NUL_END}\\n'\n"
+            ),
+        )?;
+        let mut permissions = std::fs::metadata(&script_path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions)?;
+
+        let probed = run_shell_env_probe(
+            script_path.as_os_str(),
+            "-ilc",
+            "ignored",
+            Duration::from_secs(2),
+        )
+        .expect("large stdout probe should not deadlock");
+        assert_eq!(
+            probed.path,
+            Some(OsString::from("/custom/nul/bin:/usr/bin"))
+        );
+        assert_eq!(
+            probed.vars,
+            vec![(OsString::from("MULTI"), OsString::from("line1\nline2"))]
         );
         Ok(())
     }

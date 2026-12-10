@@ -104,11 +104,15 @@ pub(crate) struct MetadataView {
     updates: watch::Receiver<Stored>,
     display: watch::Receiver<DisplayLayout>,
     saved: watch::Receiver<Saved>,
-    pub(crate) history: Arc<Vec<HistoricalRun>>,
+    history: watch::Receiver<Arc<Vec<HistoricalRun>>>,
     pub(crate) recovery: Recovery,
 }
 
 impl MetadataView {
+    pub(crate) fn history(&self) -> Arc<Vec<HistoricalRun>> {
+        Arc::clone(&self.history.borrow())
+    }
+
     pub(crate) fn display_layout(&self) -> Arc<Layout> {
         Arc::clone(&self.display.borrow().layout)
     }
@@ -151,7 +155,11 @@ pub(crate) struct DisplayLayout {
 }
 
 #[derive(Clone)]
-pub(crate) struct MetadataUpdates(watch::Sender<Stored>, watch::Sender<DisplayLayout>);
+pub(crate) struct MetadataUpdates(
+    watch::Sender<Stored>,
+    watch::Sender<DisplayLayout>,
+    watch::Sender<Arc<Vec<HistoricalRun>>>,
+);
 
 impl MetadataUpdates {
     #[allow(dead_code)]
@@ -231,7 +239,13 @@ impl MetadataUpdates {
 
     fn new(updates: watch::Sender<Stored>) -> Self {
         let titles = Arc::new(HashMap::new());
-        let layout = Arc::new(updates.borrow().layout.display(&titles));
+        let (layout, history) = {
+            let stored = updates.borrow();
+            (
+                Arc::new(stored.layout.display(&titles)),
+                Arc::new(stored.history.wire()),
+            )
+        };
         let display = DisplayLayout {
             layout,
             titles,
@@ -241,7 +255,11 @@ impl MetadataUpdates {
             user_vars: Arc::default(),
             pending_input_panes: Arc::default(),
         };
-        Self(updates, watch::channel(display).0)
+        Self(
+            updates,
+            watch::channel(display).0,
+            watch::channel(history).0,
+        )
     }
 
     pub(crate) fn publish_display(&self, titles: &Arc<HashMap<Uuid, String>>) {
@@ -337,6 +355,7 @@ impl MetadataUpdates {
         if layout.is_none() && history.peek().is_none() {
             return;
         }
+        let mut history_updated = false;
         self.0.send_if_modified(|stored| {
             let mut changed = false;
             if let Some(layout) = layout {
@@ -359,10 +378,21 @@ impl MetadataUpdates {
                 if updated {
                     stored.history = next;
                     changed = true;
+                    history_updated = true;
                 }
             }
             changed
         });
+        if history_updated {
+            let wire = Arc::new(self.0.borrow().history.wire());
+            self.2.send_if_modified(|current| {
+                if *current == wire {
+                    return false;
+                }
+                *current = wire;
+                true
+            });
+        }
     }
 }
 
@@ -371,7 +401,6 @@ pub(crate) fn start(
     lock: StateLock,
 ) -> Result<(MetadataView, MetadataUpdates, Task)> {
     let (stored, bytes, recovery) = load(&directory)?;
-    let history = Arc::new(stored.history.wire());
     let mut store = Store {
         directory,
         _lock: lock,
@@ -383,6 +412,7 @@ pub(crate) fn start(
     }
     let (updates, snapshots) = watch::channel(stored.clone());
     let updates = MetadataUpdates::new(updates);
+    let history = updates.2.subscribe();
     let (results, saved) = watch::channel(Saved {
         stored,
         succeeded: true,
@@ -406,34 +436,77 @@ async fn write_loop(
     mut updates: watch::Receiver<Stored>,
     saved: watch::Sender<Saved>,
 ) {
-    while updates.changed().await.is_ok() {
+    const RETRY_BACKOFFS: [Duration; 3] = [
+        Duration::from_millis(250),
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    ];
+    const FAILED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+    let mut last_failed = false;
+    loop {
+        if last_failed {
+            corvid_async::select! {
+                changed = updates.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = crate::executor::time::sleep(FAILED_RETRY_INTERVAL) => {}
+            }
+        } else if updates.changed().await.is_err() {
+            return;
+        }
         crate::executor::time::sleep(DEBOUNCE).await;
         let stored = updates.borrow_and_update().clone();
-        let snapshot = stored.clone();
-        let result = executor::blocking(move || {
-            let result = store.save(&snapshot);
-            (store, result)
-        })
-        .await;
-        match result {
-            Ok((next_store, result)) => {
-                store = next_store;
-                if let Err(error) = &result {
-                    eprintln!("corvid daemon: metadata save failed: {error:#}");
+
+        let mut retry_idx = 0usize;
+        let succeeded = loop {
+            let snapshot = stored.clone();
+            let result = executor::blocking(move || {
+                let result = store.save(&snapshot);
+                (store, result)
+            })
+            .await;
+            match result {
+                Ok((next_store, Ok(()))) => {
+                    store = next_store;
+                    break true;
                 }
-                saved.send_replace(Saved {
-                    stored,
-                    succeeded: result.is_ok(),
-                });
+                Ok((next_store, Err(error))) => {
+                    store = next_store;
+                    eprintln!("corvid daemon: metadata save failed: {error:#}");
+                    if let Some(delay) = RETRY_BACKOFFS.get(retry_idx).copied() {
+                        retry_idx += 1;
+                        let mut preempted = false;
+                        corvid_async::select! {
+                            changed = updates.changed() => {
+                                if changed.is_err() {
+                                    saved.send_replace(Saved { stored, succeeded: false });
+                                    return;
+                                }
+                                preempted = true;
+                            }
+                            _ = crate::executor::time::sleep(delay) => {}
+                        }
+                        if preempted {
+                            break false;
+                        }
+                    } else {
+                        break false;
+                    }
+                }
+                Err(_) => {
+                    saved.send_replace(Saved {
+                        stored,
+                        succeeded: false,
+                    });
+                    return;
+                }
             }
-            Err(_) => {
-                saved.send_replace(Saved {
-                    stored,
-                    succeeded: false,
-                });
-                return;
-            }
-        }
+        };
+        last_failed = !succeeded;
+        saved.send_replace(Saved { stored, succeeded });
     }
 }
 
@@ -688,5 +761,35 @@ mod tests {
                 .unwrap(),
             bytes
         );
+    }
+
+    #[compio::test]
+    async fn metadata_view_history_updates_live_when_run_record_is_captured() {
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
+        let lock = directory.lock_storage().unwrap();
+        let (view, updates, saver) = start(directory, lock).unwrap();
+        assert!(view.history().is_empty());
+
+        let layout = Layout::empty_terminal();
+        let location = layout.primary().unwrap();
+        let mut osc = crate::osc_agents::OscAgents::default();
+        let term = Uuid::new_v4();
+        osc.record_program_status(
+            term,
+            location,
+            Some(&corvid_protocol::wire::ProgramStatus {
+                phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                app: "claude".into(),
+                osc_7501: true,
+                ..Default::default()
+            }),
+        );
+        let record = osc.retire_terminal(term, Uuid::new_v4()).unwrap();
+        updates.update(None, std::iter::once(record));
+        assert_eq!(view.history().len(), 1);
+        drop(updates);
+        drop(view);
+        let _ = saver.finish().await;
     }
 }

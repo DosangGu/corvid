@@ -15,11 +15,17 @@ const SHELL_WRAPPERS: &[&str] = &[
     "fish",
     "dash",
     "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "busybox",
+    "env",
     "cmd",
     "cmd.exe",
     "powershell",
     "powershell.exe",
     "pwsh",
+    "pwsh.exe",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +226,10 @@ impl ProviderRegistry {
         registry
     }
 
+    pub(crate) fn contains_id(&self, id: &ProviderId) -> bool {
+        self.providers.iter().any(|descriptor| &descriptor.id == id)
+    }
+
     pub(crate) fn resolve_osc_app(&self, app: &str) -> (Provider, Option<ProviderId>) {
         let lower = app.trim().to_ascii_lowercase();
         if lower.is_empty() {
@@ -229,7 +239,10 @@ impl ProviderRegistry {
             let matches_id = descriptor.id.as_str() == lower;
             let matches_osc = descriptor.osc_app_names.iter().any(|alias| {
                 let alias_lower = alias.to_ascii_lowercase();
-                alias_lower == lower || lower.starts_with(&alias_lower)
+                alias_lower == lower
+                    || lower
+                        .strip_prefix(&alias_lower)
+                        .is_some_and(|rest| rest.starts_with(['-', '_', '.', '/', ' ', '\t']))
             });
             if matches_id || matches_osc {
                 let known = descriptor
@@ -295,11 +308,10 @@ fn valid_descriptor(descriptor: &ProviderDescriptor) -> bool {
         && valid_aliases(&descriptor.osc_app_names)
         && valid_aliases(&descriptor.command_names)
         && valid_resume_args(&descriptor.resume_args)
-        && (descriptor.resume_args.is_empty()
-            || descriptor
-                .command_names
-                .iter()
-                .all(|cmd| is_safe_direct_command(cmd)))
+        && descriptor
+            .command_names
+            .iter()
+            .all(|cmd| is_safe_direct_command(cmd))
         && descriptor
             .icon_hint
             .as_deref()
@@ -510,5 +522,33 @@ mod tests {
         );
         assert!(!custom.supports_resume(&ProviderId::parse("bad-shell").unwrap()));
         assert!(!custom.supports_resume(&ProviderId::parse("bad-args").unwrap()));
+
+        // S-11: shell wrappers rejected unconditionally even with empty resume_args, and delimiter-anchored OSC matching.
+        std::fs::write(
+            dir.path().join("04-empty-resume-shell.json"),
+            r#"{
+                "id": "bad-pwsh",
+                "display_name": "Bad Pwsh",
+                "osc_app_names": ["bad-pwsh"],
+                "command_names": ["pwsh.exe"],
+                "launchable": true
+            }"#,
+        )
+        .unwrap();
+        let reloaded = ProviderRegistry::load_from_dir(dir.path());
+        assert!(!reloaded.contains_id(&ProviderId::parse("bad-pwsh").unwrap()));
+
+        assert_eq!(
+            reloaded.resolve_osc_app("claude").1.unwrap().as_str(),
+            "claude"
+        );
+        assert_eq!(
+            reloaded.resolve_osc_app("claude-code").1.unwrap().as_str(),
+            "claude"
+        );
+        assert_eq!(
+            reloaded.resolve_osc_app("claudette").1.unwrap().as_str(),
+            "claudette"
+        );
     }
 }

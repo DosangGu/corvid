@@ -1944,3 +1944,63 @@ fn handoff_preserves_alternate_screen_and_chains_continuation() {
     third.process(b"chained\x07").unwrap();
     assert_eq!(third.title(), "rechained");
 }
+
+#[test]
+fn handoff_clears_synthetic_program_summary_and_preserves_theme_switch() {
+    let viewport = Viewport::new(40, 10).unwrap();
+    let mut source = TerminalScreen::new(viewport).unwrap();
+    let base = corvid_protocol::wire::TerminalColors {
+        foreground_rgb: Some(0x112233),
+        background_rgb: Some(0x010203),
+        ansi_palette: (0..16).map(|i| i * 0x010101).collect(),
+        dark_mode: Some(true),
+        cursor_rgb: Some(0xabcdef),
+    };
+    source.set_colors(&base).unwrap();
+    source
+        .process(b"\x1b]7501;id=claude-1:state=blocked:kind=permission:app=claude\x07")
+        .unwrap();
+    source.process(b"\x1b]10;rgb:ff/00/00\x07").unwrap();
+
+    let mut snap = Vec::new();
+    let handoff = source.export_handoff(&mut snap).unwrap();
+    let mut restored = TerminalScreen::from_handoff(snap.as_slice(), handoff).unwrap();
+
+    // Subsequent named OSC 7501 idle/clear must clear synthetic summary record rather than shadowing id=claude-1.
+    restored
+        .process(b"\x1b]7501;id=claude-1:state=idle:app=claude\x07")
+        .unwrap();
+    assert_eq!(
+        restored.program_status().map(|s| s.phase),
+        Some(corvid_protocol::wire::ProgramPhase::Idle as i32)
+    );
+
+    // Changing base theme after handoff must only keep true OSC overrides while updating background/cursor.
+    let next_base = corvid_protocol::wire::TerminalColors {
+        foreground_rgb: Some(0xfefefe),
+        background_rgb: Some(0x202020),
+        ansi_palette: (0..16).map(|i| 0x101010 + i).collect(),
+        dark_mode: Some(false),
+        cursor_rgb: Some(0x123456),
+    };
+    restored.set_colors(&next_base).unwrap();
+    let eff = restored.effective_colors().unwrap();
+    assert_eq!(eff.foreground_rgb, Some(0xff0000));
+    assert_eq!(eff.background_rgb, Some(0x202020));
+    assert_eq!(eff.cursor_rgb, Some(0x123456));
+}
+
+#[test]
+fn esc_c_interrupting_unclosed_st_osc133_emits_reset_marker() {
+    let viewport = Viewport::new(40, 10).unwrap();
+    let mut screen = TerminalScreen::new(viewport).unwrap();
+    screen
+        .process(b"\x1b]133;A\x07\x1b]633;P;Cwd=/tmp\x07")
+        .unwrap();
+    assert_eq!(screen.shell_prompt(), Some(true));
+    assert!(screen.reported_directory().is_some());
+
+    screen.process(b"\x1b]133;C\x1bc").unwrap();
+    assert_eq!(screen.shell_prompt(), None);
+    assert_eq!(screen.reported_directory(), None);
+}

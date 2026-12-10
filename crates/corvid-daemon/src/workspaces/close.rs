@@ -5,8 +5,8 @@ use corvid_core::layout::{CloseTarget, Layout, Location};
 use uuid::Uuid;
 
 use super::{
-    Active, Registry, Reply, ReservedSwitch, Switched, Workspaces, input_busy, open_pane,
-    target_gone, writer_required,
+    Active, Registry, Reply, Switched, Workspaces, input_busy, open_pane, target_gone,
+    writer_required,
 };
 use crate::publication::Group;
 
@@ -84,9 +84,24 @@ impl Workspaces {
         };
 
         let destination = reserved.as_ref().map(|reserved| reserved.location.pane);
+        let (reserved_parts, mut reservation) = match reserved {
+            Some(reserved) => (
+                Some((
+                    reserved.location,
+                    reserved.terminal,
+                    reserved.spec,
+                    reserved.events,
+                )),
+                Some(reserved.reservation),
+            ),
+            None => (None, None),
+        };
         let result = async {
-            let next = match reserved {
-                Some(reserved) => Some(self.open_close_destination(reserved).await?),
+            let next = match reserved_parts {
+                Some((location, terminal, spec, events)) => Some(
+                    self.open_close_destination(location, terminal, spec, events)
+                        .await?,
+                ),
                 None => None,
             };
             let paste_discarded = old.terminal.fence(old.route).await?;
@@ -96,6 +111,9 @@ impl Workspaces {
 
         self.registry
             .request(move |registry| {
+                if let Some(mut guard) = reservation.take() {
+                    guard.disarm();
+                }
                 if let Some(pane) = destination {
                     if let Some(slot) = registry.slots.get_mut(&pane) {
                         slot.reserved = false;
@@ -129,14 +147,13 @@ impl Workspaces {
             .await
     }
 
-    async fn open_close_destination(&self, reserved: ReservedSwitch) -> Reply<Active> {
-        let ReservedSwitch {
-            location,
-            terminal,
-            spec,
-            events,
-            created_layout: _,
-        } = reserved;
+    async fn open_close_destination(
+        &self,
+        location: Location,
+        terminal: crate::terminal::TerminalHandle,
+        spec: crate::terminal::AttachSpec,
+        events: corvid_async::mpsc::Receiver<crate::terminal::Event>,
+    ) -> Reply<Active> {
         let active = open_pane(terminal, location, spec, events).await?;
         active
             .terminal
@@ -211,14 +228,21 @@ impl Registry {
         }
 
         let mut projections = Vec::new();
+        let mut retired_records = Vec::new();
+        let epoch = self.epoch;
         self.terminals.retain(|id, location| {
             if !panes.contains(&location.pane) {
                 return true;
             }
-            self.agents.retire_osc_terminal(*id);
+            if let Some(record) = self.agents.retire_osc_terminal(*id, epoch) {
+                retired_records.push(record);
+            }
             projections.push((Group::Terminal(*id), Vec::new()));
             false
         });
+        if !retired_records.is_empty() {
+            self.metadata.update(None, retired_records.into_iter());
+        }
         if layout.locate(Some(target.workspace()), None).is_none() {
             self.claims.remove(&target.workspace());
         }

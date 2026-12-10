@@ -1,10 +1,9 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_core::agent::AgentRun;
 use corvid_core::agent::{
-    Activity, Attention, Evidence, Lifecycle, ProcessLiveness, Provider, RequestKind, RequestStatus,
+    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, Provider, RequestKind,
+    RequestStatus,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::snapshot::MAX_HISTORICAL_RUNS;
@@ -103,8 +102,6 @@ impl RunRecord {
             && self.process == ProcessLiveness::Running
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[allow(dead_code)]
     pub(crate) fn capture(epoch: Uuid, run: &AgentRun, location: Location) -> Self {
         let mut evidence = [
             &run.lifecycle.evidence,

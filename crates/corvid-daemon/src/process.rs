@@ -86,6 +86,7 @@ pub(crate) struct Probe {
     budget: Arc<ProbeBudget>,
     terminal: Uuid,
     pid: u32,
+    expected_parent_pid: Option<u32>,
     next: Instant,
     output_after: Instant,
     birth: Option<BirthIdentity>,
@@ -93,18 +94,26 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    pub(crate) fn new(budget: Arc<ProbeBudget>, pid: u32, _boot_id: Uuid, terminal: Uuid) -> Self {
+    pub(crate) fn new(
+        budget: Arc<ProbeBudget>,
+        pid: u32,
+        expected_parent_pid: Option<u32>,
+        _boot_id: Uuid,
+        terminal: Uuid,
+    ) -> Self {
         let stagger = Duration::from_millis((terminal.as_u128() % 2_000) as u64);
         let now = Instant::now();
         let birth = NativeInspector
             .open(pid)
             .ok()
             .and_then(|process| process.stat().ok())
+            .filter(|stat| expected_parent_pid.is_none_or(|ppid| stat.parent_pid == ppid))
             .map(|stat| stat.birth);
         Self {
             budget,
             terminal,
             pid,
+            expected_parent_pid,
             next: now + stagger,
             output_after: now + OUTPUT_DEBOUNCE,
             birth,
@@ -124,11 +133,21 @@ impl Probe {
         self.output_after = now + OUTPUT_DEBOUNCE;
         let process = NativeInspector.open(self.pid).ok()?;
         let stat = process.stat().ok()?;
-        if self.birth.is_some_and(|birth| birth != stat.birth) || stat.exited {
+        if stat.exited {
             return None;
         }
-        if stat.parent_pid != std::process::id() {
-            return None;
+        if let Some(birth) = self.birth {
+            if birth != stat.birth {
+                return None;
+            }
+        } else {
+            if self
+                .expected_parent_pid
+                .is_some_and(|ppid| stat.parent_pid != ppid)
+            {
+                return None;
+            }
+            self.birth = Some(stat.birth);
         }
         let path = process.cwd().ok()?;
         if !path.is_absolute() || self.cwd.as_ref() == Some(&path) {
