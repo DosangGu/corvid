@@ -45,6 +45,7 @@ async fn checks() -> Result<()> {
         state: directory.path().join("state"),
         pipe_instance: Uuid::new_v4().simple().to_string(),
         extension_runtime_dir: None,
+        extension_auth_token: None,
     };
     let config = initialize(&settings.state)?;
     let another_state = directory.path().join("unrelated");
