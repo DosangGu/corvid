@@ -155,6 +155,14 @@ message Envelope {
     ServiceProviderChanged service_provider_changed = 258;
     PresentPluginLauncher present_plugin_launcher = 259;
     RequestSessionRestore request_session_restore = 260;
+
+    // Host-mediated private plugin storage and domain-allowlisted HTTP proxy (tags 267..=272)
+    PluginStorageGet plugin_storage_get = 267;
+    PluginStorageSet plugin_storage_set = 268;
+    PluginStorageDelete plugin_storage_delete = 269;
+    PluginStorageResult plugin_storage_result = 270;
+    PluginHttpRequest plugin_http_request = 271;
+    PluginHttpResponse plugin_http_response = 272;
   }
 }
 
@@ -1876,4 +1884,45 @@ message RequestSessionRestore {
   string workspace_id = 2;
   optional string pane_id = 3;
   AgentRestoreMode mode = 4;
+}
+
+message PluginStorageGet {
+  string plugin_id = 1;
+  string key = 2;
+}
+
+message PluginStorageSet {
+  string plugin_id = 1;
+  string key = 2;
+  bytes value = 3;
+}
+
+message PluginStorageDelete {
+  string plugin_id = 1;
+  string key = 2;
+}
+
+message PluginStorageResult {
+  bool found = 1;
+  optional bytes value = 2;
+}
+
+message PluginHttpHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message PluginHttpRequest {
+  string plugin_id = 1;
+  string method = 2;
+  string url = 3;
+  repeated PluginHttpHeader headers = 4;
+  bytes body = 5;
+  optional uint32 timeout_ms = 6;
+}
+
+message PluginHttpResponse {
+  uint32 status = 1;
+  repeated PluginHttpHeader headers = 2;
+  bytes body = 3;
 }

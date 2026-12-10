@@ -311,7 +311,11 @@ impl Session {
                 | Body::SubscribeService(_)
                 | Body::PublishServiceEvent(_)
                 | Body::PresentPluginLauncher(_)
-                | Body::RequestSessionRestore(_),
+                | Body::RequestSessionRestore(_)
+                | Body::PluginStorageGet(_)
+                | Body::PluginStorageSet(_)
+                | Body::PluginStorageDelete(_)
+                | Body::PluginHttpRequest(_),
             )
             | (
                 PeerRole::Hub,

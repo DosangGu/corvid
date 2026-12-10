@@ -3,12 +3,16 @@ pub mod catalog;
 pub mod discovery;
 #[cfg(feature = "plugin-runtime")]
 pub mod host;
+#[cfg(feature = "plugin-runtime")]
+pub mod http_proxy;
 pub mod installer;
 pub mod manifest;
 pub mod permissions;
 #[cfg(feature = "plugin-runtime")]
 pub mod server;
 pub mod state;
+#[cfg(feature = "plugin-runtime")]
+pub mod storage;
 #[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
 #[cfg(feature = "host-runtime")]
@@ -44,8 +48,8 @@ pub use installer::{
 };
 pub use manifest::{
     CommandContribution, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginContributions, PluginEntrypoint,
-    PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SettingsContribution,
-    ToolbarContribution,
+    PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig,
+    SandboxProfile, SettingsContribution, ToolbarContribution,
 };
 pub use permissions::PluginPermission;
 #[cfg(feature = "plugin-runtime")]

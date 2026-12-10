@@ -4,6 +4,7 @@ pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
 pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_LAUNCHER_ITEMS: usize = 32;
+pub const MAX_HTTP_DOMAINS_PER_PLUGIN: usize = 8;
 
 pub fn valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
@@ -55,6 +56,38 @@ pub fn valid_leader_key(key: &str) -> bool {
         return false;
     }
     !matches!(byte, b'w' | b't' | b'p')
+}
+
+pub fn valid_storage_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.contains("..")
+        && !key.starts_with('.')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+pub fn valid_http_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || !domain.contains('.')
+        || domain.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
@@ -160,5 +193,26 @@ mod tests {
         let mut bad_provider = valid_launcher;
         bad_provider.items[0].provider_id = "Bad/Id".into();
         assert!(!valid_plugin_launcher(&bad_provider));
+    }
+
+    #[test]
+    fn validates_storage_keys_and_http_domains() {
+        assert!(valid_storage_key("pr_review:last_repo"));
+        assert!(valid_storage_key("cache.v1"));
+        assert!(!valid_storage_key(""));
+        assert!(!valid_storage_key(".hidden"));
+        assert!(!valid_storage_key("bad..key"));
+        assert!(!valid_storage_key("bad/slash"));
+
+        assert!(valid_http_domain("api.github.com"));
+        assert!(valid_http_domain("sub-1.example.co.uk"));
+        assert!(!valid_http_domain(""));
+        assert!(!valid_http_domain("localhost"));
+        assert!(!valid_http_domain("app.localhost"));
+        assert!(!valid_http_domain("127.0.0.1"));
+        assert!(!valid_http_domain("*.github.com"));
+        assert!(!valid_http_domain("API.github.com"));
+        assert!(!valid_http_domain("api.github.com:443"));
+        assert!(!valid_http_domain("https://api.github.com"));
     }
 }

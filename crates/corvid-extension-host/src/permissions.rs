@@ -33,6 +33,18 @@ pub enum PluginPermission {
     ActionLaunchPane,
     #[serde(rename = "action.restore_session")]
     ActionRestoreSession,
+    #[serde(rename = "read.workspace_files")]
+    ReadWorkspaceFiles,
+    #[serde(rename = "read.workspace_git")]
+    ReadWorkspaceGit,
+    #[serde(rename = "scm.pr.read")]
+    ScmPrRead,
+    #[serde(rename = "scm.pr.write")]
+    ScmPrWrite,
+    #[serde(rename = "storage.private")]
+    StoragePrivate,
+    #[serde(rename = "net.http")]
+    NetHttp,
     #[serde(rename = "service.provide")]
     ServiceProvide,
     #[serde(rename = "service.consume")]
@@ -63,6 +75,12 @@ impl PluginPermission {
             Self::ActionPair => "action.pair",
             Self::ActionLaunchPane => "action.launch_pane",
             Self::ActionRestoreSession => "action.restore_session",
+            Self::ReadWorkspaceFiles => "read.workspace_files",
+            Self::ReadWorkspaceGit => "read.workspace_git",
+            Self::ScmPrRead => "scm.pr.read",
+            Self::ScmPrWrite => "scm.pr.write",
+            Self::StoragePrivate => "storage.private",
+            Self::NetHttp => "net.http",
             Self::ServiceProvide => "service.provide",
             Self::ServiceConsume => "service.consume",
             Self::UiToolbar => "ui.toolbar",
@@ -87,6 +105,12 @@ impl PluginPermission {
             "action.pair" => Some(Self::ActionPair),
             "action.launch_pane" => Some(Self::ActionLaunchPane),
             "action.restore_session" => Some(Self::ActionRestoreSession),
+            "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
+            "read.workspace_git" => Some(Self::ReadWorkspaceGit),
+            "scm.pr.read" => Some(Self::ScmPrRead),
+            "scm.pr.write" => Some(Self::ScmPrWrite),
+            "storage.private" => Some(Self::StoragePrivate),
+            "net.http" => Some(Self::NetHttp),
             "service.provide" => Some(Self::ServiceProvide),
             "service.consume" => Some(Self::ServiceConsume),
             "ui.toolbar" => Some(Self::UiToolbar),

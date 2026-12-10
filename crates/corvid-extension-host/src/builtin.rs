@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use crate::manifest::{
     CommandContribution, PluginContributions, PluginEntrypoint, PluginKind, PluginManifest,
-    PluginScope, PluginTrust, SCHEMA_VERSION, SettingsContribution, ToolbarContribution,
+    PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig, SettingsContribution,
+    ToolbarContribution,
 };
 use crate::permissions::PluginPermission;
 
@@ -32,6 +33,7 @@ pub fn builtin_agent_deck_manifest() -> PluginManifest {
             macos_app: Some("Corvid Agent Deck.app".into()),
             args: Vec::new(),
         },
+        sandbox: SandboxConfig::default(),
         permissions: BTreeSet::from([
             PluginPermission::ServiceConsume,
             PluginPermission::ActionFocus,
@@ -83,6 +85,7 @@ pub fn builtin_ai_agents_manifest() -> PluginManifest {
             macos_app: None,
             args: Vec::new(),
         },
+        sandbox: SandboxConfig::default(),
         permissions: BTreeSet::from([
             PluginPermission::ReadHosts,
             PluginPermission::ReadAgents,

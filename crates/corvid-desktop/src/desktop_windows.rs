@@ -181,8 +181,14 @@ impl DesktopWindows {
 
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
         let supervisor = PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
-        let (ext_server, extension_handle, ext_events) =
-            ExtensionServer::new(&ext_runtime_dir, registry.clone(), hub_id, epoch)?;
+        let storage_dir = self.0.settings.state_dir().join("plugin-storage");
+        let (ext_server, extension_handle, ext_events) = ExtensionServer::new_with_storage_dir(
+            &ext_runtime_dir,
+            &storage_dir,
+            registry.clone(),
+            hub_id,
+            epoch,
+        )?;
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         corvid_async::task::worker("corvid-ext-server", move |runtime| {

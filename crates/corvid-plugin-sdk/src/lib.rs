@@ -10,7 +10,7 @@ pub use host::{HostClient, HostEventReceiver};
 pub use hub::{HubClient, HubSubscription};
 pub use types::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionKey, AttentionReason, FocusTarget,
-    HostConnection, HostEvent, HostInfo, HubEvent, HubTopic, LauncherItem, LauncherPresentation,
-    PluginManifest, PluginPermission, PluginTrust, RestoreSessionMode, RestoreSessionRequest,
-    ServiceCall, ServiceEvent, ToolbarItem,
+    HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
+    LauncherItem, LauncherPresentation, PluginManifest, PluginPermission, PluginTrust,
+    RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent, ToolbarItem,
 };

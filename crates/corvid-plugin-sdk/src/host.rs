@@ -6,7 +6,8 @@ use compio::time::timeout;
 use corvid_extension_host::{PluginPermission, connect_extension};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, CallService, FocusDesktopTarget, PluginLauncherItem, PluginRetired,
+    AgentRestoreMode, CallService, FocusDesktopTarget, PluginHttpHeader, PluginHttpRequest,
+    PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
     PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent, RegisterPlugin,
     RegisterService, RemoveToolbarItem, RequestSessionRestore, ServiceResponse, SubscribeService,
     UpsertToolbarItem,
@@ -21,8 +22,8 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    FocusTarget, HostEvent, LauncherPresentation, RestoreSessionMode, RestoreSessionRequest,
-    ServiceCall, ServiceEvent, ToolbarItem,
+    FocusTarget, HostEvent, HttpHeader, HttpRequest, HttpResponse, LauncherPresentation,
+    RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent, ToolbarItem,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
@@ -31,6 +32,39 @@ enum PendingReply {
     Unit(ReplyTx<()>),
     Services(ReplyTx<Vec<String>>),
     ServiceBytes(ReplyTx<Vec<u8>>),
+    StorageGet(ReplyTx<Option<Vec<u8>>>),
+    StorageSet(ReplyTx<()>),
+    StorageDelete(ReplyTx<bool>),
+    Http(ReplyTx<HttpResponse>),
+}
+
+impl PendingReply {
+    async fn fail_connection(self, message: String) {
+        let err = SdkError::Connection(message);
+        match self {
+            Self::Unit(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::Services(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::ServiceBytes(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::StorageGet(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::StorageSet(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::StorageDelete(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+            Self::Http(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+        }
+    }
 }
 
 enum HostCommand {
@@ -82,6 +116,23 @@ enum HostCommand {
     RequestSessionRestore {
         request: RestoreSessionRequest,
         reply: ReplyTx<()>,
+    },
+    StorageGet {
+        key: String,
+        reply: ReplyTx<Option<Vec<u8>>>,
+    },
+    StorageSet {
+        key: String,
+        value: Vec<u8>,
+        reply: ReplyTx<()>,
+    },
+    StorageDelete {
+        key: String,
+        reply: ReplyTx<bool>,
+    },
+    HttpRequest {
+        request: HttpRequest,
+        reply: ReplyTx<HttpResponse>,
     },
 }
 
@@ -456,6 +507,50 @@ impl HostClient {
             .await
     }
 
+    pub fn storage_get(&self, key: &str) -> Result<Option<Vec<u8>>, SdkError> {
+        let key = key.to_owned();
+        self.call_sync(|reply| HostCommand::StorageGet { key, reply })
+    }
+
+    pub async fn storage_get_async(&self, key: &str) -> Result<Option<Vec<u8>>, SdkError> {
+        let key = key.to_owned();
+        self.call_async(|reply| HostCommand::StorageGet { key, reply })
+            .await
+    }
+
+    pub fn storage_set(&self, key: &str, value: &[u8]) -> Result<(), SdkError> {
+        let key = key.to_owned();
+        let value = value.to_vec();
+        self.call_sync(|reply| HostCommand::StorageSet { key, value, reply })
+    }
+
+    pub async fn storage_set_async(&self, key: &str, value: &[u8]) -> Result<(), SdkError> {
+        let key = key.to_owned();
+        let value = value.to_vec();
+        self.call_async(|reply| HostCommand::StorageSet { key, value, reply })
+            .await
+    }
+
+    pub fn storage_delete(&self, key: &str) -> Result<bool, SdkError> {
+        let key = key.to_owned();
+        self.call_sync(|reply| HostCommand::StorageDelete { key, reply })
+    }
+
+    pub async fn storage_delete_async(&self, key: &str) -> Result<bool, SdkError> {
+        let key = key.to_owned();
+        self.call_async(|reply| HostCommand::StorageDelete { key, reply })
+            .await
+    }
+
+    pub fn http_request(&self, request: HttpRequest) -> Result<HttpResponse, SdkError> {
+        self.call_sync(|reply| HostCommand::HttpRequest { request, reply })
+    }
+
+    pub async fn http_request_async(&self, request: HttpRequest) -> Result<HttpResponse, SdkError> {
+        self.call_async(|reply| HostCommand::HttpRequest { request, reply })
+            .await
+    }
+
     pub fn publish_service_event_json<T: serde::Serialize>(
         &self,
         service_id: &str,
@@ -647,6 +742,69 @@ async fn run_host_session(
                                 other => Err(SdkError::Protocol {
                                     code: "UnexpectedReply".into(),
                                     message: format!("expected ServiceResponse, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::StorageGet(tx) => {
+                            let res = match env.body {
+                                Some(Body::PluginStorageResult(r)) => Ok(r.found.then(|| r.value.unwrap_or_default())),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected PluginStorageResult, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::StorageSet(tx) => {
+                            let res = match env.body {
+                                Some(Body::PluginStorageResult(_)) => Ok(()),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected PluginStorageResult, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::StorageDelete(tx) => {
+                            let res = match env.body {
+                                Some(Body::PluginStorageResult(r)) => Ok(r.found),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected PluginStorageResult, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.send(res).await;
+                        }
+                        PendingReply::Http(tx) => {
+                            let res = match env.body {
+                                Some(Body::PluginHttpResponse(resp)) => Ok(HttpResponse {
+                                    status: resp.status,
+                                    headers: resp
+                                        .headers
+                                        .into_iter()
+                                        .map(|h| HttpHeader {
+                                            name: h.name,
+                                            value: h.value,
+                                        })
+                                        .collect(),
+                                    body: resp.body,
+                                }),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected PluginHttpResponse, got {other:?}"),
                                 }),
                             };
                             let _ = tx.send(res).await;
@@ -856,23 +1014,53 @@ async fn run_host_session(
                         }),
                         PendingReply::Unit(reply),
                     ),
+                    HostCommand::StorageGet { key, reply } => (
+                        Body::PluginStorageGet(PluginStorageGet {
+                            plugin_id: plugin_id.to_owned(),
+                            key,
+                        }),
+                        PendingReply::StorageGet(reply),
+                    ),
+                    HostCommand::StorageSet { key, value, reply } => (
+                        Body::PluginStorageSet(PluginStorageSet {
+                            plugin_id: plugin_id.to_owned(),
+                            key,
+                            value,
+                        }),
+                        PendingReply::StorageSet(reply),
+                    ),
+                    HostCommand::StorageDelete { key, reply } => (
+                        Body::PluginStorageDelete(PluginStorageDelete {
+                            plugin_id: plugin_id.to_owned(),
+                            key,
+                        }),
+                        PendingReply::StorageDelete(reply),
+                    ),
+                    HostCommand::HttpRequest { request, reply } => (
+                        Body::PluginHttpRequest(PluginHttpRequest {
+                            plugin_id: plugin_id.to_owned(),
+                            method: request.method,
+                            url: request.url,
+                            headers: request
+                                .headers
+                                .into_iter()
+                                .map(|h| PluginHttpHeader {
+                                    name: h.name,
+                                    value: h.value,
+                                })
+                                .collect(),
+                            body: request.body,
+                            timeout_ms: request.timeout_ms,
+                        }),
+                        PendingReply::Http(reply),
+                    ),
                     HostCommand::RespondServiceCall { .. } => unreachable!(),
                 };
                 pending.insert(req_id.clone(), reply);
                 let env = session.envelope(Some(req_id.clone()), body);
                 if let Err(err) = writer.envelope(&env).await {
                     if let Some(reply) = pending.remove(&req_id) {
-                        match reply {
-                            PendingReply::Unit(tx) => {
-                                let _ = tx.send(Err(SdkError::Connection(err.to_string()))).await;
-                            }
-                            PendingReply::Services(tx) => {
-                                let _ = tx.send(Err(SdkError::Connection(err.to_string()))).await;
-                            }
-                            PendingReply::ServiceBytes(tx) => {
-                                let _ = tx.send(Err(SdkError::Connection(err.to_string()))).await;
-                            }
-                        }
+                        reply.fail_connection(err.to_string()).await;
                     }
                     break;
                 }
@@ -889,6 +1077,18 @@ async fn run_host_session(
                 let _ = tx.send(Err(SdkError::Closed)).await;
             }
             PendingReply::ServiceBytes(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::StorageGet(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::StorageSet(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::StorageDelete(tx) => {
+                let _ = tx.send(Err(SdkError::Closed)).await;
+            }
+            PendingReply::Http(tx) => {
                 let _ = tx.send(Err(SdkError::Closed)).await;
             }
         }
