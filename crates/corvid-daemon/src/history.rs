@@ -42,29 +42,6 @@ struct RequestRecord {
 }
 
 impl History {
-    #[allow(dead_code)]
-    #[cfg(target_os = "linux")]
-    pub(crate) fn retained_session(
-        &self,
-        terminal: Uuid,
-    ) -> Option<corvid_core::agent::AgentSessionKey> {
-        let record = self
-            .0
-            .iter()
-            .rev()
-            .find(|record| record.terminal == terminal && record.parent.is_none())?;
-        // Terminal retirement may have already downgraded liveness while
-        // flushing shutdown metadata. Recovery rechecks the actual process.
-        if record.lifecycle != Lifecycle::Live
-            || matches!(record.process, ProcessLiveness::Exited { .. })
-        {
-            return None;
-        }
-        Some(corvid_core::agent::AgentSessionKey {
-            provider: record.provider,
-            provider_session_id: record.session.clone()?,
-        })
-    }
     pub(crate) fn record(&mut self, record: RunRecord) -> bool {
         if let Some(index) = self.0.iter().position(|old| old.run == record.run) {
             if *self.0[index] == record {
@@ -115,32 +92,13 @@ impl RunRecord {
                 .iter()
                 .map(|response| &response.evidence),
         )
-        .chain(run.requests.values().map(|request| &request.state.evidence))
         .max_by_key(|evidence| evidence.observed_unix_ms)
         .expect("a run has lifecycle evidence")
         .clone();
         evidence.provider_event_id = None;
         evidence.uncertainty = None;
 
-        let requests = run
-            .requests
-            .values()
-            .map(|request| RequestRecord {
-                id: request.id,
-                kind: request.kind,
-                status: request.state.value,
-            })
-            .collect();
-        let attention = run
-            .attention
-            .values()
-            .map(|attention| Attention {
-                request_id: attention
-                    .request_id
-                    .filter(|id| run.requests.contains_key(id)),
-                ..attention.clone()
-            })
-            .collect();
+        let attention = run.attention.values().cloned().collect();
 
         Self {
             epoch,
@@ -149,12 +107,12 @@ impl RunRecord {
             location,
             provider: run.identity.provider,
             session: run.identity.provider_session.clone(),
-            parent: run.identity.parent_run_id,
+            parent: None,
             lifecycle: run.lifecycle.value,
             process: run.process.value,
             activity: run.activity.value,
             evidence,
-            requests,
+            requests: Vec::new(),
             attention,
         }
     }

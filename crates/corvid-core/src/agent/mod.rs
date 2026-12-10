@@ -123,15 +123,25 @@ impl From<Provider> for ProviderId {
     }
 }
 
+pub mod catalog;
+pub use catalog::{ProviderCatalog, ResolvedResumeSpec, ResumeSpecError, default_providers_dir};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderDescriptor {
     pub id: ProviderId,
     pub display_name: String,
+    #[serde(default)]
     pub osc_app_names: Vec<String>,
+    #[serde(default)]
     pub command_names: Vec<String>,
+    #[serde(default)]
     pub launchable: bool,
+    #[serde(default)]
     pub icon_hint: Option<String>,
+    #[serde(default)]
     pub accent_color: Option<String>,
+    #[serde(default)]
+    pub launch_args: Vec<String>,
     #[serde(default)]
     pub resume_args: Vec<String>,
 }
@@ -201,18 +211,6 @@ impl<T> Observed<T> {
     }
 }
 
-impl Evidence {
-    #[allow(dead_code)]
-    fn uncertain(&self, reason: &str) -> Self {
-        let mut evidence = self.clone();
-        evidence.confidence = Confidence::Unknown;
-        evidence
-            .uncertainty
-            .get_or_insert_with(|| reason.to_owned());
-        evidence
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -249,26 +247,6 @@ pub enum Activity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PromptObservation {
-    Submitted,
-    Responded,
-    ModelRequested,
-    ModelAttemptFinished,
-    ToolExecuted,
-}
-
-impl PromptObservation {
-    #[allow(dead_code)]
-    fn confirms_execution(self) -> bool {
-        matches!(
-            self,
-            Self::ModelRequested | Self::ModelAttemptFinished | Self::ToolExecuted
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Collection {
     NotRegistered,
     Healthy,
@@ -292,35 +270,6 @@ pub enum RequestStatus {
     Resolved,
     Cancelled,
     Unverified,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Resolved,
-    Cancelled,
-}
-
-impl From<Resolution> for RequestStatus {
-    fn from(value: Resolution) -> Self {
-        match value {
-            Resolution::Resolved => Self::Resolved,
-            Resolution::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct RequestKey {
-    pub turn: Option<String>,
-    pub provider_request_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputRequest {
-    pub id: Uuid,
-    pub key: Option<RequestKey>,
-    pub kind: RequestKind,
-    pub state: Observed<RequestStatus>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,12 +303,6 @@ pub struct Attention {
     pub request_id: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct WorkKey {
-    pub turn: Option<String>,
-    pub item: String,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
     Ended,
@@ -376,11 +319,8 @@ pub enum Badge {
 pub struct RunIdentity {
     pub id: Uuid,
     pub terminal_id: Uuid,
-    pub launch_association: Uuid,
     pub provider: Provider,
     pub provider_session: Option<String>,
-    pub parent_run_id: Option<Uuid>,
-    pub actor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,43 +338,26 @@ pub struct AgentRun {
     pub process: Observed<ProcessLiveness>,
     pub activity: Observed<Activity>,
     pub collection: Observed<Collection>,
-    pub prompt_observation: Option<Observed<PromptObservation>>,
     pub recent_response: Option<Observed<Response>>,
-    pub requests: BTreeMap<Uuid, InputRequest>,
     pub attention: BTreeMap<Uuid, Attention>,
-    pub active_turns: BTreeMap<String, Evidence>,
-    pub work: BTreeMap<WorkKey, Evidence>,
     correlation: Correlation,
     osc_blocked: bool,
 }
 
 impl AgentRun {
-    pub fn new(identity: RunIdentity, mut evidence: Evidence) -> Self {
+    pub fn new_osc(identity: RunIdentity, mut evidence: Evidence) -> Self {
         evidence.coverage_generation = 0;
         Self {
             identity,
-            lifecycle: Observed::new(Lifecycle::Unknown, &evidence),
-            process: Observed::new(ProcessLiveness::Unknown, &evidence),
-            activity: Observed::new(Activity::Unknown, &evidence),
-            collection: Observed::new(Collection::NotRegistered, &evidence),
-            prompt_observation: None,
+            lifecycle: Observed::new(Lifecycle::Live, &evidence),
+            process: Observed::new(ProcessLiveness::Running, &evidence),
+            activity: Observed::new(Activity::AwaitingPrompt, &evidence),
+            collection: Observed::new(Collection::Healthy, &evidence),
             recent_response: None,
-            requests: BTreeMap::new(),
             attention: BTreeMap::new(),
-            active_turns: BTreeMap::new(),
-            work: BTreeMap::new(),
             correlation: Correlation::default(),
             osc_blocked: false,
         }
-    }
-
-    pub fn new_osc(identity: RunIdentity, evidence: Evidence) -> Self {
-        let mut run = Self::new(identity, evidence.clone());
-        run.lifecycle = Observed::new(Lifecycle::Live, &evidence);
-        run.process = Observed::new(ProcessLiveness::Running, &evidence);
-        run.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
-        run.collection = Observed::new(Collection::Healthy, &evidence);
-        run
     }
 
     pub fn observe_osc_status(
@@ -511,27 +434,6 @@ impl AgentRun {
         self.push_osc_attention(AttentionCause::Response, &evidence)
     }
 
-    pub fn promote_osc_blocked(
-        &mut self,
-        emit_attention: bool,
-        evidence: &Evidence,
-    ) -> Option<Uuid> {
-        let has_pending = self
-            .requests
-            .values()
-            .any(|request| request.state.value == RequestStatus::Pending);
-        if has_pending {
-            self.osc_blocked = false;
-            return None;
-        }
-        self.osc_blocked = true;
-        emit_attention.then(|| self.push_osc_attention(AttentionCause::Input, evidence))
-    }
-
-    pub fn clear_osc_blocked(&mut self) -> bool {
-        std::mem::replace(&mut self.osc_blocked, false)
-    }
-
     pub fn retire_osc(&mut self, evidence: Evidence) {
         self.osc_blocked = false;
         self.lifecycle = Observed::new(Lifecycle::Ended(EndReason::ProcessExited), &evidence);
@@ -563,45 +465,9 @@ impl AgentRun {
         id
     }
 
-    pub fn prompt_observation(&self) -> Option<PromptObservation> {
-        self.prompt_observation
-            .as_ref()
-            .map(|observation| observation.value)
-    }
-
-    pub fn response_for_prompt(&self) -> bool {
-        self.correlation.response_for_prompt
-    }
-
-    pub fn last_observed_unix_ms(&self) -> Option<u64> {
-        [
-            self.activity.evidence.observed_unix_ms,
-            self.prompt_observation
-                .as_ref()
-                .map_or(0, |observation| observation.evidence.observed_unix_ms),
-            self.recent_response
-                .as_ref()
-                .map_or(0, |response| response.evidence.observed_unix_ms),
-        ]
-        .into_iter()
-        .max()
-        .filter(|time| *time != 0)
-    }
-
     pub fn badge(&self) -> Badge {
         if matches!(self.lifecycle.value, Lifecycle::Ended(_)) {
             return Badge::Ended;
-        }
-        let pending = self
-            .requests
-            .values()
-            .filter(|request| {
-                request.state.value == RequestStatus::Pending
-                    && request.state.evidence.confidence == Confidence::Confirmed
-            })
-            .count();
-        if pending > 0 {
-            return Badge::NeedsInput(pending);
         }
         if self.osc_blocked {
             return Badge::NeedsInput(1);
@@ -609,10 +475,6 @@ impl AgentRun {
         if self.lifecycle.value == Lifecycle::Unknown
             || self.collection.value != Collection::Healthy
             || self.activity.evidence.confidence != Confidence::Confirmed
-            || self
-                .requests
-                .values()
-                .any(|request| request.state.value == RequestStatus::Unverified)
         {
             return Badge::Unknown;
         }

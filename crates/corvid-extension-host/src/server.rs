@@ -1,14 +1,19 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+#[cfg(test)]
 use compio::io::util::Splittable;
 use compio::runtime::spawn;
 use compio::time::timeout;
 use corvid_hub::{
     HubActionHandler, HubHandle, MAX_HUB_EVENTS_PER_BATCH, SubscriberEvent, wire as hub_wire,
+};
+use corvid_protocol::local::{
+    AcceptOptions, LocalClientStream, LocalListener, LocalRole, LocalServerStream, accept_session,
+    connect_runtime, ensure_runtime_dir,
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
@@ -20,12 +25,14 @@ use corvid_protocol::wire::{
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, HUB_ACTIONS_CAPABILITY,
-    HUB_EVENTS_CAPABILITY, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
-    MAX_SERVICES_PER_PLUGIN, PeerRole, ProtocolFault, Session, accept_hello, valid_plugin_launcher,
-    valid_service_id, valid_service_method, valid_service_topic, valid_toolbar_item,
+    COMMAND_TIMEOUT, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_HOST_CAPABILITY,
+    EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY,
+    MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, PeerRole,
+    ProtocolFault, Session, valid_plugin_launcher, valid_service_id, valid_service_method,
+    valid_service_topic, valid_toolbar_item,
 };
+#[cfg(test)]
+use corvid_protocol::{CompioFrameReader, FrameRole};
 use uuid::Uuid;
 
 use crate::host::{ExtensionRegistry, ToolbarItemState};
@@ -40,50 +47,11 @@ const MAX_PENDING_ACTIONS_PER_PLUGIN: usize = 8;
 const MAX_PENDING_SERVICE_CALLS_PER_PEER: usize = 16;
 const MAX_SUBSCRIBERS_PER_SERVICE: usize = 32;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub type ExtensionServerStream = compio::net::UnixStream;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub type ExtensionClientStream = compio::net::UnixStream;
-
-#[cfg(windows)]
-pub type ExtensionServerStream = compio::runtime::fd::AsyncFd<std::os::windows::io::OwnedHandle>;
-#[cfg(windows)]
-pub type ExtensionClientStream = compio::fs::named_pipe::NamedPipeClient;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct ExtensionRuntime(corvid_protocol::unix::RuntimeDir);
-
-#[cfg(windows)]
-struct ExtensionRuntime(corvid_protocol::windows::StateDirectory);
-
-impl ExtensionRuntime {
-    fn create_all(path: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            Ok(Self(corvid_protocol::unix::RuntimeDir::create_all(path)?))
-        }
-        #[cfg(windows)]
-        {
-            Ok(Self(corvid_protocol::windows::StateDirectory::create_all(
-                path,
-            )?))
-        }
-    }
-}
+pub type ExtensionServerStream = LocalServerStream;
+pub type ExtensionClientStream = LocalClientStream;
 
 pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStream> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        corvid_protocol::unix::RuntimeDir::open(runtime_dir)?
-            .connect_compio(corvid_protocol::unix::SocketRole::Extension)
-            .await
-    }
-    #[cfg(windows)]
-    {
-        corvid_protocol::windows::DaemonPipe::Extension
-            .connect_compio(runtime_dir)
-            .await
-    }
+    connect_runtime(runtime_dir, LocalRole::Extension).await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,7 +566,7 @@ impl ExtensionServerHandle {
 }
 
 pub struct ExtensionServer {
-    runtime: ExtensionRuntime,
+    runtime_dir: PathBuf,
     host_id: Uuid,
     epoch: Uuid,
     handle: ExtensionServerHandle,
@@ -643,7 +611,7 @@ impl ExtensionServer {
         ExtensionServerHandle,
         async_channel::Receiver<ExtensionHostEvent>,
     )> {
-        let runtime = ExtensionRuntime::create_all(runtime_dir)?;
+        ensure_runtime_dir(runtime_dir)?;
         let storage = Arc::new(
             PluginStorageStore::new(storage_dir.to_path_buf())
                 .map_err(|fault| anyhow::anyhow!("{}", fault.message))?,
@@ -668,7 +636,7 @@ impl ExtensionServer {
             })),
         };
         let server = Self {
-            runtime,
+            runtime_dir: runtime_dir.to_path_buf(),
             host_id,
             epoch,
             handle: handle.clone(),
@@ -685,7 +653,7 @@ impl ExtensionServer {
         let handle = self.handle;
         let host_id = self.host_id.to_string();
         let epoch = self.epoch.to_string();
-        accept_loop(&self.runtime, stop, ready, |stream| {
+        accept_loop(&self.runtime_dir, stop, ready, |stream| {
             if active_peers.load(Ordering::Relaxed) >= MAX_PEERS {
                 return;
             }
@@ -705,49 +673,23 @@ impl ExtensionServer {
 }
 
 async fn accept_loop(
-    runtime: &ExtensionRuntime,
+    runtime_dir: &Path,
     stop: async_channel::Receiver<()>,
     ready: Option<async_channel::Sender<()>>,
     mut on_accept: impl FnMut(ExtensionServerStream),
 ) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let instance = runtime.0.lock_instance()?;
-        let listener = instance
-            .bind_compio(corvid_protocol::unix::SocketRole::Extension)
-            .await?;
-        if let Some(tx) = ready {
-            let _ = tx.try_send(());
-        }
-        loop {
-            let stream = corvid_async::select! {
-                _ = stop.recv() => break,
-                accepted = listener.accept() => accepted?,
-            };
-            let Some(stream) = stream else {
-                continue;
-            };
-            on_accept(stream);
-        }
-        Ok(())
+    let listener = LocalListener::bind_runtime(runtime_dir, LocalRole::Extension).await?;
+    if let Some(tx) = ready {
+        let _ = tx.try_send(());
     }
-    #[cfg(windows)]
-    {
-        let _instance = runtime.0.lock_instance()?;
-        let mut listener =
-            corvid_protocol::windows::DaemonPipe::Extension.bind_compio(&runtime.0)?;
-        if let Some(tx) = ready {
-            let _ = tx.try_send(());
-        }
-        loop {
-            let stream = corvid_async::select! {
-                _ = stop.recv() => break,
-                accepted = listener.accept() => accepted?,
-            };
-            on_accept(stream);
-        }
-        Ok(())
+    loop {
+        let stream = corvid_async::select! {
+            _ = stop.recv() => break,
+            accepted = listener.accept() => accepted?,
+        };
+        on_accept(stream);
     }
+    Ok(())
 }
 
 async fn serve_peer(
@@ -756,51 +698,29 @@ async fn serve_peer(
     epoch: &str,
     handle: ExtensionServerHandle,
 ) -> Result<()> {
-    let (read, write) = stream.split();
-    let mut writer = timeout(
-        COMMAND_TIMEOUT,
-        CompioFrameWriter::start(write, FrameRole::StructuredOnly),
+    let accepted = match accept_session(
+        stream,
+        AcceptOptions::new(
+            PeerRole::Extension,
+            host_id,
+            epoch,
+            &[
+                EXTENSION_HOST_CAPABILITY,
+                EXTENSION_SERVICE_BUS_CAPABILITY,
+                DESKTOP_FOCUS_TARGET_CAPABILITY,
+                HUB_EVENTS_CAPABILITY,
+                HUB_ACTIONS_CAPABILITY,
+            ],
+        ),
     )
     .await
-    .context("Extension writer preamble timed out")??;
-    let mut reader = timeout(
-        COMMAND_TIMEOUT,
-        CompioFrameReader::start(read, FrameRole::StructuredOnly),
-    )
-    .await
-    .context("Extension reader preamble timed out")??;
-
-    let hello = timeout(COMMAND_TIMEOUT, reader.next_envelope())
-        .await
-        .context("Extension Hello timed out")??
-        .context("missing Extension Hello")?;
-    let (session, reply) = match accept_hello(
-        &hello,
-        PeerRole::Extension,
-        host_id,
-        epoch,
-        &[
-            EXTENSION_HOST_CAPABILITY,
-            EXTENSION_SERVICE_BUS_CAPABILITY,
-            DESKTOP_FOCUS_TARGET_CAPABILITY,
-            HUB_EVENTS_CAPABILITY,
-            HUB_ACTIONS_CAPABILITY,
-        ],
-    ) {
+    {
         Ok(accepted) => accepted,
-        Err(fault) => {
-            let err_env = corvid_protocol::wire::Envelope {
-                protocol_major: corvid_protocol::PROTOCOL_MAJOR,
-                protocol_minor: corvid_protocol::PROTOCOL_MINOR,
-                request_id: hello.request_id,
-                body: Some(Body::Error(fault.into_wire())),
-                ..Default::default()
-            };
-            let _ = writer.envelope(&err_env).await;
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
-    writer.envelope(&reply).await?;
+    let session = accepted.session;
+    let mut reader = accepted.reader;
+    let mut writer = accepted.writer;
 
     // First message must be RegisterPlugin.
     let reg_req = timeout(COMMAND_TIMEOUT, reader.next_envelope())

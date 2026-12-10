@@ -651,46 +651,20 @@ impl Mouse {
             std::slice::from_ref(&self.press)
         };
         for &press in press {
-            match encoding {
-                WheelEncoding::Sgr => {
-                    let end = if press { 'M' } else { 'm' };
-                    bytes.extend(
-                        format!("\x1b[<{};{};{}{end}", self.button, self.x + 1, self.y + 1).bytes(),
-                    );
-                }
-                WheelEncoding::Legacy if self.x < 223 && self.y < 223 => {
-                    let button = if press {
-                        self.button
-                    } else {
-                        (self.button & !3) | 3
-                    };
-                    bytes.extend([
-                        27,
-                        b'[',
-                        b'M',
-                        button.saturating_add(32),
-                        self.x as u8 + 33,
-                        self.y as u8 + 33,
-                    ]);
-                }
-                WheelEncoding::Utf8 if self.x < 2015 && self.y < 2015 => {
-                    let button = if press {
-                        self.button
-                    } else {
-                        (self.button & !3) | 3
-                    };
-                    bytes.extend(b"\x1b[M");
-                    for code in [u16::from(button) + 32, self.x + 33, self.y + 33] {
-                        let mut buffer = [0; 4];
-                        bytes.extend(
-                            char::from_u32(u32::from(code))
-                                .unwrap_or(' ')
-                                .encode_utf8(&mut buffer)
-                                .bytes(),
-                        );
-                    }
-                }
-                _ => {}
+            let button = if press || encoding == WheelEncoding::Sgr {
+                self.button
+            } else {
+                (self.button & !3) | 3
+            };
+            if let Some(encoded) = corvid_vt::mouse::encode_raw_mouse_event(
+                encoding,
+                button,
+                press,
+                u32::from(self.x) + 1,
+                u32::from(self.y) + 1,
+                false,
+            ) {
+                bytes.extend(encoded);
             }
         }
         bytes

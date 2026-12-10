@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
 
 use corvid_protocol::ProtocolFault;
-use corvid_protocol::snapshot::SynchronizedSnapshot;
+use corvid_protocol::snapshot::{SynchronizedSnapshot, project_entities};
 use corvid_protocol::wire::SnapshotEntity;
-use corvid_protocol::wire::layout_node_state::Body as NodeBody;
-use corvid_protocol::wire::snapshot_entity::Body;
 use uuid::Uuid;
 
 use crate::state::{
@@ -33,125 +31,74 @@ pub fn extract_host_snapshot_from_entities<'a>(
     sequence: u64,
     entities: impl IntoIterator<Item = &'a SnapshotEntity>,
 ) -> Result<HostSnapshot, ProtocolFault> {
-    let entities: Vec<&'a SnapshotEntity> = entities.into_iter().collect();
-    let mut pane_titles: BTreeMap<Uuid, String> = BTreeMap::new();
-    let mut program_statuses = BTreeMap::new();
-
-    for entry in &entities {
-        match &entry.body {
-            Some(Body::Workspace(workspace)) => {
-                for tab in &workspace.tabs {
-                    for node in &tab.nodes {
-                        if let Some(NodeBody::PaneId(pane)) = &node.body {
-                            let title = if tab.nodes.len() == 1 {
-                                tab.manual_name.as_deref().unwrap_or(&node.title)
-                            } else {
-                                &node.title
-                            };
-                            let trimmed = title.trim();
-                            if !trimmed.is_empty() {
-                                pane_titles.insert(parse_id(pane)?, trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            Some(Body::Terminal(terminal)) => {
-                if let Some(status) = &terminal.program_status {
-                    program_statuses.insert(terminal.terminal_id.as_str(), status.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-
+    let projected = project_entities(host_id, epoch, sequence, entities)?;
     let mut agents = BTreeMap::new();
-    for entry in &entities {
-        if let Some(Body::Agent(agent)) = &entry.body
-            && agent.parent_run_id.is_none()
-        {
-            if agents.len() >= MAX_RUNS_PER_HOST {
-                break;
-            }
-            let summary = agent.summary.as_ref().ok_or_else(invalid)?;
-            let location = summary.location.as_ref().ok_or_else(invalid)?;
-            let agent_run_id = parse_id(&summary.agent_run_id)?;
-            let terminal_id = parse_id(&summary.terminal_id)?;
-            let workspace_id = parse_id(&location.workspace_id)?;
-            let tab_id = parse_id(&location.tab_id)?;
-            let pane_id = parse_id(&location.pane_id)?;
-            let key = HubAgentKey {
-                host_id,
-                epoch,
-                agent_run_id,
-            };
-            let last_observed_unix_ms = agent
-                .activity_evidence
-                .as_ref()
-                .map(|ev| ev.observed_unix_ms)
-                .filter(|ms| *ms != 0);
-            let session_title = pane_titles.get(&pane_id).cloned();
-            let program_status = program_statuses.get(summary.terminal_id.as_str()).cloned();
-            agents.insert(
-                key,
-                HubAgentRecord {
-                    key,
-                    terminal_id,
-                    workspace_id,
-                    tab_id,
-                    pane_id,
-                    provider: summary.provider,
-                    provider_id: summary.provider_id.clone(),
-                    badge: summary.badge,
-                    pending_requests: summary.pending_requests,
-                    unverified_requests: summary.unverified_requests,
-                    terminal_available: summary.terminal_available,
-                    session_title,
-                    program_status,
-                    last_observed_unix_ms,
-                    response_observed_unix_ms: summary.response_observed_unix_ms,
-                },
-            );
+    for (agent_run_id, projected_agent) in projected.agents {
+        if agents.len() >= MAX_RUNS_PER_HOST {
+            break;
         }
+        let loc = projected_agent.location.as_ref().ok_or_else(invalid)?;
+        let key = HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id,
+        };
+        agents.insert(
+            key,
+            HubAgentRecord {
+                key,
+                terminal_id: projected_agent.terminal_id,
+                workspace_id: loc.workspace_id,
+                tab_id: loc.tab_id,
+                pane_id: loc.pane_id,
+                provider: projected_agent.summary.provider,
+                provider_id: projected_agent.summary.provider_id,
+                badge: projected_agent.summary.badge,
+                pending_requests: projected_agent.summary.pending_requests,
+                unverified_requests: projected_agent.summary.unverified_requests,
+                terminal_available: projected_agent.summary.terminal_available,
+                session_title: projected_agent.session_title,
+                program_status: projected_agent.program_status,
+                last_observed_unix_ms: projected_agent.activity_observed_unix_ms,
+                response_observed_unix_ms: projected_agent.summary.response_observed_unix_ms,
+            },
+        );
     }
 
     let mut attention = BTreeMap::new();
-    for entry in entities {
-        if let Some(Body::Attention(alert)) = &entry.body {
-            if attention.len() >= MAX_ATTENTION_PER_HOST {
-                break;
-            }
-            if alert.acknowledged_unix_ms.is_some() {
-                continue;
-            }
-            let agent_run_id = parse_id(&alert.agent_run_id)?;
-            let agent_key = HubAgentKey {
-                host_id,
-                epoch,
-                agent_run_id,
-            };
-            let Some(agent) = agents.get(&agent_key) else {
-                continue;
-            };
-            let key = HubAttentionKey {
-                host_id,
-                epoch,
-                agent_run_id,
-                attention_id: alert.attention_id.clone(),
-            };
-            attention.insert(
-                key.clone(),
-                HubAttentionRecord {
-                    key,
-                    reason: alert.reason,
-                    created_unix_ms: alert.created_unix_ms,
-                    provider: agent.provider,
-                    provider_id: agent.provider_id.clone(),
-                    session_title: agent.session_title.clone(),
-                    acknowledged: false,
-                },
-            );
+    for alert in projected.attention {
+        if attention.len() >= MAX_ATTENTION_PER_HOST {
+            break;
         }
+        if alert.acknowledged_unix_ms.is_some() {
+            continue;
+        }
+        let agent_key = HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id: alert.agent_run_id,
+        };
+        if !agents.contains_key(&agent_key) {
+            continue;
+        }
+        let key = HubAttentionKey {
+            host_id,
+            epoch,
+            agent_run_id: alert.agent_run_id,
+            attention_id: alert.attention_id,
+        };
+        attention.insert(
+            key.clone(),
+            HubAttentionRecord {
+                key,
+                reason: alert.reason,
+                created_unix_ms: alert.created_unix_ms,
+                provider: alert.provider,
+                provider_id: alert.provider_id,
+                session_title: alert.session_title,
+                acknowledged: false,
+            },
+        );
     }
 
     Ok(HostSnapshot {

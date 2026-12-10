@@ -278,8 +278,12 @@ def check_managed_companion_ssh(companion, command, directory, epoch):
     for name in ("sh", "id", "stat"):
         (path / name).symlink_to(shutil.which(name))
 
-    script = Path(__file__).resolve().parents[2] / "corvid-client/src/endpoint/bootstrap.sh"
-    quoted = script.read_text().replace("'", "'\\''")
+    endpoint_dir = Path(__file__).resolve().parents[2] / "corvid-client/src/endpoint"
+    script_text = (
+        (endpoint_dir / "bootstrap_linux.sh").read_text()
+        + (endpoint_dir / "bootstrap_common.sh").read_text()
+    )
+    quoted = script_text.replace("'", "'\\''")
     auto_relay = f"sh -c '{quoted}' corvid-ssh auto control --stdio"
     environment = shlex.join([
         f"HOME={home}", f"PATH={path}", f"CORVID_RUNTIME_DIR={command[2]}",

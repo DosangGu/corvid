@@ -584,11 +584,7 @@ fn has_unsafe_uri_chars(text: &str) -> bool {
 }
 
 fn is_unsafe_display_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        )
+    corvid_core::layout::is_unsafe_display_char(ch)
 }
 
 fn is_scheme_prefix_char(ch: char) -> bool {

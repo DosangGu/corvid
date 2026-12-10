@@ -311,6 +311,7 @@ mod tests {
             launchable: true,
             icon_hint: None,
             accent_color: None,
+            launch_args: Vec::new(),
             resume_args: vec!["--restore".to_owned(), "{session_id}".to_owned()],
         }]);
 
@@ -424,6 +425,7 @@ mod tests {
             launchable: true,
             icon_hint: None,
             accent_color: None,
+            launch_args: Vec::new(),
             resume_args: vec!["{session_id}".to_owned()],
         }]);
 

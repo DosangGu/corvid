@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod attach_args;
+mod cli_common;
 mod companion;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod daemon_bootstrap;
@@ -108,12 +108,9 @@ enum Command {
     Plugin(plugin_cli::Options),
     /// Run or use the local controller companion.
     Companion(companion::Options),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(flatten)]
-    Linux(linux::Command),
-    #[cfg(windows)]
-    #[command(flatten)]
-    Windows(windows::Command),
+    Platform(cli_common::PlatformCommand),
 }
 
 /// Start the daemon for this runtime using the same executable as the caller.
@@ -324,12 +321,10 @@ pub fn run() -> ExitCode {
         Some(Command::Hub(options)) => hub_cli::run(options),
         Some(Command::Plugin(options)) => plugin_cli::run(options),
         Some(Command::Companion(companion)) => companion::dispatch(companion, daemon_runtime),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some(Command::Linux(command)) => linux::execute(command, daemon_runtime, started),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Some(Command::Platform(command)) => cli_common::dispatch(command, daemon_runtime, started),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         None => execute(move || linux::start(daemon_runtime)),
-        #[cfg(windows)]
-        Some(Command::Windows(command)) => windows::dispatch(command, daemon_runtime, started),
         #[cfg(windows)]
         None => execute(move || windows::start(daemon_runtime)),
     };

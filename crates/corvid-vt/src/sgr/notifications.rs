@@ -8,7 +8,8 @@ use corvid_protocol::{
     TERMINAL_NOTIFICATION_MAX_TITLE_BYTES, valid_terminal_notification,
 };
 
-const FRAME_LIMIT: usize = 4096;
+use super::framer::OscFramer;
+
 const PENDING_LIMIT: usize = 8;
 const BUILDER_LIMIT: usize = 4;
 const RATE_LIMIT_COUNT: usize = 5;
@@ -22,8 +23,7 @@ pub(super) enum Event {
 
 #[derive(Default)]
 pub(super) struct Notifications {
-    tail: VecDeque<u8>,
-    awaiting_st: Option<Command>,
+    framer: OscFramer<Command>,
     builders: HashMap<String, Builder>,
     builder_order: VecDeque<String>,
     pending: Vec<TerminalNotification>,
@@ -37,10 +37,6 @@ struct Builder {
 }
 
 enum Command {
-    Simple {
-        title: String,
-        body: String,
-    },
     Kitty {
         id: String,
         done: bool,
@@ -62,40 +58,18 @@ impl Notifications {
         bytes: &[u8],
         event: Option<Event>,
     ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        if bytes.is_empty() {
-            return (None, None);
-        }
-        let mut prefix_reply = None;
-        let mut suffix_reply = None;
-        if let Some(command) = self.awaiting_st.take()
-            && bytes.first() == Some(&b'\\')
-        {
-            prefix_reply = self.apply(command, Instant::now());
-        }
-
-        let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
-        let excess = (self.tail.len() + bytes.len()).saturating_sub(FRAME_LIMIT);
-        self.tail.drain(..excess);
-        self.tail.extend(bytes);
-
-        match event {
-            Some(Event::Osc) => {
-                let Some((command, complete)) = self.decode() else {
-                    return (prefix_reply, None);
-                };
-                if complete {
-                    suffix_reply = self.apply(command, Instant::now());
-                } else {
-                    self.awaiting_st = Some(command);
-                }
-            }
-            Some(Event::Reset) => {
-                self.awaiting_st = None;
-                self.builders.clear();
-                self.builder_order.clear();
-                self.pending.clear();
-            }
-            None => {}
+        let osc = matches!(event, Some(Event::Osc));
+        let (prefix_cmd, suffix_cmd) = self.framer.advance(bytes, osc, |body| {
+            let raw = std::str::from_utf8(body).ok()?;
+            parse_osc99(raw)
+        });
+        let prefix_reply = prefix_cmd.and_then(|cmd| self.apply(cmd, Instant::now()));
+        let suffix_reply = suffix_cmd.and_then(|cmd| self.apply(cmd, Instant::now()));
+        if matches!(event, Some(Event::Reset)) {
+            self.framer.reset();
+            self.builders.clear();
+            self.builder_order.clear();
+            self.pending.clear();
         }
         (prefix_reply, suffix_reply)
     }
@@ -133,31 +107,8 @@ impl Notifications {
         std::mem::take(&mut self.pending)
     }
 
-    fn decode(&mut self) -> Option<(Command, bool)> {
-        let (terminator, body) = self.tail.make_contiguous().split_last()?;
-        let complete = match terminator {
-            b'\x07' => true,
-            b'\x1b' => false,
-            _ => return None,
-        };
-        let start = body.iter().rposition(|byte| *byte == b'\x1b')?;
-        let body = body[start..].strip_prefix(b"\x1b]")?;
-        if body.len() + 4 > FRAME_LIMIT {
-            return None;
-        }
-        let raw = std::str::from_utf8(body).ok()?;
-        let command = parse_osc9(raw)
-            .or_else(|| parse_osc777(raw))
-            .or_else(|| parse_osc99(raw))?;
-        Some((command, complete))
-    }
-
     fn apply(&mut self, command: Command, now: Instant) -> Option<Vec<u8>> {
         match command {
-            Command::Simple { title, body } => {
-                self.push_show(String::new(), title, body, now);
-                None
-            }
             Command::Kitty {
                 id,
                 done,
@@ -246,38 +197,6 @@ impl Notifications {
         }
         self.pending.push(notification);
     }
-}
-
-fn parse_osc9(raw: &str) -> Option<Command> {
-    let message = raw.strip_prefix("9;")?;
-    if message.starts_with("4;") || message.starts_with("9;") || message == "4" || message == "9" {
-        return None;
-    }
-    let title = truncate_utf8(
-        &sanitize_single_line(message),
-        TERMINAL_NOTIFICATION_MAX_TITLE_BYTES,
-    );
-    (!title.is_empty()).then(|| Command::Simple {
-        title,
-        body: String::new(),
-    })
-}
-
-fn parse_osc777(raw: &str) -> Option<Command> {
-    let rest = raw.strip_prefix("777;notify;")?;
-    let (raw_title, raw_body) = match rest.split_once(';') {
-        Some((title, body)) => (title, body),
-        None => (rest, ""),
-    };
-    let title = truncate_utf8(
-        &sanitize_single_line(raw_title),
-        TERMINAL_NOTIFICATION_MAX_TITLE_BYTES,
-    );
-    let body = truncate_utf8(
-        &sanitize_multiline(raw_body),
-        TERMINAL_NOTIFICATION_MAX_BODY_BYTES,
-    );
-    (!title.is_empty() || !body.is_empty()).then_some(Command::Simple { title, body })
 }
 
 fn parse_osc99(raw: &str) -> Option<Command> {

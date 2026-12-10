@@ -7,6 +7,8 @@ use anyhow::Result;
 pub mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod upgrade;
 #[cfg(windows)]
 pub mod windows;
 

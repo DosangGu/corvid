@@ -14,9 +14,8 @@ use corvid_protocol::wire::presented_host::Endpoint;
 use corvid_protocol::wire::{
     AckPresentedAttention, AgentBadge, AgentCollection, CompanionConnection, EditSlotLayout,
     EvidenceConfidence, FocusSlot, GetPresentationSlots, HostList, LayoutRecovery, ListHosts,
-    LocalActivation, PairTerminal, PinSlot, PlaceSlot, PresentationSlots, PresentedBinding,
-    PresentedRun, PresentedRunKey, PresentedSlotToken, PromptObservation, RunAvailability,
-    UnpairTerminal,
+    LocalActivation, PairTerminal, PinSlot, PlaceSlot, PresentedBinding, PresentedRun,
+    PresentedRunKey, PresentedSlotToken, PromptObservation, RunAvailability, UnpairTerminal,
 };
 #[cfg(windows)]
 use corvid_protocol::wire::{WezTermLocation, WezTermTarget};
@@ -266,6 +265,10 @@ async fn execute(options: Options, daemon_runtime: Option<PathBuf>) -> Result<()
         println!("Agent monitor reconnect requested.");
         return Ok(());
     }
+    let overflow_page = match &options.command {
+        Command::Slots { overflow_page, .. } => *overflow_page,
+        _ => 0,
+    };
     let request = options.command.request(&client.session().server_epoch)?;
     #[cfg(windows)]
     if matches!(&request, Body::PairTerminal(pair) if pair.wezterm.is_some()) {
@@ -279,11 +282,7 @@ async fn execute(options: Options, daemon_runtime: Option<PathBuf>) -> Result<()
         );
     }
     let reply = client.request(request).await?;
-    show(
-        reply,
-        &client.session().host_id,
-        &client.session().server_epoch,
-    )
+    show(reply, client.session(), overflow_page)
 }
 
 fn host_endpoint(alias: Option<String>, _daemon_runtime: Option<PathBuf>) -> Result<HostEndpoint> {
@@ -462,14 +461,24 @@ fn require_epoch(captured: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn show(reply: Body, host: &str, epoch: &str) -> Result<()> {
+fn show(reply: Body, session: &corvid_protocol::Session, overflow_page: u32) -> Result<()> {
+    let host = &session.host_id;
+    let epoch = &session.server_epoch;
     if matches!(reply, Body::Pong(_)) {
         println!("Agent monitor stopped.");
         return Ok(());
     }
     match reply {
         Body::HostList(hosts) => show_hosts(hosts, host)?,
-        Body::PresentationSlots(slots) => show_slots(slots, host, epoch)?,
+        Body::PresentationSlots(slots) => {
+            let snapshot = corvid_presentation::model::Snapshot::new(
+                Uuid::new_v4(),
+                session,
+                overflow_page,
+                slots,
+            )?;
+            show_slots(&snapshot, epoch)?;
+        }
         Body::ClientBindingRegistered(binding) => println!(
             "client_id={} binding_revision={} commit_sequence={}",
             binding.client_id, binding.binding_revision, binding.commit_sequence
@@ -548,27 +557,29 @@ fn show_hosts(list: HostList, expected_host: &str) -> Result<()> {
     Ok(())
 }
 
-fn show_slots(slots: PresentationSlots, host: &str, epoch: &str) -> Result<()> {
+fn show_slots(snapshot: &corvid_presentation::model::Snapshot, epoch: &str) -> Result<()> {
+    let slots = &snapshot.data;
+    let host = snapshot.host;
     let connection = CompanionConnection::try_from(slots.connection)?;
     let recovery = LayoutRecovery::try_from(slots.layout_recovery)?;
     print!(
         "connection={connection:?} host_id={host} controller_id={} companion_epoch={epoch} layout_recovery={recovery:?}",
         slots.controller_id
     );
-    if let Some(issue) = slots.issue_code {
+    if let Some(issue) = &slots.issue_code {
         print!(" issue={issue}");
     }
-    if let Some(remote_epoch) = slots.remote_epoch {
+    if let Some(remote_epoch) = &slots.remote_epoch {
         print!(" remote_epoch={remote_epoch}");
     }
     if let Some(sequence) = slots.remote_sequence {
         print!(" remote_sequence={sequence}");
     }
-    if let Some(generation) = &slots.control_generation {
+    if let Some(generation) = snapshot.generation() {
         print!(" control_capture={epoch}/{generation}");
     }
     println!();
-    for slot in slots.slots {
+    for slot in &slots.slots {
         let key = slot
             .run
             .as_ref()
@@ -578,26 +589,26 @@ fn show_slots(slots: PresentationSlots, host: &str, epoch: &str) -> Result<()> {
             "slot={} revision={} pinned={} capture={epoch}/{}/{}/{key}",
             slot.slot_id, slot.revision, slot.pinned, slot.slot_id, slot.revision
         );
-        if let Some(run) = slot.run {
-            show_run(&run)?;
+        if let Some(run) = &slot.run {
+            show_run(run)?;
         } else {
             print!(" empty=true");
         }
         println!();
     }
-    for run in slots.overflow {
+    for run in &slots.overflow {
         print!("overflow");
-        show_run(&run)?;
+        show_run(run)?;
         println!();
     }
-    for run in slots.recent_ended {
-        println!("ended run={}", run_key(&run));
+    for run in &slots.recent_ended {
+        println!("ended run={}", run_key(run));
     }
-    for run in slots.suppressed {
-        println!("suppressed run={}", run_key(&run));
+    for run in &slots.suppressed {
+        println!("suppressed run={}", run_key(run));
     }
-    if let Some(generation) = &slots.control_generation {
-        for binding in slots.bindings {
+    if let Some(generation) = snapshot.generation() {
+        for binding in &slots.bindings {
             print!(
                 "binding client_id={} revision={} capture={epoch}/{generation}/{}/{}",
                 binding.client_id, binding.revision, binding.client_id, binding.revision

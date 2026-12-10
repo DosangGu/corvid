@@ -9,6 +9,11 @@ pub mod execution_context;
 pub mod extension;
 mod frame;
 pub mod history;
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod local;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

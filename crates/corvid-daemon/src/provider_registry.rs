@@ -1,32 +1,13 @@
-use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 
-use corvid_core::agent::{Provider, ProviderDescriptor, ProviderId, valid_session_id};
+#[cfg(test)]
+use corvid_core::agent::ProviderDescriptor;
+#[cfg(test)]
+use corvid_core::agent::catalog::MAX_MANIFEST_BYTES;
+use corvid_core::agent::{Provider, ProviderCatalog, ProviderId, ResumeSpecError};
 use corvid_protocol::ProtocolFault;
-
-const MAX_MANIFEST_FILES: usize = 32;
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
-const MAX_ALIASES: usize = 16;
-const SHELL_WRAPPERS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "dash",
-    "ksh",
-    "csh",
-    "tcsh",
-    "ash",
-    "busybox",
-    "env",
-    "cmd",
-    "cmd.exe",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-    "pwsh.exe",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchableProvider {
@@ -36,100 +17,32 @@ pub(crate) struct LaunchableProvider {
     pub(crate) known: Option<Provider>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ProviderRegistry {
-    providers: Vec<ProviderDescriptor>,
-}
-
-impl Default for ProviderRegistry {
-    fn default() -> Self {
-        Self::builtin()
-    }
-}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProviderRegistry(ProviderCatalog);
 
 impl ProviderRegistry {
     pub(crate) fn builtin() -> Self {
-        Self {
-            providers: vec![
-                ProviderDescriptor {
-                    id: ProviderId::from_provider(Provider::Claude),
-                    display_name: "Claude Code".to_owned(),
-                    osc_app_names: vec!["claude".to_owned(), "claude-code".to_owned()],
-                    command_names: vec!["claude".to_owned()],
-                    launchable: true,
-                    icon_hint: None,
-                    accent_color: None,
-                    resume_args: vec!["--resume".to_owned(), "{session_id}".to_owned()],
-                },
-                ProviderDescriptor {
-                    id: ProviderId::from_provider(Provider::Codex),
-                    display_name: "Codex".to_owned(),
-                    osc_app_names: vec!["codex".to_owned()],
-                    command_names: vec!["codex".to_owned()],
-                    launchable: true,
-                    icon_hint: None,
-                    accent_color: None,
-                    resume_args: vec!["resume".to_owned(), "{session_id}".to_owned()],
-                },
-                ProviderDescriptor {
-                    id: ProviderId::from_provider(Provider::Antigravity),
-                    display_name: "Antigravity".to_owned(),
-                    osc_app_names: vec!["antigravity".to_owned(), "agy".to_owned()],
-                    command_names: vec!["agy".to_owned()],
-                    launchable: true,
-                    icon_hint: None,
-                    accent_color: None,
-                    resume_args: Vec::new(),
-                },
-            ],
-        }
+        Self(ProviderCatalog::builtin())
     }
 
     pub(crate) fn load_default() -> Self {
-        let Some(dir) = default_providers_dir() else {
-            return Self::builtin();
-        };
-        Self::load_from_dir(&dir)
+        Self(ProviderCatalog::load_default())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_from_dir(dir: &Path) -> Self {
-        let mut registry = Self::builtin();
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return registry;
-        };
-        let mut paths = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths.into_iter().take(MAX_MANIFEST_FILES) {
-            if let Some(descriptor) = load_manifest(&path)
-                && !registry
-                    .providers
-                    .iter()
-                    .any(|existing| existing.id == descriptor.id)
-            {
-                registry.providers.push(descriptor);
-            }
-        }
-        registry
+        Self(ProviderCatalog::load_from_dir(dir))
     }
 
     pub(crate) fn launch_program(&self, id: &ProviderId) -> Option<&str> {
-        self.providers
-            .iter()
-            .find(|descriptor| &descriptor.id == id && descriptor.launchable)
-            .and_then(|descriptor| descriptor.command_names.first().map(String::as_str))
+        self.0.launch_program(id)
     }
 
     pub(crate) fn launchable_providers(&self) -> Vec<LaunchableProvider> {
         let mut list = Vec::new();
         for &known in Provider::LAUNCHABLE {
             let id = ProviderId::from_provider(known);
-            if let Some(descriptor) = self.providers.iter().find(|d| d.id == id && d.launchable)
+            if let Some(descriptor) = self.0.all().iter().find(|d| d.id == id && d.launchable)
                 && let Some(program) = descriptor.command_names.first()
             {
                 list.push(LaunchableProvider {
@@ -141,7 +54,8 @@ impl ProviderRegistry {
             }
         }
         let mut custom: Vec<_> = self
-            .providers
+            .0
+            .all()
             .iter()
             .filter(|d| {
                 d.launchable && !d.command_names.is_empty() && d.id.into_known_provider().is_none()
@@ -159,19 +73,12 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn display_name(&self, id: &ProviderId) -> Option<&str> {
-        self.providers
-            .iter()
-            .find(|descriptor| &descriptor.id == id)
-            .map(|descriptor| descriptor.display_name.as_str())
+        self.0.display_name(id)
     }
 
     #[allow(dead_code)]
     pub(crate) fn supports_resume(&self, id: &ProviderId) -> bool {
-        self.providers.iter().any(|descriptor| {
-            &descriptor.id == id
-                && !descriptor.command_names.is_empty()
-                && !descriptor.resume_args.is_empty()
-        })
+        self.0.supports_resume(id)
     }
 
     pub(crate) fn resume_argv(
@@ -179,85 +86,40 @@ impl ProviderRegistry {
         id: &ProviderId,
         session_id: &str,
     ) -> Result<(String, Vec<OsString>, String), ProtocolFault> {
-        if !valid_session_id(session_id) {
-            return Err(ProtocolFault::new(
+        match self.0.resolve_resume_spec(id, session_id) {
+            Ok(spec) => Ok((
+                spec.program,
+                spec.argv.into_iter().map(OsString::from).collect(),
+                spec.display_name,
+            )),
+            Err(ResumeSpecError::InvalidSessionId) => Err(ProtocolFault::new(
                 "SessionUnverified",
                 "invalid saved session identifier",
-            ));
-        }
-        let Some(descriptor) = self
-            .providers
-            .iter()
-            .find(|descriptor| &descriptor.id == id)
-            .filter(|descriptor| {
-                !descriptor.command_names.is_empty() && !descriptor.resume_args.is_empty()
-            })
-        else {
-            return Err(ProtocolFault::new(
+            )),
+            Err(ResumeSpecError::UnsupportedProvider) => Err(ProtocolFault::new(
                 "ResumeUnsupported",
                 "provider does not support native resume; open a shell to continue",
-            ));
-        };
-        let argv = descriptor
-            .resume_args
-            .iter()
-            .map(|arg| OsString::from(arg.replace("{session_id}", session_id)))
-            .collect();
-        Ok((
-            descriptor.command_names[0].clone(),
-            argv,
-            descriptor.display_name.clone(),
-        ))
+            )),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn with_extra_descriptors(extra: Vec<ProviderDescriptor>) -> Self {
-        let mut registry = Self::builtin();
-        for descriptor in extra {
-            if valid_descriptor(&descriptor)
-                && !registry
-                    .providers
-                    .iter()
-                    .any(|existing| existing.id == descriptor.id)
-            {
-                registry.providers.push(descriptor);
-            }
-        }
-        registry
+        Self(ProviderCatalog::with_extra_descriptors(extra))
     }
 
     pub(crate) fn contains_id(&self, id: &ProviderId) -> bool {
-        self.providers.iter().any(|descriptor| &descriptor.id == id)
+        self.0.contains_id(id)
     }
 
     pub(crate) fn resolve_osc_app(&self, app: &str) -> (Provider, Option<ProviderId>) {
-        let lower = app.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return (Provider::Terminal, None);
-        }
-        for descriptor in &self.providers {
-            let matches_id = descriptor.id.as_str() == lower;
-            let matches_osc = descriptor.osc_app_names.iter().any(|alias| {
-                let alias_lower = alias.to_ascii_lowercase();
-                alias_lower == lower
-                    || lower
-                        .strip_prefix(&alias_lower)
-                        .is_some_and(|rest| rest.starts_with(['-', '_', '.', '/', ' ', '\t']))
-            });
-            if matches_id || matches_osc {
-                let known = descriptor
-                    .id
-                    .into_known_provider()
-                    .unwrap_or(Provider::Terminal);
-                return (known, Some(descriptor.id.clone()));
-            }
-        }
-        (Provider::Terminal, ProviderId::parse(&lower))
+        self.0.resolve_osc_app(app)
     }
 
     #[allow(dead_code)]
     pub(crate) fn wire_descriptors(&self) -> Vec<corvid_protocol::wire::ProviderDescriptor> {
-        self.providers
+        self.0
+            .all()
             .iter()
             .map(|descriptor| corvid_protocol::wire::ProviderDescriptor {
                 id: descriptor.id.as_str().to_owned(),
@@ -270,80 +132,6 @@ impl ProviderRegistry {
             })
             .collect()
     }
-}
-
-fn default_providers_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(appdata).join("corvid").join("providers"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(xdg).join("corvid").join("providers"));
-    }
-    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("corvid")
-            .join("providers"),
-    )
-}
-
-fn load_manifest(path: &Path) -> Option<ProviderDescriptor> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let descriptor: ProviderDescriptor = serde_json::from_slice(&bytes).ok()?;
-    if !valid_descriptor(&descriptor) {
-        return None;
-    }
-    Some(descriptor)
-}
-
-fn valid_descriptor(descriptor: &ProviderDescriptor) -> bool {
-    ProviderId::is_valid(descriptor.id.as_str())
-        && valid_bounded_text(&descriptor.display_name, 64)
-        && valid_aliases(&descriptor.osc_app_names)
-        && valid_aliases(&descriptor.command_names)
-        && valid_resume_args(&descriptor.resume_args)
-        && descriptor
-            .command_names
-            .iter()
-            .all(|cmd| is_safe_direct_command(cmd))
-        && descriptor
-            .icon_hint
-            .as_deref()
-            .is_none_or(|hint| valid_bounded_text(hint, 64))
-        && descriptor
-            .accent_color
-            .as_deref()
-            .is_none_or(|color| valid_bounded_text(color, 32))
-}
-
-fn valid_resume_args(args: &[String]) -> bool {
-    args.len() <= MAX_ALIASES
-        && args.iter().all(|arg| valid_bounded_text(arg, 64))
-        && (args.is_empty() || args.iter().any(|arg| arg.contains("{session_id}")))
-}
-
-fn is_safe_direct_command(cmd: &str) -> bool {
-    !cmd.contains('/')
-        && !cmd.contains('\\')
-        && !SHELL_WRAPPERS.contains(&cmd.to_ascii_lowercase().as_str())
-}
-
-fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
-
-fn valid_aliases(aliases: &[String]) -> bool {
-    let mut seen = BTreeSet::new();
-    aliases.len() <= MAX_ALIASES
-        && aliases
-            .iter()
-            .all(|alias| valid_bounded_text(alias, 64) && seen.insert(alias.as_str()))
 }
 
 #[cfg(test)]

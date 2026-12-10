@@ -23,7 +23,7 @@ fn normalize_notification(title: &str, body: &str) -> Option<(String, String)> {
 fn sanitize(text: &str, max_chars: usize) -> String {
     text.chars()
         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| !corvid_core::layout::is_unsafe_display_char(*ch))
         .collect::<String>()
         .trim()
         .chars()

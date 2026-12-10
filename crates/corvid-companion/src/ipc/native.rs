@@ -2,18 +2,17 @@ use std::future::Future;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use compio::io::util::Splittable;
+use anyhow::Result;
 use compio::runtime::{Runtime, spawn};
 use compio::time::{sleep, timeout};
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_client::ControlEndpoint;
+use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::wire::PresentationChanged;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::{COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use super::{Call, IDLE_TIMEOUT, MAX_PEERS, PresentationAddress, ROLE, Store};
+use super::{Call, IDLE_TIMEOUT, MAX_PEERS, PresentationAddress, Store};
 
 pub(super) async fn run(
     runtime: &PresentationAddress,
@@ -50,41 +49,24 @@ pub(super) async fn run(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-type Listener<'a> = corvid_protocol::unix::CompioBoundSocket<'a>;
-#[cfg(windows)]
-type Listener<'a> = corvid_async::Mutex<corvid_protocol::windows::CompioPipeListener>;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-type Stream = compio::net::UnixStream;
-#[cfg(windows)]
-type Stream = compio::runtime::fd::AsyncFd<std::os::windows::io::OwnedHandle>;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn next_peer(listener: &Listener<'_>) -> Result<Option<Stream>> {
-    listener.accept().await
-}
-
-#[cfg(windows)]
-async fn next_peer(listener: &Listener<'_>) -> Result<Option<Stream>> {
-    listener.lock().await.accept().await.map(Some)
-}
+type Listener = corvid_protocol::local::LocalListener;
+type Stream = corvid_protocol::local::LocalServerStream;
 
 pub(super) async fn accept(
-    listener: &Listener<'_>,
+    listener: &Listener,
     calls: mpsc::Sender<Call>,
     changes: watch::Receiver<u64>,
     host: &str,
     epoch: &str,
 ) -> Result<()> {
     let mut peers = FuturesUnordered::new();
-    let mut incoming = std::pin::pin!(next_peer(listener));
+    let mut incoming = std::pin::pin!(listener.accept());
     loop {
         corvid_async::select! {
             result = &mut incoming => {
-                incoming.set(next_peer(listener));
+                incoming.set(listener.accept());
                 match result {
-                    Ok(Some(stream)) if peers.len() < MAX_PEERS => {
+                    Ok(stream) if peers.len() < MAX_PEERS => {
                         peers.push(spawn(serve(stream, calls.clone(), changes.clone(), host.to_owned(), epoch.to_owned())));
                     }
                     Ok(_) => {}
@@ -107,25 +89,17 @@ async fn serve(
     host: String,
     epoch: String,
 ) -> Result<bool> {
-    let (read, write) = stream.split();
-    let (session, mut reader, mut writer) = timeout(COMMAND_TIMEOUT, async {
-        let mut writer = CompioFrameWriter::start(write, ROLE).await?;
-        let mut reader = CompioFrameReader::start(read, ROLE).await?;
-        let request = reader
-            .next_envelope()
-            .await?
-            .context("missing presentation Hello")?;
-        let (session, reply) = match super::negotiate_peer(&request, &host, &epoch) {
-            Ok(accepted) => accepted,
-            Err(fault) => {
-                writer.envelope(&super::rejection(request, &fault)).await?;
-                return Err(fault.into());
-            }
-        };
-        writer.envelope(&reply).await?;
-        Ok::<_, anyhow::Error>((session, reader, writer))
-    })
-    .await??;
+    let mut options = corvid_protocol::local::AcceptOptions::new(
+        corvid_protocol::PeerRole::Presentation,
+        &host,
+        &epoch,
+        super::CAPABILITIES,
+    );
+    options.daemon_version = Some(env!("CARGO_PKG_VERSION"));
+    let accepted = corvid_protocol::local::accept_session(stream, options).await?;
+    let session = accepted.session;
+    let mut reader = accepted.reader;
+    let mut writer = accepted.writer;
     while let Some(mut request) = timeout(IDLE_TIMEOUT, reader.next_envelope()).await?? {
         let (body, stop) = match session.validate_request(&request) {
             Ok(Body::WaitPresentationChange(wait)) => {

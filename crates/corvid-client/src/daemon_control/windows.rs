@@ -6,15 +6,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{sleep, sleep_until, timeout_at};
+use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::windows::StateDirectory;
-use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 use self::process::DaemonProcess;
 use super::state_path;
+use super::upgrade::{
+    ManagedUpgradeOps, daemon_needs_upgrade, daemon_ready, run_managed_upgrade,
+    validate_staged_binary, validated_legacy_binary_in, verify_replacement,
+};
 use crate as corvid_client;
-use crate::{daemon_missing, host, ping};
+use crate::UpgradeTarget;
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_POLL: Duration = Duration::from_millis(50);
@@ -98,19 +102,8 @@ async fn stop_for_upgrade(
     runtime: &Path,
     directory: &StateDirectory,
     expected_host: Option<Uuid>,
-) -> Result<Option<corvid_client::UpgradeTarget>> {
-    let running = match daemon_running(runtime).await {
-        Ok(running) => running,
-        Err(error)
-            if error
-                .downcast_ref::<ProtocolFault>()
-                .is_some_and(|fault| fault.code == "ProtocolMismatch") =>
-        {
-            true
-        }
-        Err(error) => return Err(error),
-    };
-    if !running {
+) -> Result<Option<UpgradeTarget>> {
+    if !daemon_needs_upgrade(runtime).await? {
         return Ok(None);
     }
     let previous = DaemonProcess::open(runtime).await?;
@@ -163,19 +156,69 @@ async fn lock_startup(directory: &StateDirectory, deadline: Instant) -> Result<s
     .context("waiting for exclusive Windows daemon startup")?
 }
 
-async fn verify_replacement(
-    runtime: &Path,
-    target: Option<&corvid_client::UpgradeTarget>,
-) -> Result<()> {
-    if let Some(target) = target {
-        let replacement = host(runtime).await?;
-        ensure!(
-            replacement.host_id == target.host_id
-                && replacement.server_epoch != target.server_epoch,
-            "replacement daemon did not reopen the previous host state"
-        );
+struct WindowsManagedUpgrade<'a> {
+    runtime: &'a Path,
+    directory: &'a StateDirectory,
+    installation: &'a StateDirectory,
+    executable: PathBuf,
+    image: Vec<u8>,
+    previous: Option<Vec<u8>>,
+    previous_running: Option<PathBuf>,
+    state: PathBuf,
+    ssh: bool,
+}
+
+impl ManagedUpgradeOps for WindowsManagedUpgrade<'_> {
+    async fn stop_for_upgrade(
+        &mut self,
+        expected_host: Option<Uuid>,
+    ) -> Result<Option<UpgradeTarget>> {
+        let target = stop_for_upgrade(self.runtime, self.directory, expected_host).await?;
+        if let Some(ref target) = target {
+            self.state = target.state_directory.clone();
+        }
+        Ok(target)
     }
-    Ok(())
+
+    async fn publish_staged(&mut self) -> Result<()> {
+        let _instance = self.directory.lock_instance()?;
+        self.installation
+            .replace_private_file(corvid_update::daemon::EXECUTABLE, &self.image)
+    }
+
+    async fn start_new(&mut self, _target: Option<&UpgradeTarget>) -> Result<()> {
+        // The published image is used for the new daemon, while this helper remains staged.
+        start_image(&self.executable, self.runtime, &self.state, self.ssh)
+            .await
+            .context("starting the updated managed Windows daemon")
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        let _instance = self.directory.lock_instance()?;
+        if let Some(ref prev_bytes) = self.previous {
+            self.installation
+                .replace_private_file(corvid_update::daemon::EXECUTABLE, prev_bytes)?;
+        } else {
+            let _ = std::fs::remove_file(&self.executable);
+        }
+        Ok(())
+    }
+
+    async fn restart_previous(&mut self, target: Option<&UpgradeTarget>) -> Result<()> {
+        if target.is_some()
+            && let Some(ref prev_exe) = self.previous_running
+            && prev_exe.is_file()
+        {
+            start_image(prev_exe, self.runtime, &self.state, self.ssh)
+                .await
+                .context("restarting the previous Windows daemon after the update failed")?;
+        }
+        Ok(())
+    }
+
+    async fn verify(&mut self, target: Option<&UpgradeTarget>) -> Result<()> {
+        verify_replacement(self.runtime, target).await
+    }
 }
 
 pub async fn upgrade_managed(
@@ -189,13 +232,7 @@ pub async fn upgrade_managed(
     let state_dir = state_path(None)?;
     let store = state_dir.join("daemon-bin");
     let install_dir = corvid_update::daemon::install_directory(&state_dir, own_version)?;
-    ensure!(
-        staged.parent() == Some(install_dir.as_path())
-            && staged
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".corvidd-")),
-        "the managed upgrade must run from a staged Corvid binary"
-    );
+    validate_staged_binary(&staged, &install_dir, ".corvidd-")?;
     let _store_dir = StateDirectory::open(&store)?;
     let installation = StateDirectory::open(&install_dir)?;
     let directory = StateDirectory::create_all(runtime)?;
@@ -217,50 +254,18 @@ pub async fn upgrade_managed(
         Ok(process) => process.image_path().ok(),
         Err(_) => None,
     };
-    let target = stop_for_upgrade(runtime, &directory, expected_host).await?;
-    if target.is_none()
-        && let Some(host) = expected_host
-    {
-        ensure!(
-            super::identity::stored_host_id(&state_dir)? == Some(host),
-            ProtocolFault::new(
-                "HostMismatch",
-                "SSH alias points to a different Corvid host"
-            )
-        );
-    }
-    let state = target.as_ref().map_or_else(
-        || state_path(None),
-        |target| Ok(target.state_directory.clone()),
-    )?;
-    let executable = install_dir.join(corvid_update::daemon::EXECUTABLE);
-    {
-        let _instance = directory.lock_instance()?;
-        installation.replace_private_file(corvid_update::daemon::EXECUTABLE, &image)?;
-    }
-    // The published image is used for the new daemon, while this helper remains staged.
-    let result = start_image(&executable, runtime, &state, ssh)
-        .await
-        .context("starting the updated managed Windows daemon");
-    if result.is_err() {
-        let _instance = directory.lock_instance()?;
-        if let Some(ref prev_bytes) = previous {
-            installation.replace_private_file(corvid_update::daemon::EXECUTABLE, prev_bytes)?;
-        } else {
-            let _ = std::fs::remove_file(&executable);
-        }
-        drop(_instance);
-        if target.is_some()
-            && let Some(ref prev_exe) = previous_running
-            && prev_exe.is_file()
-        {
-            start_image(prev_exe, runtime, &state, ssh)
-                .await
-                .context("restarting the previous Windows daemon after the update failed")?;
-        }
-    }
-    result?;
-    verify_replacement(runtime, target.as_ref()).await?;
+    let mut ops = WindowsManagedUpgrade {
+        runtime,
+        directory: &directory,
+        installation: &installation,
+        executable: install_dir.join(corvid_update::daemon::EXECUTABLE),
+        image,
+        previous,
+        previous_running,
+        state: state_path(None)?,
+        ssh,
+    };
+    run_managed_upgrade(&mut ops, expected_host, &state_dir).await?;
     if let Some(legacy) = legacy_binary {
         let _ = std::fs::remove_file(&legacy);
     }
@@ -269,18 +274,9 @@ pub async fn upgrade_managed(
 
 fn validated_legacy_binary() -> Option<PathBuf> {
     let legacy_root = local_app_data().ok()?.join("Corvid-SSH");
-    let _dir = StateDirectory::open(&legacy_root).ok()?;
-    let candidate = legacy_root.join("corvid.exe");
-    let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    (meta.is_file() && !meta.file_type().is_symlink()).then_some(candidate)
-}
-
-async fn daemon_running(runtime: &Path) -> Result<bool> {
-    match ping(runtime).await {
-        Ok(()) => Ok(true),
-        Err(error) if daemon_missing(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    validated_legacy_binary_in(&legacy_root, "corvid.exe", |dir| {
+        StateDirectory::open(dir).map(|_| ())
+    })
 }
 
 pub async fn ensure(
@@ -396,7 +392,7 @@ async fn wait_for_daemon(runtime: &Path, child: &DaemonProcess, deadline: Instan
 
 pub async fn probe(runtime: &Path, deadline: Instant) -> Result<bool> {
     let limit = deadline.min(Instant::now() + STARTUP_POLL * 4);
-    match timeout_at(limit, daemon_running(runtime)).await {
+    match timeout_at(limit, daemon_ready(runtime)).await {
         Ok(Err(error)) if error.is::<compio::time::Elapsed>() => Ok(false),
         Ok(result) => result,
         Err(_) => Ok(false),

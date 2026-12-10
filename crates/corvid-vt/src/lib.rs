@@ -11,6 +11,7 @@ mod ghostty;
 mod ghostty_qualification;
 mod history;
 pub mod input;
+pub mod mouse;
 mod reply_filter;
 mod sgr;
 pub mod shell;
@@ -380,7 +381,7 @@ pub fn is_safe_paste(data: &str) -> bool {
 }
 
 pub fn is_bidi_control(ch: char) -> bool {
-    matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    corvid_core::layout::is_bidi_format_char(ch)
 }
 
 #[cfg(test)]

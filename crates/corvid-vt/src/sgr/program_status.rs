@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use base64::{Engine, engine::general_purpose};
 use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ProgramWaitKind};
 
-const FRAME_LIMIT: usize = 4096;
+use super::framer::OscFramer;
+
 const RECORD_LIMIT: usize = 64;
 const MAX_TRANSITIONS: usize = 64;
 const QUERY_REPLY: &[u8] =
@@ -18,8 +19,7 @@ pub(super) enum Event {
 
 #[derive(Default)]
 pub(super) struct Programs {
-    tail: VecDeque<u8>,
-    awaiting_st: Option<Command>,
+    framer: OscFramer<Command>,
     records: Vec<(String, Report)>,
     received_status: bool,
     synthetic_summary: bool,
@@ -68,40 +68,28 @@ impl Programs {
         bytes: &[u8],
         event: Option<Event>,
     ) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
-        if bytes.is_empty() {
-            return (None, None);
-        }
-        let mut prefix_reply = None;
-        let mut suffix_reply = None;
-        if let Some(command) = self.awaiting_st.take()
-            && bytes.first() == Some(&b'\\')
-        {
-            prefix_reply = self.apply(command);
-        }
-
-        let bytes = &bytes[bytes.len().saturating_sub(FRAME_LIMIT)..];
-        let excess = (self.tail.len() + bytes.len()).saturating_sub(FRAME_LIMIT);
-        self.tail.drain(..excess);
-        self.tail.extend(bytes);
-        match event {
-            Some(Event::Osc) => {
-                let Some((command, complete)) = self.decode() else {
-                    return (prefix_reply, None);
-                };
-                if complete {
-                    suffix_reply = self.apply(command);
-                } else {
-                    self.awaiting_st = Some(command);
-                }
+        let osc = matches!(event, Some(Event::Osc));
+        let (prefix_cmd, suffix_cmd) = self.framer.advance(bytes, osc, |body| {
+            let raw = std::str::from_utf8(body).ok()?;
+            if raw.bytes().any(|byte| byte.is_ascii_control()) {
+                return None;
             }
+            raw.strip_prefix("7501;")
+                .and_then(parse_status)
+                .or_else(|| raw.strip_prefix("9;4;").and_then(parse_progress))
+        });
+        let prefix_reply = prefix_cmd.and_then(|cmd| self.apply(cmd));
+        let suffix_reply = suffix_cmd.and_then(|cmd| self.apply(cmd));
+        match event {
             Some(Event::Prompt) => self.expire_active(),
             Some(Event::Reset) => {
+                self.framer.reset();
                 self.records.clear();
                 self.received_status = false;
                 self.synthetic_summary = false;
                 self.record_transition();
             }
-            None => {}
+            Some(Event::Osc) | None => {}
         }
         (prefix_reply, suffix_reply)
     }
@@ -126,26 +114,6 @@ impl Programs {
             self.transitions.push_back(next.clone());
             self.last_summary = next;
         }
-    }
-
-    fn decode(&mut self) -> Option<(Command, bool)> {
-        let (terminator, body) = self.tail.make_contiguous().split_last()?;
-        let complete = match terminator {
-            b'\x07' => true,
-            b'\x1b' => false,
-            _ => return None,
-        };
-        let start = body.iter().rposition(|byte| *byte == b'\x1b')?;
-        let body = body[start..].strip_prefix(b"\x1b]")?;
-        let raw = std::str::from_utf8(body).ok()?;
-        if raw.bytes().any(|byte| byte.is_ascii_control()) || body.len() + 4 > FRAME_LIMIT {
-            return None;
-        }
-        let command = raw
-            .strip_prefix("7501;")
-            .and_then(parse_status)
-            .or_else(|| raw.strip_prefix("9;4;").and_then(parse_progress))?;
-        Some((command, complete))
     }
 
     fn apply(&mut self, command: Command) -> Option<&'static [u8]> {

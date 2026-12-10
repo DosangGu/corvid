@@ -3,21 +3,21 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use compio::io::{AsyncRead, AsyncWrite, util::Splittable};
 use compio::time::timeout;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use corvid_protocol::local::connect_presentation;
+use corvid_protocol::local::{LocalClientStream, connect_runtime};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{GetHost, HostInfo, Ping};
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameError, FrameRole, PeerRole,
-    ProtocolFault, Session, check_hello_result, hello,
+    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameError, PeerRole, ProtocolFault,
+    Session, check_hello_result, hello,
 };
 use uuid::Uuid;
 
 use crate::connection::SocketRole;
 use crate::control::check_reply;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) type LocalStream = compio::net::UnixStream;
-#[cfg(windows)]
-pub(crate) type LocalStream = compio::fs::named_pipe::NamedPipeClient;
+pub(crate) type LocalStream = LocalClientStream;
 
 pub(crate) type LocalConnection = Connection<LocalStream, LocalStream>;
 
@@ -27,16 +27,19 @@ pub(crate) struct Connection<R, W> {
     pub(crate) session: Session,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn open(runtime: &Path, role: SocketRole) -> Result<LocalStream> {
-    corvid_protocol::unix::RuntimeDir::open(runtime)?
-        .connect_compio(role)
-        .await
-}
-
-#[cfg(windows)]
-pub(crate) async fn open(runtime: &Path, role: SocketRole) -> Result<LocalStream> {
-    role.connect_compio(runtime).await
+    let local_role = match role {
+        SocketRole::Client => corvid_protocol::local::LocalRole::Client,
+        SocketRole::Control => corvid_protocol::local::LocalRole::Control,
+        SocketRole::Collector => corvid_protocol::local::LocalRole::Collector,
+        SocketRole::Upgrade => corvid_protocol::local::LocalRole::Upgrade,
+        SocketRole::TerminalHost => corvid_protocol::local::LocalRole::TerminalHost,
+        SocketRole::Hub => corvid_protocol::local::LocalRole::Hub,
+        SocketRole::Extension => corvid_protocol::local::LocalRole::Extension,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        SocketRole::Presentation => return connect_presentation(runtime, "").await,
+    };
+    connect_runtime(runtime, local_role).await
 }
 
 impl LocalConnection {
@@ -59,15 +62,7 @@ impl<R: AsyncRead, W: AsyncWrite> Connection<R, W> {
         capabilities: Vec<String>,
         controller: Option<String>,
     ) -> Result<Self> {
-        let (input, output) = match peer {
-            PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
-            PeerRole::Tui => (FrameRole::TuiOutput, FrameRole::StructuredOnly),
-            PeerRole::Control
-            | PeerRole::Presentation
-            | PeerRole::Upgrade
-            | PeerRole::Hub
-            | PeerRole::Extension => (FrameRole::StructuredOnly, FrameRole::StructuredOnly),
-        };
+        let (input, output) = corvid_protocol::local::client_frame_roles(peer);
         let mut writer = CompioFrameWriter::start(write, output).await?;
         let mut reader = match CompioFrameReader::start(read, input).await {
             Ok(reader) => reader,

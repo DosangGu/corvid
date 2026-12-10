@@ -76,12 +76,8 @@ impl OscRun {
                 .as_ref()
                 .map(|response| response.evidence.observed_unix_ms),
             end_reason: projection::end_reason(self.run.lifecycle.value) as i32,
-            prompt_observation: projection::prompt_observation(&self.run),
-            prompt_observed_unix_ms: self
-                .run
-                .prompt_observation
-                .as_ref()
-                .map(|observation| observation.evidence.observed_unix_ms),
+            prompt_observation: corvid_protocol::wire::PromptObservation::Unspecified as i32,
+            prompt_observed_unix_ms: None,
             qualified_provider_version: None,
             cancelled_requests: 0,
             adapter: None,
@@ -119,7 +115,7 @@ impl OscAgents {
         status: Option<&ProgramStatus>,
     ) {
         let Some(status) = status else {
-            self.clear_status(terminal_id, None);
+            self.clear_status(terminal_id);
             return;
         };
         let Some(phase) = to_osc_phase(status.phase) else {
@@ -135,11 +131,8 @@ impl OscAgents {
                 RunIdentity {
                     id: terminal_id,
                     terminal_id,
-                    launch_association: terminal_id,
                     provider: detected_provider,
                     provider_session: None,
-                    parent_run_id: None,
-                    actor: None,
                 },
                 evidence.clone(),
             ),
@@ -192,17 +185,13 @@ impl OscAgents {
         state.last_wait_kind = wait_kind;
     }
 
-    fn clear_status(&mut self, terminal_id: Uuid, existing_run: Option<&mut AgentRun>) -> bool {
+    fn clear_status(&mut self, terminal_id: Uuid) -> bool {
         let Some(state) = self.states.get_mut(&terminal_id) else {
             return false;
         };
         state.last_phase = None;
         state.last_wait_kind = ProgramWaitKind::Unspecified;
         state.uses_osc_7501 = false;
-        if let Some(run) = existing_run {
-            run.observe_osc_status(OscPhase::Idle, false, osc_evidence());
-            return true;
-        }
         if let Some(run) = self.runs.get_mut(&terminal_id) {
             run.run
                 .observe_osc_status(OscPhase::Idle, false, osc_evidence());
@@ -217,11 +206,8 @@ impl OscAgents {
         terminal_id: Uuid,
         location: Location,
         notifications: &[TerminalNotification],
-        existing_run: Option<&mut AgentRun>,
-        healthy_hook_owner: bool,
     ) -> bool {
         let mut changed = false;
-        let mut run_ref = existing_run;
         for notification in notifications {
             match TerminalNotificationAction::try_from(notification.action) {
                 Ok(TerminalNotificationAction::Close) => {
@@ -236,49 +222,39 @@ impl OscAgents {
                     if matches_id && let Some(att_id) = state.transient_attention_id.take() {
                         state.active_notification_id = None;
                         let now = unix_ms();
-                        if let Some(run) = run_ref.as_deref_mut() {
-                            changed |= run.clear_osc_notification(att_id, now);
-                        } else if let Some(run) = self.runs.get_mut(&terminal_id) {
+                        if let Some(run) = self.runs.get_mut(&terminal_id) {
                             changed |= run.run.clear_osc_notification(att_id, now);
                             self.dirty.insert(terminal_id);
                         }
                     }
                 }
                 Ok(TerminalNotificationAction::Show) => {
-                    if healthy_hook_owner
-                        || self
-                            .states
-                            .get(&terminal_id)
-                            .is_some_and(|state| state.uses_osc_7501)
+                    if self
+                        .states
+                        .get(&terminal_id)
+                        .is_some_and(|state| state.uses_osc_7501)
                     {
                         continue;
                     }
                     let evidence = osc_evidence();
-                    let att_id = if let Some(run) = run_ref.as_deref_mut() {
-                        run.observe_osc_notification(evidence)
-                    } else {
-                        let osc_run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
-                            run: AgentRun::new_osc(
-                                RunIdentity {
-                                    id: terminal_id,
-                                    terminal_id,
-                                    launch_association: terminal_id,
-                                    provider: Provider::Terminal,
-                                    provider_session: None,
-                                    parent_run_id: None,
-                                    actor: None,
-                                },
-                                evidence.clone(),
-                            ),
-                            provider_id: None,
-                            location,
-                            terminal_available: true,
-                        });
-                        osc_run.location = location;
-                        osc_run.terminal_available = true;
-                        self.dirty.insert(terminal_id);
-                        osc_run.run.observe_osc_notification(evidence)
-                    };
+                    let osc_run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
+                        run: AgentRun::new_osc(
+                            RunIdentity {
+                                id: terminal_id,
+                                terminal_id,
+                                provider: Provider::Terminal,
+                                provider_session: None,
+                            },
+                            evidence.clone(),
+                        ),
+                        provider_id: None,
+                        location,
+                        terminal_available: true,
+                    });
+                    osc_run.location = location;
+                    osc_run.terminal_available = true;
+                    self.dirty.insert(terminal_id);
+                    let att_id = osc_run.run.observe_osc_notification(evidence);
                     let state = self.states.entry(terminal_id).or_default();
                     state.transient_attention_id = Some(att_id);
                     state.active_notification_id =
@@ -291,11 +267,7 @@ impl OscAgents {
         changed
     }
 
-    pub(crate) fn record_terminal_input(
-        &mut self,
-        terminal_id: Uuid,
-        existing_run: Option<&mut AgentRun>,
-    ) -> bool {
+    pub(crate) fn record_terminal_input(&mut self, terminal_id: Uuid) -> bool {
         let Some(state) = self.states.get_mut(&terminal_id) else {
             return false;
         };
@@ -307,9 +279,6 @@ impl OscAgents {
         };
         state.active_notification_id = None;
         let now = unix_ms();
-        if let Some(run) = existing_run {
-            return run.clear_osc_notification(att_id, now);
-        }
         if let Some(run) = self.runs.get_mut(&terminal_id) {
             let cleared = run.run.clear_osc_notification(att_id, now);
             if cleared {
@@ -379,11 +348,8 @@ impl OscAgents {
                         RunIdentity {
                             id: terminal_id,
                             terminal_id,
-                            launch_association: terminal_id,
                             provider: known,
                             provider_session: None,
-                            parent_run_id: None,
-                            actor: None,
                         },
                         evidence,
                     ),
@@ -664,13 +630,7 @@ mod tests {
             body: "Done".to_owned(),
             action: TerminalNotificationAction::Show as i32,
         };
-        assert!(osc.record_terminal_notifications(
-            term,
-            location,
-            std::slice::from_ref(&show),
-            None,
-            false
-        ));
+        assert!(osc.record_terminal_notifications(term, location, std::slice::from_ref(&show),));
         assert_eq!(osc.runs[&term].run.identity.provider, Provider::Terminal);
         assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
         assert_eq!(osc.runs[&term].run.attention.len(), 1);
@@ -686,7 +646,7 @@ mod tests {
         );
 
         // Input clears transient notification and stale response badge when OSC 7501 is inactive.
-        assert!(osc.record_terminal_input(term, None));
+        assert!(osc.record_terminal_input(term));
         assert_eq!(osc.runs[&term].run.badge(), Badge::Ready);
         assert!(
             osc.runs[&term]
@@ -700,7 +660,7 @@ mod tests {
         );
 
         // Show again and close via OSC 99 Close.
-        assert!(osc.record_terminal_notifications(term, location, &[show], None, false));
+        assert!(osc.record_terminal_notifications(term, location, &[show]));
         assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
         let close = TerminalNotification {
             route_token: None,
@@ -710,7 +670,7 @@ mod tests {
             body: String::new(),
             action: TerminalNotificationAction::Close as i32,
         };
-        assert!(osc.record_terminal_notifications(term, location, &[close], None, false));
+        assert!(osc.record_terminal_notifications(term, location, &[close]));
         assert_eq!(osc.runs[&term].run.badge(), Badge::Ready);
         assert!(
             osc.runs[&term]
@@ -745,7 +705,7 @@ mod tests {
             body: "Done".to_owned(),
             action: TerminalNotificationAction::Show as i32,
         };
-        assert!(!osc.record_terminal_notifications(term, location, &[show], None, false));
+        assert!(!osc.record_terminal_notifications(term, location, &[show]));
         assert!(osc.runs[&term].run.attention.is_empty());
     }
 

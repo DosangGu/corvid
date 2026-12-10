@@ -15,7 +15,7 @@ publish = ["crates-io"]
 [features]
 default = ["compio", "borrowed-io"]
 ansi-screen = ["dep:smol_str", "dep:unicode-segmentation", "dep:unicode-width", "dep:vte"]
-compio = ["dep:compio", "dep:rustix"]
+compio = ["dep:compio"]
 borrowed-io = ["compio"]
 
 [dependencies]
@@ -39,8 +39,7 @@ protox.workspace = true
 anyhow.workspace = true
 compio = { workspace = true, optional = true, features = ["fs", "net"] }
 nix = { workspace = true, features = ["fs", "user", "socket"] }
-rustix = { workspace = true, optional = true }
-tempfile.workspace = true
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
