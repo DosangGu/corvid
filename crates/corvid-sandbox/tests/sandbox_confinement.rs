@@ -93,6 +93,7 @@ fn sandbox_enforces_env_scrub_and_confinement() {
 
     let exe = std::env::current_exe().unwrap();
     let env = {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut env = vec![
             (PROBE_ENV_KEY.to_owned(), "1".to_owned()),
             (
