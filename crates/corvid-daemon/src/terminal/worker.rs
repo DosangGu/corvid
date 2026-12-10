@@ -19,9 +19,9 @@ use super::handle::{
 };
 use super::history_view::HistoryView;
 use super::keys::{InputMode, KeyCommand};
-use super::launch::{
-    Launch, LaunchScope, RetainedTerminal, TerminalProcess, local_hostname, spawn_error_message,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::launch::TerminalProcess;
+use super::launch::{Launch, LaunchScope, RetainedTerminal, local_hostname, spawn_error_message};
 use super::lease::{Lease, encode_mouse_click};
 use super::navigation::Overlay;
 use super::paste::Paste;

@@ -514,7 +514,7 @@ mod restore_tests {
         use compio::io::util::Splittable;
         use corvid_protocol::FrameRole;
         use corvid_protocol::windows::{CompioPipeListener, open_compio_pipe};
-        use corvid_protocol::wire::TerminalExited;
+        use corvid_protocol::wire::{Detach, TerminalExited};
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_NOT_CONNECTED};
 
         assert!(peer_disconnected(&std::io::Error::from_raw_os_error(

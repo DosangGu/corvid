@@ -11,6 +11,7 @@ use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::backend::Backend;
 use super::composition::Composition;
 use super::host::HostConfig;
@@ -20,6 +21,7 @@ use super::tabs::TabPicker;
 use crate::metadata::MetadataUpdates;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{Probe, ProbeBudget};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::provider;
 use crate::workspaces::WeakRegistry;
 

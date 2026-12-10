@@ -26,6 +26,7 @@ pub(in crate::terminal) struct Client {
     #[allow(dead_code)]
     pub(in crate::terminal) process_key: Option<crate::native_process::ProcessKey>,
     pub(in crate::terminal) host_version: Option<String>,
+    #[cfg_attr(windows, allow(dead_code))]
     host_capabilities: Vec<String>,
     pub(in crate::terminal) paste_pending: bool,
     pub(in crate::terminal) retained: bool,

@@ -54,7 +54,7 @@ pub struct PluginSupervisor {
     extension_handle: Option<ExtensionServerHandle>,
     scope_filter: Option<PluginScope>,
     backoff_base: Option<Duration>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     spawn_history: Vec<String>,
 }
 
@@ -245,7 +245,7 @@ impl PluginSupervisor {
         self.children.insert(plugin_id.clone(), child);
         self.spawned_at.insert(plugin_id.clone(), Instant::now());
         self.spawned_meta.insert(plugin_id.clone(), meta);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         self.spawn_history.push(plugin_id.clone());
         Ok(())
     }
@@ -469,7 +469,7 @@ impl Drop for PluginSupervisor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::discovery::discover_in_dirs;
