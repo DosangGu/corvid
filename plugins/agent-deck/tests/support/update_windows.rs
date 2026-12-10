@@ -44,6 +44,7 @@ async fn checks() -> Result<()> {
     let settings = Settings {
         state: directory.path().join("state"),
         pipe_instance: Uuid::new_v4().simple().to_string(),
+        extension_runtime_dir: None,
     };
     let config = initialize(&settings.state)?;
     let another_state = directory.path().join("unrelated");
@@ -115,7 +116,8 @@ async fn checks() -> Result<()> {
             &settings.state,
             &settings.pipe_instance,
             &config,
-            true
+            true,
+            None,
         )
     );
     first?;
@@ -131,7 +133,8 @@ async fn checks() -> Result<()> {
             &settings.state,
             &settings.pipe_instance,
             &wrong_host,
-            true
+            true,
+            None,
         )
         .await
         .is_err()

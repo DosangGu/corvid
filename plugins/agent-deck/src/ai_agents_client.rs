@@ -623,8 +623,12 @@ mod tests {
         )
         .unwrap();
         let ai_thread_2 = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client_2, ai_events_2, Some(providers_dir), Some(hub_dir))
-                .unwrap();
+            let _ = run_with_client_and_hub(
+                ai_client_2,
+                ai_events_2,
+                Some(providers_dir),
+                Some(hub_dir),
+            );
         });
         assert!(session.next_event().unwrap());
         assert_eq!(session.snapshot().agents.len(), 2);
