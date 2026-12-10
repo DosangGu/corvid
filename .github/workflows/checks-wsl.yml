@@ -69,6 +69,7 @@ jobs:
         with:
           name: wsl-rootfs
           path: rootfs.tar.gz
+          retention-days: 3
           if-no-files-found: error
 
   daemon:
@@ -106,6 +107,7 @@ jobs:
         with:
           name: wsl-daemon
           path: target/x86_64-unknown-linux-musl/release/corvidd
+          retention-days: 3
           if-no-files-found: error
       - uses: ./.github/actions/rust-cache/save
         if: success()
