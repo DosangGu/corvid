@@ -6,19 +6,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{sleep, sleep_until, timeout_at};
+use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::windows::StateDirectory;
-use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 use self::process::DaemonProcess;
 use super::state_path;
 use super::upgrade::{
-    ManagedUpgradeOps, daemon_needs_upgrade, run_managed_upgrade, validate_staged_binary,
-    validated_legacy_binary_in, verify_replacement,
+    ManagedUpgradeOps, daemon_needs_upgrade, daemon_ready, run_managed_upgrade,
+    validate_staged_binary, validated_legacy_binary_in, verify_replacement,
 };
 use crate as corvid_client;
-use crate::{UpgradeTarget, daemon_missing, ping};
+use crate::UpgradeTarget;
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_POLL: Duration = Duration::from_millis(50);
@@ -392,7 +392,7 @@ async fn wait_for_daemon(runtime: &Path, child: &DaemonProcess, deadline: Instan
 
 pub async fn probe(runtime: &Path, deadline: Instant) -> Result<bool> {
     let limit = deadline.min(Instant::now() + STARTUP_POLL * 4);
-    match timeout_at(limit, daemon_running(runtime)).await {
+    match timeout_at(limit, daemon_ready(runtime)).await {
         Ok(Err(error)) if error.is::<compio::time::Elapsed>() => Ok(false),
         Ok(result) => result,
         Err(_) => Ok(false),

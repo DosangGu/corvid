@@ -1,4 +1,4 @@
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 #[cfg(all(feature = "compio", target_os = "linux"))]
 use std::os::fd::AsRawFd;
@@ -34,7 +34,7 @@ const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub fn process_image_path(pid: u32) -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        fs::read_link(format!("/proc/{pid}/exe"))
+        std::fs::read_link(format!("/proc/{pid}/exe"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -712,7 +712,7 @@ mod macos_acl {
     use std::io;
     use std::os::fd::{AsRawFd, BorrowedFd};
 
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, bail};
     use nix::errno::Errno;
 
     type AclT = *mut c_void;
