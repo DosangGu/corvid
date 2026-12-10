@@ -128,6 +128,7 @@ async fn serve_daemon(
     }
     let plugins = plugins::DaemonPlugins::start(
         runtime.path(),
+        state_path,
         &identity,
         metadata.clone(),
         Arc::clone(&workspaces),

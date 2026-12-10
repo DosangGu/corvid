@@ -66,7 +66,7 @@ struct PluginServices {
     extension_runtime_dir: PathBuf,
     supervisor: PluginSupervisor,
     host_endpoints: HashMap<Uuid, ControlEndpoint>,
-    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
+    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
 
 type StorageOperation = Box<dyn FnOnce(&WindowRegistry) + Send>;
@@ -192,7 +192,7 @@ impl DesktopWindows {
         )?;
         let workspace_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
             Uuid,
-            ControlEndpoint,
+            (Uuid, ControlEndpoint),
         >::new()));
         extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
             workspace_endpoints: std::sync::Arc::clone(&workspace_endpoints),
@@ -274,9 +274,10 @@ impl DesktopWindows {
         services.host_endpoints.insert(host_id, endpoint.clone());
         {
             let mut ws_map = services.workspace_endpoints.lock().unwrap();
+            ws_map.retain(|_, (owner_host, _)| *owner_host != host_id);
             for ws in &inventory.workspaces {
                 if let Ok(ws_id) = Uuid::parse_str(&ws.workspace_id) {
-                    ws_map.insert(ws_id, endpoint.clone());
+                    ws_map.insert(ws_id, (host_id, endpoint.clone()));
                 }
             }
         }
@@ -1190,7 +1191,7 @@ fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) 
 }
 
 struct DesktopMediator {
-    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
+    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
 
 impl DesktopMediator {
@@ -1205,7 +1206,7 @@ impl DesktopMediator {
             .lock()
             .unwrap()
             .get(&ws_uuid)
-            .cloned()
+            .map(|(_, endpoint)| endpoint.clone())
             .ok_or_else(|| {
                 corvid_protocol::ProtocolFault::new("NotFound", "workspace host is not connected")
             })
@@ -1215,7 +1216,10 @@ impl DesktopMediator {
         if let Some(fault) = err.downcast_ref::<corvid_protocol::ProtocolFault>() {
             return fault.clone();
         }
-        corvid_protocol::ProtocolFault::new("Offline", &format!("{err:#}"))
+        corvid_protocol::ProtocolFault::new(
+            "Offline",
+            &corvid_protocol::sanitize_fault_message(&format!("{err:#}")),
+        )
     }
 
     fn run_on_endpoint<T>(

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -7,7 +8,7 @@ use corvid_protocol::{ProtocolFault, valid_plugin_id, valid_storage_key};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_STORAGE_KEYS_PER_PLUGIN: usize = 256;
-pub const MAX_STORAGE_VALUE_BYTES: usize = 256 * 1024;
+pub const MAX_STORAGE_VALUE_BYTES: usize = 192 * 1024;
 pub const MAX_STORAGE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -133,7 +134,7 @@ impl PluginStorageStore {
             )
         })?;
         let dest = self.path_for(plugin_id);
-        let tmp = tempfile::Builder::new()
+        let mut tmp = tempfile::Builder::new()
             .prefix(&format!(".{plugin_id}-"))
             .tempfile_in(&self.root)
             .map_err(|err| {
@@ -142,10 +143,16 @@ impl PluginStorageStore {
                     &format!("failed to create storage temp file: {err}"),
                 )
             })?;
-        fs::write(tmp.path(), &encoded).map_err(|err| {
+        tmp.as_file_mut().write_all(&encoded).map_err(|err| {
             ProtocolFault::new(
                 "StorageUnavailable",
                 &format!("failed to write plugin storage: {err}"),
+            )
+        })?;
+        tmp.as_file().sync_all().map_err(|err| {
+            ProtocolFault::new(
+                "StorageUnavailable",
+                &format!("failed to sync plugin storage: {err}"),
             )
         })?;
         #[cfg(unix)]

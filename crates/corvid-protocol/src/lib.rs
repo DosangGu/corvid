@@ -112,8 +112,8 @@ pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1"
 pub use extension::{
     MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_LAUNCHER_ITEMS, MAX_SCM_OUTPUT_BYTES,
     MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN,
-    MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, valid_http_domain, valid_item_id,
-    valid_leader_key, valid_plugin_id, valid_plugin_launcher, valid_service_id,
+    MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, sanitize_fault_message, valid_http_domain,
+    valid_item_id, valid_leader_key, valid_plugin_id, valid_plugin_launcher, valid_service_id,
     valid_service_method, valid_service_topic, valid_storage_key, valid_toolbar_item,
     valid_workspace_relative_path,
 };

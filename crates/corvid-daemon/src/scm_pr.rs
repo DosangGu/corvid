@@ -4,11 +4,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use corvid_protocol::wire::{ScmPrQueryRequest, ScmPrQueryResponse};
-use corvid_protocol::{MAX_SCM_OUTPUT_BYTES, ProtocolFault};
+use corvid_protocol::{MAX_SCM_OUTPUT_BYTES, ProtocolFault, sanitize_fault_message};
 
 const GH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PR_COMMENT_BYTES: usize = 64 * 1024;
 const MAX_PR_ARGS: usize = 8;
+const MAX_SCM_STDERR_BYTES: usize = 32 * 1024;
 
 fn validate_scm_request(req: &ScmPrQueryRequest) -> Result<Vec<String>, ProtocolFault> {
     if req.args.len() > MAX_PR_ARGS {
@@ -105,7 +106,7 @@ fn validate_scm_request(req: &ScmPrQueryRequest) -> Result<Vec<String>, Protocol
         }
         other => Err(ProtocolFault::new(
             "InvalidArgument",
-            &format!("unsupported scm.pr op '{other}'"),
+            &sanitize_fault_message(&format!("unsupported scm.pr op '{other}'")),
         )),
     }
 }
@@ -144,17 +145,10 @@ pub(crate) fn query_scm_pr(
         Err(err) => {
             return Err(ProtocolFault::new(
                 "Internal",
-                &format!("spawning gh failed: {err}"),
+                &sanitize_fault_message(&format!("spawning gh failed: {err}")),
             ));
         }
     };
-
-    if is_write
-        && let Some(mut stdin) = child.stdin.take()
-        && let Some(body) = req.body_text.as_deref()
-    {
-        let _ = stdin.write_all(body.as_bytes());
-    }
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -170,10 +164,21 @@ pub(crate) fn query_scm_pr(
     let stderr_handle = std::thread::spawn(move || {
         let mut err = Vec::new();
         if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut err);
+            let _ = pipe.take(MAX_SCM_STDERR_BYTES as u64).read_to_end(&mut err);
         }
         err
     });
+    let stdin_handle = if is_write {
+        let stdin_pipe = child.stdin.take();
+        let body = req.body_text.clone();
+        Some(std::thread::spawn(move || {
+            if let (Some(mut stdin), Some(body)) = (stdin_pipe, body) {
+                let _ = stdin.write_all(body.as_bytes());
+            }
+        }))
+    } else {
+        None
+    };
 
     let deadline = Instant::now() + GH_TIMEOUT;
     let status = loop {
@@ -183,19 +188,29 @@ pub(crate) fn query_scm_pr(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 return Err(ProtocolFault::new(
                     "Timeout",
                     "gh command timed out on target host",
                 ));
             }
             Err(err) => {
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 return Err(ProtocolFault::new(
                     "Internal",
-                    &format!("waiting for gh failed: {err}"),
+                    &sanitize_fault_message(&format!("waiting for gh failed: {err}")),
                 ));
             }
         }
     };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
 
     let mut stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();

@@ -378,9 +378,13 @@ impl ControlEndpoint {
         let req_id = Uuid::new_v4().to_string();
         let env = conn.wire.session.envelope(Some(req_id.clone()), body);
         timeout(COMMAND_TIMEOUT, conn.wire.writer.envelope(&env)).await??;
-        let reply = timeout(COMMAND_TIMEOUT, conn.wire.reader.next_envelope())
-            .await??
-            .ok_or_else(|| ProtocolFault::new("Offline", "daemon closed control connection"))?;
+        const WORKSPACE_MEDIATION_TIMEOUT: Duration = Duration::from_secs(20);
+        let reply = timeout(
+            WORKSPACE_MEDIATION_TIMEOUT,
+            conn.wire.reader.next_envelope(),
+        )
+        .await??
+        .ok_or_else(|| ProtocolFault::new("Offline", "daemon closed control connection"))?;
         conn.wire.session.validate_scope(&reply)?;
         ensure!(
             reply.request_id.as_deref() == Some(req_id.as_str()),

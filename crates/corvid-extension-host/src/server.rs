@@ -236,6 +236,7 @@ struct ServerInner {
     registry: ExtensionRegistry,
     storage: Arc<PluginStorageStore>,
     mediator: Arc<dyn ExtensionHostMediator>,
+    inflight_bg_rpcs: Arc<AtomicUsize>,
     peers: HashMap<String, PeerEntry>,
     pending_actions: HashMap<String, Vec<String>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -578,6 +579,7 @@ impl ExtensionServer {
                 registry,
                 storage,
                 mediator: Arc::new(UnavailableMediator),
+                inflight_bg_rpcs: Arc::new(AtomicUsize::new(0)),
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
                 service_providers: HashMap::new(),
@@ -908,6 +910,7 @@ async fn serve_peer(
                 };
                 if let Some(reply_body) = handle_rpc(
                     &handle,
+                    &cmd_tx,
                     &plugin_id,
                     generation,
                     &granted_set,
@@ -1078,6 +1081,7 @@ fn cleanup_peer_services(
 
 async fn handle_rpc(
     handle: &ExtensionServerHandle,
+    cmd_tx: &async_channel::Sender<OutboundCommand>,
     plugin_id: &str,
     generation: Uuid,
     granted: &BTreeSet<PluginPermission>,
@@ -1370,21 +1374,9 @@ async fn handle_rpc(
                     .map(|p| p.manifest.sandbox.allow_http_domains.clone())
                     .unwrap_or_default()
             };
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::Builder::new()
-                .name("corvid-http-proxy".into())
-                .spawn(move || {
-                    let result = execute_http_proxy(&req, &allowed_domains);
-                    let _ = tx.try_send(result);
-                })
-                .ok();
-            match rx.recv().await {
-                Ok(Ok(resp)) => Some(Body::PluginHttpResponse(resp)),
-                Ok(Err(fault)) => Some(Body::Error(fault.into_wire())),
-                Err(_) => Some(Body::Error(
-                    ProtocolFault::new("NetworkError", "HTTP proxy worker stopped").into_wire(),
-                )),
-            }
+            spawn_async_rpc(handle, cmd_tx, request_id, "corvid-http-proxy", move || {
+                execute_http_proxy(&req, &allowed_domains).map(Body::PluginHttpResponse)
+            })
         }
         Body::WorkspaceReadFileRequest(req) => {
             let Some(mediator) = authorize_mediator(
@@ -1402,12 +1394,17 @@ async fn handle_rpc(
                     .into_wire(),
                 ));
             };
-            run_mediator_call(move || {
-                mediator
-                    .workspace_read_file(req)
-                    .map(Body::WorkspaceReadFileResponse)
-            })
-            .await
+            spawn_async_rpc(
+                handle,
+                cmd_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_read_file(req)
+                        .map(Body::WorkspaceReadFileResponse)
+                },
+            )
         }
         Body::WorkspaceListDirRequest(req) => {
             let Some(mediator) = authorize_mediator(
@@ -1425,12 +1422,17 @@ async fn handle_rpc(
                     .into_wire(),
                 ));
             };
-            run_mediator_call(move || {
-                mediator
-                    .workspace_list_dir(req)
-                    .map(Body::WorkspaceListDirResponse)
-            })
-            .await
+            spawn_async_rpc(
+                handle,
+                cmd_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_list_dir(req)
+                        .map(Body::WorkspaceListDirResponse)
+                },
+            )
         }
         Body::WorkspaceGitQueryRequest(req) => {
             let Some(mediator) = authorize_mediator(
@@ -1448,12 +1450,17 @@ async fn handle_rpc(
                     .into_wire(),
                 ));
             };
-            run_mediator_call(move || {
-                mediator
-                    .workspace_git_query(req)
-                    .map(Body::WorkspaceGitQueryResponse)
-            })
-            .await
+            spawn_async_rpc(
+                handle,
+                cmd_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_git_query(req)
+                        .map(Body::WorkspaceGitQueryResponse)
+                },
+            )
         }
         Body::ScmPrQueryRequest(req) => {
             let is_write = req.op == "review_comment";
@@ -1481,8 +1488,13 @@ async fn handle_rpc(
                     .into_wire(),
                 ));
             };
-            run_mediator_call(move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse))
-                .await
+            spawn_async_rpc(
+                handle,
+                cmd_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse),
+            )
         }
         Body::RegisterService(reg) => {
             if !granted.contains(&PluginPermission::ServiceProvide) {
@@ -2011,28 +2023,60 @@ fn authorize_mediator(
     Some(Arc::clone(&inner.mediator))
 }
 
-async fn run_mediator_call(
+const MAX_INFLIGHT_BACKGROUND_RPCS: usize = 16;
+
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_async_rpc(
+    handle: &ExtensionServerHandle,
+    cmd_tx: &async_channel::Sender<OutboundCommand>,
+    request_id: Option<String>,
+    thread_name: &str,
     op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
 ) -> Option<Body> {
-    let (tx, rx) = async_channel::bounded(1);
-    if std::thread::Builder::new()
-        .name("corvid-workspace-mediator".into())
-        .spawn(move || {
-            let _ = tx.try_send(op());
+    let counter = Arc::clone(&handle.inner.lock().unwrap().inflight_bg_rpcs);
+    if counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_INFLIGHT_BACKGROUND_RPCS).then_some(n + 1)
         })
         .is_err()
     {
         return Some(Body::Error(
-            ProtocolFault::new("Internal", "failed to spawn workspace mediator").into_wire(),
+            ProtocolFault::new(
+                "ResourceExhausted",
+                "too many concurrent background plugin RPCs",
+            )
+            .into_wire(),
         ));
     }
-    match rx.recv().await {
-        Ok(Ok(body)) => Some(body),
-        Ok(Err(fault)) => Some(Body::Error(fault.into_wire())),
-        Err(_) => Some(Body::Error(
-            ProtocolFault::new("Internal", "workspace mediator worker stopped").into_wire(),
-        )),
+    let guard = InflightGuard(counter);
+    let tx = cmd_tx.clone();
+    if std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            let reply_body = match op() {
+                Ok(body) => body,
+                Err(fault) => Body::Error(fault.into_wire()),
+            };
+            let _ = tx.try_send(OutboundCommand::ServiceCallReply {
+                request_id,
+                body: Box::new(reply_body),
+            });
+        })
+        .is_err()
+    {
+        return Some(Body::Error(
+            ProtocolFault::new("Internal", "failed to spawn background RPC worker").into_wire(),
+        ));
     }
+    None
 }
 
 #[cfg(test)]

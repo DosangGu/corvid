@@ -53,7 +53,10 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
                (global-name \"com.apple.FontObjectsServer\")\n\
                (global-name \"com.apple.pasteboard.1\")\n\
                (global-name \"com.apple.tccd.system\")\n\
-               (global-name \"com.apple.CARenderServer\"))\n\
+               (global-name \"com.apple.CARenderServer\")\n\
+               (global-name \"com.apple.MTLCompilerService\")\n\
+               (global-name \"com.apple.CoreDisplay.master\")\n\
+               (global-name \"com.apple.windowserver.session\"))\n\
              (allow iokit-open)\n\
              (allow user-preference-read)\n",
         );

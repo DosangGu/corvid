@@ -11,13 +11,13 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     MAX_GIT_OUTPUT_BYTES, MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, ProtocolFault,
-    valid_workspace_relative_path,
+    sanitize_fault_message, valid_workspace_relative_path,
 };
 use uuid::Uuid;
 
 use crate::metadata::MetadataView;
 
-const DEFAULT_READ_BYTES: usize = 512 * 1024;
+const DEFAULT_READ_BYTES: usize = 128 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GIT_ARGS: usize = 32;
 const MAX_GIT_ARG_LEN: usize = 256;
@@ -43,7 +43,10 @@ pub(crate) fn resolve_workspace_root(
         })?;
     let path = bytes_to_path(raw)?;
     dunce::canonicalize(&path).map_err(|err| {
-        ProtocolFault::new("NotFound", &format!("workspace root inaccessible: {err}"))
+        ProtocolFault::new(
+            "NotFound",
+            &sanitize_fault_message(&format!("workspace root inaccessible: {err}")),
+        )
     })
 }
 
@@ -114,8 +117,12 @@ pub(crate) fn confine_workspace_path(
     } else {
         root.join(relative_path)
     };
-    let canonical = dunce::canonicalize(&joined)
-        .map_err(|err| ProtocolFault::new("NotFound", &format!("path inaccessible: {err}")))?;
+    let canonical = dunce::canonicalize(&joined).map_err(|err| {
+        ProtocolFault::new(
+            "NotFound",
+            &sanitize_fault_message(&format!("path inaccessible: {err}")),
+        )
+    })?;
     if !canonical.starts_with(root) {
         return Err(ProtocolFault::new(
             "PermissionDenied",
@@ -225,7 +232,7 @@ fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<(), ProtocolFau
     if !matches!(op, "status" | "diff" | "log" | "show" | "branch") {
         return Err(ProtocolFault::new(
             "InvalidArgument",
-            &format!("unsupported git op '{op}'"),
+            &sanitize_fault_message(&format!("unsupported git op '{op}'")),
         ));
     }
     if args.len() > MAX_GIT_ARGS {
@@ -251,11 +258,42 @@ fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<(), ProtocolFau
                 | "-o"
                 | "--upload-pack"
                 | "--receive-pack"
-        ) {
+                | "--no-index"
+                | "--paginate"
+                | "--filter"
+        ) || (arg.starts_with("-c") && arg.len() > 2)
+            || (arg.starts_with("-o") && arg.len() > 2)
+        {
             return Err(ProtocolFault::new(
                 "PermissionDenied",
-                &format!("git flag '{flag}' is not permitted"),
+                &sanitize_fault_message(&format!("git flag '{flag}' is not permitted")),
             ));
+        }
+        if op == "branch" {
+            let is_mutating_long = matches!(
+                flag,
+                "--delete"
+                    | "--move"
+                    | "--copy"
+                    | "--force"
+                    | "--create-reflog"
+                    | "--edit-description"
+                    | "--set-upstream-to"
+                    | "--unset-upstream"
+                    | "--track"
+                    | "--no-track"
+            );
+            let is_mutating_short = flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..]
+                    .chars()
+                    .any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'f' | 'c' | 'C' | 'u'));
+            if is_mutating_long || is_mutating_short {
+                return Err(ProtocolFault::new(
+                    "PermissionDenied",
+                    &sanitize_fault_message(&format!("git branch flag '{flag}' is not permitted")),
+                ));
+            }
         }
     }
     Ok(())
@@ -277,16 +315,23 @@ pub(crate) fn query_workspace_git(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.current_dir(root)
-        .arg(&req.op)
-        .args(&req.args)
+    cmd.current_dir(root).arg("--no-pager").arg(&req.op);
+    if matches!(req.op.as_str(), "diff" | "show" | "log") {
+        cmd.args(["--no-ext-diff", "--no-textconv"]);
+    } else if req.op == "branch" {
+        cmd.arg("--list");
+    }
+    cmd.args(&req.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| ProtocolFault::new("Internal", &format!("spawning git failed: {err}")))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("spawning git failed: {err}")),
+        )
+    })?;
     let mut stdout_pipe = child.stdout.take();
     let reader_handle = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -397,12 +442,23 @@ mod tests {
     #[test]
     fn rejects_dangerous_git_ops_and_flags() {
         assert!(validate_git_op_and_args("status", &["--short".into()]).is_ok());
+        assert!(validate_git_op_and_args("diff", &["--stat".into()]).is_ok());
+        assert!(validate_git_op_and_args("branch", &["--all".into()]).is_ok());
         assert!(validate_git_op_and_args("push", &[]).is_err());
         assert!(
             validate_git_op_and_args("diff", &["-c".into(), "core.fsmonitor=evil".into()]).is_err()
         );
+        assert!(validate_git_op_and_args("diff", &["-ccore.fsmonitor=evil".into()]).is_err());
         assert!(validate_git_op_and_args("diff", &["--ext-diff".into()]).is_err());
+        assert!(
+            validate_git_op_and_args("diff", &["--no-index".into(), "/etc/passwd".into()]).is_err()
+        );
         assert!(validate_git_op_and_args("log", &["--git-dir=/tmp/x".into()]).is_err());
         assert!(validate_git_op_and_args("show", &["--output=/tmp/x".into()]).is_err());
+        assert!(validate_git_op_and_args("show", &["-o/tmp/x".into()]).is_err());
+        assert!(validate_git_op_and_args("branch", &["-D".into(), "main".into()]).is_err());
+        assert!(
+            validate_git_op_and_args("branch", &["-m".into(), "a".into(), "b".into()]).is_err()
+        );
     }
 }
