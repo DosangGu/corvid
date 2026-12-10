@@ -73,6 +73,7 @@ impl ExtensionRegistry {
     pub fn discover_default(current_exe: Option<&Path>) -> Self {
         let (bundled, user) = default_plugin_dirs(current_exe);
         let mut plugins = discover_in_dirs(&bundled, &user);
+        strip_user_bundled_shadows(&mut plugins, current_exe);
         if !plugins
             .iter()
             .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
@@ -102,6 +103,7 @@ impl ExtensionRegistry {
             .into_iter()
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
+        strip_user_bundled_shadows(&mut plugins, current_exe);
         if scope == PluginScope::Local
             && !plugins
                 .iter()
@@ -135,6 +137,7 @@ impl ExtensionRegistry {
             .into_iter()
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
+        strip_user_bundled_shadows(&mut plugins, None);
         if scope == PluginScope::Local
             && !plugins
                 .iter()
@@ -553,15 +556,9 @@ impl ExtensionRegistry {
     }
 }
 
-fn seed_builtin_ai_agents(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Option<&Path>) {
-    if plugins
-        .iter()
-        .any(|plugin| plugin.manifest.id == AI_AGENTS_PLUGIN_ID)
-    {
-        return;
-    }
+fn bundled_ai_agents_executable(current_exe: Option<&Path>) -> Option<PathBuf> {
     let manifest = builtin_ai_agents_manifest();
-    let executable = current_exe.and_then(Path::parent).and_then(|exe_dir| {
+    current_exe.and_then(Path::parent).and_then(|exe_dir| {
         let mut candidates = vec![exe_dir.join("plugins").join("ai-agents")];
         if let Some(contents) = exe_dir.parent() {
             candidates.push(contents.join("Resources").join("plugins").join("ai-agents"));
@@ -570,7 +567,34 @@ fn seed_builtin_ai_agents(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Opti
         candidates
             .into_iter()
             .find_map(|dir| resolve_entrypoint(&dir, &manifest.entrypoint))
+    })
+}
+
+fn strip_user_bundled_shadows(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Option<&Path>) {
+    let has_bundled_ai_agents = plugins.iter().any(|plugin| {
+        plugin.manifest.id == AI_AGENTS_PLUGIN_ID && plugin.manifest.trust == PluginTrust::Bundled
+    }) || bundled_ai_agents_executable(current_exe).is_some();
+    plugins.retain(|plugin| {
+        if plugin.manifest.trust != PluginTrust::User {
+            return true;
+        }
+        match plugin.manifest.id.as_str() {
+            AGENT_DECK_PLUGIN_ID => false,
+            AI_AGENTS_PLUGIN_ID => !has_bundled_ai_agents,
+            _ => true,
+        }
     });
+}
+
+fn seed_builtin_ai_agents(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Option<&Path>) {
+    if plugins
+        .iter()
+        .any(|plugin| plugin.manifest.id == AI_AGENTS_PLUGIN_ID)
+    {
+        return;
+    }
+    let manifest = builtin_ai_agents_manifest();
+    let executable = bundled_ai_agents_executable(current_exe);
     plugins.insert(
         0,
         DiscoveredPlugin {
@@ -978,5 +1002,36 @@ mod tests {
             plugins[0].executable.as_deref(),
             Some(sibling_bin.as_path())
         );
+    }
+
+    #[test]
+    fn strip_user_bundled_shadows_protects_bundled_plugins_from_user_shadowing() {
+        let mut agent_deck_user = builtin_agent_deck_manifest();
+        agent_deck_user.trust = PluginTrust::User;
+        let mut ai_agents_user = builtin_ai_agents_manifest();
+        ai_agents_user.trust = PluginTrust::User;
+        let ai_agents_bundled = builtin_ai_agents_manifest();
+
+        let mut plugins = vec![
+            DiscoveredPlugin {
+                manifest: agent_deck_user,
+                root_dir: PathBuf::from("/tmp/user-deck"),
+                executable: None,
+            },
+            DiscoveredPlugin {
+                manifest: ai_agents_user,
+                root_dir: PathBuf::from("/tmp/user-ai"),
+                executable: None,
+            },
+            DiscoveredPlugin {
+                manifest: ai_agents_bundled,
+                root_dir: PathBuf::from("/tmp/bundled-ai"),
+                executable: None,
+            },
+        ];
+        strip_user_bundled_shadows(&mut plugins, None);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.id, AI_AGENTS_PLUGIN_ID);
+        assert_eq!(plugins[0].manifest.trust, PluginTrust::Bundled);
     }
 }

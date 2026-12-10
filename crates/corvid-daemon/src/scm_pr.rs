@@ -191,6 +191,8 @@ pub(crate) fn query_scm_pr(
                 if let Some(h) = stdin_handle {
                     let _ = h.join();
                 }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ProtocolFault::new(
                     "Timeout",
                     "gh command timed out on target host",
@@ -200,6 +202,8 @@ pub(crate) fn query_scm_pr(
                 if let Some(h) = stdin_handle {
                     let _ = h.join();
                 }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ProtocolFault::new(
                     "Internal",
                     &sanitize_fault_message(&format!("waiting for gh failed: {err}")),

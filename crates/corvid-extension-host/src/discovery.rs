@@ -83,7 +83,10 @@ fn scan_root(
     let mut subdirs: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .filter(|path| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        })
         .collect();
     subdirs.sort();
 

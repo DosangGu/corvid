@@ -199,6 +199,10 @@ impl ProviderCatalog {
 }
 
 fn default_providers_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(appdata).join("corvid").join("providers"));
+    }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(xdg).join("corvid").join("providers"));
     }

@@ -435,6 +435,7 @@ fn download_https_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+    cmd.args(["--disable", "--globoff"]);
     if url.starts_with("https://api.github.com/") {
         cmd.args(["--header", "Accept: application/vnd.github+json"]);
     }

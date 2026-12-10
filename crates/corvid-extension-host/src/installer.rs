@@ -347,7 +347,8 @@ fn extract_archive_to_dir(archive_bytes: &[u8], dest: &Path) -> Result<PathBuf> 
     let format = detect_archive_format(archive_bytes)?;
     match format {
         ArchiveFormat::TarGz => {
-            let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+            let decoder = GzDecoder::new(Cursor::new(archive_bytes))
+                .take(MAX_EXTRACTED_BYTES.saturating_add(16 * 1024 * 1024));
             extract_tar_stream(decoder, dest)?;
         }
         ArchiveFormat::Tar => {
@@ -370,6 +371,11 @@ fn extract_tar_stream<R: Read>(reader: R, dest: &Path) -> Result<()> {
         let entry_type = entry.header().entry_type();
         let rel_path = sanitize_relative_path(&entry.path()?)?;
         if entry_type.is_dir() {
+            file_count = file_count.saturating_add(1);
+            ensure!(
+                file_count <= MAX_ARCHIVE_FILES,
+                "plugin archive exceeds maximum of {MAX_ARCHIVE_FILES} entries"
+            );
             if let Some(rel) = rel_path {
                 fs::create_dir_all(dest.join(rel))?;
             }
@@ -423,6 +429,11 @@ fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
             continue;
         };
         if entry.is_dir() {
+            file_count = file_count.saturating_add(1);
+            ensure!(
+                file_count <= MAX_ARCHIVE_FILES,
+                "plugin archive exceeds maximum of {MAX_ARCHIVE_FILES} entries"
+            );
             fs::create_dir_all(dest.join(rel))?;
             continue;
         }
@@ -505,6 +516,7 @@ mod tests {
     use flate2::write::GzEncoder;
 
     use super::*;
+    use crate::AGENT_DECK_PLUGIN_ID;
 
     fn sample_manifest_json(id: &str) -> String {
         format!(
@@ -634,5 +646,35 @@ mod tests {
             &[],
         ));
         assert!(enabled_dependents_of(&with_alt, "corvid.ai-agents").is_empty());
+    }
+
+    #[test]
+    fn rejects_protected_builtin_install_uninstall_and_directory_bombs() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected_manifest = sample_manifest_json(AGENT_DECK_PLUGIN_ID);
+        let protected_archive = build_tar_gz(&[
+            ("plugin.json", protected_manifest.as_bytes()),
+            ("sample-bin", b"#!/bin/sh\nexit 0\n"),
+        ]);
+        let protected_sha = sha256_hex(&protected_archive);
+        assert!(
+            install_verified_archive(&protected_archive, &protected_sha, dir.path(), None).is_err()
+        );
+        assert!(uninstall_plugin(dir.path(), AGENT_DECK_PLUGIN_ID).is_err());
+
+        // > 512 directory entries rejected as archive bomb.
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            for i in 0..=512 {
+                writer
+                    .add_directory(format!("d{i}/"), zip::write::SimpleFileOptions::default())
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let zip_sha = sha256_hex(&zip_bytes);
+        assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
     }
 }

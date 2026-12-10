@@ -156,6 +156,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     // Start ExtensionServer and spawn the packaged corvid-ai-agents binary via PluginSupervisor.
     let (ext_server, ext_handle, ext_events) =
         ExtensionServer::new(&ext_dir, registry.clone(), Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
     let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
     let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
     let ext_thread = std::thread::spawn(move || {
@@ -166,6 +167,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     ext_ready_rx.recv_blocking().unwrap();
 
     let mut supervisor = PluginSupervisor::with_scope(PluginScope::Local);
+    supervisor.set_extension_handle(ext_handle.clone());
     let spawn_errors = supervisor.spawn_background_services(&registry, &ext_dir, Some(&hub_dir));
     assert!(
         spawn_errors.is_empty(),

@@ -7,20 +7,24 @@ use anyhow::{Context, Result};
 use compio::io::util::Splittable;
 use compio::runtime::spawn;
 use compio::time::timeout;
+use corvid_hub::{
+    HubActionHandler, HubHandle, MAX_HUB_EVENTS_PER_BATCH, SubscriberEvent, wire as hub_wire,
+};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, InvokePluginAction, OpenPluginSurface, PluginRegistered, PluginStorageResult,
-    Pong, RetirePlugin, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest,
-    ServiceEventBatch, ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
-    ServiceResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    AgentRestoreMode, HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList,
+    HubTopic, InvokePluginAction, OpenPluginSurface, PluginRegistered, PluginStorageResult, Pong,
+    RetirePlugin, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest, ServiceEventBatch,
+    ServiceEventItem, ServiceProviderChanged, ServiceRegistered, ServiceResponse,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole,
-    MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, PeerRole,
-    ProtocolFault, Session, accept_hello, valid_plugin_launcher, valid_service_id,
-    valid_service_method, valid_service_topic, valid_toolbar_item,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, HUB_ACTIONS_CAPABILITY,
+    HUB_EVENTS_CAPABILITY, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
+    MAX_SERVICES_PER_PLUGIN, PeerRole, ProtocolFault, Session, accept_hello, valid_plugin_launcher,
+    valid_service_id, valid_service_method, valid_service_topic, valid_toolbar_item,
 };
 use uuid::Uuid;
 
@@ -146,19 +150,23 @@ enum OutboundCommand {
         close_session: bool,
     },
     ServiceCall(ServiceCallRequest),
-    ServiceCallReply {
-        request_id: Option<String>,
-        body: Box<Body>,
-    },
     ServiceEvents(ServiceEventBatch),
+    HubEvents(HubEventBatch),
     ServiceProviderChanged(ServiceProviderChanged),
 }
 
+struct ReplyCommand {
+    request_id: Option<String>,
+    body: Box<Body>,
+}
+
 type OutboundPair = (async_channel::Sender<OutboundCommand>, OutboundCommand);
+type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
 
 struct PeerEntry {
     generation: Uuid,
     tx: async_channel::Sender<OutboundCommand>,
+    reply_tx: async_channel::Sender<ReplyCommand>,
 }
 
 struct ServiceSubscription {
@@ -236,6 +244,9 @@ struct ServerInner {
     registry: ExtensionRegistry,
     storage: Arc<PluginStorageStore>,
     mediator: Arc<dyn ExtensionHostMediator>,
+    hub: Option<(HubHandle, Arc<dyn HubActionHandler>)>,
+    plugin_tokens: HashMap<String, String>,
+    require_auth_token: bool,
     inflight_bg_rpcs: Arc<AtomicUsize>,
     peers: HashMap<String, PeerEntry>,
     pending_actions: HashMap<String, Vec<String>>,
@@ -256,6 +267,40 @@ impl ExtensionServerHandle {
         self.inner.lock().unwrap().mediator = mediator;
     }
 
+    pub fn set_hub(&self, handle: HubHandle, actions: Arc<dyn HubActionHandler>) {
+        self.inner.lock().unwrap().hub = Some((handle, actions));
+    }
+
+    pub fn set_require_auth_token(&self, required: bool) {
+        self.inner.lock().unwrap().require_auth_token = required;
+    }
+
+    pub fn issue_plugin_token(&self, plugin_id: &str) -> String {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.inner
+            .lock()
+            .unwrap()
+            .plugin_tokens
+            .insert(plugin_id.to_owned(), token.clone());
+        token
+    }
+
+    pub fn get_or_issue_plugin_token(&self, plugin_id: &str) -> String {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(existing) = inner.plugin_tokens.get(plugin_id) {
+            return existing.clone();
+        }
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        inner
+            .plugin_tokens
+            .insert(plugin_id.to_owned(), token.clone());
+        token
+    }
+
+    pub fn revoke_plugin_token(&self, plugin_id: &str) {
+        self.inner.lock().unwrap().plugin_tokens.remove(plugin_id);
+    }
+
     pub fn with_registry<R>(&self, f: impl FnOnce(&mut ExtensionRegistry) -> R) -> R {
         let mut inner = self.inner.lock().unwrap();
         f(&mut inner.registry)
@@ -266,9 +311,10 @@ impl ExtensionServerHandle {
     }
 
     pub fn replace_registry(&self, mut registry: ExtensionRegistry) {
-        let (retire_txs, service_outbound): (
+        let (retire_txs, service_outbound, service_replies): (
             Vec<async_channel::Sender<OutboundCommand>>,
             Vec<OutboundPair>,
+            Vec<ReplyPair>,
         ) = {
             let mut inner = self.inner.lock().unwrap();
             let retired_ids: HashSet<String> = inner
@@ -294,6 +340,7 @@ impl ExtensionServerHandle {
                             old_m.permissions != new_m.permissions
                                 || old_m.provides != new_m.provides
                                 || old_m.requires != new_m.requires
+                                || old_m.sandbox != new_m.sandbox
                         }
                         _ => true,
                     }
@@ -313,16 +360,22 @@ impl ExtensionServerHandle {
             inner.registry = registry;
             let mut retire_txs = Vec::new();
             let mut outbound = Vec::new();
+            let mut replies = Vec::new();
             for id in retired_ids {
                 if let Some(peer) = inner.peers.remove(&id) {
-                    outbound.extend(cleanup_peer_services(&mut inner, &id, peer.generation));
+                    let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
+                    outbound.extend(out);
+                    replies.extend(reps);
                     retire_txs.push(peer.tx);
                 }
             }
-            (retire_txs, outbound)
+            (retire_txs, outbound, replies)
         };
         for (tx, cmd) in service_outbound {
             let _ = tx.try_send(cmd);
+        }
+        for (tx, rep) in service_replies {
+            let _ = tx.try_send(rep);
         }
         for tx in retire_txs {
             let _ = tx.try_send(OutboundCommand::Retire {
@@ -410,22 +463,30 @@ impl ExtensionServerHandle {
     }
 
     pub fn retire_all(&self) -> HashSet<String> {
-        let (peers, service_outbound): (
-            Vec<(String, async_channel::Sender<OutboundCommand>)>,
+        type PeerSenderList = Vec<(String, async_channel::Sender<OutboundCommand>)>;
+        let (peers, service_outbound, service_replies): (
+            PeerSenderList,
             Vec<OutboundPair>,
+            Vec<ReplyPair>,
         ) = {
             let mut inner = self.inner.lock().unwrap();
             let drained: Vec<(String, PeerEntry)> = inner.peers.drain().collect();
             let mut outbound = Vec::new();
+            let mut replies = Vec::new();
             let mut peers = Vec::with_capacity(drained.len());
             for (id, peer) in drained {
-                outbound.extend(cleanup_peer_services(&mut inner, &id, peer.generation));
+                let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
+                outbound.extend(out);
+                replies.extend(reps);
                 peers.push((id, peer.tx));
             }
-            (peers, outbound)
+            (peers, outbound, replies)
         };
         for (tx, cmd) in service_outbound {
             let _ = tx.try_send(cmd);
+        }
+        for (tx, rep) in service_replies {
+            let _ = tx.try_send(rep);
         }
         let mut notified = HashSet::new();
         for (id, tx) in peers {
@@ -473,11 +534,13 @@ impl ExtensionServerHandle {
             inner
                 .peers
                 .get(&call.caller_plugin_id)
-                .filter(|peer| peer.generation == call.caller_generation && !peer.tx.is_closed())
+                .filter(|peer| {
+                    peer.generation == call.caller_generation && !peer.reply_tx.is_closed()
+                })
                 .map(|peer| {
                     (
-                        peer.tx.clone(),
-                        OutboundCommand::ServiceCallReply {
+                        peer.reply_tx.clone(),
+                        ReplyCommand {
                             request_id: call.caller_request_id,
                             body: Box::new(Body::ServiceResponse(resp)),
                         },
@@ -498,11 +561,13 @@ impl ExtensionServerHandle {
             inner
                 .peers
                 .get(&call.caller_plugin_id)
-                .filter(|peer| peer.generation == call.caller_generation && !peer.tx.is_closed())
+                .filter(|peer| {
+                    peer.generation == call.caller_generation && !peer.reply_tx.is_closed()
+                })
                 .map(|peer| {
                     (
-                        peer.tx.clone(),
-                        OutboundCommand::ServiceCallReply {
+                        peer.reply_tx.clone(),
+                        ReplyCommand {
                             request_id: call.caller_request_id,
                             body: Box::new(Body::Error(
                                 ProtocolFault::new("Timeout", "service call timed out").into_wire(),
@@ -548,13 +613,21 @@ impl ExtensionServer {
         ExtensionServerHandle,
         async_channel::Receiver<ExtensionHostEvent>,
     )> {
-        Self::new_with_storage_dir(
-            runtime_dir,
-            &runtime_dir.join("plugin-storage"),
-            registry,
-            host_id,
-            epoch,
-        )
+        let storage_dir = runtime_dir
+            .parent()
+            .map(|parent| {
+                let prefix = runtime_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("ext");
+                parent.join(format!("{prefix}-plugin-storage"))
+            })
+            .unwrap_or_else(|| runtime_dir.join("plugin-storage"));
+        let (server, handle, events) =
+            Self::new_with_storage_dir(runtime_dir, &storage_dir, registry, host_id, epoch)?;
+        handle.set_require_auth_token(false);
+        Ok((server, handle, events))
     }
 
     pub fn new_with_storage_dir(
@@ -579,6 +652,9 @@ impl ExtensionServer {
                 registry,
                 storage,
                 mediator: Arc::new(UnavailableMediator),
+                hub: None,
+                plugin_tokens: HashMap::new(),
+                require_auth_token: true,
                 inflight_bg_rpcs: Arc::new(AtomicUsize::new(0)),
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
@@ -647,7 +723,7 @@ async fn accept_loop(
                 accepted = listener.accept() => accepted?,
             };
             let Some(stream) = stream else {
-                break;
+                continue;
             };
             on_accept(stream);
         }
@@ -679,8 +755,18 @@ async fn serve_peer(
     handle: ExtensionServerHandle,
 ) -> Result<()> {
     let (read, write) = stream.split();
-    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
-    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+    let mut writer = timeout(
+        COMMAND_TIMEOUT,
+        CompioFrameWriter::start(write, FrameRole::StructuredOnly),
+    )
+    .await
+    .context("Extension writer preamble timed out")??;
+    let mut reader = timeout(
+        COMMAND_TIMEOUT,
+        CompioFrameReader::start(read, FrameRole::StructuredOnly),
+    )
+    .await
+    .context("Extension reader preamble timed out")??;
 
     let hello = timeout(COMMAND_TIMEOUT, reader.next_envelope())
         .await
@@ -695,6 +781,8 @@ async fn serve_peer(
             EXTENSION_HOST_CAPABILITY,
             EXTENSION_SERVICE_BUS_CAPABILITY,
             DESKTOP_FOCUS_TARGET_CAPABILITY,
+            HUB_EVENTS_CAPABILITY,
+            HUB_ACTIONS_CAPABILITY,
         ],
     ) {
         Ok(accepted) => accepted,
@@ -743,16 +831,30 @@ async fn serve_peer(
         }
     };
 
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
     let plugin_id = reg.plugin_id.clone();
     let generation = Uuid::new_v4();
     let (cmd_tx, cmd_rx) = async_channel::bounded(OUTBOUND_QUEUE_LIMIT);
+    let (reply_tx, reply_rx) = async_channel::unbounded::<ReplyCommand>();
     enum RegistrationDecision {
         Accepted {
             granted: Vec<PluginPermission>,
             pending_actions: Vec<String>,
-            cleanup_outbound: Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)>,
+            cleanup_outbound: Vec<OutboundPair>,
+            cleanup_replies: Vec<ReplyPair>,
             replaced_peer_tx: Option<async_channel::Sender<OutboundCommand>>,
         },
+        Unauthorized,
         Disabled,
         Unknown,
     }
@@ -768,84 +870,127 @@ async fn serve_peer(
             None => RegistrationDecision::Unknown,
             Some(_) if !inner.registry.is_enabled(&plugin_id) => RegistrationDecision::Disabled,
             Some(manifest_perms) => {
-                let granted: Vec<PluginPermission> = if reg.requested_permissions.is_empty() {
-                    manifest_perms.iter().copied().collect()
-                } else {
-                    manifest_perms
-                        .iter()
-                        .copied()
-                        .filter(|perm| reg.requested_permissions.iter().any(|r| r == perm.as_str()))
-                        .collect()
+                let expected_token = inner.plugin_tokens.get(&plugin_id).map(String::as_bytes);
+                let token_ok = match (inner.require_auth_token, expected_token) {
+                    (_, Some(expected)) => reg
+                        .auth_token
+                        .as_deref()
+                        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected)),
+                    (true, None) => false,
+                    (false, None) => true,
                 };
-                let old_peer = inner.peers.insert(
-                    plugin_id.clone(),
-                    PeerEntry {
-                        generation,
-                        tx: cmd_tx.clone(),
-                    },
-                );
-                let (cleanup_outbound, replaced_peer_tx) = if let Some(old) = old_peer {
-                    (
-                        cleanup_peer_services(&mut inner, &plugin_id, old.generation),
-                        Some(old.tx),
-                    )
+                if !token_ok {
+                    RegistrationDecision::Unauthorized
                 } else {
-                    (Vec::new(), None)
-                };
-                let pending_actions = inner.pending_actions.remove(&plugin_id).unwrap_or_default();
-                let _ = inner
-                    .events_tx
-                    .try_send(ExtensionHostEvent::PluginConnected {
-                        plugin_id: plugin_id.clone(),
-                        granted_permissions: granted.clone(),
-                    });
-                RegistrationDecision::Accepted {
-                    granted,
-                    pending_actions,
-                    cleanup_outbound,
-                    replaced_peer_tx,
+                    let granted: Vec<PluginPermission> = if reg.requested_permissions.is_empty() {
+                        manifest_perms.iter().copied().collect()
+                    } else {
+                        manifest_perms
+                            .iter()
+                            .copied()
+                            .filter(|perm| {
+                                reg.requested_permissions.iter().any(|r| r == perm.as_str())
+                            })
+                            .collect()
+                    };
+                    let old_peer = inner.peers.insert(
+                        plugin_id.clone(),
+                        PeerEntry {
+                            generation,
+                            tx: cmd_tx.clone(),
+                            reply_tx: reply_tx.clone(),
+                        },
+                    );
+                    let (cleanup_outbound, cleanup_replies, replaced_peer_tx) =
+                        if let Some(old) = old_peer {
+                            let (out, reps) =
+                                cleanup_peer_services(&mut inner, &plugin_id, old.generation);
+                            (out, reps, Some(old.tx))
+                        } else {
+                            (Vec::new(), Vec::new(), None)
+                        };
+                    let pending_actions =
+                        inner.pending_actions.remove(&plugin_id).unwrap_or_default();
+                    let _ = inner
+                        .events_tx
+                        .try_send(ExtensionHostEvent::PluginConnected {
+                            plugin_id: plugin_id.clone(),
+                            granted_permissions: granted.clone(),
+                        });
+                    RegistrationDecision::Accepted {
+                        granted,
+                        pending_actions,
+                        cleanup_outbound,
+                        cleanup_replies,
+                        replaced_peer_tx,
+                    }
                 }
             }
         }
     };
-    let (granted, pending_actions, cleanup_outbound, replaced_peer_tx) = match decision {
-        RegistrationDecision::Accepted {
-            granted,
-            pending_actions,
-            cleanup_outbound,
-            replaced_peer_tx,
-        } => (granted, pending_actions, cleanup_outbound, replaced_peer_tx),
-        RegistrationDecision::Disabled => {
-            let fault = ProtocolFault::new(
-                "PluginDisabled",
-                &format!("plugin '{plugin_id}' is disabled"),
-            );
-            send_reply(
-                &session,
-                &mut writer,
-                reg_req_id,
-                Body::Error(fault.into_wire()),
-            )
-            .await?;
-            return Ok(());
-        }
-        RegistrationDecision::Unknown => {
-            let fault =
-                ProtocolFault::new("UnknownPlugin", &format!("unknown plugin '{plugin_id}'"));
-            send_reply(
-                &session,
-                &mut writer,
-                reg_req_id,
-                Body::Error(fault.into_wire()),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let (granted, pending_actions, cleanup_outbound, cleanup_replies, replaced_peer_tx) =
+        match decision {
+            RegistrationDecision::Accepted {
+                granted,
+                pending_actions,
+                cleanup_outbound,
+                cleanup_replies,
+                replaced_peer_tx,
+            } => (
+                granted,
+                pending_actions,
+                cleanup_outbound,
+                cleanup_replies,
+                replaced_peer_tx,
+            ),
+            RegistrationDecision::Unauthorized => {
+                let fault = ProtocolFault::new(
+                    "Unauthorized",
+                    "invalid or missing plugin authentication token",
+                );
+                send_reply(
+                    &session,
+                    &mut writer,
+                    reg_req_id,
+                    Body::Error(fault.into_wire()),
+                )
+                .await?;
+                return Ok(());
+            }
+            RegistrationDecision::Disabled => {
+                let fault = ProtocolFault::new(
+                    "PluginDisabled",
+                    &format!("plugin '{plugin_id}' is disabled"),
+                );
+                send_reply(
+                    &session,
+                    &mut writer,
+                    reg_req_id,
+                    Body::Error(fault.into_wire()),
+                )
+                .await?;
+                return Ok(());
+            }
+            RegistrationDecision::Unknown => {
+                let fault =
+                    ProtocolFault::new("UnknownPlugin", &format!("unknown plugin '{plugin_id}'"));
+                send_reply(
+                    &session,
+                    &mut writer,
+                    reg_req_id,
+                    Body::Error(fault.into_wire()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
     let granted_set: BTreeSet<PluginPermission> = granted.iter().copied().collect();
 
     for (tx, cmd) in cleanup_outbound {
         let _ = tx.try_send(cmd);
+    }
+    for (tx, rep) in cleanup_replies {
+        let _ = tx.try_send(rep);
     }
     if let Some(old_tx) = replaced_peer_tx {
         let _ = old_tx.try_send(OutboundCommand::Retire {
@@ -879,6 +1024,7 @@ async fn serve_peer(
         let _ = in_tx.send(None).await;
     });
 
+    let mut hub_sub: Option<(HubHandle, u64, corvid_async::task::JoinHandle<()>)> = None;
     let mut next_server_req: u64 = 1;
     loop {
         corvid_async::select! {
@@ -911,6 +1057,8 @@ async fn serve_peer(
                 if let Some(reply_body) = handle_rpc(
                     &handle,
                     &cmd_tx,
+                    &reply_tx,
+                    &mut hub_sub,
                     &plugin_id,
                     generation,
                     &granted_set,
@@ -922,14 +1070,16 @@ async fn serve_peer(
                     send_reply(&session, &mut writer, request_id, reply_body).await?;
                 }
             }
+            reply = reply_rx.recv() => {
+                let Ok(ReplyCommand { request_id, body }) = reply else {
+                    break;
+                };
+                send_reply(&session, &mut writer, request_id, *body).await?;
+            }
             outbound = cmd_rx.recv() => {
                 let Ok(cmd) = outbound else {
                     break;
                 };
-                if let OutboundCommand::ServiceCallReply { request_id, body } = cmd {
-                    send_reply(&session, &mut writer, request_id, *body).await?;
-                    continue;
-                }
                 let req_id = format!("ext-host-{next_server_req}");
                 next_server_req += 1;
                 let body = match cmd {
@@ -965,21 +1115,26 @@ async fn serve_peer(
                     }
                     OutboundCommand::ServiceCall(req) => Body::ServiceCallRequest(req),
                     OutboundCommand::ServiceEvents(batch) => Body::ServiceEventBatch(batch),
+                    OutboundCommand::HubEvents(batch) => Body::HubEventBatch(batch),
                     OutboundCommand::ServiceProviderChanged(changed) => {
                         Body::ServiceProviderChanged(changed)
                     }
-                    OutboundCommand::ServiceCallReply { .. } => unreachable!(),
                 };
                 send_reply(&session, &mut writer, Some(req_id), body).await?;
             }
         }
+    }
+    if let Some((hub, sub_id, task)) = hub_sub.take() {
+        hub.unsubscribe(sub_id);
+        task.abort();
+        let _ = task.await;
     }
     drop(in_rx);
     reader_task.abort();
     let _ = reader_task.await;
     drop(writer);
 
-    let disconnect_outbound = {
+    let (disconnect_outbound, disconnect_replies) = {
         let mut inner = handle.inner.lock().unwrap();
         if inner
             .peers
@@ -987,17 +1142,20 @@ async fn serve_peer(
             .is_some_and(|peer| peer.generation == generation)
         {
             inner.peers.remove(&plugin_id);
-            let outbound = cleanup_peer_services(&mut inner, &plugin_id, generation);
+            let (outbound, replies) = cleanup_peer_services(&mut inner, &plugin_id, generation);
             let _ = inner
                 .events_tx
                 .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
-            outbound
+            (outbound, replies)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
     for (tx, cmd) in disconnect_outbound {
         let _ = tx.try_send(cmd);
+    }
+    for (tx, rep) in disconnect_replies {
+        let _ = tx.try_send(rep);
     }
     Ok(())
 }
@@ -1006,8 +1164,9 @@ fn cleanup_peer_services(
     inner: &mut ServerInner,
     plugin_id: &str,
     generation: Uuid,
-) -> Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)> {
+) -> (Vec<OutboundPair>, Vec<ReplyPair>) {
     let mut outbound = Vec::new();
+    let mut replies = Vec::new();
     let owned_services: Vec<String> = inner
         .service_providers
         .iter()
@@ -1050,11 +1209,11 @@ fn cleanup_peer_services(
         if let Some(call) = inner.pending_service_calls.remove(&call_id)
             && let Some(peer) = inner.peers.get(&call.caller_plugin_id)
             && peer.generation == call.caller_generation
-            && !peer.tx.is_closed()
+            && !peer.reply_tx.is_closed()
         {
-            outbound.push((
-                peer.tx.clone(),
-                OutboundCommand::ServiceCallReply {
+            replies.push((
+                peer.reply_tx.clone(),
+                ReplyCommand {
                     request_id: call.caller_request_id,
                     body: Box::new(Body::Error(
                         ProtocolFault::new("ServiceUnavailable", "service provider disconnected")
@@ -1076,12 +1235,15 @@ fn cleanup_peer_services(
         .service_subscriptions
         .retain(|_, subs| !subs.is_empty());
 
-    outbound
+    (outbound, replies)
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn handle_rpc(
     handle: &ExtensionServerHandle,
     cmd_tx: &async_channel::Sender<OutboundCommand>,
+    reply_tx: &async_channel::Sender<ReplyCommand>,
+    hub_sub: &mut Option<(HubHandle, u64, corvid_async::task::JoinHandle<()>)>,
     plugin_id: &str,
     generation: Uuid,
     granted: &BTreeSet<PluginPermission>,
@@ -1374,9 +1536,13 @@ async fn handle_rpc(
                     .map(|p| p.manifest.sandbox.allow_http_domains.clone())
                     .unwrap_or_default()
             };
-            spawn_async_rpc(handle, cmd_tx, request_id, "corvid-http-proxy", move || {
-                execute_http_proxy(&req, &allowed_domains).map(Body::PluginHttpResponse)
-            })
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-http-proxy",
+                move || execute_http_proxy(&req, &allowed_domains).map(Body::PluginHttpResponse),
+            )
         }
         Body::WorkspaceReadFileRequest(req) => {
             let Some(mediator) = authorize_mediator(
@@ -1396,7 +1562,7 @@ async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
-                cmd_tx,
+                reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
                 move || {
@@ -1424,7 +1590,7 @@ async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
-                cmd_tx,
+                reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
                 move || {
@@ -1452,7 +1618,7 @@ async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
-                cmd_tx,
+                reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
                 move || {
@@ -1490,7 +1656,7 @@ async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
-                cmd_tx,
+                reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
                 move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse),
@@ -1986,6 +2152,251 @@ async fn handle_rpc(
                 ));
             Some(Body::Pong(Pong {}))
         }
+        Body::ListHubHosts(_) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadHosts)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks read.hosts permission")
+                        .into_wire(),
+                ));
+            };
+            let hosts = hub.hosts().iter().map(hub_wire::host_to_wire).collect();
+            Some(Body::HubHostList(HubHostList { hosts }))
+        }
+        Body::ListHubAgents(query) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadAgents)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks read.agents permission")
+                        .into_wire(),
+                ));
+            };
+            let filter = match query.host_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let mut agents: Vec<_> = hub
+                .agents(filter)
+                .iter()
+                .map(hub_wire::agent_to_wire)
+                .collect();
+            agents.truncate(1024);
+            Some(Body::HubAgentList(HubAgentList { agents }))
+        }
+        Body::ListHubAttention(query) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadAttention)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.attention permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            let filter = match query.host_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let mut attention: Vec<_> = hub
+                .attention(filter)
+                .iter()
+                .map(hub_wire::attention_to_wire)
+                .collect();
+            attention.truncate(1024);
+            Some(Body::HubAttentionList(HubAttentionList { attention }))
+        }
+        Body::HubFocusAgent(req) => {
+            let Some((_, actions)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ActionFocus)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks action.focus permission")
+                        .into_wire(),
+                ));
+            };
+            let result = match req
+                .key
+                .as_ref()
+                .and_then(|k| hub_wire::agent_key_from_wire(k).ok())
+            {
+                Some(key) => match actions.focus_agent(key) {
+                    Ok(()) => HubActionResult {
+                        ok: true,
+                        error_code: None,
+                        error_message: None,
+                    },
+                    Err((code, msg)) => HubActionResult {
+                        ok: false,
+                        error_code: Some(code),
+                        error_message: Some(msg),
+                    },
+                },
+                None => HubActionResult {
+                    ok: false,
+                    error_code: Some("InvalidArgument".to_owned()),
+                    error_message: Some("invalid HubAgentKey".to_owned()),
+                },
+            };
+            Some(Body::HubActionResult(result))
+        }
+        Body::HubAcknowledgeAttention(req) => {
+            let Some((_, actions)) = authorize_hub(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ActionAckAttention,
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.ack_attention permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            let result = match req
+                .key
+                .as_ref()
+                .and_then(|k| hub_wire::attention_key_from_wire(k).ok())
+            {
+                Some(key) => match actions.acknowledge_attention(key) {
+                    Ok(()) => HubActionResult {
+                        ok: true,
+                        error_code: None,
+                        error_message: None,
+                    },
+                    Err((code, msg)) => HubActionResult {
+                        ok: false,
+                        error_code: Some(code),
+                        error_message: Some(msg),
+                    },
+                },
+                None => HubActionResult {
+                    ok: false,
+                    error_code: Some("InvalidArgument".to_owned()),
+                    error_message: Some("invalid HubAttentionKey".to_owned()),
+                },
+            };
+            Some(Body::HubActionResult(result))
+        }
+        Body::SubscribeHubEvents(sub) => {
+            let hub = {
+                let inner = handle.inner.lock().unwrap();
+                inner.hub.as_ref().map(|(h, _)| h.clone())
+            };
+            let Some(hub) = hub else {
+                return Some(Body::Error(
+                    ProtocolFault::new("UnsupportedCapability", "hub is unavailable on this host")
+                        .into_wire(),
+                ));
+            };
+            let requested_topics: Vec<i32> = if sub.topics.is_empty() {
+                let mut allowed = Vec::new();
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadHosts) {
+                    allowed.push(HubTopic::Hosts as i32);
+                }
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAgents) {
+                    allowed.push(HubTopic::Agents as i32);
+                }
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAttention) {
+                    allowed.push(HubTopic::Attention as i32);
+                }
+                if allowed.is_empty() {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks read.hosts, read.agents, or read.attention permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                allowed
+            } else {
+                for &topic in &sub.topics {
+                    let required = match HubTopic::try_from(topic) {
+                        Ok(HubTopic::Hosts) => PluginPermission::ReadHosts,
+                        Ok(HubTopic::Agents) => PluginPermission::ReadAgents,
+                        Ok(HubTopic::Attention) => PluginPermission::ReadAttention,
+                        _ => {
+                            return Some(Body::Error(
+                                ProtocolFault::new("InvalidArgument", "invalid HubTopic")
+                                    .into_wire(),
+                            ));
+                        }
+                    };
+                    if !has_hub_perm(handle, plugin_id, granted, required) {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "PermissionDenied",
+                                &format!("plugin lacks {} permission", required.as_str()),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                }
+                sub.topics
+            };
+
+            if let Some((old_hub, old_id, old_task)) = hub_sub.take() {
+                old_hub.unsubscribe(old_id);
+                old_task.abort();
+            }
+
+            let (sub_id, rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
+            let mut initial_iter = initial.chunks(MAX_HUB_EVENTS_PER_BATCH);
+            let first_chunk = initial_iter
+                .next()
+                .map(|c| c.iter().map(hub_wire::event_to_wire).collect())
+                .unwrap_or_default();
+            for chunk in initial_iter {
+                let wire_batch = HubEventBatch {
+                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
+                };
+                let _ = cmd_tx.try_send(OutboundCommand::HubEvents(wire_batch));
+            }
+            let forward_tx = cmd_tx.clone();
+            let forward_task = corvid_async::task::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        SubscriberEvent::Batch(batch) => {
+                            let wire_batch = HubEventBatch {
+                                events: batch.iter().map(hub_wire::event_to_wire).collect(),
+                            };
+                            if forward_tx
+                                .send(OutboundCommand::HubEvents(wire_batch))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        SubscriberEvent::Overflowed => break,
+                    }
+                }
+            });
+            *hub_sub = Some((hub, sub_id, forward_task));
+            Some(Body::HubEventBatch(HubEventBatch {
+                events: first_chunk,
+            }))
+        }
         _ => Some(Body::Error(
             ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
                 .into_wire(),
@@ -2023,6 +2434,39 @@ fn authorize_mediator(
     Some(Arc::clone(&inner.mediator))
 }
 
+fn has_hub_perm(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+) -> bool {
+    if !granted.contains(&permission) {
+        return false;
+    }
+    handle
+        .inner
+        .lock()
+        .unwrap()
+        .registry
+        .has_permission(plugin_id, permission)
+}
+
+fn authorize_hub(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+) -> Option<(HubHandle, Arc<dyn HubActionHandler>)> {
+    if !granted.contains(&permission) {
+        return None;
+    }
+    let inner = handle.inner.lock().unwrap();
+    if !inner.registry.has_permission(plugin_id, permission) {
+        return None;
+    }
+    inner.hub.as_ref().map(|(h, a)| (h.clone(), Arc::clone(a)))
+}
+
 const MAX_INFLIGHT_BACKGROUND_RPCS: usize = 16;
 
 struct InflightGuard(Arc<AtomicUsize>);
@@ -2035,7 +2479,7 @@ impl Drop for InflightGuard {
 
 fn spawn_async_rpc(
     handle: &ExtensionServerHandle,
-    cmd_tx: &async_channel::Sender<OutboundCommand>,
+    reply_tx: &async_channel::Sender<ReplyCommand>,
     request_id: Option<String>,
     thread_name: &str,
     op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
@@ -2056,7 +2500,7 @@ fn spawn_async_rpc(
         ));
     }
     let guard = InflightGuard(counter);
-    let tx = cmd_tx.clone();
+    let tx = reply_tx.clone();
     if std::thread::Builder::new()
         .name(thread_name.to_owned())
         .spawn(move || {
@@ -2065,7 +2509,7 @@ fn spawn_async_rpc(
                 Ok(body) => body,
                 Err(fault) => Body::Error(fault.into_wire()),
             };
-            let _ = tx.try_send(OutboundCommand::ServiceCallReply {
+            let _ = tx.try_send(ReplyCommand {
                 request_id,
                 body: Box::new(reply_body),
             });
@@ -2143,6 +2587,7 @@ mod tests {
                     "action.focus".into(),
                     "pty.write".into(),
                 ],
+                auth_token: None,
             }),
         );
         writer.envelope(&req).await.unwrap();
@@ -2301,6 +2746,7 @@ mod tests {
                     plugin_id: "corvid.agent-deck".into(),
                     plugin_version: "0.14.0".into(),
                     requested_permissions: vec!["action.focus".into()],
+                    auth_token: None,
                 }),
             ))
             .await
@@ -2403,6 +2849,7 @@ mod tests {
                     plugin_id: "community.perm-plugin".into(),
                     plugin_version: "0.1.0".into(),
                     requested_permissions: vec![],
+                    auth_token: None,
                 }),
             ))
             .await
@@ -2518,6 +2965,7 @@ mod tests {
                             plugin_id: plugin_id.clone(),
                             plugin_version: "0.1.0".into(),
                             requested_permissions: vec![],
+                            auth_token: None,
                         }),
                     ))
                     .await
@@ -2779,6 +3227,7 @@ mod tests {
                     plugin_id: "corvid.ai-agents".into(),
                     plugin_version: "0.1.0".into(),
                     requested_permissions: vec!["action.launch_pane".into()],
+                    auth_token: None,
                 }),
             ))
             .await
@@ -2920,6 +3369,7 @@ mod tests {
                     plugin_id: "corvid.ai-agents".into(),
                     plugin_version: "0.1.0".into(),
                     requested_permissions: vec!["action.restore_session".into()],
+                    auth_token: None,
                 }),
             ))
             .await
@@ -3032,7 +3482,7 @@ mod tests {
         .unwrap();
 
         let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
-        let (server, _handle, _events) = ExtensionServer::new_with_storage_dir(
+        let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
             &runtime,
             &storage_dir,
             reg,
@@ -3040,12 +3490,14 @@ mod tests {
             Uuid::new_v4(),
         )
         .unwrap();
+        let token_a = handle.issue_plugin_token("corvid.storage-a");
+        let token_b = handle.issue_plugin_token("corvid.storage-b");
         let (stop_tx, stop_rx) = async_channel::bounded(1);
         let (ready_tx, ready_rx) = async_channel::bounded(1);
         let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
         ready_rx.recv().await.unwrap();
 
-        let connect_and_register = |plugin_id: &str, perms: Vec<String>| {
+        let connect_and_register = |plugin_id: &str, perms: Vec<String>, token: String| {
             let runtime = runtime.clone();
             let plugin_id = plugin_id.to_owned();
             async move {
@@ -3072,6 +3524,7 @@ mod tests {
                             plugin_id,
                             plugin_version: "0.1.0".into(),
                             requested_permissions: perms,
+                            auth_token: Some(token),
                         }),
                     ))
                     .await
@@ -3084,9 +3537,10 @@ mod tests {
         let (s1, mut w1, mut r1) = connect_and_register(
             "corvid.storage-a",
             vec!["storage.private".into(), "net.http".into()],
+            token_a,
         )
         .await;
-        let (s2, mut w2, mut r2) = connect_and_register("corvid.storage-b", vec![]).await;
+        let (s2, mut w2, mut r2) = connect_and_register("corvid.storage-b", vec![], token_b).await;
 
         // Set + get + delete round-trip for plugin A.
         w1.envelope(&s1.envelope(
@@ -3289,6 +3743,7 @@ mod tests {
         )
         .unwrap();
         handle.set_mediator(Arc::new(MockMediator));
+        let token_rev = handle.issue_plugin_token("corvid.reviewer");
         let (stop_tx, stop_rx) = async_channel::bounded(1);
         let (ready_tx, ready_rx) = async_channel::bounded(1);
         let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
@@ -3321,6 +3776,7 @@ mod tests {
                         "read.workspace_git".into(),
                         "scm.pr.read".into(),
                     ],
+                    auth_token: Some(token_rev),
                 }),
             ))
             .await
@@ -3422,5 +3878,246 @@ mod tests {
         drop((writer, reader));
         drop(stop_tx);
         task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn token_auth_rejects_spoofed_or_missing_token_without_evicting_active_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let plugins_dir = dir.path().join("plugins");
+        let storage_dir = dir.path().join("storage");
+        std::fs::create_dir_all(&runtime).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let p_dir = plugins_dir.join("corvid.target");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(
+            p_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.target",
+                "name": "Target",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "target" },
+                "permissions": ["read.hosts"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
+            &runtime,
+            &storage_dir,
+            reg,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        let valid_token = handle.issue_plugin_token("corvid.target");
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let register = |token: Option<String>| {
+            let runtime = runtime.clone();
+            async move {
+                let stream = connect_extension(&runtime).await.unwrap();
+                let (read, write) = stream.split();
+                let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+                let greeting = hello(
+                    "hello".into(),
+                    Some("corvid.target".into()),
+                    vec![EXTENSION_HOST_CAPABILITY.into()],
+                );
+                writer.envelope(&greeting).await.unwrap();
+                let reply = reader.next_envelope().await.unwrap().unwrap();
+                let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+                writer
+                    .envelope(&session.envelope(
+                        Some("reg".into()),
+                        Body::RegisterPlugin(RegisterPlugin {
+                            plugin_id: "corvid.target".into(),
+                            plugin_version: "0.1.0".into(),
+                            requested_permissions: vec!["read.hosts".into()],
+                            auth_token: token,
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                let resp = reader.next_envelope().await.unwrap().unwrap();
+                (session, writer, reader, resp)
+            }
+        };
+
+        let (s_legit, mut w_legit, mut r_legit, reg_ok) = register(Some(valid_token)).await;
+        assert!(matches!(reg_ok.body, Some(Body::PluginRegistered(_))));
+
+        // Spoofed/missing token must be rejected with Unauthorized and leave active peer untouched.
+        for bad in [None, Some("wrong-token".into())] {
+            let (_s_bad, _w_bad, _r_bad, resp) = register(bad).await;
+            assert!(
+                matches!(resp.body, Some(Body::Error(ref e)) if e.code == "Unauthorized"),
+                "expected Unauthorized, got {:?}",
+                resp.body
+            );
+        }
+
+        w_legit
+            .envelope(&s_legit.envelope(
+                Some("ping".into()),
+                Body::Ping(corvid_protocol::wire::Ping {}),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_legit.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+
+        drop((w_legit, r_legit));
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
+        use corvid_protocol::wire::{ListHubAgents, ListHubHosts};
+
+        #[derive(Default)]
+        struct NoopActions;
+        impl corvid_hub::HubActionHandler for NoopActions {
+            fn focus_agent(
+                &self,
+                _key: corvid_hub::HubAgentKey,
+            ) -> std::result::Result<(), (String, String)> {
+                Ok(())
+            }
+            fn acknowledge_attention(
+                &self,
+                _key: corvid_hub::HubAttentionKey,
+            ) -> std::result::Result<(), (String, String)> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        let ext_dir = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let p_dir = plugins_dir.join("corvid.hosts-only");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(
+            p_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.hosts-only",
+                "name": "Hosts Only",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "hosts-only" },
+                "permissions": ["read.hosts"]
+            }"#,
+        )
+        .unwrap();
+
+        let actions = Arc::new(NoopActions);
+        let (hub_server, hub_handle) =
+            corvid_hub::HubServer::new(&hub_dir, Uuid::new_v4(), Uuid::new_v4(), actions.clone())
+                .unwrap();
+        let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+        let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+        let hub_task = spawn(async move { hub_server.run(hub_stop_rx, Some(hub_ready_tx)).await });
+        hub_ready_rx.recv().await.unwrap();
+
+        let host_id = Uuid::new_v4();
+        hub_handle.set_host_connection(
+            host_id,
+            "local".into(),
+            corvid_hub::HostConnectionState::Ready,
+        );
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (ext_server, ext_handle, _events) =
+            ExtensionServer::new(&ext_dir, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        ext_handle.set_hub(hub_handle, actions);
+        let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+        let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+        let ext_task = spawn(async move { ext_server.run(ext_stop_rx, Some(ext_ready_tx)).await });
+        ext_ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&ext_dir).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "hello".into(),
+            Some("corvid.hosts-only".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+        writer
+            .envelope(&session.envelope(
+                Some("reg".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.hosts-only".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["read.hosts".into()],
+                    auth_token: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        let _ = reader.next_envelope().await.unwrap().unwrap();
+
+        // read.hosts allowed.
+        writer
+            .envelope(&session.envelope(Some("hosts".into()), Body::ListHubHosts(ListHubHosts {})))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::HubHostList(r)) if r.hosts.len() == 1
+        ));
+
+        // read.agents denied.
+        writer
+            .envelope(&session.envelope(
+                Some("agents".into()),
+                Body::ListHubAgents(ListHubAgents { host_id: None }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(e)) if e.code == "PermissionDenied"
+        ));
+
+        drop((writer, reader));
+        drop(ext_stop_tx);
+        drop(hub_stop_tx);
+        ext_task.await.unwrap().unwrap();
+        hub_task.await.unwrap().unwrap();
     }
 }

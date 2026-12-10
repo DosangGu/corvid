@@ -35,6 +35,7 @@ pub async fn refresh_profile(
     root: &Path,
     requested: Option<Scope>,
     extension_runtime_dir: Option<&Path>,
+    extension_auth_token: Option<&str>,
 ) -> Result<()> {
     let mut scopes = discover(root)?;
     let address_override = requested
@@ -85,6 +86,7 @@ pub async fn refresh_profile(
             &owner.config,
             Some(!any_visible),
             extension_runtime_dir,
+            extension_auth_token,
         )
         .await?
         .context("the shared Agent Deck did not start")?;
@@ -131,6 +133,7 @@ pub async fn ensure_current(
     config: &Config,
     start_if_missing: bool,
     extension_runtime_dir: Option<&Path>,
+    extension_auth_token: Option<&str>,
 ) -> Result<Option<Client>> {
     ensure_current_or_start(
         executable,
@@ -139,6 +142,7 @@ pub async fn ensure_current(
         config,
         start_if_missing.then_some(false),
         extension_runtime_dir,
+        extension_auth_token,
     )
     .await
 }
@@ -150,6 +154,7 @@ async fn ensure_current_or_start(
     config: &Config,
     background_if_missing: Option<bool>,
     extension_runtime_dir: Option<&Path>,
+    extension_auth_token: Option<&str>,
 ) -> Result<Option<Client>> {
     let executable = executable
         .canonicalize()
@@ -185,6 +190,35 @@ async fn ensure_current_or_start(
     wait_for_instance(&directory).await?;
 
     let mut command = Command::new(executable);
+    command.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XAUTHORITY",
+        "QT_QPA_PLATFORM",
+        "GDK_BACKEND",
+    ] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            command.env(var, val);
+        }
+    }
     command
         .arg("--state-dir")
         .arg(state)
@@ -202,6 +236,9 @@ async fn ensure_current_or_start(
             .arg("--extension-runtime-dir")
             .arg(dir)
             .env("CORVID_EXTENSION_RUNTIME_DIR", dir);
+    }
+    if let Some(token) = extension_auth_token {
+        command.env("CORVID_PLUGIN_AUTH_TOKEN", token);
     }
     let mut child = command
         .spawn()

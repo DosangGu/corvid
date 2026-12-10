@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use compio::io::util::Splittable;
 use compio::time::timeout;
-use corvid_extension_host::{PluginPermission, connect_extension};
+use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission, connect_extension};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, CallService, FocusDesktopTarget, PluginHttpHeader, PluginHttpRequest,
+    AgentRestoreMode, CallService, FocusDesktopTarget, HubAcknowledgeAttention, HubFocusAgent,
+    ListHubAgents, ListHubAttention, ListHubHosts, PluginHttpHeader, PluginHttpRequest,
     PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
     PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent, RegisterPlugin,
     RegisterService, RemoveToolbarItem, RequestSessionRestore,
-    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SubscribeService,
-    UpsertToolbarItem, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SubscribeHubEvents,
+    SubscribeService, UpsertToolbarItem, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
@@ -25,12 +27,14 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    FocusTarget, HostEvent, HttpHeader, HttpRequest, HttpResponse, LauncherPresentation,
-    RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall,
-    ServiceEvent, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
-    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    AgentInfo, AgentKey, AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader,
+    HttpRequest, HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
+    RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
+    ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
+
+const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
 
@@ -46,44 +50,59 @@ enum PendingReply {
     WorkspaceListDir(ReplyTx<WorkspaceListDirResponse>),
     WorkspaceGitQuery(ReplyTx<WorkspaceGitQueryResponse>),
     ScmPrQuery(ReplyTx<ScmPrQueryResponse>),
+    HubHosts(ReplyTx<Vec<HostInfo>>),
+    HubAgents(ReplyTx<Vec<AgentInfo>>),
+    HubAttention(ReplyTx<Vec<AttentionInfo>>),
+    HubEvents(ReplyTx<Vec<HubEvent>>),
 }
 
 impl PendingReply {
-    async fn fail_connection(self, message: String) {
-        let err = SdkError::Connection(message);
+    fn fail_with(self, err: SdkError) {
         match self {
             Self::Unit(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::Services(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::ServiceBytes(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::StorageGet(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::StorageSet(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::StorageDelete(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::Http(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::WorkspaceReadFile(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::WorkspaceListDir(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::WorkspaceGitQuery(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
             Self::ScmPrQuery(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
+            }
+            Self::HubHosts(tx) => {
+                let _ = tx.try_send(Err(err));
+            }
+            Self::HubAgents(tx) => {
+                let _ = tx.try_send(Err(err));
+            }
+            Self::HubAttention(tx) => {
+                let _ = tx.try_send(Err(err));
+            }
+            Self::HubEvents(tx) => {
+                let _ = tx.try_send(Err(err));
             }
         }
     }
@@ -173,6 +192,30 @@ enum HostCommand {
         request: ScmPrQueryRequest,
         reply: ReplyTx<ScmPrQueryResponse>,
     },
+    ListHubHosts {
+        reply: ReplyTx<Vec<HostInfo>>,
+    },
+    ListHubAgents {
+        host_id: Option<Uuid>,
+        reply: ReplyTx<Vec<AgentInfo>>,
+    },
+    ListHubAttention {
+        host_id: Option<Uuid>,
+        reply: ReplyTx<Vec<AttentionInfo>>,
+    },
+    SubscribeHubEvents {
+        topics: Vec<HubTopic>,
+        replay_initial: bool,
+        reply: ReplyTx<Vec<HubEvent>>,
+    },
+    HubFocusAgent {
+        key: AgentKey,
+        reply: ReplyTx<()>,
+    },
+    HubAcknowledgeAttention {
+        key: AttentionKey,
+        reply: ReplyTx<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -205,11 +248,12 @@ impl HostClient {
         requested_permissions: &[PluginPermission],
     ) -> Result<(Self, HostEventReceiver), SdkError> {
         let env = PluginEnv::from_env()?;
-        Self::connect(
+        Self::connect_with_token(
             &env.extension_runtime_dir,
             &env.plugin_id,
             &env.plugin_version,
             requested_permissions,
+            env.auth_token,
         )
     }
 
@@ -218,6 +262,25 @@ impl HostClient {
         plugin_id: &str,
         plugin_version: &str,
         requested_permissions: &[PluginPermission],
+    ) -> Result<(Self, HostEventReceiver), SdkError> {
+        let auth_token = std::env::var(ENV_PLUGIN_AUTH_TOKEN)
+            .ok()
+            .filter(|v| !v.is_empty());
+        Self::connect_with_token(
+            runtime_dir,
+            plugin_id,
+            plugin_version,
+            requested_permissions,
+            auth_token,
+        )
+    }
+
+    pub fn connect_with_token(
+        runtime_dir: &Path,
+        plugin_id: &str,
+        plugin_version: &str,
+        requested_permissions: &[PluginPermission],
+        auth_token: Option<String>,
     ) -> Result<(Self, HostEventReceiver), SdkError> {
         let runtime_dir = runtime_dir.to_path_buf();
         let plugin_id = plugin_id.to_owned();
@@ -228,25 +291,36 @@ impl HostClient {
             .collect();
 
         let (cmd_tx, cmd_rx) = async_channel::bounded::<HostCommand>(32);
+        let (stage_tx, stage_rx) = async_channel::unbounded::<HostEvent>();
         let (event_tx, event_rx) = async_channel::bounded::<HostEvent>(64);
         let (ready_tx, ready_rx) =
             async_channel::bounded::<Result<(Vec<PluginPermission>, bool), SdkError>>(1);
 
         corvid_async::task::worker("corvid-sdk-host", move |runtime| {
             runtime.block_on(async move {
+                let forward_task = corvid_async::task::spawn(async move {
+                    while let Ok(ev) = stage_rx.recv().await {
+                        if event_tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                });
                 if let Err(err) = run_host_session(
                     &runtime_dir,
                     &plugin_id,
                     &plugin_version,
                     requested,
+                    auth_token,
                     cmd_rx,
-                    event_tx,
+                    stage_tx,
                     &ready_tx,
                 )
                 .await
                 {
                     let _ = ready_tx.try_send(Err(err));
                 }
+                forward_task.abort();
+                let _ = forward_task.await;
             });
         })
         .map_err(|e| SdkError::Connection(e.to_string()))?;
@@ -699,13 +773,93 @@ impl HostClient {
         })
         .await
     }
+
+    pub fn list_hosts(&self) -> Result<Vec<HostInfo>, SdkError> {
+        self.call_sync(|reply| HostCommand::ListHubHosts { reply })
+    }
+
+    pub async fn list_hosts_async(&self) -> Result<Vec<HostInfo>, SdkError> {
+        self.call_async(|reply| HostCommand::ListHubHosts { reply })
+            .await
+    }
+
+    pub fn list_agents(&self, host_id: Option<Uuid>) -> Result<Vec<AgentInfo>, SdkError> {
+        self.call_sync(|reply| HostCommand::ListHubAgents { host_id, reply })
+    }
+
+    pub async fn list_agents_async(
+        &self,
+        host_id: Option<Uuid>,
+    ) -> Result<Vec<AgentInfo>, SdkError> {
+        self.call_async(|reply| HostCommand::ListHubAgents { host_id, reply })
+            .await
+    }
+
+    pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
+        self.call_sync(|reply| HostCommand::ListHubAttention { host_id, reply })
+    }
+
+    pub async fn list_attention_async(
+        &self,
+        host_id: Option<Uuid>,
+    ) -> Result<Vec<AttentionInfo>, SdkError> {
+        self.call_async(|reply| HostCommand::ListHubAttention { host_id, reply })
+            .await
+    }
+
+    pub fn subscribe_hub_events(
+        &self,
+        topics: &[HubTopic],
+        replay_initial: bool,
+    ) -> Result<Vec<HubEvent>, SdkError> {
+        let topics = topics.to_vec();
+        self.call_sync(|reply| HostCommand::SubscribeHubEvents {
+            topics,
+            replay_initial,
+            reply,
+        })
+    }
+
+    pub async fn subscribe_hub_events_async(
+        &self,
+        topics: &[HubTopic],
+        replay_initial: bool,
+    ) -> Result<Vec<HubEvent>, SdkError> {
+        let topics = topics.to_vec();
+        self.call_async(|reply| HostCommand::SubscribeHubEvents {
+            topics,
+            replay_initial,
+            reply,
+        })
+        .await
+    }
+
+    pub fn hub_focus_agent(&self, key: AgentKey) -> Result<(), SdkError> {
+        self.call_sync(|reply| HostCommand::HubFocusAgent { key, reply })
+    }
+
+    pub async fn hub_focus_agent_async(&self, key: AgentKey) -> Result<(), SdkError> {
+        self.call_async(|reply| HostCommand::HubFocusAgent { key, reply })
+            .await
+    }
+
+    pub fn hub_acknowledge_attention(&self, key: AttentionKey) -> Result<(), SdkError> {
+        self.call_sync(|reply| HostCommand::HubAcknowledgeAttention { key, reply })
+    }
+
+    pub async fn hub_acknowledge_attention_async(&self, key: AttentionKey) -> Result<(), SdkError> {
+        self.call_async(|reply| HostCommand::HubAcknowledgeAttention { key, reply })
+            .await
+    }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn run_host_session(
     runtime_dir: &Path,
     plugin_id: &str,
     plugin_version: &str,
     requested_permissions: Vec<String>,
+    auth_token: Option<String>,
     cmd_rx: async_channel::Receiver<HostCommand>,
     event_tx: async_channel::Sender<HostEvent>,
     ready_tx: &async_channel::Sender<Result<(Vec<PluginPermission>, bool), SdkError>>,
@@ -747,6 +901,7 @@ async fn run_host_session(
             plugin_id: plugin_id.to_owned(),
             plugin_version: plugin_version.to_owned(),
             requested_permissions,
+            auth_token,
         }),
     );
     timeout(COMMAND_TIMEOUT, writer.envelope(&reg_env))
@@ -795,11 +950,24 @@ async fn run_host_session(
         let _ = in_tx.send(None).await;
     });
 
-    let mut pending: HashMap<String, PendingReply> = HashMap::new();
+    let mut pending: HashMap<String, (Instant, PendingReply)> = HashMap::new();
     let mut next_req: u64 = 1;
 
     loop {
         corvid_async::select! {
+            _ = compio::time::sleep(Duration::from_secs(1)) => {
+                let now = Instant::now();
+                let expired_ids: Vec<String> = pending
+                    .iter()
+                    .filter(|(_, (deadline, _))| now >= *deadline)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in expired_ids {
+                    if let Some((_, reply)) = pending.remove(&id) {
+                        reply.fail_with(SdkError::Timeout);
+                    }
+                }
+            }
             incoming = in_rx.recv() => {
                 let Ok(Some(env)) = incoming else {
                     break;
@@ -808,12 +976,17 @@ async fn run_host_session(
                     break;
                 }
                 if let Some(req_id) = env.request_id.as_deref()
-                    && let Some(reply_tx) = pending.remove(req_id)
+                    && let Some((_, reply_tx)) = pending.remove(req_id)
                 {
                     match reply_tx {
                         PendingReply::Unit(tx) => {
                             let res = match env.body {
                                 Some(Body::Pong(_)) => Ok(()),
+                                Some(Body::HubActionResult(res)) if res.ok => Ok(()),
+                                Some(Body::HubActionResult(res)) => Err(SdkError::Protocol {
+                                    code: res.error_code.unwrap_or_else(|| "HubActionFailed".into()),
+                                    message: res.error_message.unwrap_or_else(|| "hub action failed".into()),
+                                }),
                                 Some(Body::Error(err)) => {
                                     Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
                                 }
@@ -822,7 +995,7 @@ async fn run_host_session(
                                     message: format!("unexpected ExtensionHost reply: {other:?}"),
                                 }),
                             };
-                            let _ = tx.send(res).await;
+                            let _ = tx.try_send(res);
                         }
                         PendingReply::Services(tx) => {
                             let res = match env.body {
@@ -1006,7 +1179,83 @@ async fn run_host_session(
                                     ),
                                 }),
                             };
-                            let _ = tx.send(res).await;
+                            let _ = tx.try_send(res);
+                        }
+                        PendingReply::HubHosts(tx) => {
+                            let res = match env.body {
+                                Some(Body::HubHostList(list)) => list
+                                    .hosts
+                                    .iter()
+                                    .map(corvid_hub::wire::host_from_wire)
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .map(|v| v.into_iter().map(Into::into).collect())
+                                    .map_err(SdkError::from_anyhow),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected HubHostList, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.try_send(res);
+                        }
+                        PendingReply::HubAgents(tx) => {
+                            let res = match env.body {
+                                Some(Body::HubAgentList(list)) => list
+                                    .agents
+                                    .iter()
+                                    .map(corvid_hub::wire::agent_from_wire)
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .map(|v| v.into_iter().map(Into::into).collect())
+                                    .map_err(SdkError::from_anyhow),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected HubAgentList, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.try_send(res);
+                        }
+                        PendingReply::HubAttention(tx) => {
+                            let res = match env.body {
+                                Some(Body::HubAttentionList(list)) => list
+                                    .attention
+                                    .iter()
+                                    .map(corvid_hub::wire::attention_from_wire)
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .map(|v| v.into_iter().map(Into::into).collect())
+                                    .map_err(SdkError::from_anyhow),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected HubAttentionList, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.try_send(res);
+                        }
+                        PendingReply::HubEvents(tx) => {
+                            let res = match env.body {
+                                Some(Body::HubEventBatch(batch)) => batch
+                                    .events
+                                    .iter()
+                                    .map(corvid_hub::wire::event_from_wire)
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .map(|v| v.into_iter().map(Into::into).collect())
+                                    .map_err(SdkError::from_anyhow),
+                                Some(Body::Error(err)) => {
+                                    Err(SdkError::from_anyhow(ProtocolFault::from_wire(&err).into()))
+                                }
+                                other => Err(SdkError::Protocol {
+                                    code: "UnexpectedReply".into(),
+                                    message: format!("expected HubEventBatch, got {other:?}"),
+                                }),
+                            };
+                            let _ = tx.try_send(res);
                         }
                     }
                     continue;
@@ -1014,9 +1263,9 @@ async fn run_host_session(
 
                 match env.body {
                     Some(Body::InvokePluginAction(act)) => {
-                        let _ = event_tx.send(HostEvent::ActionInvoked {
+                        let _ = event_tx.try_send(HostEvent::ActionInvoked {
                             action_id: act.action_id,
-                        }).await;
+                        });
                     }
                     Some(Body::OpenPluginSurface(open)) => {
                         let ack = session.envelope(
@@ -1024,11 +1273,11 @@ async fn run_host_session(
                             Body::PluginSurfaceOpened(PluginSurfaceOpened {}),
                         );
                         let _ = writer.envelope(&ack).await;
-                        let _ = event_tx.send(HostEvent::OpenSurface {
+                        let _ = event_tx.try_send(HostEvent::OpenSurface {
                             host_id: open.host_id.and_then(|s| Uuid::parse_str(&s).ok()),
                             controller_id: open.controller_id.and_then(|s| Uuid::parse_str(&s).ok()),
                             register_desktop: open.register_desktop,
-                        }).await;
+                        });
                     }
                     Some(Body::RetirePlugin(retire)) => {
                         let ack = session.envelope(
@@ -1036,36 +1285,47 @@ async fn run_host_session(
                             Body::PluginRetired(PluginRetired {}),
                         );
                         let _ = writer.envelope(&ack).await;
-                        let _ = event_tx.send(HostEvent::Retire {
+                        let _ = event_tx.try_send(HostEvent::Retire {
                             controller_id: retire.controller_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                        }).await;
+                        });
                         break;
                     }
                     Some(Body::ServiceCallRequest(req)) => {
-                        let _ = event_tx.send(HostEvent::ServiceCall(ServiceCall {
+                        let _ = event_tx.try_send(HostEvent::ServiceCall(ServiceCall {
                             call_id: req.call_id,
                             caller_plugin_id: req.caller_plugin_id,
                             service_id: req.service_id,
                             method: req.method,
                             payload_json: req.payload_json,
-                        })).await;
+                        }));
                     }
                     Some(Body::ServiceEventBatch(batch)) => {
                         for ev in batch.events {
-                            let _ = event_tx.send(HostEvent::ServiceEvent(ServiceEvent {
+                            let _ = event_tx.try_send(HostEvent::ServiceEvent(ServiceEvent {
                                 service_id: ev.service_id,
                                 topic: ev.topic,
                                 payload_json: ev.payload_json,
                                 sequence: ev.sequence,
-                            })).await;
+                            }));
                         }
                     }
                     Some(Body::ServiceProviderChanged(changed)) => {
-                        let _ = event_tx.send(HostEvent::ServiceProviderChanged {
+                        let _ = event_tx.try_send(HostEvent::ServiceProviderChanged {
                             service_id: changed.service_id,
                             available: changed.available,
                             provider_plugin_id: changed.provider_plugin_id,
-                        }).await;
+                        });
+                    }
+                    Some(Body::HubEventBatch(batch)) => {
+                        let events: Vec<HubEvent> = batch
+                            .events
+                            .iter()
+                            .filter_map(|item| corvid_hub::wire::event_from_wire(item).ok())
+                            .map(Into::into)
+                            .collect();
+                        if !events.is_empty() {
+                            let _ = event_tx.try_send(HostEvent::HubEvents(events));
+                        }
                     }
                     _ => {}
                 }
@@ -1293,13 +1553,55 @@ async fn run_host_session(
                         }),
                         PendingReply::ScmPrQuery(reply),
                     ),
+                    HostCommand::ListHubHosts { reply } => (
+                        Body::ListHubHosts(ListHubHosts {}),
+                        PendingReply::HubHosts(reply),
+                    ),
+                    HostCommand::ListHubAgents { host_id, reply } => (
+                        Body::ListHubAgents(ListHubAgents {
+                            host_id: host_id.map(|id| id.to_string()),
+                        }),
+                        PendingReply::HubAgents(reply),
+                    ),
+                    HostCommand::ListHubAttention { host_id, reply } => (
+                        Body::ListHubAttention(ListHubAttention {
+                            host_id: host_id.map(|id| id.to_string()),
+                        }),
+                        PendingReply::HubAttention(reply),
+                    ),
+                    HostCommand::SubscribeHubEvents {
+                        topics,
+                        replay_initial,
+                        reply,
+                    } => (
+                        Body::SubscribeHubEvents(SubscribeHubEvents {
+                            topics: topics
+                                .into_iter()
+                                .map(|t| corvid_protocol::wire::HubTopic::from(t) as i32)
+                                .collect(),
+                            replay_initial,
+                        }),
+                        PendingReply::HubEvents(reply),
+                    ),
+                    HostCommand::HubFocusAgent { key, reply } => (
+                        Body::HubFocusAgent(HubFocusAgent {
+                            key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
+                        }),
+                        PendingReply::Unit(reply),
+                    ),
+                    HostCommand::HubAcknowledgeAttention { key, reply } => (
+                        Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
+                            key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
+                        }),
+                        PendingReply::Unit(reply),
+                    ),
                     HostCommand::RespondServiceCall { .. } => unreachable!(),
                 };
-                pending.insert(req_id.clone(), reply);
+                pending.insert(req_id.clone(), (Instant::now() + SDK_RPC_TIMEOUT, reply));
                 let env = session.envelope(Some(req_id.clone()), body);
                 if let Err(err) = writer.envelope(&env).await {
-                    if let Some(reply) = pending.remove(&req_id) {
-                        reply.fail_connection(err.to_string()).await;
+                    if let Some((_, reply)) = pending.remove(&req_id) {
+                        reply.fail_with(SdkError::Connection(err.to_string()));
                     }
                     break;
                 }
@@ -1307,42 +1609,8 @@ async fn run_host_session(
         }
     }
 
-    for (_, reply) in pending.drain() {
-        match reply {
-            PendingReply::Unit(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::Services(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::ServiceBytes(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::StorageGet(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::StorageSet(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::StorageDelete(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::Http(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::WorkspaceReadFile(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::WorkspaceListDir(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::WorkspaceGitQuery(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-            PendingReply::ScmPrQuery(tx) => {
-                let _ = tx.send(Err(SdkError::Closed)).await;
-            }
-        }
+    for (_, (_, reply)) in pending.drain() {
+        reply.fail_with(SdkError::Closed);
     }
     drop(in_rx);
     reader_task.abort();

@@ -72,7 +72,15 @@ enum HubCommand {
 pub(crate) fn run(options: Options) -> Result<u32> {
     let client = match options.hub_runtime_dir.as_deref() {
         Some(dir) => HubClient::connect(dir, "corvid-cli")?,
-        None => HubClient::connect_default("corvid-cli")?,
+        None => {
+            if let Ok(desktop_dir) = corvid_protocol::paths::desktop_hub_runtime(None)
+                && let Ok(client) = HubClient::connect(desktop_dir.path(), "corvid-cli")
+            {
+                client
+            } else {
+                HubClient::connect_default("corvid-cli")?
+            }
+        }
     };
     let mut stdout = io::BufWriter::new(io::stdout().lock());
 

@@ -109,6 +109,7 @@ const BASE_ENV_ALLOWLIST: &[&str] = &[
     "LC_ALL",
     "LC_CTYPE",
     "TZ",
+    "XDG_CONFIG_HOME",
     #[cfg(windows)]
     "SYSTEMROOT",
     #[cfg(windows)]
@@ -148,7 +149,6 @@ const UI_SURFACE_ENV_ALLOWLIST: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
     "XDG_SESSION_TYPE",
-    "DBUS_SESSION_BUS_ADDRESS",
     "QT_QPA_PLATFORM",
     "GDK_BACKEND",
     "XAUTHORITY",

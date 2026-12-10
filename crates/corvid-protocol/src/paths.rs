@@ -297,6 +297,14 @@ pub fn extension_runtime(explicit: Option<PathBuf>) -> Result<RuntimePath> {
     scoped_runtime(&System, explicit, EXTENSION_RUNTIME_DIR, "ext")
 }
 
+pub fn desktop_hub_runtime(explicit: Option<PathBuf>) -> Result<RuntimePath> {
+    scoped_runtime(&System, explicit, HUB_RUNTIME_DIR, "desktop-hub")
+}
+
+pub fn desktop_extension_runtime(explicit: Option<PathBuf>) -> Result<RuntimePath> {
+    scoped_runtime(&System, explicit, EXTENSION_RUNTIME_DIR, "desktop-ext")
+}
+
 fn scoped_runtime(
     inputs: &impl PathInputs,
     explicit: Option<PathBuf>,

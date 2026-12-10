@@ -149,6 +149,41 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         [HubEvent::HostStateChanged(rec)] if rec.host_id == host_b && rec.connection == HostConnectionState::Connecting
     ));
 
+    drop(stream);
+
+    // Subscribing with >256 initial events chunks replay across multiple HubEventBatch frames.
+    let bulk_host = Uuid::new_v4();
+    let bulk_epoch = Uuid::new_v4();
+    let mut bulk_agents = BTreeMap::new();
+    for i in 0..300 {
+        let ag = sample_agent(bulk_host, bulk_epoch, Uuid::new_v4(), &format!("p-{i}"));
+        bulk_agents.insert(ag.key, ag);
+    }
+    handle.upsert_host_snapshot(
+        bulk_host,
+        "bulk".to_owned(),
+        HostSnapshot {
+            epoch: bulk_epoch,
+            sequence: 1,
+            agents: bulk_agents,
+            attention: BTreeMap::new(),
+        },
+    );
+    let bulk_sub_client = HubClient::connect(&runtime, "bulk-sub").await.unwrap();
+    let (bulk_initial, mut bulk_stream) = bulk_sub_client
+        .subscribe_events(vec![HubTopic::Agents], true)
+        .await
+        .unwrap();
+    assert_eq!(bulk_initial.len(), 256);
+    let rest = bulk_stream.next_batch().await.unwrap().unwrap();
+    assert_eq!(
+        bulk_initial.len() + rest.len(),
+        257,
+        "initial={} rest={}",
+        bulk_initial.len(),
+        rest.len()
+    );
+
     drop(stop_tx);
     server_task.await.unwrap().unwrap();
 }

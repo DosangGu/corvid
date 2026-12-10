@@ -58,6 +58,7 @@ pub struct Settings {
     #[cfg(windows)]
     pub pipe_instance: String,
     pub extension_runtime_dir: Option<PathBuf>,
+    pub extension_auth_token: Option<String>,
 }
 
 impl From<PathBuf> for Settings {
@@ -67,6 +68,7 @@ impl From<PathBuf> for Settings {
             #[cfg(windows)]
             pipe_instance: "main".into(),
             extension_runtime_dir: None,
+            extension_auth_token: None,
         }
     }
 }
@@ -94,6 +96,7 @@ async fn open(
             config,
             true,
             settings.extension_runtime_dir.as_deref(),
+            settings.extension_auth_token.as_deref(),
         )
         .await?
         .context("Agent Deck was not started")?;
@@ -109,6 +112,7 @@ async fn open(
             config,
             true,
             settings.extension_runtime_dir.as_deref(),
+            settings.extension_auth_token.as_deref(),
         )
         .await?
         .context("Agent Deck was not started")?;
@@ -208,6 +212,7 @@ impl Settings {
                     &config,
                     false,
                     self.extension_runtime_dir.as_deref(),
+                    self.extension_auth_token.as_deref(),
                 )
                 .await?;
                 Ok::<_, anyhow::Error>(())
@@ -232,6 +237,7 @@ impl Settings {
             &self.state,
             None,
             self.extension_runtime_dir.as_deref(),
+            self.extension_auth_token.as_deref(),
         )
         .await
     }

@@ -40,6 +40,11 @@ impl ExtensionHostSettings {
         self
     }
 
+    pub fn with_extension_auth_token(mut self, token: String) -> Self {
+        self.0.extension_auth_token = Some(token);
+        self
+    }
+
     pub fn extension_runtime_dir(&self) -> Option<&Path> {
         self.0.extension_runtime_dir.as_deref()
     }

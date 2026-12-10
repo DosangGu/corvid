@@ -141,6 +141,7 @@ impl DaemonPlugins {
             epoch,
         )?;
         ext_handle.set_mediator(Arc::new(DaemonMediator { metadata }));
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
 
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
         let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
@@ -185,10 +186,11 @@ impl DaemonPlugins {
         publish_snapshot(&workspaces, &hub_handle, host_id, epoch).await;
 
         let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let ext_handle_sup = ext_handle.clone();
         let runtime_task = compio::runtime::spawn(async move {
-            let supervisor = Arc::new(Mutex::new(PluginSupervisor::with_scope(
-                PluginScope::Remote,
-            )));
+            let mut sup = PluginSupervisor::with_scope(PluginScope::Remote);
+            sup.set_extension_handle(ext_handle_sup);
+            let supervisor = Arc::new(Mutex::new(sup));
 
             let init_supervisor = Arc::clone(&supervisor);
             let init_registry = current_registry.clone();
@@ -531,13 +533,19 @@ mod tests {
         std::fs::create_dir_all(&runtime_path)?;
         std::fs::create_dir_all(&plugins_dir)?;
 
-        let remote_marker = runtime_path.join("ext").join("remote-marker.txt");
-        let local_marker = runtime_path.join("ext").join("local-marker.txt");
+        let remote_marker = runtime_path
+            .join("plugin-data")
+            .join("community.remote-worker")
+            .join("remote-marker.txt");
+        let local_marker = runtime_path
+            .join("plugin-data")
+            .join("community.local-only")
+            .join("local-marker.txt");
 
         let write_plugin = |folder: &str,
                             id: &str,
                             scope_json: &str,
-                            marker: &Path|
+                            marker_name: &str|
          -> Result<()> {
             let pdir = plugins_dir.join(folder);
             std::fs::create_dir_all(&pdir)?;
@@ -545,8 +553,7 @@ mod tests {
             std::fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$$\" \"$CORVID_EXTENSION_RUNTIME_DIR\" \"$CORVID_HUB_RUNTIME_DIR\" > \"{}\"\nsleep 30\n",
-                    marker.display()
+                    "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$$\" \"$CORVID_EXTENSION_RUNTIME_DIR\" \"$CORVID_HUB_RUNTIME_DIR\" > \"$CORVID_PLUGIN_DATA_DIR/{marker_name}\"\nsleep 30\n",
                 ),
             )?;
             let mut perms = std::fs::metadata(&script)?.permissions();
@@ -577,13 +584,13 @@ mod tests {
             "remote-worker",
             "community.remote-worker",
             r#"["remote"]"#,
-            &remote_marker,
+            "remote-marker.txt",
         )?;
         write_plugin(
             "local-only",
             "community.local-only",
             r#"["local"]"#,
-            &local_marker,
+            "local-marker.txt",
         )?;
 
         let state = RuntimeDir::create_all(&state_path)?;
@@ -611,8 +618,7 @@ mod tests {
                 && let Some((pid_str, rest)) = content.trim().split_once('|')
                 && let Ok(pid) = pid_str.parse::<i32>()
             {
-                assert!(rest.contains(runtime_path.join("ext").to_string_lossy().as_ref()));
-                assert!(rest.contains(runtime_path.join("hub").to_string_lossy().as_ref()));
+                assert_eq!(rest, format!("{}|", runtime_path.join("ext").display()));
                 initial_pid = Some(pid);
                 break;
             }
@@ -685,7 +691,10 @@ mod tests {
         std::fs::create_dir_all(&runtime_path)?;
         std::fs::create_dir_all(&plugin_dir)?;
 
-        let marker = runtime_path.join("ext").join("build-marker.txt");
+        let marker = runtime_path
+            .join("plugin-data")
+            .join("community.remote-worker")
+            .join("build-marker.txt");
         let script = plugin_dir.join("run.sh");
         let write_script = |build_tag: &str| -> Result<()> {
             std::fs::write(

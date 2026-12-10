@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,24 +71,43 @@ pub(crate) fn is_sensitive_relative_path(relative_path: &str) -> bool {
         .filter(|s| !s.is_empty() && *s != ".")
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let mut seen_git = false;
     for (idx, part) in parts.iter().enumerate() {
         if part == ".env"
             || part.starts_with(".env.")
+            || part == ".envrc"
             || part == ".npmrc"
             || part == ".netrc"
+            || part == ".pypirc"
+            || part == ".dockercfg"
             || part == ".git-credentials"
             || part == "credentials.json"
             || part == "id_rsa"
+            || part == "id_dsa"
             || part == "id_ed25519"
+            || part == "id_ed25519_sk"
             || part == "id_ecdsa"
+            || part == "id_ecdsa_sk"
             || part.ends_with(".pem")
             || part.ends_with(".key")
             || part.ends_with(".p12")
             || part.ends_with(".pfx")
+            || part.ends_with(".ppk")
         {
             return true;
         }
-        if part == ".git" && parts.get(idx + 1).is_some_and(|next| next == "config") {
+        if part == ".aws" && parts.get(idx + 1).is_some_and(|next| next == "credentials") {
+            return true;
+        }
+        if part == ".kube" && parts.get(idx + 1).is_some_and(|next| next == "config") {
+            return true;
+        }
+        if part == ".docker" && parts.get(idx + 1).is_some_and(|next| next == "config.json") {
+            return true;
+        }
+        if part == ".git" {
+            seen_git = true;
+        } else if seen_git && part == "config" {
             return true;
         }
     }
@@ -123,10 +142,15 @@ pub(crate) fn confine_workspace_path(
             &sanitize_fault_message(&format!("path inaccessible: {err}")),
         )
     })?;
-    if !canonical.starts_with(root) {
+    let rel_canonical = canonical
+        .strip_prefix(root)
+        .map_err(|_| ProtocolFault::new("PermissionDenied", "path escapes workspace root"))?;
+    if !rel_canonical.as_os_str().is_empty()
+        && is_sensitive_relative_path(&rel_canonical.to_string_lossy())
+    {
         return Err(ProtocolFault::new(
             "PermissionDenied",
-            "path escapes workspace root",
+            "access to sensitive credential or environment files is denied",
         ));
     }
     Ok(canonical)
@@ -137,7 +161,30 @@ pub(crate) fn read_workspace_file(
     req: &WorkspaceReadFileRequest,
 ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
     let target = confine_workspace_path(root, &req.relative_path, false)?;
-    let meta = fs::metadata(&target)
+    let max_bytes = req
+        .max_bytes
+        .map_or(DEFAULT_READ_BYTES, |n| n as usize)
+        .clamp(1, MAX_WORKSPACE_READ_BYTES);
+    let offset = req.offset.unwrap_or(0);
+
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&target)
+                .map_err(|err| ProtocolFault::new("NotFound", &format!("open failed: {err}")))?
+        }
+        #[cfg(not(unix))]
+        {
+            fs::File::open(&target)
+                .map_err(|err| ProtocolFault::new("NotFound", &format!("open failed: {err}")))?
+        }
+    };
+    let meta = file
+        .metadata()
         .map_err(|err| ProtocolFault::new("NotFound", &format!("stat failed: {err}")))?;
     if !meta.is_file() {
         return Err(ProtocolFault::new(
@@ -146,14 +193,6 @@ pub(crate) fn read_workspace_file(
         ));
     }
     let total_bytes = meta.len();
-    let offset = req.offset.unwrap_or(0);
-    let max_bytes = req
-        .max_bytes
-        .map_or(DEFAULT_READ_BYTES, |n| n as usize)
-        .clamp(1, MAX_WORKSPACE_READ_BYTES);
-
-    let mut file = File::open(&target)
-        .map_err(|err| ProtocolFault::new("NotFound", &format!("open failed: {err}")))?;
     if offset > 0 {
         file.seek(SeekFrom::Start(offset))
             .map_err(|err| ProtocolFault::new("InvalidArgument", &format!("seek failed: {err}")))?;
@@ -208,7 +247,12 @@ pub(crate) fn list_workspace_dir(
         let Ok(canonical) = dunce::canonicalize(entry.path()) else {
             continue;
         };
-        if !canonical.starts_with(root) {
+        let Ok(rel_canonical) = canonical.strip_prefix(root) else {
+            continue;
+        };
+        if !rel_canonical.as_os_str().is_empty()
+            && is_sensitive_relative_path(&rel_canonical.to_string_lossy())
+        {
             continue;
         }
         let Ok(meta) = fs::metadata(&canonical) else {
@@ -256,18 +300,31 @@ fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<(), ProtocolFau
                 | "--textconv"
                 | "--output"
                 | "-o"
+                | "--orderfile"
+                | "-O"
                 | "--upload-pack"
                 | "--receive-pack"
                 | "--no-index"
                 | "--paginate"
                 | "--filter"
+                | "--show-signature"
         ) || (arg.starts_with("-c") && arg.len() > 2)
             || (arg.starts_with("-o") && arg.len() > 2)
+            || (arg.starts_with("-O") && arg.len() > 2)
         {
             return Err(ProtocolFault::new(
                 "PermissionDenied",
                 &sanitize_fault_message(&format!("git flag '{flag}' is not permitted")),
             ));
+        }
+        if matches!(op, "show" | "diff") && !arg.starts_with('-') {
+            let path_part = arg.split_once(':').map_or(arg.as_str(), |(_, p)| p);
+            if is_sensitive_relative_path(arg) || is_sensitive_relative_path(path_part) {
+                return Err(ProtocolFault::new(
+                    "PermissionDenied",
+                    "access to sensitive credential or environment files via git is denied",
+                ));
+            }
         }
         if op == "branch" {
             let is_mutating_long = matches!(
@@ -315,7 +372,11 @@ pub(crate) fn query_workspace_git(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.current_dir(root).arg("--no-pager").arg(&req.op);
+    cmd.current_dir(root)
+        .env("GIT_CEILING_DIRECTORIES", root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-pager", "-c", "core.fsmonitor=false"])
+        .arg(&req.op);
     if matches!(req.op.as_str(), "diff" | "show" | "log") {
         cmd.args(["--no-ext-diff", "--no-textconv"]);
     } else if req.op == "branch" {
@@ -351,12 +412,14 @@ pub(crate) fn query_workspace_git(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader_handle.join();
                 return Err(ProtocolFault::new(
                     "Timeout",
                     "git command timed out on target host",
                 ));
             }
             Err(err) => {
+                let _ = reader_handle.join();
                 return Err(ProtocolFault::new(
                     "Internal",
                     &format!("waiting for git failed: {err}"),
@@ -403,12 +466,25 @@ mod tests {
         assert!(confine_workspace_path(&root, ".env.local", false).is_err());
         assert!(confine_workspace_path(&root, "cert.pem", false).is_err());
         assert!(confine_workspace_path(&root, ".git/config", false).is_err());
+        fs::create_dir_all(ws.join(".git/modules/sub")).unwrap();
+        fs::write(ws.join(".git/modules/sub/config"), b"[core]\n").unwrap();
+        fs::create_dir_all(ws.join(".aws")).unwrap();
+        fs::write(ws.join(".aws/credentials"), b"secret\n").unwrap();
+        fs::create_dir_all(ws.join(".kube")).unwrap();
+        fs::write(ws.join(".kube/config"), b"token\n").unwrap();
+        fs::write(ws.join("id_ed25519_sk"), b"key\n").unwrap();
+        assert!(confine_workspace_path(&root, ".git/modules/sub/config", false).is_err());
+        assert!(confine_workspace_path(&root, ".aws/credentials", false).is_err());
+        assert!(confine_workspace_path(&root, ".kube/config", false).is_err());
+        assert!(confine_workspace_path(&root, "id_ed25519_sk", false).is_err());
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.join("leak.txt"), ws.join("escape_link.txt"))
                 .unwrap();
             assert!(confine_workspace_path(&root, "escape_link.txt", false).is_err());
+            std::os::unix::fs::symlink(ws.join(".env"), ws.join("env_link.txt")).unwrap();
+            assert!(confine_workspace_path(&root, "env_link.txt", false).is_err());
         }
 
         let resp = read_workspace_file(
@@ -456,6 +532,11 @@ mod tests {
         assert!(validate_git_op_and_args("log", &["--git-dir=/tmp/x".into()]).is_err());
         assert!(validate_git_op_and_args("show", &["--output=/tmp/x".into()]).is_err());
         assert!(validate_git_op_and_args("show", &["-o/tmp/x".into()]).is_err());
+        assert!(validate_git_op_and_args("diff", &["-O/tmp/x".into()]).is_err());
+        assert!(validate_git_op_and_args("diff", &["--orderfile=/tmp/x".into()]).is_err());
+        assert!(validate_git_op_and_args("show", &["--show-signature".into()]).is_err());
+        assert!(validate_git_op_and_args("show", &["HEAD:.env".into()]).is_err());
+        assert!(validate_git_op_and_args("diff", &["--".into(), ".env".into()]).is_err());
         assert!(validate_git_op_and_args("branch", &["-D".into(), "main".into()]).is_err());
         assert!(
             validate_git_op_and_args("branch", &["-m".into(), "a".into(), "b".into()]).is_err()

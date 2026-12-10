@@ -37,13 +37,20 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 || seg[0] == 0x2002
                 // Teredo 2001:0000::/32
                 || (seg[0] == 0x2001 && seg[1] == 0x0000)
+                // Deprecated IPv4-compatible IPv6 ::a.b.c.d
+                || seg[0..6] == [0; 6]
+                // SIIT IPv4-translated ::ffff:0:0/96
+                || (seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
+                // Discard-Only 100::/64
+                || (seg[0] == 0x0100 && seg[1..4] == [0; 3])
         }
     }
 }
 
 fn is_non_public_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
-    v4.is_loopback()
+    octets[0] == 0
+        || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
@@ -51,8 +58,14 @@ fn is_non_public_v4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         // Carrier-grade NAT 100.64.0.0/10
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        // IETF Protocol Assignments 192.0.0.0/24 & TEST-NET-1 192.0.2.0/24
+        || (octets[0] == 192 && octets[1] == 0 && matches!(octets[2], 0 | 2))
         // Benchmarking 198.18.0.0/15
         || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+        // TEST-NET-2 198.51.100.0/24
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        // TEST-NET-3 203.0.113.0/24
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
         // Documentation / test nets & reserved 240.0.0.0/4
         || octets[0] >= 240
 }
@@ -135,7 +148,11 @@ fn validate_header(header: &PluginHttpHeader) -> Result<(), ProtocolFault> {
         ));
     }
     let lower = name.to_ascii_lowercase();
-    if lower == "host" || lower.starts_with("proxy-") || lower == "connection" {
+    if matches!(
+        lower.as_str(),
+        "host" | "connection" | "content-length" | "transfer-encoding" | "upgrade" | "te"
+    ) || lower.starts_with("proxy-")
+    {
         return Err(ProtocolFault::new(
             "PermissionDenied",
             &format!("header '{name}' cannot be overridden"),
@@ -206,6 +223,8 @@ pub fn execute_http_proxy(
         cmd.creation_flags(0x0800_0000);
     }
     cmd.args([
+        "--disable",
+        "--globoff",
         "--silent",
         "--show-error",
         "--noproxy",
@@ -229,8 +248,12 @@ pub fn execute_http_proxy(
     .arg(&headers_path);
 
     for h in &req.headers {
-        cmd.arg("--header")
-            .arg(format!("{}: {}", h.name.trim(), h.value));
+        let header_arg = if h.value.is_empty() {
+            format!("{};", h.name.trim())
+        } else {
+            format!("{}: {}", h.name.trim(), h.value)
+        };
+        cmd.arg("--header").arg(header_arg);
     }
     if !req.body.is_empty() {
         cmd.args(["--data-binary", "@-"]);
@@ -289,6 +312,8 @@ pub fn execute_http_proxy(
                 if let Some(h) = stdin_handle {
                     let _ = h.join();
                 }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ProtocolFault::new(
                     "Timeout",
                     "HTTP proxy request timed out",
@@ -298,6 +323,8 @@ pub fn execute_http_proxy(
                 if let Some(h) = stdin_handle {
                     let _ = h.join();
                 }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ProtocolFault::new(
                     "NetworkError",
                     &sanitize_fault_message(&format!("HTTP proxy wait failed: {err}")),
@@ -329,9 +356,21 @@ pub fn execute_http_proxy(
         )
     })?;
     let mut raw_headers_bytes = Vec::new();
-    let _ = header_file
-        .take(MAX_HTTP_RESPONSE_HEADER_BYTES as u64)
-        .read_to_end(&mut raw_headers_bytes);
+    header_file
+        .take((MAX_HTTP_RESPONSE_HEADER_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw_headers_bytes)
+        .map_err(|err| {
+            ProtocolFault::new(
+                "NetworkError",
+                &sanitize_fault_message(&format!("failed to read HTTP response headers: {err}")),
+            )
+        })?;
+    if raw_headers_bytes.len() > MAX_HTTP_RESPONSE_HEADER_BYTES {
+        return Err(ProtocolFault::new(
+            "NetworkError",
+            "HTTP response headers exceeded limit",
+        ));
+    }
     let raw_headers = String::from_utf8_lossy(&raw_headers_bytes);
     let (status, headers) = parse_final_http_response_headers(&raw_headers)?;
 
@@ -407,6 +446,14 @@ mod tests {
         assert!(is_non_public_ip("64:ff9b::127.0.0.1".parse().unwrap()));
         assert!(is_non_public_ip("2002:7f00:0001::1".parse().unwrap()));
         assert!(is_non_public_ip("2001::1".parse().unwrap()));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+        assert!(is_non_public_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("100::1".parse().unwrap()));
         assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
@@ -448,11 +495,23 @@ mod tests {
         bad_port.url = "https://api.github.com:8443/".into();
         assert!(validate_http_request(&bad_port, &allowed).is_err());
 
-        let mut bad_header = ok_req;
+        let mut bad_header = ok_req.clone();
         bad_header.headers.push(PluginHttpHeader {
             name: "Host".into(),
             value: "evil.com".into(),
         });
         assert!(validate_http_request(&bad_header, &allowed).is_err());
+
+        for forbidden_name in ["Content-Length", "Transfer-Encoding", "Upgrade", "TE"] {
+            let mut bad_req = ok_req.clone();
+            bad_req.headers.push(PluginHttpHeader {
+                name: forbidden_name.into(),
+                value: "1".into(),
+            });
+            assert!(
+                validate_http_request(&bad_req, &allowed).is_err(),
+                "expected forbidden header {forbidden_name} to be rejected"
+            );
+        }
     }
 }

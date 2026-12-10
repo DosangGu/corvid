@@ -297,25 +297,25 @@ fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<WinCh
 }
 
 pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
+    if policy.fallback == SandboxFallback::FailClosed {
+        bail!(
+            "Windows AppContainer/Low-Integrity sandbox is not yet available for untrusted plugin '{}'",
+            policy.plugin_id
+        );
+    }
     let job = create_kill_on_close_job()?;
 
     match try_spawn_restricted(policy, &job) {
         Ok(child) => Ok(SandboxedChild {
             child,
             status: SandboxStatus {
-                mode: SandboxEnforceMode::Enforced,
+                mode: SandboxEnforceMode::Degraded,
                 backend: "restricted-token+job".to_owned(),
                 detail: Some("Windows RestrictedToken (DISABLE_MAX_PRIVILEGE) + Job".to_owned()),
             },
             _job_handle: Some(job),
         }),
         Err(err) => {
-            if policy.fallback == SandboxFallback::FailClosed {
-                bail!(
-                    "Windows restricted-token sandbox failed for untrusted plugin '{}': {err}",
-                    policy.plugin_id
-                );
-            }
             let mut cmd = Command::new(&policy.executable_path);
             cmd.args(&policy.args);
             cmd.creation_flags(CREATE_NO_WINDOW);

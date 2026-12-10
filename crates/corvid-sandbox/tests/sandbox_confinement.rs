@@ -44,12 +44,41 @@ fn run_child_probe_if_requested() -> bool {
     let tcp_bind_ok = std::net::TcpListener::bind("127.0.0.1:0").is_ok();
     report.push(format!("tcp_bind_ok={tcp_bind_ok}"));
 
-    // 6. Attempt to connect to Unix domain socket in runtime_dir (Unix only).
+    // 6. Attempt to connect to Unix domain socket in runtime_dir, unlink it, or bind a new socket (Unix only).
     #[cfg(unix)]
     {
         let sock_path = PathBuf::from(std::env::var_os("CORVID_PROBE_UNIX_SOCK").expect("sock"));
         let unix_ok = std::os::unix::net::UnixStream::connect(&sock_path).is_ok();
         report.push(format!("unix_connect_ok={unix_ok}"));
+
+        let unix_unlink_ok = std::fs::remove_file(&sock_path).is_ok();
+        report.push(format!("unix_unlink_ok={unix_unlink_ok}"));
+
+        if let Some(parent) = sock_path.parent() {
+            let unix_bind_ok =
+                std::os::unix::net::UnixListener::bind(parent.join("evil.sock")).is_ok();
+            report.push(format!("unix_bind_ok={unix_bind_ok}"));
+        }
+    }
+
+    // 7. Verify XDG_CONFIG_HOME is preserved and io_uring_setup is blocked on Linux.
+    let xdg_preserved = std::env::var_os("XDG_CONFIG_HOME").is_some();
+    report.push(format!("xdg_config_preserved={xdg_preserved}"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                425, /* SYS_io_uring_setup */
+                1u32,
+                std::ptr::null_mut::<u8>(),
+            )
+        };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        report.push(format!(
+            "io_uring_blocked={}",
+            rc < 0 && err == Some(libc::EPERM)
+        ));
     }
 
     std::fs::write(data_dir.join("report.txt"), report.join("\n"))
@@ -84,11 +113,12 @@ fn sandbox_enforces_env_scrub_and_confinement() {
         std::os::unix::net::UnixListener::bind(&sock_path).unwrap()
     };
 
-    // Set sensitive env vars in parent process to confirm scrubbing.
+    // Set sensitive env vars in parent process to confirm scrubbing, and XDG_CONFIG_HOME to confirm preservation.
     unsafe {
         std::env::set_var("GITHUB_TOKEN", "ghp_secret_test");
         std::env::set_var("OPENAI_API_KEY", "sk-secret-test");
         std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws-secret-test");
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/corvid-xdg-test");
     }
 
     let exe = std::env::current_exe().unwrap();
@@ -158,6 +188,11 @@ fn sandbox_enforces_env_scrub_and_confinement() {
         "child could not read extra_ro_dirs:\n{report}"
     );
 
+    assert!(
+        report.contains("xdg_config_preserved=true"),
+        "XDG_CONFIG_HOME was scrubbed:\n{report}"
+    );
+
     #[cfg(target_os = "linux")]
     if status.mode == SandboxEnforceMode::Enforced {
         assert!(
@@ -171,6 +206,18 @@ fn sandbox_enforces_env_scrub_and_confinement() {
         assert!(
             report.contains("unix_connect_ok=true"),
             "sandbox blocked AF_UNIX in runtime_dir:\n{report}"
+        );
+        assert!(
+            report.contains("unix_unlink_ok=false"),
+            "Landlock allowed unlinking socket in runtime_dir:\n{report}"
+        );
+        assert!(
+            report.contains("unix_bind_ok=false"),
+            "Landlock allowed binding new socket in runtime_dir:\n{report}"
+        );
+        assert!(
+            report.contains("io_uring_blocked=true"),
+            "seccomp failed to block io_uring_setup:\n{report}"
         );
     }
 
@@ -187,6 +234,14 @@ fn sandbox_enforces_env_scrub_and_confinement() {
         assert!(
             report.contains("unix_connect_ok=true"),
             "Seatbelt blocked AF_UNIX in runtime_dir:\n{report}"
+        );
+        assert!(
+            report.contains("unix_unlink_ok=false"),
+            "Seatbelt allowed unlinking socket in runtime_dir:\n{report}"
+        );
+        assert!(
+            report.contains("unix_bind_ok=false"),
+            "Seatbelt allowed binding new socket in runtime_dir:\n{report}"
         );
     }
 

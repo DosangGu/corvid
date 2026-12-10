@@ -69,7 +69,7 @@ pub async fn accept_loop(
                 accepted = listener.accept() => accepted?,
             };
             let Some(stream) = stream else {
-                break;
+                continue;
             };
             on_accept(stream);
         }

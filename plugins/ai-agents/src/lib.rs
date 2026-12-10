@@ -117,6 +117,12 @@ pub fn run_with_client_and_hub(
                     }
                 })?,
         );
+    } else if let Ok(initial) = client.subscribe_hub_events(
+        &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+        true,
+    ) {
+        let mut guard = engine.lock().expect("agent state engine lock");
+        guard.apply_hub_events(&initial);
     }
 
     while let Some(event) = events.next() {
@@ -135,6 +141,24 @@ pub fn run_with_client_and_hub(
             HostEvent::ServiceCall(call) => {
                 let catalog = load_catalog(providers_dir.as_deref());
                 handle_service_call(&client, &engine, &catalog, &call)?;
+            }
+            HostEvent::HubEvents(batch) => {
+                let snapshot = {
+                    let mut guard = engine.lock().expect("agent state engine lock");
+                    if !guard.apply_hub_events(&batch) {
+                        None
+                    } else {
+                        let catalog = load_catalog(providers_dir.as_deref());
+                        Some(guard.snapshot(&catalog, now_unix_ms()))
+                    }
+                };
+                if let Some(snapshot) = snapshot {
+                    let _ = client.publish_service_event_json(
+                        AI_AGENTS_SERVICE_ID,
+                        TOPIC_AGENTS_UPDATED,
+                        &snapshot,
+                    );
+                }
             }
             HostEvent::Retire { .. } => break,
             HostEvent::OpenSurface { .. }

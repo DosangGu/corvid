@@ -385,3 +385,39 @@ fn macos_resolution_is_read_only_and_preparation_checks_the_boot_parent() {
     symlink(other, parent).unwrap();
     assert!(MacOs::runtime(&inputs, None).unwrap().prepare().is_err());
 }
+
+#[test]
+fn desktop_hub_and_extension_runtime_dirs_do_not_collide_with_daemon() {
+    let inputs = Inputs {
+        env: &[("XDG_RUNTIME_DIR", "/run/user/1000"), ("HOME", "/home")],
+        boot: Some(FIRST_BOOT),
+        ..Default::default()
+    };
+    let daemon_hub = scoped_runtime(&inputs, None, HUB_RUNTIME_DIR, "hub").unwrap();
+    let desktop_hub = scoped_runtime(&inputs, None, HUB_RUNTIME_DIR, "desktop-hub").unwrap();
+    let daemon_ext = scoped_runtime(&inputs, None, EXTENSION_RUNTIME_DIR, "ext").unwrap();
+    let desktop_ext = scoped_runtime(&inputs, None, EXTENSION_RUNTIME_DIR, "desktop-ext").unwrap();
+    assert_ne!(daemon_hub.path(), desktop_hub.path());
+    assert_ne!(daemon_ext.path(), desktop_ext.path());
+
+    let env_inputs = Inputs {
+        user_runtime: Some("/run/user/1000"),
+        env: &[
+            (HUB_RUNTIME_DIR, "/custom/hub"),
+            (EXTENSION_RUNTIME_DIR, "/custom/ext"),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        scoped_runtime(&env_inputs, None, HUB_RUNTIME_DIR, "desktop-hub")
+            .unwrap()
+            .path(),
+        Path::new("/custom/hub")
+    );
+    assert_eq!(
+        scoped_runtime(&env_inputs, None, EXTENSION_RUNTIME_DIR, "desktop-ext")
+            .unwrap()
+            .path(),
+        Path::new("/custom/ext")
+    );
+}
