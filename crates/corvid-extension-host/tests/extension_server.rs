@@ -1,0 +1,1651 @@
+#![cfg(feature = "plugin-runtime")]
+
+use std::sync::Arc;
+
+use compio::io::util::Splittable;
+use compio::runtime::spawn;
+use corvid_extension_host::discovery::discover_in_dirs;
+use corvid_extension_host::host::ExtensionRegistry;
+use corvid_extension_host::server::{
+    ExtensionHostEvent, ExtensionHostMediator, ExtensionServer, connect_extension,
+};
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::{
+    AgentRestoreMode, FocusDesktopTarget, InvokePluginAction, RegisterPlugin, RemoveToolbarItem,
+    ScmPrQueryRequest, ScmPrQueryResponse, ServiceResponse, UpsertToolbarItem,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+};
+use corvid_protocol::{
+    CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, PeerRole,
+    ProtocolFault, check_hello_result, hello,
+};
+use uuid::Uuid;
+
+fn sample_agent_deck_json() -> &'static str {
+    r#"{
+        "schema_version": 1,
+        "id": "corvid.agent-deck",
+        "name": "Agent Deck",
+        "version": "0.13.3",
+        "publisher": "corvid",
+        "trust": "bundled",
+        "kind": ["ui-surface", "background-service"],
+        "min_corvid_version": "0.13.0",
+        "entrypoint": {
+            "unix": "corvid-agent-deck",
+            "windows": "corvid-agent-deck.exe",
+            "macos_app": "Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck",
+            "args": ["--plugin-host"]
+        },
+        "permissions": [
+            "read.hosts",
+            "read.agents",
+            "read.attention",
+            "action.focus",
+            "action.ack_attention",
+            "ui.toolbar",
+            "ui.settings",
+            "ui.commands",
+            "ui.surface"
+        ],
+        "contributions": {
+            "toolbar": [
+                { "id": "agents-button", "default_label": "Agents", "position": "right", "action": "open_surface" }
+            ],
+            "settings": {
+                "category": "Agents",
+                "description": "Manage the floating Agent Deck window.",
+                "open_action": "open_surface"
+            },
+            "commands": [
+                { "id": "open-deck", "title": "Open Agent Deck", "action": "open_surface" }
+            ]
+        },
+        "sandbox": { "profile": "strict" }
+    }"#
+}
+
+#[compio::test]
+async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("agent-deck");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
+
+    let runtime = dir.path().join("ext-run");
+
+    let registry =
+        ExtensionRegistry::from_discovered(discover_in_dirs(&[dir.path().join("plugins")], &[]));
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let (server, handle, events) =
+        ExtensionServer::new(&runtime, registry, host_id, epoch).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+
+    let greeting = hello(
+        "ext-hello".into(),
+        Some("corvid.agent-deck".into()),
+        vec![
+            EXTENSION_HOST_CAPABILITY.into(),
+            DESKTOP_FOCUS_TARGET_CAPABILITY.into(),
+        ],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+    // Register requesting ui.toolbar + action.focus + forbidden pty.write (should be filtered out).
+    let req = session.envelope(
+        Some("reg-1".into()),
+        Body::RegisterPlugin(RegisterPlugin {
+            plugin_id: "corvid.agent-deck".into(),
+            plugin_version: "0.14.0".into(),
+            requested_permissions: vec![
+                "ui.toolbar".into(),
+                "action.focus".into(),
+                "pty.write".into(),
+            ],
+            auth_token: None,
+        }),
+    );
+    writer.envelope(&req).await.unwrap();
+    let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+    assert_eq!(reg_reply.request_id.as_deref(), Some("reg-1"));
+    match reg_reply.body {
+        Some(Body::PluginRegistered(reg)) => {
+            assert_eq!(reg.plugin_id, "corvid.agent-deck");
+            assert!(reg.granted_permissions.contains(&"ui.toolbar".to_owned()));
+            assert!(reg.granted_permissions.contains(&"action.focus".to_owned()));
+            assert!(!reg.granted_permissions.contains(&"pty.write".to_owned()));
+        }
+        other => panic!("unexpected RegisterPlugin reply: {other:?}"),
+    }
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::PluginConnected { .. }
+    ));
+    assert!(handle.is_connected("corvid.agent-deck"));
+
+    // Upsert toolbar item.
+    writer
+        .envelope(&session.envelope(
+            Some("tb-1".into()),
+            Body::UpsertToolbarItem(UpsertToolbarItem {
+                plugin_id: "corvid.agent-deck".into(),
+                item_id: "agents-button".into(),
+                label: "Agents · 4 need input".into(),
+                badge_count: 4,
+                highlighted: true,
+                action_id: "open_surface".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::ToolbarUpserted(item) if item.badge_count == 4
+    ));
+
+    // Focus target.
+    let run_id = Uuid::new_v4();
+    writer
+        .envelope(&session.envelope(
+            Some("focus-1".into()),
+            Body::FocusDesktopTarget(FocusDesktopTarget {
+                host_id: host_id.to_string(),
+                remote_epoch: epoch.to_string(),
+                agent_run_id: Some(run_id.to_string()),
+                pane_id: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::FocusRequested { agent_run_id: Some(id), .. } if id == run_id
+    ));
+
+    // Server -> plugin InvokePluginAction.
+    handle
+        .invoke_action("corvid.agent-deck", "open_surface".into())
+        .unwrap();
+    let pushed = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(
+        pushed.body,
+        Some(Body::InvokePluginAction(InvokePluginAction { action_id, .. })) if action_id == "open_surface"
+    ));
+
+    // Remove toolbar item.
+    writer
+        .envelope(&session.envelope(
+            Some("tb-2".into()),
+            Body::RemoveToolbarItem(RemoveToolbarItem {
+                plugin_id: "corvid.agent-deck".into(),
+                item_id: "agents-button".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::ToolbarRemoved { .. }
+    ));
+
+    drop(writer);
+    drop(reader);
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::PluginDisconnected { .. }
+    ));
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn rejects_disabled_plugin_delivers_queued_actions_and_enforces_session_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("agent-deck");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
+    let runtime = dir.path().join("ext-run");
+
+    let plugins = discover_in_dirs(&[dir.path().join("plugins")], &[]);
+    let registry = ExtensionRegistry::from_discovered(plugins.clone());
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let (server, handle, _events) =
+        ExtensionServer::new(&runtime, registry, host_id, epoch).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    // Queue an action before the plugin connects.
+    assert!(
+        !handle
+            .invoke_or_queue_action("corvid.agent-deck", "open_surface".into())
+            .unwrap()
+    );
+
+    // Connect requesting ONLY action.focus (omitting ui.toolbar).
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "ext-hello".into(),
+        Some("corvid.agent-deck".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+    writer
+        .envelope(&session.envelope(
+            Some("reg-1".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.agent-deck".into(),
+                plugin_version: "0.14.0".into(),
+                requested_permissions: vec!["action.focus".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+
+    // Queued action should be pushed immediately after RegisterPlugin.
+    let pushed = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(
+        pushed.body,
+        Some(Body::InvokePluginAction(InvokePluginAction { action_id, .. })) if action_id == "open_surface"
+    ));
+
+    // UpsertToolbarItem must fail because ui.toolbar was not granted in this session.
+    writer
+        .envelope(&session.envelope(
+            Some("tb-denied".into()),
+            Body::UpsertToolbarItem(UpsertToolbarItem {
+                plugin_id: "corvid.agent-deck".into(),
+                item_id: "agents-button".into(),
+                label: "Agents".into(),
+                badge_count: 0,
+                highlighted: false,
+                action_id: "open_surface".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let denied = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(denied.body, Some(Body::Error(_))));
+
+    drop(writer);
+    drop(reader);
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn replace_registry_retires_and_closes_peer_when_permissions_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let pdir = plugins_dir.join("perm-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let write_manifest = |perms: &str| {
+        std::fs::write(
+            pdir.join("plugin.json"),
+            format!(
+                r#"{{
+                    "schema_version": 1,
+                    "id": "community.perm-plugin",
+                    "name": "Perm Plugin",
+                    "version": "0.1.0",
+                    "publisher": "community",
+                    "trust": "user",
+                    "kind": ["background-service"],
+                    "min_corvid_version": "0.14.0",
+                    "entrypoint": {{ "unix": "bin" }},
+                    "permissions": {perms}
+                }}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_manifest(r#"["read.hosts", "read.agents"]"#);
+
+    let reg_1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+        &[],
+        std::slice::from_ref(&plugins_dir),
+    ));
+    let (server, handle, _events) =
+        ExtensionServer::new(&runtime, reg_1, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "ext-hello".into(),
+        Some("community.perm-plugin".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+    writer
+        .envelope(&session.envelope(
+            Some("reg-1".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "community.perm-plugin".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec![],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+    assert!(handle.is_connected("community.perm-plugin"));
+
+    write_manifest(r#"["read.hosts"]"#);
+    let reg_2 = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    handle.replace_registry(reg_2);
+
+    let retired = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(retired.body, Some(Body::RetirePlugin(_))));
+    assert!(
+        reader.next_envelope().await.unwrap().is_none(),
+        "session should close after RetirePlugin on permission change"
+    );
+    assert!(!handle.is_connected("community.perm-plugin"));
+
+    drop(writer);
+    drop(reader);
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn service_bus_routes_calls_events_permissions_and_hot_reload_notifications() {
+    use corvid_protocol::wire::{
+        CallService, PublishServiceEvent, RegisterService, SubscribeService,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+
+    let write_manifest = |folder: &str, json: &str| {
+        let p = plugins_dir.join(folder);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("plugin.json"), json).unwrap();
+    };
+    write_manifest(
+        "ai-agents",
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "provides": ["ai.agents.v1"],
+            "permissions": ["service.provide"]
+        }"#,
+    );
+    write_manifest(
+        "consumer",
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.consumer",
+            "name": "Consumer",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "requires": ["ai.agents.v1"],
+            "permissions": ["service.consume"]
+        }"#,
+    );
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, _handle, _events) =
+        ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let connect_plugin = |plugin_id: &str| {
+        let runtime = runtime.clone();
+        let plugin_id = plugin_id.to_owned();
+        async move {
+            let stream = connect_extension(&runtime).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                format!("hello-{plugin_id}"),
+                Some(plugin_id.clone()),
+                vec![
+                    EXTENSION_HOST_CAPABILITY.into(),
+                    EXTENSION_SERVICE_BUS_CAPABILITY.into(),
+                ],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg-1".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id: plugin_id.clone(),
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: vec![],
+                        auth_token: None,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+            assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+            (session, writer, reader)
+        }
+    };
+
+    // 1. Consumer connects and subscribes before provider registers.
+    let (cons_session, mut cons_w, mut cons_r) = connect_plugin("corvid.consumer").await;
+    cons_w
+        .envelope(&cons_session.envelope(
+            Some("sub-1".into()),
+            Body::SubscribeService(SubscribeService {
+                service_id: "ai.agents.v1".into(),
+                topics: vec!["agents.updated".into()],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        cons_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+
+    // 2. Provider connects and registers "ai.agents.v1".
+    let (prov_session, mut prov_w, mut prov_r) = connect_plugin("corvid.ai-agents").await;
+    prov_w
+        .envelope(&prov_session.envelope(
+            Some("svc-reg-1".into()),
+            Body::RegisterService(RegisterService {
+                plugin_id: "corvid.ai-agents".into(),
+                service_ids: vec!["ai.agents.v1".into()],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prov_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceRegistered(r)) if r.registered_service_ids == vec!["ai.agents.v1"]
+    ));
+
+    // Consumer receives ServiceProviderChanged { available: true }.
+    assert!(matches!(
+        cons_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceProviderChanged(c))
+            if c.service_id == "ai.agents.v1"
+                && c.available
+                && c.provider_plugin_id.as_deref() == Some("corvid.ai-agents")
+    ));
+
+    // Unlisted service registration must be rejected.
+    prov_w
+        .envelope(&prov_session.envelope(
+            Some("svc-reg-bad".into()),
+            Body::RegisterService(RegisterService {
+                plugin_id: "corvid.ai-agents".into(),
+                service_ids: vec!["not.declared.v1".into()],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prov_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    // 3. Consumer calls service -> Provider receives ServiceCallRequest and replies.
+    cons_w
+        .envelope(&cons_session.envelope(
+            Some("call-1".into()),
+            Body::CallService(CallService {
+                service_id: "ai.agents.v1".into(),
+                method: "list_providers".into(),
+                payload_json: br#"{"include_custom":true}"#.to_vec(),
+            }),
+        ))
+        .await
+        .unwrap();
+
+    let call_req = match prov_r.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::ServiceCallRequest(req)) => req,
+        other => panic!("expected ServiceCallRequest, got {other:?}"),
+    };
+    assert_eq!(call_req.caller_plugin_id, "corvid.consumer");
+    assert_eq!(call_req.method, "list_providers");
+
+    // Spoofed ServiceResponse from consumer must be ignored; real provider response succeeds.
+    cons_w
+        .envelope(&cons_session.envelope(
+            None,
+            Body::ServiceResponse(ServiceResponse {
+                call_id: call_req.call_id.clone(),
+                ok: true,
+                payload_json: b"spoofed".to_vec(),
+                error_code: None,
+                error_message: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    prov_w
+        .envelope(&prov_session.envelope(
+            None,
+            Body::ServiceResponse(ServiceResponse {
+                call_id: call_req.call_id.clone(),
+                ok: true,
+                payload_json: br#"{"providers":["claude"]}"#.to_vec(),
+                error_code: None,
+                error_message: None,
+            }),
+        ))
+        .await
+        .unwrap();
+
+    let call_reply = cons_r.next_envelope().await.unwrap().unwrap();
+    assert_eq!(call_reply.request_id.as_deref(), Some("call-1"));
+    assert!(matches!(
+        call_reply.body,
+        Some(Body::ServiceResponse(r))
+            if r.ok && r.payload_json == br#"{"providers":["claude"]}"#
+    ));
+
+    // 4. Publish events: matching topic delivered, non-matching topic filtered out.
+    prov_w
+        .envelope(&prov_session.envelope(
+            Some("pub-ignored".into()),
+            Body::PublishServiceEvent(PublishServiceEvent {
+                service_id: "ai.agents.v1".into(),
+                topic: "other.topic".into(),
+                payload_json: b"{}".to_vec(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prov_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    prov_w
+        .envelope(&prov_session.envelope(
+            Some("pub-ok".into()),
+            Body::PublishServiceEvent(PublishServiceEvent {
+                service_id: "ai.agents.v1".into(),
+                topic: "agents.updated".into(),
+                payload_json: br#"{"count":3}"#.to_vec(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prov_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    let batch = cons_r.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(
+        batch.body,
+        Some(Body::ServiceEventBatch(b))
+            if b.events.len() == 1
+                && b.events[0].topic == "agents.updated"
+                && b.events[0].payload_json == br#"{"count":3}"#
+    ));
+
+    // 5. Hot-reload resilience: provider disconnects -> consumer gets available: false.
+    drop(prov_w);
+    drop(prov_r);
+    assert!(matches!(
+        cons_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceProviderChanged(c))
+            if c.service_id == "ai.agents.v1" && !c.available && c.provider_plugin_id.is_none()
+    ));
+
+    // Provider reconnects & re-registers -> consumer gets available: true without reconnecting.
+    let (prov_session2, mut prov_w2, mut prov_r2) = connect_plugin("corvid.ai-agents").await;
+    prov_w2
+        .envelope(&prov_session2.envelope(
+            Some("svc-reg-2".into()),
+            Body::RegisterService(RegisterService {
+                plugin_id: "corvid.ai-agents".into(),
+                service_ids: vec!["ai.agents.v1".into()],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prov_r2.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceRegistered(_))
+    ));
+    assert!(matches!(
+        cons_r.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceProviderChanged(c))
+            if c.service_id == "ai.agents.v1" && c.available
+    ));
+
+    drop(cons_w);
+    drop(cons_r);
+    drop(prov_w2);
+    drop(prov_r2);
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn present_plugin_launcher_enforces_permission_and_validates_items() {
+    use corvid_protocol::wire::{PluginLauncherItem, PresentPluginLauncher};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let pdir = plugins_dir.join("launcher");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "permissions": ["action.launch_pane"]
+        }"#,
+    )
+    .unwrap();
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, _handle, events) =
+        ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello-launcher".into(),
+        Some("corvid.ai-agents".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg-1".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.ai-agents".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec!["action.launch_pane".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = reader.next_envelope().await.unwrap().unwrap();
+    let _ = events.recv().await.unwrap();
+
+    writer
+        .envelope(&session.envelope(
+            Some("launch-1".into()),
+            Body::PresentPluginLauncher(PresentPluginLauncher {
+                plugin_id: "corvid.ai-agents".into(),
+                title: "Launch agent".into(),
+                subtitle: None,
+                leader_key: Some("a".into()),
+                items: vec![PluginLauncherItem {
+                    id: "claude".into(),
+                    label: "Claude Code".into(),
+                    detail: Some("claude".into()),
+                    provider_id: "claude".into(),
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::LauncherPresented(l) if l.items.len() == 1 && l.items[0].provider_id == "claude"
+    ));
+
+    // Invalid provider_id must be rejected.
+    writer
+        .envelope(&session.envelope(
+            Some("launch-bad".into()),
+            Body::PresentPluginLauncher(PresentPluginLauncher {
+                plugin_id: "corvid.ai-agents".into(),
+                title: "Launch agent".into(),
+                subtitle: None,
+                leader_key: Some("a".into()),
+                items: vec![PluginLauncherItem {
+                    id: "bad".into(),
+                    label: "Bad".into(),
+                    detail: None,
+                    provider_id: "Bad/Id".into(),
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    // RequestSessionRestore without action.restore_session must be rejected with PermissionDenied.
+    use corvid_protocol::wire::RequestSessionRestore;
+    let ws_id = Uuid::new_v4().to_string();
+    writer
+        .envelope(&session.envelope(
+            Some("restore-denied".into()),
+            Body::RequestSessionRestore(RequestSessionRestore {
+                plugin_id: "corvid.ai-agents".into(),
+                workspace_id: ws_id.clone(),
+                pane_id: None,
+                mode: AgentRestoreMode::Resume as i32,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    drop(writer);
+    drop(reader);
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn request_session_restore_enforces_permission_and_validates_args() {
+    use corvid_protocol::wire::RequestSessionRestore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let pdir = plugins_dir.join("restorer");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "permissions": ["action.restore_session"]
+        }"#,
+    )
+    .unwrap();
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, _handle, events) =
+        ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello-restore".into(),
+        Some("corvid.ai-agents".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg-1".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.ai-agents".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec!["action.restore_session".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = reader.next_envelope().await.unwrap().unwrap();
+    let _ = events.recv().await.unwrap();
+
+    let ws_id = Uuid::new_v4().to_string();
+    writer
+        .envelope(&session.envelope(
+            Some("restore-ok".into()),
+            Body::RequestSessionRestore(RequestSessionRestore {
+                plugin_id: "corvid.ai-agents".into(),
+                workspace_id: ws_id.clone(),
+                pane_id: None,
+                mode: AgentRestoreMode::Resume as i32,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::SessionRestoreRequested(req)
+            if req.workspace_id == ws_id && req.mode == AgentRestoreMode::Resume as i32
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("restore-bad-ws".into()),
+            Body::RequestSessionRestore(RequestSessionRestore {
+                plugin_id: "corvid.ai-agents".into(),
+                workspace_id: "not-a-uuid".into(),
+                pane_id: None,
+                mode: AgentRestoreMode::Resume as i32,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    drop(writer);
+    drop(reader);
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn storage_and_http_enforce_permissions_and_isolation() {
+    use corvid_protocol::wire::{
+        PluginHttpRequest, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
+    };
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let plugins_dir = dir.path().join("plugins");
+    let storage_dir = dir.path().join("storage");
+    std::fs::create_dir_all(&runtime).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let p1_dir = plugins_dir.join("corvid.storage-a");
+    std::fs::create_dir_all(&p1_dir).unwrap();
+    std::fs::write(
+        p1_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.storage-a",
+            "name": "Storage A",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "storage-a" },
+            "permissions": ["storage.private", "net.http"],
+            "sandbox": { "allow_http_domains": ["api.github.com"] }
+        }"#,
+    )
+    .unwrap();
+
+    let p2_dir = plugins_dir.join("corvid.storage-b");
+    std::fs::create_dir_all(&p2_dir).unwrap();
+    std::fs::write(
+        p2_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.storage-b",
+            "name": "Storage B",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "storage-b" },
+            "permissions": []
+        }"#,
+    )
+    .unwrap();
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
+        &runtime,
+        &storage_dir,
+        reg,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .unwrap();
+    let token_a = handle.issue_plugin_token("corvid.storage-a");
+    let token_b = handle.issue_plugin_token("corvid.storage-b");
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let connect_and_register = |plugin_id: &str, perms: Vec<String>, token: String| {
+        let runtime = runtime.clone();
+        let plugin_id = plugin_id.to_owned();
+        async move {
+            let stream = connect_extension(&runtime).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                format!("hello-{plugin_id}"),
+                Some(plugin_id.clone()),
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id,
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: perms,
+                        auth_token: Some(token),
+                    }),
+                ))
+                .await
+                .unwrap();
+            let _ = reader.next_envelope().await.unwrap().unwrap();
+            (session, writer, reader)
+        }
+    };
+
+    let (s1, mut w1, mut r1) = connect_and_register(
+        "corvid.storage-a",
+        vec!["storage.private".into(), "net.http".into()],
+        token_a,
+    )
+    .await;
+    let (s2, mut w2, mut r2) = connect_and_register("corvid.storage-b", vec![], token_b).await;
+
+    // Set + get + delete round-trip for plugin A.
+    w1.envelope(&s1.envelope(
+        Some("set-1".into()),
+        Body::PluginStorageSet(PluginStorageSet {
+            plugin_id: "corvid.storage-a".into(),
+            key: "token".into(),
+            value: b"secret-val".to_vec(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::PluginStorageResult(r)) if r.found
+    ));
+
+    w1.envelope(&s1.envelope(
+        Some("get-1".into()),
+        Body::PluginStorageGet(PluginStorageGet {
+            plugin_id: "corvid.storage-a".into(),
+            key: "token".into(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::PluginStorageResult(r))
+            if r.found && r.value.as_deref() == Some(b"secret-val".as_slice())
+    ));
+
+    // Disallowed domain rejected for plugin A.
+    w1.envelope(&s1.envelope(
+        Some("http-bad".into()),
+        Body::PluginHttpRequest(PluginHttpRequest {
+            plugin_id: "corvid.storage-a".into(),
+            method: "GET".into(),
+            url: "https://evil.example.com/data".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    // Plugin B without storage.private or net.http is denied.
+    w2.envelope(&s2.envelope(
+        Some("get-denied".into()),
+        Body::PluginStorageGet(PluginStorageGet {
+            plugin_id: "corvid.storage-b".into(),
+            key: "token".into(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r2.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    w2.envelope(&s2.envelope(
+        Some("http-denied".into()),
+        Body::PluginHttpRequest(PluginHttpRequest {
+            plugin_id: "corvid.storage-b".into(),
+            method: "GET".into(),
+            url: "https://api.github.com/zen".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r2.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    // Delete round-trip for plugin A.
+    w1.envelope(&s1.envelope(
+        Some("del-1".into()),
+        Body::PluginStorageDelete(PluginStorageDelete {
+            plugin_id: "corvid.storage-a".into(),
+            key: "token".into(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::PluginStorageResult(r)) if r.found
+    ));
+
+    drop((w1, r1, w2, r2));
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
+    use corvid_protocol::wire::WorkspaceDirEntry;
+    use tempfile::tempdir;
+
+    struct MockMediator;
+    impl ExtensionHostMediator for MockMediator {
+        fn workspace_read_file(
+            &self,
+            req: WorkspaceReadFileRequest,
+        ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+            Ok(WorkspaceReadFileResponse {
+                content: req.relative_path.into_bytes(),
+                truncated: false,
+                total_bytes: 7,
+                is_binary: false,
+            })
+        }
+
+        fn workspace_list_dir(
+            &self,
+            _req: WorkspaceListDirRequest,
+        ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+            Ok(WorkspaceListDirResponse {
+                entries: vec![WorkspaceDirEntry {
+                    name: "Cargo.toml".into(),
+                    is_dir: false,
+                    size_bytes: 120,
+                }],
+                truncated: false,
+            })
+        }
+
+        fn workspace_git_query(
+            &self,
+            req: WorkspaceGitQueryRequest,
+        ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            Ok(WorkspaceGitQueryResponse {
+                stdout: req.op.into_bytes(),
+                truncated: false,
+                exit_code: 0,
+            })
+        }
+
+        fn scm_pr_query(
+            &self,
+            req: ScmPrQueryRequest,
+        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
+            Ok(ScmPrQueryResponse {
+                stdout: req.op.into_bytes(),
+                stderr: Vec::new(),
+                exit_code: 0,
+                truncated: false,
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let plugins_dir = dir.path().join("plugins");
+    let storage_dir = dir.path().join("storage");
+    std::fs::create_dir_all(&runtime).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let p1_dir = plugins_dir.join("corvid.reviewer");
+    std::fs::create_dir_all(&p1_dir).unwrap();
+    std::fs::write(
+        p1_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.reviewer",
+            "name": "Reviewer",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "reviewer" },
+            "permissions": ["read.workspace_files", "read.workspace_git", "scm.pr.read"]
+        }"#,
+    )
+    .unwrap();
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
+        &runtime,
+        &storage_dir,
+        reg,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .unwrap();
+    handle.set_mediator(Arc::new(MockMediator));
+    let token_rev = handle.issue_plugin_token("corvid.reviewer");
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello-rev".into(),
+        Some("corvid.reviewer".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.reviewer".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec![
+                    "read.workspace_files".into(),
+                    "read.workspace_git".into(),
+                    "scm.pr.read".into(),
+                ],
+                auth_token: Some(token_rev),
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = reader.next_envelope().await.unwrap().unwrap();
+
+    // Allowed workspace file read round-trip.
+    writer
+        .envelope(&session.envelope(
+            Some("rf-1".into()),
+            Body::WorkspaceReadFileRequest(WorkspaceReadFileRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                relative_path: "src/lib.rs".into(),
+                max_bytes: None,
+                offset: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::WorkspaceReadFileResponse(r)) if r.content == b"src/lib.rs"
+    ));
+
+    // Allowed workspace dir listing round-trip.
+    writer
+        .envelope(&session.envelope(
+            Some("ld-1".into()),
+            Body::WorkspaceListDirRequest(WorkspaceListDirRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                relative_path: String::new(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::WorkspaceListDirResponse(r)) if r.entries.len() == 1
+    ));
+
+    // Allowed git query round-trip.
+    writer
+        .envelope(&session.envelope(
+            Some("git-1".into()),
+            Body::WorkspaceGitQueryRequest(WorkspaceGitQueryRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                op: "status".into(),
+                args: Vec::new(),
+                max_bytes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::WorkspaceGitQueryResponse(r)) if r.stdout == b"status"
+    ));
+
+    // Allowed scm.pr.read round-trip.
+    writer
+        .envelope(&session.envelope(
+            Some("pr-1".into()),
+            Body::ScmPrQueryRequest(ScmPrQueryRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                op: "list".into(),
+                pr_number: None,
+                args: Vec::new(),
+                body_text: None,
+                confirmed: false,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ScmPrQueryResponse(r)) if r.stdout == b"list"
+    ));
+
+    // Denied scm.pr.write without permission or confirmation.
+    writer
+        .envelope(&session.envelope(
+            Some("pr-write-denied".into()),
+            Body::ScmPrQueryRequest(ScmPrQueryRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                op: "review_comment".into(),
+                pr_number: Some(12),
+                args: Vec::new(),
+                body_text: Some("hi".into()),
+                confirmed: true,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
+    ));
+
+    drop((writer, reader));
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn token_auth_rejects_spoofed_or_missing_token_without_evicting_active_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let plugins_dir = dir.path().join("plugins");
+    let storage_dir = dir.path().join("storage");
+    std::fs::create_dir_all(&runtime).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let p_dir = plugins_dir.join("corvid.target");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.target",
+            "name": "Target",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "target" },
+            "permissions": ["read.hosts"]
+        }"#,
+    )
+    .unwrap();
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (server, handle, _events) = ExtensionServer::new_with_storage_dir(
+        &runtime,
+        &storage_dir,
+        reg,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .unwrap();
+    let valid_token = handle.issue_plugin_token("corvid.target");
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let register = |token: Option<String>| {
+        let runtime = runtime.clone();
+        async move {
+            let stream = connect_extension(&runtime).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                "hello".into(),
+                Some("corvid.target".into()),
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id: "corvid.target".into(),
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: vec!["read.hosts".into()],
+                        auth_token: token,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let resp = reader.next_envelope().await.unwrap().unwrap();
+            (session, writer, reader, resp)
+        }
+    };
+
+    let (s_legit, mut w_legit, mut r_legit, reg_ok) = register(Some(valid_token)).await;
+    assert!(matches!(reg_ok.body, Some(Body::PluginRegistered(_))));
+
+    // Spoofed/missing token must be rejected with Unauthorized and leave active peer untouched.
+    for bad in [None, Some("wrong-token".into())] {
+        let (_s_bad, _w_bad, _r_bad, resp) = register(bad).await;
+        assert!(
+            matches!(resp.body, Some(Body::Error(ref e)) if e.code == "Unauthorized"),
+            "expected Unauthorized, got {:?}",
+            resp.body
+        );
+    }
+
+    w_legit
+        .envelope(&s_legit.envelope(
+            Some("ping".into()),
+            Body::Ping(corvid_protocol::wire::Ping {}),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_legit.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+
+    drop((w_legit, r_legit));
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
+    use corvid_protocol::wire::{ListHubAgents, ListHubHosts};
+
+    #[derive(Default)]
+    struct NoopActions;
+    impl corvid_hub::HubActionHandler for NoopActions {
+        fn focus_agent(
+            &self,
+            _key: corvid_hub::HubAgentKey,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+        fn acknowledge_attention(
+            &self,
+            _key: corvid_hub::HubAttentionKey,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("corvid.hosts-only");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.hosts-only",
+            "name": "Hosts Only",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "hosts-only" },
+            "permissions": ["read.hosts"]
+        }"#,
+    )
+    .unwrap();
+
+    let actions = Arc::new(NoopActions);
+    let (hub_server, hub_handle) =
+        corvid_hub::HubServer::new(&hub_dir, Uuid::new_v4(), Uuid::new_v4(), actions.clone())
+            .unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_task = spawn(async move { hub_server.run(hub_stop_rx, Some(hub_ready_tx)).await });
+    hub_ready_rx.recv().await.unwrap();
+
+    let host_id = Uuid::new_v4();
+    hub_handle.set_host_connection(
+        host_id,
+        "local".into(),
+        corvid_hub::HostConnectionState::Ready,
+    );
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, ext_handle, _events) =
+        ExtensionServer::new(&ext_dir, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    ext_handle.set_hub(hub_handle, actions);
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_task = spawn(async move { ext_server.run(ext_stop_rx, Some(ext_ready_tx)).await });
+    ext_ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&ext_dir).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello".into(),
+        Some("corvid.hosts-only".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.hosts-only".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec!["read.hosts".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = reader.next_envelope().await.unwrap().unwrap();
+
+    // read.hosts allowed.
+    writer
+        .envelope(&session.envelope(Some("hosts".into()), Body::ListHubHosts(ListHubHosts {})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::HubHostList(r)) if r.hosts.len() == 1
+    ));
+
+    // read.agents denied.
+    writer
+        .envelope(&session.envelope(
+            Some("agents".into()),
+            Body::ListHubAgents(ListHubAgents { host_id: None }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    drop((writer, reader));
+    drop(ext_stop_tx);
+    drop(hub_stop_tx);
+    ext_task.await.unwrap().unwrap();
+    hub_task.await.unwrap().unwrap();
+}

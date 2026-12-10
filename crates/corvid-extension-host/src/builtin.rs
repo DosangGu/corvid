@@ -134,6 +134,7 @@ mod tests {
         assert_eq!(loaded, builtin_ai_agents_manifest());
     }
 
+    #[cfg(feature = "plugin-runtime")]
     #[test]
     fn builtin_agent_deck_requires_ai_agents_in_startup_order() {
         use crate::discovery::DiscoveredPlugin;

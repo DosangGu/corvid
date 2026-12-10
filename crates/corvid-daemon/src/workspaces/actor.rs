@@ -71,8 +71,6 @@ impl WeakRegistry {
         send.send_blocking(operation).ok()?;
         result.blocking_recv().ok()
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[allow(dead_code)]
     pub(crate) fn defer(&self, apply: impl FnOnce(&mut Registry) + Send + 'static) {
         if let Some(send) = self.0.upgrade() {
             RegistryActor(send).defer(apply);

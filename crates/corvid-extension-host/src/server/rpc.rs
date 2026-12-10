@@ -1,0 +1,1346 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context, Result};
+use compio::runtime::spawn;
+use compio::time::timeout;
+use corvid_hub::{
+    HubActionHandler, HubHandle, MAX_HUB_EVENTS_PER_BATCH, SubscriberEvent, wire as hub_wire,
+};
+
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::{
+    AgentRestoreMode, HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList,
+    HubTopic, PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
+    ServiceProviderChanged, ServiceRegistered,
+};
+use corvid_protocol::{
+    COMMAND_TIMEOUT, CompioFrameWriter, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
+    MAX_SERVICES_PER_PLUGIN, ProtocolFault, Session, valid_plugin_launcher, valid_service_id,
+    valid_service_method, valid_service_topic, valid_toolbar_item,
+};
+use uuid::Uuid;
+
+use crate::host::ToolbarItemState;
+use crate::http_proxy::execute_http_proxy;
+use crate::permissions::PluginPermission;
+
+use super::{
+    ExtensionHostEvent, ExtensionHostMediator, ExtensionServerHandle,
+    MAX_PENDING_SERVICE_CALLS_PER_PEER, MAX_SUBSCRIBERS_PER_SERVICE, OutboundCommand,
+    PendingServiceCall, PluginLauncherItemState, PluginLauncherState, ReplyCommand,
+    ServiceSubscription, SessionRestoreRequest,
+};
+
+#[expect(clippy::too_many_arguments)]
+pub(super) async fn handle_rpc(
+    handle: &ExtensionServerHandle,
+    cmd_tx: &async_channel::Sender<OutboundCommand>,
+    reply_tx: &async_channel::Sender<ReplyCommand>,
+    hub_sub: &mut Option<(
+        HubHandle,
+        Arc<std::sync::atomic::AtomicU64>,
+        corvid_async::task::JoinHandle<()>,
+    )>,
+    plugin_id: &str,
+    generation: Uuid,
+    granted: &BTreeSet<PluginPermission>,
+    request_id: Option<String>,
+    body: Body,
+) -> Option<Body> {
+    match body {
+        Body::Ping(_) => Some(Body::Pong(Pong {})),
+        Body::UpsertToolbarItem(item) => {
+            if !granted.contains(&PluginPermission::UiToolbar) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.toolbar permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if item.plugin_id != plugin_id || !valid_toolbar_item(&item) {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid toolbar item or plugin_id")
+                        .into_wire(),
+                ));
+            }
+            let state = ToolbarItemState {
+                plugin_id: item.plugin_id,
+                item_id: item.item_id,
+                label: item.label,
+                badge_count: item.badge_count,
+                highlighted: item.highlighted,
+                action_id: item.action_id,
+            };
+            let mut inner = handle.inner.lock().unwrap();
+            match inner.registry.upsert_toolbar_item(state.clone()) {
+                Ok(()) => {
+                    let _ = inner
+                        .events_tx
+                        .try_send(ExtensionHostEvent::ToolbarUpserted(state));
+                    Some(Body::Pong(Pong {}))
+                }
+                Err(err) => Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
+                )),
+            }
+        }
+        Body::RemoveToolbarItem(rem) => {
+            if !granted.contains(&PluginPermission::UiToolbar) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.toolbar permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if rem.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let mut inner = handle.inner.lock().unwrap();
+            match inner
+                .registry
+                .remove_toolbar_item(&rem.plugin_id, &rem.item_id)
+            {
+                Ok(removed) => {
+                    if removed {
+                        let _ = inner
+                            .events_tx
+                            .try_send(ExtensionHostEvent::ToolbarRemoved {
+                                plugin_id: rem.plugin_id,
+                                item_id: rem.item_id,
+                            });
+                    }
+                    Some(Body::Pong(Pong {}))
+                }
+                Err(err) => Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
+                )),
+            }
+        }
+        Body::FocusDesktopTarget(focus) => {
+            if !granted.contains(&PluginPermission::ActionFocus) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.focus permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let Ok(host_id) = Uuid::parse_str(&focus.host_id) else {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                ));
+            };
+            let Ok(remote_epoch) = Uuid::parse_str(&focus.remote_epoch) else {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid remote_epoch").into_wire(),
+                ));
+            };
+            let agent_run_id = match focus.agent_run_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid agent_run_id")
+                                .into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let pane_id = match focus.pane_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid pane_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let inner = handle.inner.lock().unwrap();
+            if let Err(err) = inner.registry.authorize_focus(plugin_id) {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
+                ));
+            }
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::FocusRequested {
+                    plugin_id: plugin_id.to_owned(),
+                    host_id,
+                    remote_epoch,
+                    agent_run_id,
+                    pane_id,
+                });
+            Some(Body::Pong(Pong {}))
+        }
+        Body::PluginStorageGet(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.get(plugin_id, &req.key) {
+                Ok(value) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found: value.is_some(),
+                    value,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginStorageSet(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.set(plugin_id, &req.key, &req.value) {
+                Ok(()) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found: true,
+                    value: None,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginStorageDelete(req) => {
+            if !granted.contains(&PluginPermission::StoragePrivate) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted storage.private permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let storage = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::StoragePrivate)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks storage.private permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                Arc::clone(&inner.storage)
+            };
+            match storage.delete(plugin_id, &req.key) {
+                Ok(found) => Some(Body::PluginStorageResult(PluginStorageResult {
+                    found,
+                    value: None,
+                })),
+                Err(fault) => Some(Body::Error(fault.into_wire())),
+            }
+        }
+        Body::PluginHttpRequest(req) => {
+            if !granted.contains(&PluginPermission::NetHttp) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted net.http permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
+                ));
+            }
+            let allowed_domains = {
+                let inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::NetHttp)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new("PermissionDenied", "plugin lacks net.http permission")
+                            .into_wire(),
+                    ));
+                }
+                inner
+                    .registry
+                    .plugins()
+                    .iter()
+                    .find(|p| p.manifest.id == plugin_id)
+                    .map(|p| p.manifest.sandbox.allow_http_domains.clone())
+                    .unwrap_or_default()
+            };
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-http-proxy",
+                move || execute_http_proxy(&req, &allowed_domains).map(Body::PluginHttpResponse),
+            )
+        }
+        Body::WorkspaceReadFileRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceFiles,
+                "read.workspace_files",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_files permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_read_file(req)
+                        .map(Body::WorkspaceReadFileResponse)
+                },
+            )
+        }
+        Body::WorkspaceListDirRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceFiles,
+                "read.workspace_files",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_files permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_list_dir(req)
+                        .map(Body::WorkspaceListDirResponse)
+                },
+            )
+        }
+        Body::WorkspaceGitQueryRequest(req) => {
+            let Some(mediator) = authorize_mediator(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ReadWorkspaceGit,
+                "read.workspace_git",
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.workspace_git permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || {
+                    mediator
+                        .workspace_git_query(req)
+                        .map(Body::WorkspaceGitQueryResponse)
+                },
+            )
+        }
+        Body::ScmPrQueryRequest(req) => {
+            let is_write = req.op == "review_comment";
+            if is_write && !req.confirmed {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "scm.pr write operation requires explicit confirmation",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let (perm, perm_name) = if is_write {
+                (PluginPermission::ScmPrWrite, "scm.pr.write")
+            } else {
+                (PluginPermission::ScmPrRead, "scm.pr.read")
+            };
+            let Some(mediator) = authorize_mediator(handle, plugin_id, granted, perm, perm_name)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        &format!("plugin lacks {perm_name} permission"),
+                    )
+                    .into_wire(),
+                ));
+            };
+            spawn_async_rpc(
+                handle,
+                reply_tx,
+                request_id,
+                "corvid-workspace-mediator",
+                move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse),
+            )
+        }
+        Body::RegisterService(reg) => {
+            if !granted.contains(&PluginPermission::ServiceProvide) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.provide permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if reg.plugin_id != plugin_id
+                || reg.service_ids.is_empty()
+                || reg.service_ids.len() > MAX_SERVICES_PER_PLUGIN
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service registration")
+                        .into_wire(),
+                ));
+            }
+            let mut unique_services = BTreeSet::new();
+            for svc in &reg.service_ids {
+                if !valid_service_id(svc) || !unique_services.insert(svc.clone()) {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "InvalidArgument",
+                            &format!("invalid or duplicate service_id '{svc}'"),
+                        )
+                        .into_wire(),
+                    ));
+                }
+            }
+            let (registered, outbound): (
+                Vec<String>,
+                Vec<(async_channel::Sender<OutboundCommand>, OutboundCommand)>,
+            ) = {
+                let mut inner = handle.inner.lock().unwrap();
+                for svc in &unique_services {
+                    if !inner.registry.can_provide_service(plugin_id, svc) {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "PermissionDenied",
+                                &format!(
+                                    "plugin '{plugin_id}' is not authorized to provide '{svc}'"
+                                ),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                    if let Some((owner_id, owner_gen)) = inner.service_providers.get(svc)
+                        && (*owner_id != plugin_id || *owner_gen != generation)
+                        && inner
+                            .peers
+                            .get(owner_id)
+                            .is_some_and(|p| p.generation == *owner_gen && !p.tx.is_closed())
+                    {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "ServiceConflict",
+                                &format!("service '{svc}' is already provided by '{owner_id}'"),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                }
+                let mut registered = Vec::with_capacity(unique_services.len());
+                let mut outbound = Vec::new();
+                for svc in unique_services {
+                    inner
+                        .service_providers
+                        .insert(svc.clone(), (plugin_id.to_owned(), generation));
+                    registered.push(svc.clone());
+                    if let Some(subs) = inner.service_subscriptions.get(&svc) {
+                        for sub in subs {
+                            if sub.plugin_id == plugin_id && sub.generation == generation {
+                                continue;
+                            }
+                            if let Some(peer) = inner.peers.get(&sub.plugin_id)
+                                && peer.generation == sub.generation
+                                && !peer.tx.is_closed()
+                            {
+                                outbound.push((
+                                    peer.tx.clone(),
+                                    OutboundCommand::ServiceProviderChanged(
+                                        ServiceProviderChanged {
+                                            service_id: svc.clone(),
+                                            available: true,
+                                            provider_plugin_id: Some(plugin_id.to_owned()),
+                                        },
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                (registered, outbound)
+            };
+            for (tx, cmd) in outbound {
+                let _ = tx.try_send(cmd);
+            }
+            Some(Body::ServiceRegistered(ServiceRegistered {
+                plugin_id: plugin_id.to_owned(),
+                registered_service_ids: registered,
+            }))
+        }
+        Body::CallService(call) => {
+            if !granted.contains(&PluginPermission::ServiceConsume) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.consume permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&call.service_id)
+                || !valid_service_method(&call.method)
+                || call.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service call arguments")
+                        .into_wire(),
+                ));
+            }
+            let call_id = Uuid::new_v4().to_string();
+            let (provider_tx, req) = {
+                let mut inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .can_consume_service(plugin_id, &call.service_id)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not authorized to consume '{}'",
+                                call.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let in_flight = inner
+                    .pending_service_calls
+                    .values()
+                    .filter(|c| {
+                        c.caller_plugin_id == plugin_id && c.caller_generation == generation
+                    })
+                    .count();
+                if in_flight >= MAX_PENDING_SERVICE_CALLS_PER_PEER {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ResourceExhausted",
+                            "too many concurrent service calls in flight",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let Some((provider_id, provider_gen)) =
+                    inner.service_providers.get(&call.service_id).cloned()
+                else {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ServiceUnavailable",
+                            &format!("service '{}' has no active provider", call.service_id),
+                        )
+                        .into_wire(),
+                    ));
+                };
+                let Some(provider_tx) = inner
+                    .peers
+                    .get(&provider_id)
+                    .filter(|p| p.generation == provider_gen && !p.tx.is_closed())
+                    .map(|p| p.tx.clone())
+                else {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "ServiceUnavailable",
+                            &format!("provider for '{}' is not connected", call.service_id),
+                        )
+                        .into_wire(),
+                    ));
+                };
+                inner.pending_service_calls.insert(
+                    call_id.clone(),
+                    PendingServiceCall {
+                        caller_plugin_id: plugin_id.to_owned(),
+                        caller_generation: generation,
+                        caller_request_id: request_id,
+                        provider_plugin_id: provider_id,
+                        provider_generation: provider_gen,
+                    },
+                );
+                let req = ServiceCallRequest {
+                    call_id: call_id.clone(),
+                    caller_plugin_id: plugin_id.to_owned(),
+                    service_id: call.service_id,
+                    method: call.method,
+                    payload_json: call.payload_json,
+                };
+                (provider_tx, req)
+            };
+            if provider_tx
+                .try_send(OutboundCommand::ServiceCall(req))
+                .is_err()
+            {
+                let mut inner = handle.inner.lock().unwrap();
+                inner.pending_service_calls.remove(&call_id);
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "ResourceExhausted",
+                        "service provider outbound queue is full",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let timeout_handle = handle.clone();
+            spawn(async move {
+                compio::time::sleep(COMMAND_TIMEOUT).await;
+                timeout_handle.expire_service_call(&call_id);
+            })
+            .detach();
+            None
+        }
+        Body::SubscribeService(sub) => {
+            if !granted.contains(&PluginPermission::ServiceConsume) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.consume permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&sub.service_id)
+                || sub.topics.len() > MAX_SERVICE_TOPICS_PER_SUB
+                || sub.topics.iter().any(|t| !valid_service_topic(t))
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service subscription")
+                        .into_wire(),
+                ));
+            }
+            let outbound = {
+                let mut inner = handle.inner.lock().unwrap();
+                if !inner
+                    .registry
+                    .can_consume_service(plugin_id, &sub.service_id)
+                {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not authorized to subscribe to '{}'",
+                                sub.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                let topics: BTreeSet<String> = sub.topics.into_iter().collect();
+                let active_provider =
+                    inner
+                        .service_providers
+                        .get(&sub.service_id)
+                        .and_then(|(prov_id, prov_gen)| {
+                            inner
+                                .peers
+                                .get(prov_id)
+                                .filter(|p| p.generation == *prov_gen && !p.tx.is_closed())
+                                .map(|_| prov_id.clone())
+                        });
+                let subs = inner
+                    .service_subscriptions
+                    .entry(sub.service_id.clone())
+                    .or_default();
+                if let Some(existing) = subs
+                    .iter_mut()
+                    .find(|s| s.plugin_id == plugin_id && s.generation == generation)
+                {
+                    existing.topics = topics;
+                } else {
+                    if subs.len() >= MAX_SUBSCRIBERS_PER_SERVICE {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "ResourceExhausted",
+                                "service subscriber limit reached",
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                    subs.push(ServiceSubscription {
+                        plugin_id: plugin_id.to_owned(),
+                        generation,
+                        topics,
+                    });
+                }
+                active_provider.and_then(|prov_id| {
+                    inner
+                        .peers
+                        .get(plugin_id)
+                        .filter(|p| p.generation == generation && !p.tx.is_closed())
+                        .map(|peer| {
+                            (
+                                peer.tx.clone(),
+                                OutboundCommand::ServiceProviderChanged(ServiceProviderChanged {
+                                    service_id: sub.service_id,
+                                    available: true,
+                                    provider_plugin_id: Some(prov_id),
+                                }),
+                            )
+                        })
+                })
+            };
+            if let Some((tx, cmd)) = outbound {
+                let _ = tx.try_send(cmd);
+            }
+            Some(Body::Pong(Pong {}))
+        }
+        Body::PublishServiceEvent(ev) => {
+            if !granted.contains(&PluginPermission::ServiceProvide) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted service.provide permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if !valid_service_id(&ev.service_id)
+                || !valid_service_topic(&ev.topic)
+                || ev.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid service event payload")
+                        .into_wire(),
+                ));
+            }
+            let (batch, targets): (
+                ServiceEventBatch,
+                Vec<async_channel::Sender<OutboundCommand>>,
+            ) = {
+                let mut inner = handle.inner.lock().unwrap();
+                let is_owner = inner.service_providers.get(&ev.service_id).is_some_and(
+                    |(owner_id, owner_gen)| owner_id == plugin_id && *owner_gen == generation,
+                );
+                if !is_owner {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!(
+                                "plugin '{plugin_id}' is not the registered provider for '{}'",
+                                ev.service_id
+                            ),
+                        )
+                        .into_wire(),
+                    ));
+                }
+                inner.service_event_seq = inner.service_event_seq.saturating_add(1);
+                let seq = inner.service_event_seq;
+                let batch = ServiceEventBatch {
+                    events: vec![ServiceEventItem {
+                        service_id: ev.service_id.clone(),
+                        topic: ev.topic.clone(),
+                        payload_json: ev.payload_json,
+                        sequence: seq,
+                    }],
+                };
+                let targets = inner
+                    .service_subscriptions
+                    .get(&ev.service_id)
+                    .map(|subs| {
+                        subs.iter()
+                            .filter(|s| s.topics.is_empty() || s.topics.contains(&ev.topic))
+                            .filter_map(|s| {
+                                inner
+                                    .peers
+                                    .get(&s.plugin_id)
+                                    .filter(|p| p.generation == s.generation && !p.tx.is_closed())
+                                    .map(|p| p.tx.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (batch, targets)
+            };
+            for tx in targets {
+                let _ = tx.try_send(OutboundCommand::ServiceEvents(batch.clone()));
+            }
+            Some(Body::Pong(Pong {}))
+        }
+        Body::PresentPluginLauncher(launcher) => {
+            if !granted.contains(&PluginPermission::ActionLaunchPane) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if launcher.plugin_id != plugin_id || !valid_plugin_launcher(&launcher) {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin launcher payload")
+                        .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.launch_pane permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let state = PluginLauncherState {
+                plugin_id: launcher.plugin_id,
+                title: launcher.title,
+                subtitle: launcher.subtitle,
+                leader_key: launcher.leader_key,
+                items: launcher
+                    .items
+                    .into_iter()
+                    .map(|item| PluginLauncherItemState {
+                        id: item.id,
+                        label: item.label,
+                        detail: item.detail,
+                        provider_id: item.provider_id,
+                    })
+                    .collect(),
+            };
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::LauncherPresented(state));
+            Some(Body::Pong(Pong {}))
+        }
+        Body::RequestSessionRestore(req) => {
+            if !granted.contains(&PluginPermission::ActionRestoreSession) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.restore_session permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let valid_mode = matches!(
+                AgentRestoreMode::try_from(req.mode),
+                Ok(AgentRestoreMode::Inspect | AgentRestoreMode::Resume | AgentRestoreMode::Retry)
+            );
+            let valid_ids = Uuid::parse_str(&req.workspace_id).is_ok()
+                && req
+                    .pane_id
+                    .as_deref()
+                    .is_none_or(|pane| Uuid::parse_str(pane).is_ok());
+            if req.plugin_id != plugin_id || !valid_mode || !valid_ids {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid session restore request")
+                        .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::ActionRestoreSession)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.restore_session permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::SessionRestoreRequested(
+                    SessionRestoreRequest {
+                        plugin_id: req.plugin_id,
+                        workspace_id: req.workspace_id,
+                        pane_id: req.pane_id,
+                        mode: req.mode,
+                    },
+                ));
+            Some(Body::Pong(Pong {}))
+        }
+        Body::ListHubHosts(_) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadHosts)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks read.hosts permission")
+                        .into_wire(),
+                ));
+            };
+            let hosts = hub.hosts().iter().map(hub_wire::host_to_wire).collect();
+            Some(Body::HubHostList(HubHostList { hosts }))
+        }
+        Body::ListHubAgents(query) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadAgents)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks read.agents permission")
+                        .into_wire(),
+                ));
+            };
+            let filter = match query.host_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let mut agents: Vec<_> = hub
+                .agents(filter)
+                .iter()
+                .map(hub_wire::agent_to_wire)
+                .collect();
+            agents.truncate(1024);
+            Some(Body::HubAgentList(HubAgentList { agents }))
+        }
+        Body::ListHubAttention(query) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadAttention)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.attention permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            let filter = match query.host_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let mut attention: Vec<_> = hub
+                .attention(filter)
+                .iter()
+                .map(hub_wire::attention_to_wire)
+                .collect();
+            attention.truncate(1024);
+            Some(Body::HubAttentionList(HubAttentionList { attention }))
+        }
+        Body::HubFocusAgent(req) => {
+            let Some((_, actions)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ActionFocus)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks action.focus permission")
+                        .into_wire(),
+                ));
+            };
+            let result = match req
+                .key
+                .as_ref()
+                .and_then(|k| hub_wire::agent_key_from_wire(k).ok())
+            {
+                Some(key) => match actions.focus_agent(key) {
+                    Ok(()) => HubActionResult {
+                        ok: true,
+                        error_code: None,
+                        error_message: None,
+                    },
+                    Err((code, msg)) => HubActionResult {
+                        ok: false,
+                        error_code: Some(code),
+                        error_message: Some(msg),
+                    },
+                },
+                None => HubActionResult {
+                    ok: false,
+                    error_code: Some("InvalidArgument".to_owned()),
+                    error_message: Some("invalid HubAgentKey".to_owned()),
+                },
+            };
+            Some(Body::HubActionResult(result))
+        }
+        Body::HubAcknowledgeAttention(req) => {
+            let Some((_, actions)) = authorize_hub(
+                handle,
+                plugin_id,
+                granted,
+                PluginPermission::ActionAckAttention,
+            ) else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.ack_attention permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            let result = match req
+                .key
+                .as_ref()
+                .and_then(|k| hub_wire::attention_key_from_wire(k).ok())
+            {
+                Some(key) => match actions.acknowledge_attention(key) {
+                    Ok(()) => HubActionResult {
+                        ok: true,
+                        error_code: None,
+                        error_message: None,
+                    },
+                    Err((code, msg)) => HubActionResult {
+                        ok: false,
+                        error_code: Some(code),
+                        error_message: Some(msg),
+                    },
+                },
+                None => HubActionResult {
+                    ok: false,
+                    error_code: Some("InvalidArgument".to_owned()),
+                    error_message: Some("invalid HubAttentionKey".to_owned()),
+                },
+            };
+            Some(Body::HubActionResult(result))
+        }
+        Body::SubscribeHubEvents(sub) => {
+            let hub = {
+                let inner = handle.inner.lock().unwrap();
+                inner.hub.as_ref().map(|(h, _)| h.clone())
+            };
+            let Some(hub) = hub else {
+                return Some(Body::Error(
+                    ProtocolFault::new("UnsupportedCapability", "hub is unavailable on this host")
+                        .into_wire(),
+                ));
+            };
+            let requested_topics: Vec<i32> = if sub.topics.is_empty() {
+                let mut allowed = Vec::new();
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadHosts) {
+                    allowed.push(HubTopic::Hosts as i32);
+                }
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAgents) {
+                    allowed.push(HubTopic::Agents as i32);
+                }
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAttention) {
+                    allowed.push(HubTopic::Attention as i32);
+                }
+                if allowed.is_empty() {
+                    return Some(Body::Error(
+                        ProtocolFault::new(
+                            "PermissionDenied",
+                            "plugin lacks read.hosts, read.agents, or read.attention permission",
+                        )
+                        .into_wire(),
+                    ));
+                }
+                allowed
+            } else {
+                for &topic in &sub.topics {
+                    let required = match HubTopic::try_from(topic) {
+                        Ok(HubTopic::Hosts) => PluginPermission::ReadHosts,
+                        Ok(HubTopic::Agents) => PluginPermission::ReadAgents,
+                        Ok(HubTopic::Attention) => PluginPermission::ReadAttention,
+                        _ => {
+                            return Some(Body::Error(
+                                ProtocolFault::new("InvalidArgument", "invalid HubTopic")
+                                    .into_wire(),
+                            ));
+                        }
+                    };
+                    if !has_hub_perm(handle, plugin_id, granted, required) {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "PermissionDenied",
+                                &format!("plugin lacks {} permission", required.as_str()),
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                }
+                sub.topics
+            };
+
+            if let Some((old_hub, old_id, old_task)) = hub_sub.take() {
+                old_hub.unsubscribe(old_id.load(std::sync::atomic::Ordering::Acquire));
+                old_task.abort();
+            }
+
+            let (sub_id, mut rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
+            let sub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(sub_id));
+            let mut initial_iter = initial.chunks(MAX_HUB_EVENTS_PER_BATCH);
+            let first_chunk = initial_iter
+                .next()
+                .map(|c| c.iter().map(hub_wire::event_to_wire).collect())
+                .unwrap_or_default();
+            for chunk in initial_iter {
+                let wire_batch = HubEventBatch {
+                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
+                };
+                let _ = cmd_tx.try_send(OutboundCommand::HubEvents(wire_batch));
+            }
+            let forward_tx = cmd_tx.clone();
+            let forward_hub = hub.clone();
+            let forward_topics = requested_topics.clone();
+            let forward_sub_id = Arc::clone(&sub_id_cell);
+            let forward_task = corvid_async::task::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        SubscriberEvent::Batch(batch) => {
+                            let wire_batch = HubEventBatch {
+                                events: batch.iter().map(hub_wire::event_to_wire).collect(),
+                            };
+                            if forward_tx
+                                .send(OutboundCommand::HubEvents(wire_batch))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        SubscriberEvent::Overflowed => {
+                            let old_id = forward_sub_id.load(std::sync::atomic::Ordering::Acquire);
+                            forward_hub.unsubscribe(old_id);
+                            let (new_id, new_rx, resync_initial) =
+                                forward_hub.subscribe(&forward_topics, true);
+                            forward_sub_id.store(new_id, std::sync::atomic::Ordering::Release);
+                            rx = new_rx;
+                            for chunk in resync_initial.chunks(MAX_HUB_EVENTS_PER_BATCH) {
+                                let wire_batch = HubEventBatch {
+                                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
+                                };
+                                if forward_tx
+                                    .send(OutboundCommand::HubEvents(wire_batch))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            *hub_sub = Some((hub, sub_id_cell, forward_task));
+            Some(Body::HubEventBatch(HubEventBatch {
+                events: first_chunk,
+            }))
+        }
+        _ => Some(Body::Error(
+            ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
+                .into_wire(),
+        )),
+    }
+}
+
+pub(super) async fn send_reply<W: compio::io::AsyncWrite>(
+    session: &Session,
+    writer: &mut CompioFrameWriter<W>,
+    request_id: Option<String>,
+    body: Body,
+) -> Result<()> {
+    let envelope = session.envelope(request_id, body);
+    timeout(COMMAND_TIMEOUT, writer.envelope(&envelope))
+        .await
+        .context("ExtensionHost reply timed out")??;
+    Ok(())
+}
+
+fn authorize_mediator(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+    _perm_name: &str,
+) -> Option<Arc<dyn ExtensionHostMediator>> {
+    if !granted.contains(&permission) {
+        return None;
+    }
+    let inner = handle.inner.lock().unwrap();
+    if !inner.registry.has_permission(plugin_id, permission) {
+        return None;
+    }
+    Some(Arc::clone(&inner.mediator))
+}
+
+fn has_hub_perm(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+) -> bool {
+    if !granted.contains(&permission) {
+        return false;
+    }
+    handle
+        .inner
+        .lock()
+        .unwrap()
+        .registry
+        .has_permission(plugin_id, permission)
+}
+
+fn authorize_hub(
+    handle: &ExtensionServerHandle,
+    plugin_id: &str,
+    granted: &BTreeSet<PluginPermission>,
+    permission: PluginPermission,
+) -> Option<(HubHandle, Arc<dyn HubActionHandler>)> {
+    if !granted.contains(&permission) {
+        return None;
+    }
+    let inner = handle.inner.lock().unwrap();
+    if !inner.registry.has_permission(plugin_id, permission) {
+        return None;
+    }
+    inner.hub.as_ref().map(|(h, a)| (h.clone(), Arc::clone(a)))
+}
+
+const MAX_INFLIGHT_BACKGROUND_RPCS: usize = 16;
+
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_async_rpc(
+    handle: &ExtensionServerHandle,
+    reply_tx: &async_channel::Sender<ReplyCommand>,
+    request_id: Option<String>,
+    thread_name: &str,
+    op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
+) -> Option<Body> {
+    let counter = Arc::clone(&handle.inner.lock().unwrap().inflight_bg_rpcs);
+    if counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_INFLIGHT_BACKGROUND_RPCS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return Some(Body::Error(
+            ProtocolFault::new(
+                "ResourceExhausted",
+                "too many concurrent background plugin RPCs",
+            )
+            .into_wire(),
+        ));
+    }
+    let guard = InflightGuard(counter);
+    let tx = reply_tx.clone();
+    if std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            let reply_body = match op() {
+                Ok(body) => body,
+                Err(fault) => Body::Error(fault.into_wire()),
+            };
+            let _ = tx.try_send(ReplyCommand {
+                request_id,
+                body: Box::new(reply_body),
+            });
+        })
+        .is_err()
+    {
+        return Some(Body::Error(
+            ProtocolFault::new("Internal", "failed to spawn background RPC worker").into_wire(),
+        ));
+    }
+    None
+}

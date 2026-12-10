@@ -63,8 +63,11 @@ pub use server::{
 pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
+    BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,
     ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_ID,
-    ENV_PLUGIN_VERSION, ExecutableFingerprint, PluginSupervisor, executable_fingerprint,
+    ENV_PLUGIN_VERSION, ExecutableFingerprint, FINGERPRINT_HASH_LIMIT_BYTES, PluginFingerprint,
+    PluginSupervisor, ReconcileMode, StoreFingerprint, executable_fingerprint,
+    reconcile_registry_update, retire_and_shutdown, run_reconcile_loop, store_fingerprint,
 };
 #[cfg(feature = "host-runtime")]
 pub use surface::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};

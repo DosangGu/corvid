@@ -577,6 +577,336 @@ fn write_osc8(out: &mut String, link: Option<&corvid_protocol::ansi_screen::Hype
     }
 }
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::handle::PreviewSnapshotReply;
+
+struct WatchedPreview {
+    rx: corvid_async::watch::Receiver<u64>,
+    seen: Option<u64>,
+    last_fetch: Option<std::time::Instant>,
+}
+
+pub(super) struct CompositionCache {
+    pub(super) header_motion: HeaderMotion,
+    pub(super) picker_motion: super::title_motion::TitleMotion,
+    pub(super) layout: Option<DisplayLayout>,
+    pub(super) visible: Option<Composition>,
+    pub(super) pending_layout: Option<Composition>,
+    pub(super) active_body: Option<corvid_core::navigation::Rect>,
+    pub(super) size: Option<Viewport>,
+    pub(super) active: Option<Arc<super::screen::ScreenSnapshot>>,
+    pub(super) screens: HashMap<Uuid, Arc<super::screen::ScreenSnapshot>>,
+    watched: HashMap<Uuid, WatchedPreview>,
+    pending: Option<(Uuid, std::time::Instant, PreviewSnapshotReply)>,
+}
+
+impl CompositionCache {
+    pub(super) fn new() -> Self {
+        Self {
+            header_motion: HeaderMotion::default(),
+            picker_motion: super::title_motion::TitleMotion::default(),
+            layout: None,
+            visible: None,
+            pending_layout: None,
+            active_body: None,
+            size: None,
+            active: None,
+            screens: HashMap::new(),
+            watched: HashMap::new(),
+            pending: None,
+        }
+    }
+    pub(super) fn previews(
+        &mut self,
+        view: &Composition,
+        scope: &super::launch::LaunchScope,
+        location: Location,
+        shown_tab: Uuid,
+    ) -> bool {
+        const PREVIEW_COALESCE: Duration = Duration::from_millis(33);
+
+        let pane_body = |pane| {
+            view.panes
+                .iter()
+                .find(|(id, _)| *id == pane)
+                .map(|(_, rect)| view.body(*rect))
+        };
+        let before = self.screens.len();
+        self.screens.retain(|pane, screen| {
+            pane_body(*pane).is_some_and(|body| {
+                let (rows, cols) = screen.size();
+                cols.get() <= body.width && rows.get() <= body.height
+            })
+        });
+        let mut changed = before != self.screens.len();
+        if !view.split && shown_tab == location.tab {
+            self.pending = None;
+            self.watched.clear();
+            return changed;
+        }
+        if let Some((pane, until, mut pending)) = self.pending.take()
+            && let Some(body) = pane_body(pane)
+        {
+            match pending.try_recv() {
+                Ok(Ok((viewport, screen))) => {
+                    // Each cached preview occupies at most its rendered area.
+                    // Reading a wider preview neither resizes nor retains a full copy of that PTY.
+                    let cols = viewport.cols.get().min(body.width);
+                    let rows = viewport.rows.get().min(body.height);
+                    let clip = Viewport::new(cols, rows).expect("composition has a usable body");
+                    let screen = if clip != viewport {
+                        Arc::new(screen.clipped(clip))
+                    } else {
+                        screen
+                    };
+                    if self
+                        .screens
+                        .get(&pane)
+                        .is_none_or(|previous| !screen.matches(previous))
+                    {
+                        self.screens.insert(pane, screen);
+                        changed = true;
+                    }
+                }
+                Err(corvid_async::oneshot::error::TryRecvError::Empty)
+                    if std::time::Instant::now() < until =>
+                {
+                    self.pending = Some((pane, until, pending))
+                }
+                _ => {
+                    changed |= self.screens.remove(&pane).is_some();
+                }
+            }
+        }
+        if let Some(mut handles) = scope
+            .registry
+            .request(move |registry| registry.preview_handles(location, shown_tab))
+        {
+            handles.retain(|(pane, _)| pane_body(*pane).is_some());
+            let before = self.screens.len();
+            self.screens
+                .retain(|pane, _| handles.iter().any(|(id, _)| id == pane));
+            changed |= before != self.screens.len();
+            self.watched
+                .retain(|pane, _| handles.iter().any(|(id, _)| id == pane));
+            for (pane, handle) in &handles {
+                self.watched.entry(*pane).or_insert_with(|| WatchedPreview {
+                    rx: handle.screen_version(),
+                    seen: None,
+                    last_fetch: None,
+                });
+            }
+            if self.pending.is_none() {
+                let now = std::time::Instant::now();
+                let next = handles.into_iter().find(|(pane, _)| {
+                    self.watched.get(pane).is_some_and(|entry| {
+                        let current = *entry.rx.borrow();
+                        entry.seen != Some(current)
+                            && entry
+                                .last_fetch
+                                .is_none_or(|last| now.duration_since(last) >= PREVIEW_COALESCE)
+                    })
+                });
+                if let Some((pane, handle)) = next
+                    && let Some(reply) = handle.try_preview_snapshot()
+                {
+                    if let Some(entry) = self.watched.get_mut(&pane) {
+                        entry.seen = Some(*entry.rx.borrow());
+                        entry.last_fetch = Some(now);
+                    }
+                    self.pending = Some((pane, now + corvid_protocol::COMMAND_TIMEOUT, reply));
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl super::lease::Lease {
+    pub(super) fn paint_composition(
+        &mut self,
+        terminal: &mut super::worker::Running,
+        scope: &super::launch::LaunchScope,
+        now: std::time::Instant,
+    ) -> anyhow::Result<Option<(String, super::lease::LastFrame)>> {
+        let cache = self.composition.as_mut().expect("composition enabled");
+        let display = scope.metadata.display();
+        let selected_tab = match self.overlay {
+            Some(super::navigation::Overlay::Tabs(id)) => Some(id),
+            _ => None,
+        };
+        let mut view = Composition::new(
+            self.viewport.outer,
+            &display.layout,
+            self.location,
+            selected_tab,
+            Some(&display),
+        );
+        let size = view.active_size(self.location);
+        let preview = selected_tab
+            .filter(|tab| *tab != self.location.tab)
+            .and_then(|tab| {
+                display
+                    .layout
+                    .locate(Some(self.location.workspace), Some(tab))
+            });
+        if let Some(location) = preview {
+            view.show_tab(&display.layout, location);
+        }
+        let layout_changed = cache.layout.as_ref().is_none_or(|old| {
+            !Arc::ptr_eq(&old.layout, &display.layout)
+                || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
+                || !Arc::ptr_eq(&old.reported_directories, &display.reported_directories)
+                || !Arc::ptr_eq(&old.execution_contexts, &display.execution_contexts)
+                || !Arc::ptr_eq(&old.user_vars, &display.user_vars)
+                || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
+        });
+        if cache.size != Some(size) && !terminal.session.paste_pending() && self.paste.is_none() {
+            terminal.resize(size)?;
+            cache.size = Some(size);
+            terminal.dirty = true;
+        }
+        let shown_tab = preview.map_or(self.location.tab, |location| location.tab);
+        let preview_changed = cache.previews(&view, scope, self.location, shown_tab);
+        if let Some(editor) = &self.naming {
+            self.navigation_dirty |= editor.dirty;
+        }
+        let header_changed = view.update_header(&mut cache.header_motion, now);
+        let picker = self.overlay.as_ref();
+        let picker_target =
+            picker.and_then(|overlay| overlay.title_target(&display.layout, self.viewport.outer));
+        let picker_changed = cache.picker_motion.update(picker_target, now);
+        if let Some(history) = &self.history {
+            if !self.navigation_dirty
+                && !layout_changed
+                && matches!(self.previous, Some(super::lease::LastFrame::History))
+            {
+                return Ok(None);
+            }
+            let rect = view
+                .panes
+                .iter()
+                .find(|(pane, _)| *pane == self.location.pane)
+                .map(|(_, rect)| view.body(*rect))
+                .unwrap_or_else(|| corvid_core::navigation::Rect {
+                    x: 0,
+                    y: 0,
+                    width: self.viewport.outer.cols.get(),
+                    height: self.viewport.outer.rows.get(),
+                });
+            let mut ansi = view.paint(
+                self.location,
+                None,
+                &display,
+                &cache.header_motion,
+                |pane| {
+                    if pane == self.location.pane {
+                        cache.active.clone()
+                    } else {
+                        cache.screens.get(&pane).cloned()
+                    }
+                },
+            );
+            ansi.push_str(&history.paint(rect));
+            cache.layout = Some(display);
+            cache.pending_layout = Some(view);
+            self.navigation_dirty = false;
+            return Ok(Some((ansi, super::lease::LastFrame::History)));
+        }
+        if !terminal.dirty
+            && !layout_changed
+            && !preview_changed
+            && !self.navigation_dirty
+            && self.previous.is_some()
+        {
+            let mut ansi = if header_changed {
+                view.repaint_header(&cache.header_motion)
+            } else {
+                String::new()
+            };
+            if picker_changed && let Some(overlay) = picker {
+                ansi.push_str(&overlay.paint(
+                    &display.layout,
+                    self.location,
+                    self.keymap,
+                    self.viewport.outer,
+                    &cache.picker_motion,
+                ));
+            }
+            return Ok((!ansi.is_empty()).then_some((ansi, super::lease::LastFrame::Composition)));
+        }
+        if terminal.dirty || cache.active.is_none() {
+            let (ansi, snapshot) = terminal.session.render(None, size, None)?;
+            cache.active = Some(Arc::from(snapshot.unwrap_or_else(|| {
+                Box::new(super::screen::ScreenSnapshot::from_ansi(
+                    size,
+                    ansi.as_bytes(),
+                    None,
+                ))
+            })));
+        }
+        let selected = match &self.overlay {
+            Some(super::navigation::Overlay::Panes(id)) => Some(*id),
+            _ => None,
+        };
+        let mut ansi = view.paint(
+            self.location,
+            selected,
+            &display,
+            &cache.header_motion,
+            |pane| {
+                if pane == self.location.pane {
+                    cache.active.clone()
+                } else {
+                    cache.screens.get(&pane).cloned()
+                }
+            },
+        );
+        if let Some(editor) = &mut self.naming {
+            ansi.push_str(&editor.paint(self.viewport.outer));
+            editor.dirty = false;
+        } else if let Some(overlay) = &self.overlay {
+            ansi.push_str(&overlay.paint(
+                &display.layout,
+                self.location,
+                self.keymap,
+                self.viewport.outer,
+                &cache.picker_motion,
+            ));
+        } else if self.leader.is_some() {
+            ansi.push_str(&super::navigation::paint_lines(
+                self.viewport.outer,
+                &[corvid_core::navigation::format_hints(
+                    corvid_core::navigation::leader_summary_hints(self.keymap.tabs),
+                )],
+            ));
+        } else if let Some(notice) = &self.notice {
+            ansi.push_str(&super::navigation::paint_lines(
+                self.viewport.outer,
+                std::slice::from_ref(&notice.text),
+            ));
+        }
+        cache.layout = Some(display);
+        cache.pending_layout = Some(view);
+        cache.active_body = if preview.is_some() {
+            None
+        } else {
+            cache.pending_layout.as_ref().and_then(|layout| {
+                layout
+                    .panes
+                    .iter()
+                    .find(|(pane, _)| *pane == self.location.pane)
+                    .map(|(_, rect)| layout.body(*rect))
+            })
+        };
+        self.navigation_dirty = false;
+        Ok(Some((ansi, super::lease::LastFrame::Composition)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

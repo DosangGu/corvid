@@ -1,0 +1,348 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use compio::runtime::spawn;
+use corvid_hub::{HubActionHandler, HubHandle};
+use corvid_protocol::ProtocolFault;
+use corvid_protocol::local::{
+    LocalClientStream, LocalListener, LocalRole, LocalServerStream, connect_runtime,
+    ensure_runtime_dir,
+};
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::{
+    HubEventBatch, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest, ServiceEventBatch,
+    ServiceProviderChanged, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
+};
+use uuid::Uuid;
+
+use crate::host::{ExtensionRegistry, ToolbarItemState};
+use crate::permissions::PluginPermission;
+use crate::storage::PluginStorageStore;
+
+const MAX_PEERS: usize = 32;
+pub(super) const OUTBOUND_QUEUE_LIMIT: usize = 32;
+pub(super) const EVENT_QUEUE_LIMIT: usize = 128;
+pub(super) const MAX_PENDING_ACTIONS_PER_PLUGIN: usize = 8;
+pub(super) const MAX_PENDING_SERVICE_CALLS_PER_PEER: usize = 16;
+pub(super) const MAX_SUBSCRIBERS_PER_SERVICE: usize = 32;
+
+pub type ExtensionServerStream = LocalServerStream;
+pub type ExtensionClientStream = LocalClientStream;
+
+pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStream> {
+    connect_runtime(runtime_dir, LocalRole::Extension).await
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherItemState {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLauncherState {
+    pub plugin_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub leader_key: Option<String>,
+    pub items: Vec<PluginLauncherItemState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRestoreRequest {
+    pub plugin_id: String,
+    pub workspace_id: String,
+    pub pane_id: Option<String>,
+    pub mode: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtensionHostEvent {
+    PluginConnected {
+        plugin_id: String,
+        granted_permissions: Vec<PluginPermission>,
+    },
+    PluginDisconnected {
+        plugin_id: String,
+    },
+    ToolbarUpserted(ToolbarItemState),
+    ToolbarRemoved {
+        plugin_id: String,
+        item_id: String,
+    },
+    FocusRequested {
+        plugin_id: String,
+        host_id: Uuid,
+        remote_epoch: Uuid,
+        agent_run_id: Option<Uuid>,
+        pane_id: Option<Uuid>,
+    },
+    LauncherPresented(PluginLauncherState),
+    SessionRestoreRequested(SessionRestoreRequest),
+}
+
+pub(super) enum OutboundCommand {
+    InvokeAction {
+        action_id: String,
+    },
+    OpenSurface {
+        host_id: Option<String>,
+        controller_id: Option<String>,
+        register_desktop: bool,
+    },
+    Retire {
+        controller_id: Option<String>,
+        close_session: bool,
+    },
+    ServiceCall(ServiceCallRequest),
+    ServiceEvents(ServiceEventBatch),
+    HubEvents(HubEventBatch),
+    ServiceProviderChanged(ServiceProviderChanged),
+}
+
+pub(super) struct ReplyCommand {
+    pub(super) request_id: Option<String>,
+    pub(super) body: Box<Body>,
+}
+
+pub(super) type OutboundPair = (async_channel::Sender<OutboundCommand>, OutboundCommand);
+pub(super) type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
+
+pub(super) struct PeerEntry {
+    generation: Uuid,
+    tx: async_channel::Sender<OutboundCommand>,
+    pub(super) reply_tx: async_channel::Sender<ReplyCommand>,
+}
+
+pub(super) struct ServiceSubscription {
+    pub(super) plugin_id: String,
+    generation: Uuid,
+    pub(super) topics: BTreeSet<String>,
+}
+
+pub(super) struct PendingServiceCall {
+    pub(super) caller_plugin_id: String,
+    caller_generation: Uuid,
+    caller_request_id: Option<String>,
+    provider_plugin_id: String,
+    provider_generation: Uuid,
+}
+
+pub trait ExtensionHostMediator: Send + Sync {
+    fn workspace_read_file(
+        &self,
+        req: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, ProtocolFault>;
+    fn workspace_list_dir(
+        &self,
+        req: WorkspaceListDirRequest,
+    ) -> Result<WorkspaceListDirResponse, ProtocolFault>;
+    fn workspace_git_query(
+        &self,
+        req: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, ProtocolFault>;
+    fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault>;
+}
+
+pub struct UnavailableMediator;
+
+impl ExtensionHostMediator for UnavailableMediator {
+    fn workspace_read_file(
+        &self,
+        _req: WorkspaceReadFileRequest,
+    ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn workspace_list_dir(
+        &self,
+        _req: WorkspaceListDirRequest,
+    ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn workspace_git_query(
+        &self,
+        _req: WorkspaceGitQueryRequest,
+    ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+
+    fn scm_pr_query(&self, _req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace mediation is unavailable on this host",
+        ))
+    }
+}
+
+pub(super) struct ServerInner {
+    pub(super) registry: ExtensionRegistry,
+    pub(super) storage: Arc<PluginStorageStore>,
+    pub(super) mediator: Arc<dyn ExtensionHostMediator>,
+    pub(super) hub: Option<(HubHandle, Arc<dyn HubActionHandler>)>,
+    pub(super) plugin_tokens: HashMap<String, String>,
+    pub(super) require_auth_token: bool,
+    inflight_bg_rpcs: Arc<AtomicUsize>,
+    pub(super) peers: HashMap<String, PeerEntry>,
+    pub(super) pending_actions: HashMap<String, Vec<String>>,
+    service_providers: HashMap<String, (String, Uuid)>,
+    service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pub(super) pending_service_calls: HashMap<String, PendingServiceCall>,
+    service_event_seq: u64,
+    events_tx: async_channel::Sender<ExtensionHostEvent>,
+}
+
+#[derive(Clone)]
+pub struct ExtensionServerHandle {
+    pub(super) inner: Arc<Mutex<ServerInner>>,
+}
+
+mod peer;
+mod rpc;
+mod service_bus;
+
+use peer::serve_peer;
+
+pub struct ExtensionServer {
+    runtime_dir: PathBuf,
+    host_id: Uuid,
+    epoch: Uuid,
+    handle: ExtensionServerHandle,
+}
+
+impl ExtensionServer {
+    pub fn new(
+        runtime_dir: &Path,
+        registry: ExtensionRegistry,
+        host_id: Uuid,
+        epoch: Uuid,
+    ) -> Result<(
+        Self,
+        ExtensionServerHandle,
+        async_channel::Receiver<ExtensionHostEvent>,
+    )> {
+        let storage_dir = runtime_dir
+            .parent()
+            .map(|parent| {
+                let prefix = runtime_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("ext");
+                parent.join(format!("{prefix}-plugin-storage"))
+            })
+            .unwrap_or_else(|| runtime_dir.join("plugin-storage"));
+        let (server, handle, events) =
+            Self::new_with_storage_dir(runtime_dir, &storage_dir, registry, host_id, epoch)?;
+        handle.set_require_auth_token(false);
+        Ok((server, handle, events))
+    }
+
+    pub fn new_with_storage_dir(
+        runtime_dir: &Path,
+        storage_dir: &Path,
+        registry: ExtensionRegistry,
+        host_id: Uuid,
+        epoch: Uuid,
+    ) -> Result<(
+        Self,
+        ExtensionServerHandle,
+        async_channel::Receiver<ExtensionHostEvent>,
+    )> {
+        ensure_runtime_dir(runtime_dir)?;
+        let storage = Arc::new(
+            PluginStorageStore::new(storage_dir.to_path_buf())
+                .map_err(|fault| anyhow::anyhow!("{}", fault.message))?,
+        );
+        let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_LIMIT);
+        let handle = ExtensionServerHandle {
+            inner: Arc::new(Mutex::new(ServerInner {
+                registry,
+                storage,
+                mediator: Arc::new(UnavailableMediator),
+                hub: None,
+                plugin_tokens: HashMap::new(),
+                require_auth_token: true,
+                inflight_bg_rpcs: Arc::new(AtomicUsize::new(0)),
+                peers: HashMap::new(),
+                pending_actions: HashMap::new(),
+                service_providers: HashMap::new(),
+                service_subscriptions: HashMap::new(),
+                pending_service_calls: HashMap::new(),
+                service_event_seq: 0,
+                events_tx,
+            })),
+        };
+        let server = Self {
+            runtime_dir: runtime_dir.to_path_buf(),
+            host_id,
+            epoch,
+            handle: handle.clone(),
+        };
+        Ok((server, handle, events_rx))
+    }
+
+    pub async fn run(
+        self,
+        stop: async_channel::Receiver<()>,
+        ready: Option<async_channel::Sender<()>>,
+    ) -> Result<()> {
+        let active_peers = Arc::new(AtomicUsize::new(0));
+        let handle = self.handle;
+        let host_id = self.host_id.to_string();
+        let epoch = self.epoch.to_string();
+        accept_loop(&self.runtime_dir, stop, ready, |stream| {
+            if active_peers.load(Ordering::Relaxed) >= MAX_PEERS {
+                return;
+            }
+            let peers = Arc::clone(&active_peers);
+            peers.fetch_add(1, Ordering::Relaxed);
+            let handle = handle.clone();
+            let host_id = host_id.clone();
+            let epoch = epoch.clone();
+            spawn(async move {
+                let _ = serve_peer(stream, &host_id, &epoch, handle).await;
+                peers.fetch_sub(1, Ordering::Relaxed);
+            })
+            .detach();
+        })
+        .await
+    }
+}
+
+async fn accept_loop(
+    runtime_dir: &Path,
+    stop: async_channel::Receiver<()>,
+    ready: Option<async_channel::Sender<()>>,
+    mut on_accept: impl FnMut(ExtensionServerStream),
+) -> Result<()> {
+    let listener = LocalListener::bind_runtime(runtime_dir, LocalRole::Extension).await?;
+    if let Some(tx) = ready {
+        let _ = tx.try_send(());
+    }
+    loop {
+        let stream = corvid_async::select! {
+            _ = stop.recv() => break,
+            accepted = listener.accept() => accepted?,
+        };
+        on_accept(stream);
+    }
+    Ok(())
+}

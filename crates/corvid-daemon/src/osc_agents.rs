@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_core::agent::{
@@ -20,7 +21,7 @@ const RETAINED_OSC_RUNS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct OscAgents {
-    providers: ProviderRegistry,
+    providers: Arc<ProviderRegistry>,
     states: BTreeMap<Uuid, OscTerminalState>,
     runs: BTreeMap<Uuid, OscRun>,
     retired: VecDeque<Uuid>,
@@ -101,7 +102,7 @@ impl OscRun {
 
 impl OscAgents {
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn with_providers(providers: ProviderRegistry) -> Self {
+    pub(crate) fn with_providers(providers: Arc<ProviderRegistry>) -> Self {
         Self {
             providers,
             ..Self::default()
