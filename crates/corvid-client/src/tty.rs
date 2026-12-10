@@ -1,13 +1,16 @@
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use compio::runtime::fd::PollFd as TtyFd;
 use corvid_core::Viewport;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use nix::libc::{O_NOCTTY, O_NONBLOCK, STDOUT_FILENO, TIOCGWINSZ, ioctl, winsize};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::termios::{FlushArg, tcflush};
 
 pub(crate) struct Tty {
@@ -18,6 +21,7 @@ pub(crate) struct Tty {
     kitty_keyboard: Cell<bool>,
     focus_events: Cell<bool>,
     pointer_shape: Cell<bool>,
+    alternate_screen: Cell<bool>,
 }
 
 impl Tty {
@@ -81,6 +85,10 @@ impl Tty {
         self.pointer_shape.set(active);
     }
 
+    pub(crate) fn set_alternate_screen_active(&self, active: bool) {
+        self.alternate_screen.set(active);
+    }
+
     pub(crate) fn enter(_mouse: bool) -> Result<Self> {
         // Reopen the devices so nonblocking mode does not affect the inherited descriptors.
         #[cfg(target_os = "linux")]
@@ -110,6 +118,7 @@ impl Tty {
             kitty_keyboard: Cell::new(false),
             focus_events: Cell::new(false),
             pointer_shape: Cell::new(false),
+            alternate_screen: Cell::new(false),
         };
         tty.discard_input()?;
         Ok(tty)
@@ -167,25 +176,51 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        let mut output = self.output_file();
+        let mut reset = Vec::with_capacity(128);
+        reset.extend_from_slice(b"\x1b\\\x1b[?2026l");
         if self.kitty_graphics.get() {
-            let _ = output.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+            reset.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
         }
         if self.kitty_dnd.get() {
-            let _ = output.write_all(b"\x1b]72;t=A\x1b\\");
+            reset.extend_from_slice(b"\x1b]72;t=A\x1b\\");
         }
         if self.kitty_keyboard.get() {
-            let _ = output.write_all(b"\x1b[=0;1u");
+            reset.extend_from_slice(b"\x1b[=0;1u");
         }
         if self.focus_events.get() {
-            let _ = output.write_all(b"\x1b[?1004l");
+            reset.extend_from_slice(b"\x1b[?1004l");
         }
         if self.pointer_shape.get() {
-            let _ = output.write_all(b"\x1b]22;\x1b\\");
+            reset.extend_from_slice(b"\x1b]22;\x1b\\");
         }
-        let _ = output.write_all(
-            b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l",
+        reset.extend_from_slice(
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r",
         );
+        if self.alternate_screen.get() {
+            reset.extend_from_slice(b"\x1b[?1049l");
+        }
+        let mut output = self.output_file();
+        let mut remaining = reset.as_slice();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !remaining.is_empty() {
+            match output.write(remaining) {
+                Ok(0) => break,
+                Ok(written) => remaining = &remaining[written..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let millis = left.as_millis().min(u16::MAX as u128) as u16;
+                    let mut fds = [PollFd::new(output.as_fd(), PollFlags::POLLOUT)];
+                    match poll(&mut fds, PollTimeout::from(millis)) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let _ = disable_raw_mode();
     }
 }

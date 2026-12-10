@@ -83,11 +83,34 @@ done
 mkdir -p -- "$install_root" "$bin_dir"
 install_root=$(cd -- "$install_root" && pwd -P)
 bin_dir=$(cd -- "$bin_dir" && pwd -P)
-mkdir -- "$install_root/.install-lock" 2>/dev/null || fail "Another installation is running. If it was interrupted, remove $install_root/.install-lock and retry."
+[ ! -d "$install_root/.install-lock" ] || fail "Another installation is running. If it was interrupted, remove $install_root/.install-lock and retry."
+lock_mode=none
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$install_root/.install-lock"
+    flock -n 9 || fail "Another installation is running."
+    lock_mode=fd
+elif command -v perl >/dev/null 2>&1; then
+    exec 9>"$install_root/.install-lock"
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX|LOCK_NB) or exit 2;' || fail "Another installation is running."
+    lock_mode=fd
+elif command -v python3 >/dev/null 2>&1; then
+    exec 9>"$install_root/.install-lock"
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' || fail "Another installation is running."
+    lock_mode=fd
+else
+    mkdir -- "$install_root/.install-lock" 2>/dev/null || fail "Another installation is running. If it was interrupted, remove $install_root/.install-lock and retry."
+    lock_mode=dir
+fi
 stage=
 cleanup() {
     if [ -n "$stage" ]; then rm -rf -- "$stage"; fi
-    rmdir -- "$install_root/.install-lock"
+    if [ "$lock_mode" = fd ]; then
+        exec 9>&- 2>/dev/null || true
+        lock_mode=none
+    elif [ "$lock_mode" = dir ]; then
+        rmdir -- "$install_root/.install-lock"
+        lock_mode=none
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT

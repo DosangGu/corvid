@@ -377,6 +377,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
 
     unsafe {
         cmd.pre_exec(move || {
+            let _ = libc::setpgid(0, 0);
             // Mark any inherited non-CLOEXEC descriptors from parent as CLOEXEC before exec.
             let _ = libc::syscall(
                 436, /* SYS_close_range */
@@ -506,5 +507,9 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     drop(rw_fds);
     drop(sock_fds);
 
-    Ok(SandboxedChild { child, status })
+    Ok(SandboxedChild {
+        child,
+        status,
+        reaped: false,
+    })
 }

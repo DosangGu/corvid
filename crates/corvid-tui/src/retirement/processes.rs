@@ -15,18 +15,65 @@ pub(super) struct Running {
 
 impl Running {
     pub fn option(&self, name: &str) -> Option<&OsStr> {
-        self.args
-            .windows(2)
-            .find(|pair| pair[0] == name)
-            .map(|pair| pair[1].as_os_str())
+        let mut idx = 0;
+        while let Some(arg) = self.args.get(idx) {
+            if arg == name {
+                return self.args.get(idx + 1).map(OsString::as_os_str);
+            }
+            if let Some(text) = arg.to_str()
+                && let Some(rest) = text.strip_prefix(name)
+                && let Some(val) = rest.strip_prefix('=')
+            {
+                return Some(OsStr::new(val));
+            }
+            idx += 1;
+        }
+        None
     }
+
+    pub fn subcommand_index(&self) -> Option<usize> {
+        let mut idx = 0;
+        while let Some(arg) = self.args.get(idx) {
+            let text = arg.to_str()?;
+            if text == "--" {
+                return self.args.get(idx + 1).map(|_| idx + 1);
+            }
+            if text == "--runtime-dir" {
+                idx += 2;
+                continue;
+            }
+            if text.starts_with("--runtime-dir=") {
+                idx += 1;
+                continue;
+            }
+            if text.starts_with('-') {
+                return None;
+            }
+            return Some(idx);
+        }
+        None
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn subcommand(&self) -> Option<&OsStr> {
+        self.subcommand_index()
+            .and_then(|idx| self.args.get(idx).map(OsString::as_os_str))
+    }
+
     pub fn daemon(&self) -> bool {
-        self.args.first().is_some_and(|a| a == "daemon")
-            && self.args.iter().any(|a| a == "--autostarted")
+        let Some(idx) = self.subcommand_index() else {
+            return false;
+        };
+        self.args.get(idx).is_some_and(|a| a == "daemon")
+            && self.args[idx + 1..].iter().any(|a| a == "--autostarted")
     }
+
     pub fn monitor(&self) -> bool {
-        self.args.first().is_some_and(|a| a == "companion")
-            && self.args.last().is_some_and(|a| a == "run")
+        let Some(idx) = self.subcommand_index() else {
+            return false;
+        };
+        self.args.get(idx).is_some_and(|a| a == "companion")
+            && self.args[idx + 1..].iter().any(|a| a == "run")
     }
 }
 
@@ -217,4 +264,47 @@ pub(super) async fn legacy_desktop(
     }
     corvid_async::task::spawn_blocking(move || installed.start_desktop_with_args(args)).await??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Running;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn running(args: &[&str]) -> Running {
+        Running {
+            #[cfg(windows)]
+            pid: 1,
+            image: PathBuf::from("/usr/bin/corvid"),
+            args: args.iter().map(OsString::from).collect(),
+        }
+    }
+
+    #[test]
+    fn recognizes_daemon_and_monitor_with_global_runtime_dir_flags() {
+        let daemon = running(&["--runtime-dir", "/tmp/rt", "daemon", "--autostarted"]);
+        assert!(daemon.daemon());
+        assert_eq!(
+            daemon.option("--runtime-dir").and_then(|v| v.to_str()),
+            Some("/tmp/rt")
+        );
+
+        let daemon_eq = running(&["--runtime-dir=/tmp/rt2", "daemon", "--autostarted"]);
+        assert!(daemon_eq.daemon());
+        assert_eq!(
+            daemon_eq.option("--runtime-dir").and_then(|v| v.to_str()),
+            Some("/tmp/rt2")
+        );
+
+        let monitor = running(&[
+            "--runtime-dir",
+            "/tmp/rt",
+            "companion",
+            "run",
+            "--state-dir",
+            "/tmp/state",
+        ]);
+        assert!(monitor.monitor());
+    }
 }

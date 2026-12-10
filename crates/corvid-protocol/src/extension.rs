@@ -42,6 +42,7 @@ pub fn valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && !id.starts_with('.')
+        && !id.starts_with('-')
         && !id.ends_with('.')
         && !id.contains("..")
         && id.bytes().all(|b| {

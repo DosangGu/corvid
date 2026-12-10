@@ -230,7 +230,7 @@ impl WorkspaceView {
         match action {
             MenuAction::RestoreAgents => {
                 if let Some(selected) = ui.as_ref().and_then(|ui| ui.selected.clone()) {
-                    self.restore_agents(selected, false, window, cx);
+                    self.restore_agents(selected, false, None, window, cx);
                 }
             }
             MenuAction::Plugin {
@@ -760,7 +760,7 @@ impl WorkspaceView {
                             row.child(
                                 button(format!("retry-{}", target.pane_id), "Retry", false)
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.restore_agents(retry.clone(), true, window, cx);
+                                        view.restore_agents(retry.clone(), true, None, window, cx);
                                     })),
                             )
                             .child(

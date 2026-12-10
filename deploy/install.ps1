@@ -47,7 +47,8 @@ function Get-Asset([string]$name, [string]$destination) {
     if ($SourceDirectory) {
         Copy-Item -LiteralPath (Join-Path $SourceDirectory $name) -Destination $destination
     } else {
-        & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 --max-filesize 1073741824 --output $destination "$base/$name"
+        $curlExe = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+        & $curlExe --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 --max-filesize 1073741824 --output $destination "$base/$name"
         if ($LASTEXITCODE -ne 0) { throw "Download failed: $name" }
     }
 }

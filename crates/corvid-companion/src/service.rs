@@ -115,8 +115,7 @@ impl Service {
 
     pub(crate) async fn run(&mut self, mut calls: mpsc::Receiver<Call>) -> Result<()> {
         let mut failures = 0;
-        let ssh = matches!(self.endpoint, ControlEndpoint::Ssh(_));
-        let mut retry = ssh.then(SshRetry::default);
+        let mut retry = matches!(self.endpoint, ControlEndpoint::Ssh(_)).then(SshRetry::default);
         loop {
             self.set_connection(Connection::Connecting(self.connection.issue()));
             let link = match &retry {
@@ -131,7 +130,8 @@ impl Service {
                 ConnectOutcome::Connected(result) => *result,
                 ConnectOutcome::ReconnectRequested => {
                     failures = 0;
-                    retry = ssh.then(SshRetry::default);
+                    retry =
+                        matches!(self.endpoint, ControlEndpoint::Ssh(_)).then(SshRetry::default);
                     continue;
                 }
                 ConnectOutcome::Closed => return Ok(()),
@@ -156,16 +156,25 @@ impl Service {
             {
                 Ok(()) => {
                     failures = 0;
-                    retry = ssh.then(SshRetry::default);
+                    retry =
+                        matches!(self.endpoint, ControlEndpoint::Ssh(_)).then(SshRetry::default);
                     continue;
                 }
                 Err(error) => error,
             };
-            self.set_connection(Connection::disconnected(&fault));
+            let disconnected = Connection::disconnected(&fault);
+            let is_permanent_local_fault = matches!(
+                disconnected,
+                Connection::Incompatible(_) | Connection::Error(_)
+            );
+            self.set_connection(disconnected);
+            let ssh = matches!(self.endpoint, ControlEndpoint::Ssh(_));
             let next = if ssh {
                 retry
                     .get_or_insert_with(SshRetry::default)
                     .next_attempt(&fault)
+            } else if is_permanent_local_fault {
+                None
             } else {
                 Some(Instant::now() + backoff(failures))
             };
@@ -174,7 +183,8 @@ impl Service {
                 match self.wait_to_reconnect(Some(next), &mut calls).await {
                     Reconnect::Requested => {
                         failures = 0;
-                        retry = ssh.then(SshRetry::default);
+                        retry = matches!(self.endpoint, ControlEndpoint::Ssh(_))
+                            .then(SshRetry::default);
                         continue;
                     }
                     Reconnect::Retry
@@ -201,7 +211,7 @@ impl Service {
                 return Ok(());
             }
             failures = 0;
-            retry = ssh.then(SshRetry::default);
+            retry = matches!(self.endpoint, ControlEndpoint::Ssh(_)).then(SshRetry::default);
         }
     }
 

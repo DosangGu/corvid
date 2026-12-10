@@ -3,8 +3,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -108,9 +106,6 @@ async fn retry_pending(installation: &Installation, root: &Path, executable: &Pa
 }
 
 struct InstallLock {
-    #[cfg(unix)]
-    directory: PathBuf,
-    #[cfg(windows)]
     _file: fs::File,
 }
 
@@ -119,8 +114,18 @@ impl InstallLock {
         let path = root.join(".install-lock");
         #[cfg(unix)]
         {
-            fs::create_dir(&path)?;
-            Ok(Self { directory: path })
+            if path.is_dir() {
+                anyhow::bail!("another installation is running");
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            file.try_lock()
+                .context("another installation holds the install lock")?;
+            Ok(Self { _file: file })
         }
         #[cfg(windows)]
         {
@@ -133,13 +138,6 @@ impl InstallLock {
                 .open(path)?;
             Ok(Self { _file: file })
         }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for InstallLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.directory);
     }
 }
 

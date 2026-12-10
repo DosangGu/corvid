@@ -10,6 +10,14 @@ pub const MAX_DND_MIMES: usize = 32;
 pub const MAX_DND_MIME_BYTES: usize = 128;
 pub const MAX_DND_DIR_ENTRIES: usize = 1024;
 
+pub fn valid_dnd_mime(mime: &str) -> bool {
+    !mime.is_empty()
+        && mime.len() <= MAX_DND_MIME_BYTES
+        && mime
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b';' && b != b'\\')
+}
+
 pub fn infer_mime_type(path: &Path) -> &'static str {
     let ext = path
         .extension()

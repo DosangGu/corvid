@@ -455,6 +455,31 @@ fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Option<LinkTar
                     path,
                 });
             }
+            let has_double_slash_path = target
+                .strip_prefix("//")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, after_first_slash)| after_first_slash.starts_with('/'));
+            if target.starts_with("////")
+                || has_double_slash_path
+                || uri.path().starts_with("//")
+                || path.starts_with("//")
+                || path.starts_with("\\\\")
+            {
+                let trimmed = path.trim_start_matches('/').trim_start_matches('\\');
+                let unc_host = trimmed
+                    .split(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if unc_host.as_deref().is_some_and(has_unsafe_path_chars) {
+                    return None;
+                }
+                return Some(LinkTarget::RemoteFile {
+                    uri: uri.into(),
+                    host: unc_host,
+                    path,
+                });
+            }
             if is_local_file_host(uri.host_str()) {
                 Some(LinkTarget::LocalFile {
                     uri: uri.into(),
@@ -1043,5 +1068,44 @@ mod tests {
             url_at(&labeled, grid, false, (0, 2)).as_deref(),
             Some("https://example.test/raw)ok")
         );
+    }
+
+    #[test]
+    fn classifies_four_slash_unc_file_uris_as_remote_file() {
+        let grid = Grid::new(2, 80);
+        let unc = screen(
+            grid,
+            "\x1b]8;;file:////attacker.example.com/share/payload.exe\x1b\\unc\x1b]8;;\x1b\\",
+        );
+        let link = at(&unc, grid, false, None, (0, 1)).unwrap();
+        assert!(link.target.is_remote_file());
+        assert!(matches!(
+            link.target,
+            LinkTarget::RemoteFile {
+                host: Some(ref host),
+                ..
+            } if host == "attacker.example.com"
+        ));
+
+        let unc_localhost = screen(
+            grid,
+            "\x1b]8;;file://localhost//share/secret\x1b\\unc2\x1b]8;;\x1b\\",
+        );
+        let link2 = at(&unc_localhost, grid, false, None, (0, 1)).unwrap();
+        assert!(link2.target.is_remote_file());
+
+        let local_empty_host = screen(
+            grid,
+            "\x1b]8;;file:///tmp/local.txt\x1b\\local1\x1b]8;;\x1b\\",
+        );
+        let link3 = at(&local_empty_host, grid, false, None, (0, 1)).unwrap();
+        assert!(matches!(link3.target, LinkTarget::LocalFile { .. }));
+
+        let local_localhost = screen(
+            grid,
+            "\x1b]8;;file://localhost/tmp/local.txt\x1b\\local2\x1b]8;;\x1b\\",
+        );
+        let link4 = at(&local_localhost, grid, false, None, (0, 1)).unwrap();
+        assert!(matches!(link4.target, LinkTarget::LocalFile { .. }));
     }
 }

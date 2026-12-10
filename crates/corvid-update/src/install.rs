@@ -351,10 +351,13 @@ impl Installation {
         source: &Path,
         release: &Release,
         asset: &crate::Asset,
-    ) -> Command {
+    ) -> Result<Command> {
         let product = self.package.product;
-        if cfg!(windows) {
-            let mut command = download::command("powershell.exe");
+        #[cfg(windows)]
+        {
+            let powershell =
+                crate::download::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe");
+            let mut command = download::command(powershell);
             command.env_remove("PSModulePath");
             command.args([
                 "-NoProfile",
@@ -378,8 +381,10 @@ impl Installation {
             if let Some(root) = &self.root {
                 command.arg("-InstallRoot").arg(root);
             }
-            command
-        } else {
+            Ok(command)
+        }
+        #[cfg(not(windows))]
+        {
             let mut command = download::command("sh");
             command
                 .arg(script_path)
@@ -397,7 +402,7 @@ impl Installation {
             if let Some(bin) = &self.bin_dir {
                 command.arg("--bin-dir").arg(bin);
             }
-            command
+            Ok(command)
         }
     }
 }
@@ -431,7 +436,7 @@ impl Prepared {
         });
         let mut command =
             self.installation
-                .installer_command(&script, self.assets.path(), release, asset);
+                .installer_command(&script, self.assets.path(), release, asset)?;
         if let Some(expected) = &self.expected {
             command.env("CORVID_EXPECT_CURRENT", expected);
         } else {

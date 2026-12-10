@@ -49,7 +49,7 @@ pub(super) fn pin_legacy_hosts(
         .iter()
         .filter(|p| {
             p.image.parent().is_some_and(|dir| scopes.contains(dir))
-                && p.args.first().is_some_and(|a| a == "terminal-host")
+                && p.subcommand().is_some_and(|a| a == "terminal-host")
                 && p.image
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().starts_with("pty-host-"))

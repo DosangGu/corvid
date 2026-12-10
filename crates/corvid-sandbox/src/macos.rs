@@ -171,6 +171,13 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         let mut cmd = Command::new(&policy.executable_path);
         cmd.args(&policy.args);
         configure_base_command(&mut cmd, policy);
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
         let child = cmd.spawn()?;
         return Ok(SandboxedChild {
             child,
@@ -179,6 +186,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 backend: "env-scrub-only".to_owned(),
                 detail: Some("sandbox-exec binary not found".to_owned()),
             },
+            reaped: false,
         });
     }
 
@@ -190,6 +198,13 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         .arg(&policy.executable_path)
         .args(&policy.args);
     configure_base_command(&mut cmd, policy);
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
 
     let child = cmd
         .spawn()
@@ -205,5 +220,6 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 SandboxProfile::UiSurface => "Seatbelt ui-surface profile".to_owned(),
             }),
         },
+        reaped: false,
     })
 }

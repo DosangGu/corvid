@@ -694,6 +694,7 @@ impl WorkspaceView {
         &mut self,
         workspace_id: &str,
         pane_id: Option<&str>,
+        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -721,7 +722,7 @@ impl WorkspaceView {
         let Some(view) = view else {
             return false;
         };
-        self.restore_agents(view, pane_id.is_some(), window, cx);
+        self.restore_agents(view, pane_id.is_some(), mode, window, cx);
         true
     }
 
@@ -729,6 +730,7 @@ impl WorkspaceView {
         &mut self,
         view: ViewSelection,
         pane_only: bool,
+        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -751,6 +753,7 @@ impl WorkspaceView {
                 host_id,
                 pane_only,
                 automatic_epoch: None,
+                mode,
             },
             window,
             cx,
@@ -826,9 +829,18 @@ impl WorkspaceView {
 
     fn end_direct_session(&mut self, destination: &Destination, cx: &mut Context<Self>) {
         let direct = destination.with_daemon_mode(false);
-        self.direct_sessions.remove(&direct);
+        if let Some(live) = self.direct_sessions.remove(&direct) {
+            for image in live.session.drain_all_images() {
+                cx.drop_image(image, None);
+            }
+        }
         self.lifetime.stop_direct(&direct);
         if self.destination.as_ref() == Some(&direct) {
+            if let Some(session) = &self.session {
+                for image in session.drain_all_images() {
+                    cx.drop_image(image, None);
+                }
+            }
             self.naming = None;
             self.selected = None;
             self.terminal = None;
@@ -870,7 +882,16 @@ impl WorkspaceView {
         }
         let changes = live.session.changes();
         let mut view_changes = live.session.view_changes();
-        self.session = Some(live.session);
+        if let Some(previous_session) = self.session.replace(live.session)
+            && !self
+                .direct_sessions
+                .values()
+                .any(|entry| entry.session.same_session(&previous_session))
+        {
+            for image in previous_session.drain_all_images() {
+                cx.drop_image(image, Some(window));
+            }
+        }
         self.sync(window, cx);
         self.updates = Some(cx.spawn_in(window, async move |view, cx| {
             watch_on_frames(changes, cx, move |(), window, cx| {
@@ -1001,7 +1022,16 @@ impl WorkspaceView {
         }
         let changes = session.changes();
         let mut view_changes = session.view_changes();
-        self.session = Some(session);
+        if let Some(previous_session) = self.session.replace(session)
+            && !self
+                .direct_sessions
+                .values()
+                .any(|entry| entry.session.same_session(&previous_session))
+        {
+            for image in previous_session.drain_all_images() {
+                cx.drop_image(image, Some(window));
+            }
+        }
         self.sync(window, cx);
         self.updates = Some(cx.spawn_in(window, async move |view, cx| {
             watch_on_frames(changes, cx, move |(), window, cx| {
@@ -1231,11 +1261,25 @@ impl WorkspaceView {
                 .as_ref()
                 .map_or("Local", Destination::label)
                 .to_owned();
+            self.windows.publish_hub_inventory(
+                window.window_handle().window_id(),
+                host_id,
+                epoch,
+                label,
+                endpoint,
+                inventory,
+            );
+        } else if !ui.connected || ui.direct_mode {
             self.windows
-                .publish_hub_inventory(host_id, epoch, label, endpoint, inventory);
+                .clear_window_hub_host(window.window_handle().window_id());
         }
         self.sync_creation(&ui, window, cx);
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
+            if let Some(session) = &self.session {
+                for image in session.drain_all_images() {
+                    cx.drop_image(image, Some(window));
+                }
+            }
             self.naming = None;
             self.selected = None;
             self.terminal = None;
@@ -1780,7 +1824,7 @@ impl WorkspaceView {
                 let preview_only = target.tab_id != selected.tab_id;
                 let active = show_terminal && target == *selected;
                 let live = inventory.live(&target);
-                let title = tab.nodes[index].title.clone();
+                let title = corvid_core::layout::clean_title(&tab.nodes[index].title);
                 let title = if title.is_empty() {
                     format!("Pane {}", *ordinal)
                 } else {
@@ -1957,6 +2001,7 @@ impl WorkspaceView {
                                                 view.restore_agents(
                                                     restore_target.clone(),
                                                     true,
+                                                    None,
                                                     window,
                                                     cx,
                                                 )
@@ -2095,7 +2140,7 @@ fn program_status_line(
     pending_input: bool,
 ) -> Option<Div> {
     let status = status?;
-    let detail = status.detail();
+    let detail = corvid_core::layout::clean_title(&status.detail());
     let text = if pending_input {
         format!("Needs input · {detail}")
     } else {

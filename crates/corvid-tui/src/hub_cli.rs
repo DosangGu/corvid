@@ -95,7 +95,10 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                     writeln!(
                         stdout,
                         "{}  {}  {:?}  seq={}",
-                        host.host_id, host.label, host.connection, host.sequence
+                        host.host_id,
+                        corvid_core::layout::clean_title(&host.label),
+                        host.connection,
+                        host.sequence
                     )?;
                 }
             }
@@ -107,14 +110,20 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                 writeln!(stdout)?;
             } else {
                 for agent in agents {
+                    let title = agent
+                        .session_title
+                        .as_deref()
+                        .map(corvid_core::layout::clean_title)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "-".to_owned());
                     writeln!(
                         stdout,
                         "{}  {}  {:?}  pending={}  {}",
                         agent.key.agent_run_id,
-                        agent.provider_id,
+                        corvid_core::layout::clean_title(&agent.provider_id),
                         agent.badge,
                         agent.pending_requests,
-                        agent.session_title.as_deref().unwrap_or("-")
+                        title
                     )?;
                 }
             }
@@ -129,8 +138,8 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                     writeln!(
                         stdout,
                         "{}  {}  {:?}  ack={}",
-                        record.key.attention_id,
-                        record.provider_id,
+                        corvid_core::layout::clean_title(&record.key.attention_id),
+                        corvid_core::layout::clean_title(&record.provider_id),
                         record.reason,
                         record.acknowledged
                     )?;

@@ -68,9 +68,11 @@ done
 
 /usr/bin/codesign --verify --deep --strict -R='identifier "org.corvid.desktop"' "$app"
 
-lock="$app/.corvid-authorized-update"
+parent=$(/usr/bin/dirname "$app")
+app_name=$(/usr/bin/basename "$app")
+lock="$parent/.corvid-authorized-update-$app_name"
 /bin/mkdir "$lock" || fail 'Another administrator is updating Corvid.'
-# Keep rollback material in the existing app directory until publication.
+# Keep rollback material in the parent directory so SIGKILL never leaves unsealed files inside Corvid.app.
 restore() {
     if [ -d "$lock/previous" ] && [ ! -e "$app/Contents" ]; then
         /bin/mv "$lock/previous" "$app/Contents" || return

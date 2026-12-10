@@ -341,6 +341,8 @@ impl ExtensionServerHandle {
                                 || old_m.provides != new_m.provides
                                 || old_m.requires != new_m.requires
                                 || old_m.sandbox != new_m.sandbox
+                                || old_m.effective_sandbox_profile()
+                                    != new_m.effective_sandbox_profile()
                         }
                         _ => true,
                     }
@@ -1024,7 +1026,11 @@ async fn serve_peer(
         let _ = in_tx.send(None).await;
     });
 
-    let mut hub_sub: Option<(HubHandle, u64, corvid_async::task::JoinHandle<()>)> = None;
+    let mut hub_sub: Option<(
+        HubHandle,
+        Arc<std::sync::atomic::AtomicU64>,
+        corvid_async::task::JoinHandle<()>,
+    )> = None;
     let mut next_server_req: u64 = 1;
     loop {
         corvid_async::select! {
@@ -1125,7 +1131,7 @@ async fn serve_peer(
         }
     }
     if let Some((hub, sub_id, task)) = hub_sub.take() {
-        hub.unsubscribe(sub_id);
+        hub.unsubscribe(sub_id.load(std::sync::atomic::Ordering::Acquire));
         task.abort();
         let _ = task.await;
     }
@@ -1243,7 +1249,11 @@ async fn handle_rpc(
     handle: &ExtensionServerHandle,
     cmd_tx: &async_channel::Sender<OutboundCommand>,
     reply_tx: &async_channel::Sender<ReplyCommand>,
-    hub_sub: &mut Option<(HubHandle, u64, corvid_async::task::JoinHandle<()>)>,
+    hub_sub: &mut Option<(
+        HubHandle,
+        Arc<std::sync::atomic::AtomicU64>,
+        corvid_async::task::JoinHandle<()>,
+    )>,
     plugin_id: &str,
     generation: Uuid,
     granted: &BTreeSet<PluginPermission>,
@@ -2356,11 +2366,12 @@ async fn handle_rpc(
             };
 
             if let Some((old_hub, old_id, old_task)) = hub_sub.take() {
-                old_hub.unsubscribe(old_id);
+                old_hub.unsubscribe(old_id.load(std::sync::atomic::Ordering::Acquire));
                 old_task.abort();
             }
 
-            let (sub_id, rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
+            let (sub_id, mut rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
+            let sub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(sub_id));
             let mut initial_iter = initial.chunks(MAX_HUB_EVENTS_PER_BATCH);
             let first_chunk = initial_iter
                 .next()
@@ -2373,6 +2384,9 @@ async fn handle_rpc(
                 let _ = cmd_tx.try_send(OutboundCommand::HubEvents(wire_batch));
             }
             let forward_tx = cmd_tx.clone();
+            let forward_hub = hub.clone();
+            let forward_topics = requested_topics.clone();
+            let forward_sub_id = Arc::clone(&sub_id_cell);
             let forward_task = corvid_async::task::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
                     match ev {
@@ -2388,11 +2402,30 @@ async fn handle_rpc(
                                 break;
                             }
                         }
-                        SubscriberEvent::Overflowed => break,
+                        SubscriberEvent::Overflowed => {
+                            let old_id = forward_sub_id.load(std::sync::atomic::Ordering::Acquire);
+                            forward_hub.unsubscribe(old_id);
+                            let (new_id, new_rx, resync_initial) =
+                                forward_hub.subscribe(&forward_topics, true);
+                            forward_sub_id.store(new_id, std::sync::atomic::Ordering::Release);
+                            rx = new_rx;
+                            for chunk in resync_initial.chunks(MAX_HUB_EVENTS_PER_BATCH) {
+                                let wire_batch = HubEventBatch {
+                                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
+                                };
+                                if forward_tx
+                                    .send(OutboundCommand::HubEvents(wire_batch))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
             });
-            *hub_sub = Some((hub, sub_id, forward_task));
+            *hub_sub = Some((hub, sub_id_cell, forward_task));
             Some(Body::HubEventBatch(HubEventBatch {
                 events: first_chunk,
             }))

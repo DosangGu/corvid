@@ -197,6 +197,31 @@ pub async fn upgrade_local_daemon(runtime: &Path) -> Result<()> {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn leading_subcommand(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<String> {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let text = arg.to_str()?;
+        if text == "--" {
+            return iter.next().and_then(|next| next.into_string().ok());
+        }
+        if text == "--runtime-dir" {
+            let _ = iter.next()?;
+            continue;
+        }
+        if text.starts_with("--runtime-dir=") {
+            continue;
+        }
+        if text.starts_with('-') {
+            return None;
+        }
+        return Some(text.to_owned());
+    }
+    None
+}
+
 /// Dispatch daemon subprocesses and Linux agent helpers before opening a GUI.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn run_daemon_helper() -> Option<ExitCode> {
@@ -204,7 +229,7 @@ pub fn run_daemon_helper() -> Option<ExitCode> {
         return Some(code);
     }
 
-    match std::env::args_os().nth(1)?.to_str()? {
+    match leading_subcommand(std::env::args_os())?.as_str() {
         "daemon" | "desktop-handoff" | "companion" => Some(run()),
         _ => None,
     }
@@ -219,9 +244,7 @@ pub fn run() -> ExitCode {
     let started = Instant::now();
     let options = Options::parse();
     if (options.command.is_none()
-        || std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "attach"))
+        || leading_subcommand(std::env::args_os()).as_deref() == Some("attach"))
         && let Ok(Some(installation)) = corvid_update::Installation::detect()
         && let Err(error) = installation.resume_retirement()
     {

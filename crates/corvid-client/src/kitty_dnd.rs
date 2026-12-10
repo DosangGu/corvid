@@ -7,10 +7,16 @@ pub(crate) struct TuiKittyDnd {
 
 impl TuiKittyDnd {
     pub(crate) fn sync_accept_mimes(&mut self, mimes: &[String]) -> Option<Vec<u8>> {
-        if mimes == self.registered_mimes {
+        let filtered: Vec<String> = mimes
+            .iter()
+            .filter(|mime| corvid_protocol::dnd::valid_dnd_mime(mime))
+            .take(corvid_protocol::dnd::MAX_DND_MIMES)
+            .cloned()
+            .collect();
+        if filtered == self.registered_mimes {
             return None;
         }
-        self.registered_mimes = mimes.to_vec();
+        self.registered_mimes = filtered;
         if self.registered_mimes.is_empty() {
             Some(b"\x1b]72;t=A\x1b\\".to_vec())
         } else {
@@ -57,6 +63,16 @@ mod tests {
                 dir_handle: None,
             }),
             b"\x1b]72;t=r:x=1;\x1b\\"
+        );
+
+        let unsafe_mimes = vec![
+            "text/plain\x1b\\evil".to_owned(),
+            "image/png;bad".to_owned(),
+            "image/webp".to_owned(),
+        ];
+        assert_eq!(
+            dnd.sync_accept_mimes(&unsafe_mimes).unwrap(),
+            b"\x1b]72;t=a;image/webp\x1b\\"
         );
 
         assert_eq!(dnd.clear(), b"\x1b]72;t=A\x1b\\");

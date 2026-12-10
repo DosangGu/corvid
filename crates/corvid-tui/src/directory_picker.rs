@@ -169,7 +169,8 @@ fn draw(
         cursor::MoveTo(0, 0),
         terminal::Clear(terminal::ClearType::All)
     )?;
-    write!(output, "Workspace folder\r\n{path}\r\n\r\n")?;
+    let safe_path = corvid_core::layout::clean_title(path);
+    write!(output, "Workspace folder\r\n{safe_path}\r\n\r\n")?;
     if let Some(listing) = listing {
         for (i, entry) in listing
             .entries
@@ -178,16 +179,18 @@ fn draw(
             .skip(index / VISIBLE * VISIBLE)
             .take(VISIBLE)
         {
+            let safe_name = corvid_core::layout::clean_title(&entry.name);
             write!(
                 output,
                 "{} {}\r\n",
                 if i == index { ">" } else { " " },
-                entry.name
+                safe_name
             )?;
         }
     }
     if let Some(error) = error {
-        write!(output, "\r\n{error}\r\n")?;
+        let safe_error = corvid_core::layout::clean_title(error);
+        write!(output, "\r\n{safe_error}\r\n")?;
     }
     write!(
         output,

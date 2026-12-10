@@ -247,12 +247,15 @@ impl RemoteHost {
         )
         .await?;
         if !output.status.success() {
+            if output.status.code() == Some(255) {
+                return Err(relay_failure(&output.diagnostic).into());
+            }
             let detail = String::from_utf8_lossy(&output.diagnostic);
             let message = detail.trim();
             if message.is_empty() {
                 return Err(bootstrap_failure(output.status.code(), &output.diagnostic).into());
             }
-            anyhow::bail!("{message}");
+            anyhow::bail!("{}", corvid_protocol::sanitize_fault_message(message));
         }
         ensure!(
             output.stdout.len() <= MAX_PLUGIN_STDOUT,

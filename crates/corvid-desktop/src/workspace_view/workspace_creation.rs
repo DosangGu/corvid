@@ -32,9 +32,18 @@ pub(super) struct Text {
 
 impl Text {
     fn set(&mut self, value: String) {
-        let end = value.len();
+        let mut clamped: String = value
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .scan(0usize, |len, ch| {
+                *len += ch.len_utf8();
+                (*len <= MAX_PATH).then_some(ch)
+            })
+            .collect();
+        let end = clamped.len();
+        clamped.shrink_to_fit();
         *self = Self {
-            value,
+            value: clamped,
             anchor: end,
             cursor: end,
             marked: None,
@@ -83,8 +92,9 @@ impl Text {
     }
 
     pub(super) fn content(&self, range: Range<usize>, actual: &mut Option<Range<usize>>) -> String {
-        let start = self.byte(range.start);
-        let end = self.byte(range.end);
+        let a = self.byte(range.start);
+        let b = self.byte(range.end);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
         *actual = Some(self.utf16(start)..self.utf16(end));
         self.value[start..end].to_owned()
     }
@@ -110,10 +120,14 @@ impl Text {
         composing: bool,
     ) {
         let range = range
-            .map(|range| self.byte(range.start)..self.byte(range.end))
+            .map(|range| {
+                let a = self.byte(range.start);
+                let b = self.byte(range.end);
+                if a <= b { a..b } else { b..a }
+            })
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        let budget = MAX_PATH - (self.value.len() - range.len());
+        let budget = MAX_PATH.saturating_sub(self.value.len().saturating_sub(range.len()));
         let text: String = text
             .chars()
             .filter(|ch| !ch.is_control())

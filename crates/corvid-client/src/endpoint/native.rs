@@ -403,7 +403,7 @@ async fn serve_connected<R: AsyncRead, W: AsyncWrite>(
             }
         }
     };
-    let download = async {
+    let mut download = std::pin::pin!(async {
         loop {
             match reader.next_frame().await {
                 Ok(Some(frame)) => {
@@ -418,10 +418,16 @@ async fn serve_connected<R: AsyncRead, W: AsyncWrite>(
                 }
             }
         }
-    };
+    });
     corvid_async::select! {
-        () = upload => {}
-        () = download => {}
+        () = upload => {
+            corvid_async::select! {
+                () = &mut download => {}
+                () = frames.closed() => {}
+                () = compio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+        }
+        () = &mut download => {}
         () = frames.closed() => {}
     }
 }

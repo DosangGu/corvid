@@ -133,11 +133,9 @@ pub(super) fn legacy_helper() -> Option<ExitCode> {
         let _ = invoked_as;
         false
     };
-    let mut args = args.peekable();
+    let args = args;
     if !provider
-        && args
-            .peek()
-            .is_none_or(|argument| argument != "terminal-host")
+        && super::leading_subcommand(std::env::args_os()).as_deref() != Some("terminal-host")
     {
         return None;
     }

@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -36,7 +36,8 @@ pub(crate) const AGENT_DECK_PERMISSIONS: &[PluginPermission] = &[
 struct AiAgentsBridgeState {
     client: Option<HostClient>,
     snapshot: Option<AgentSnapshot>,
-    provider_names: BTreeMap<String, String>,
+    provider_names: BTreeMap<String, Option<String>>,
+    pending_resolves: BTreeSet<String>,
 }
 
 /// Live runtime bridge connecting `corvid-agent-deck` to `corvid.ai-agents` (`ai.agents.v1`)
@@ -44,6 +45,14 @@ struct AiAgentsBridgeState {
 #[derive(Clone, Default)]
 pub(crate) struct AiAgentsBridge {
     state: Arc<Mutex<AiAgentsBridgeState>>,
+    resolve_tx: Option<mpsc::SyncSender<(Option<String>, i32)>>,
+}
+
+fn provider_cache_key(provider_id: Option<&str>, wire_provider: i32) -> String {
+    match provider_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("id:{id}"),
+        None => format!("wire:{wire_provider}"),
+    }
 }
 
 impl AiAgentsBridge {
@@ -58,13 +67,25 @@ impl AiAgentsBridge {
         let Some(dir) = extension_runtime_dir else {
             return Self::disconnected();
         };
-        let bridge = Self::default();
+        let (resolve_tx, resolve_rx) = mpsc::sync_channel::<(Option<String>, i32)>(64);
+        let bridge = Self {
+            state: Arc::new(Mutex::new(AiAgentsBridgeState::default())),
+            resolve_tx: Some(resolve_tx),
+        };
         let state = Arc::clone(&bridge.state);
+        let resolver_state = Arc::clone(&bridge.state);
+        let resolver_signal = signal.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("corvid-agent-deck-ai-agents".into())
             .spawn(move || run_bridge_loop(&dir, state, signal))
         {
             eprintln!("corvid-agent-deck: failed to start ai.agents.v1 bridge thread: {err}");
+        }
+        if let Err(err) = std::thread::Builder::new()
+            .name("corvid-agent-deck-provider-resolve".into())
+            .spawn(move || run_provider_resolver(resolve_rx, resolver_state, resolver_signal))
+        {
+            eprintln!("corvid-agent-deck: failed to start provider resolver thread: {err}");
         }
         bridge
     }
@@ -92,37 +113,27 @@ impl AiAgentsBridge {
         provider_id: Option<&str>,
         wire_provider: i32,
     ) -> Option<String> {
-        let client = {
-            let guard = self.state.lock().expect("ai_agents bridge lock");
-            if let Some(id) = provider_id
-                && let Some(cached) = guard.provider_names.get(id)
-            {
-                return Some(cached.clone());
+        let key = provider_cache_key(provider_id, wire_provider);
+        let should_queue = {
+            let mut guard = self.state.lock().expect("ai_agents bridge lock");
+            if let Some(cached) = guard.provider_names.get(&key) {
+                return cached.clone();
             }
-            guard.client.clone()
-        }?;
-        let resolved: ResolvedProviderMetadata = client
-            .call_service_json(
-                AI_AGENTS_SERVICE_ID,
-                "resolve_provider",
-                &ResolveProviderRequest {
-                    provider_id: provider_id.map(str::to_owned),
-                    wire_provider: Some(wire_provider),
-                },
-            )
-            .ok()?;
-        let name = resolved.display_name.trim().to_owned();
-        if name.is_empty() {
-            return None;
-        }
-        if let Some(id) = provider_id {
+            guard.client.is_some() && guard.pending_resolves.insert(key.clone())
+        };
+        if should_queue
+            && let Some(tx) = &self.resolve_tx
+            && tx
+                .try_send((provider_id.map(str::to_owned), wire_provider))
+                .is_err()
+        {
             self.state
                 .lock()
                 .expect("ai_agents bridge lock")
-                .provider_names
-                .insert(id.to_owned(), name.clone());
+                .pending_resolves
+                .remove(&key);
         }
-        Some(name)
+        None
     }
 
     pub(crate) fn claim_notifications(
@@ -151,12 +162,81 @@ fn cache_snapshot_providers(state: &mut AiAgentsBridgeState, snapshot: &AgentSna
     for agent in &snapshot.agents {
         let name = agent.provider_display_name.trim();
         if !name.is_empty() {
-            state
-                .provider_names
-                .insert(agent.provider_id.clone(), name.to_owned());
+            state.provider_names.insert(
+                provider_cache_key(Some(&agent.provider_id), 0),
+                Some(name.to_owned()),
+            );
+        }
+    }
+    for att in &snapshot.attention {
+        let name = att.provider_display_name.trim();
+        if !name.is_empty() {
+            state.provider_names.insert(
+                provider_cache_key(Some(&att.provider_id), 0),
+                Some(name.to_owned()),
+            );
         }
     }
     state.snapshot = Some(snapshot.clone());
+}
+
+fn run_provider_resolver(
+    rx: mpsc::Receiver<(Option<String>, i32)>,
+    state: Arc<Mutex<AiAgentsBridgeState>>,
+    signal: UiSignal,
+) {
+    while let Ok((provider_id, wire_provider)) = rx.recv() {
+        let key = provider_cache_key(provider_id.as_deref(), wire_provider);
+        let client = {
+            let guard = state.lock().expect("ai_agents bridge lock");
+            if guard.provider_names.contains_key(&key) {
+                drop(guard);
+                state
+                    .lock()
+                    .expect("ai_agents bridge lock")
+                    .pending_resolves
+                    .remove(&key);
+                continue;
+            }
+            guard.client.clone()
+        };
+        let resolved = client.and_then(|client| {
+            client
+                .call_service_json::<_, ResolvedProviderMetadata>(
+                    AI_AGENTS_SERVICE_ID,
+                    "resolve_provider",
+                    &ResolveProviderRequest {
+                        provider_id,
+                        wire_provider: Some(wire_provider),
+                    },
+                )
+                .ok()
+                .map(|meta| meta.display_name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        });
+        {
+            let mut guard = state.lock().expect("ai_agents bridge lock");
+            guard.pending_resolves.remove(&key);
+            if guard.client.is_some() {
+                guard.provider_names.insert(key, resolved);
+            }
+        }
+        signal.notify();
+    }
+}
+
+fn sleep_until_quit(signal: &UiSignal, total: Duration) -> bool {
+    let step = Duration::from_millis(100);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total {
+        if signal.quitting() {
+            return true;
+        }
+        let chunk = step.min(total - elapsed);
+        std::thread::sleep(chunk);
+        elapsed += chunk;
+    }
+    signal.quitting()
 }
 
 fn run_bridge_loop(
@@ -164,42 +244,52 @@ fn run_bridge_loop(
     state: Arc<Mutex<AiAgentsBridgeState>>,
     signal: UiSignal,
 ) {
-    let mut session = None;
-    for attempt in 0..15 {
+    let mut backoff = Duration::from_millis(200);
+    while !signal.quitting() {
         match AiAgentsSession::connect(extension_runtime_dir) {
-            Ok(connected) => {
-                session = Some(connected);
-                break;
+            Ok(mut session) => {
+                backoff = Duration::from_millis(200);
+                {
+                    let mut guard = state.lock().expect("ai_agents bridge lock");
+                    guard.client = Some(session.client.clone());
+                    guard.pending_resolves.clear();
+                    guard.provider_names.retain(|_, v| v.is_some());
+                    cache_snapshot_providers(&mut guard, &session.snapshot);
+                }
+                signal.notify();
+
+                while !signal.quitting() {
+                    match session.next_event() {
+                        Ok(true) => {
+                            {
+                                let mut guard = state.lock().expect("ai_agents bridge lock");
+                                cache_snapshot_providers(&mut guard, &session.snapshot);
+                            }
+                            signal.notify();
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            eprintln!("corvid-agent-deck: ai.agents.v1 event error: {err:#}");
+                            break;
+                        }
+                    }
+                }
+                {
+                    let mut guard = state.lock().expect("ai_agents bridge lock");
+                    guard.client = None;
+                }
             }
             Err(err) => {
-                if attempt == 14 {
-                    eprintln!(
-                        "corvid-agent-deck: ai.agents.v1 Service Bus unavailable, using standalone fallback: {err:#}"
-                    );
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(200));
+                eprintln!(
+                    "corvid-agent-deck: ai.agents.v1 Service Bus unavailable, retrying: {err:#}"
+                );
             }
         }
-    }
-    let mut session = session.expect("session initialized");
-    {
-        let mut guard = state.lock().expect("ai_agents bridge lock");
-        guard.client = Some(session.client.clone());
-        cache_snapshot_providers(&mut guard, &session.snapshot);
-    }
-    signal.notify();
-
-    while let Ok(true) = session.next_event() {
-        {
-            let mut guard = state.lock().expect("ai_agents bridge lock");
-            cache_snapshot_providers(&mut guard, &session.snapshot);
+        if sleep_until_quit(&signal, backoff) {
+            break;
         }
-        signal.notify();
+        backoff = (backoff * 2).min(Duration::from_secs(10));
     }
-
-    let mut guard = state.lock().expect("ai_agents bridge lock");
-    guard.client = None;
 }
 
 pub(crate) struct AiAgentsSession {
@@ -241,10 +331,13 @@ impl AiAgentsSession {
                     available: true,
                     ..
                 } if service_id == AI_AGENTS_SERVICE_ID => {
-                    self.snapshot =
+                    if let Ok(snapshot) =
                         self.client
-                            .call_service_json(AI_AGENTS_SERVICE_ID, "get_snapshot", &())?;
-                    return Ok(true);
+                            .call_service_json(AI_AGENTS_SERVICE_ID, "get_snapshot", &())
+                    {
+                        self.snapshot = snapshot;
+                        return Ok(true);
+                    }
                 }
                 HostEvent::Retire { .. } => return Ok(false),
                 _ => {}
@@ -736,16 +829,24 @@ mod tests {
         }
 
         let signal = UiSignal::default();
-        let bridge = AiAgentsBridge::connect_background(Some(ext_dir), signal);
+        let bridge = AiAgentsBridge::connect_background(Some(ext_dir), signal.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !bridge.is_connected() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(bridge.is_connected());
-        assert_eq!(
-            bridge.provider_display_name(Some("aider"), 4).as_deref(),
-            Some("Aider")
-        );
+        // First call is non-blocking and triggers background resolution.
+        let _ = bridge.provider_display_name(Some("aider"), 4);
+        let resolve_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut resolved = None;
+        while std::time::Instant::now() < resolve_deadline {
+            resolved = bridge.provider_display_name(Some("aider"), 4);
+            if resolved.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(resolved.as_deref(), Some("Aider"));
 
         let nkey = NotificationKey {
             host_id: Uuid::new_v4(),
@@ -770,6 +871,7 @@ mod tests {
 
         ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
         ai_thread.join().unwrap();
+        signal.quit();
         drop(ext_stop_tx);
         ext_thread.join().unwrap().unwrap();
         drop(hub_stop_tx);

@@ -12,7 +12,7 @@ if($size -lt 1 -or $size -gt 33554432 -or $sha -cnotmatch '^[0-9a-f]{64}$'){exit
 $tar=Join-Path ([Environment]::SystemDirectory) 'tar.exe';if(![IO.File]::Exists($tar)){exit 75}
 SafeBase
 $c=Join-Path $base 'Corvid';$dd=Join-Path $c 'daemon';$s=Join-Path $dd 'daemon-bin';$vd=Join-Path $s $targetVer;$dir=Join-Path $vd $t
-EnsureDir $c $F;EnsureDir $dd $F;EnsureDir $s $T;EnsureDir $vd $T;EnsureDir $dir $T
+EnsureDir $c $F;EnsureDir $dd $T;EnsureDir $s $T;EnsureDir $vd $T;EnsureDir $dir $T
 $exe=Join-Path $dir 'corvidd.exe'
 $ext=if($version){'.exe'}else{'.tmp'}
 $stage=Join-Path $dir ('.corvidd-'+[Guid]::NewGuid().ToString('N')+$ext)
@@ -31,4 +31,4 @@ if($sr.ReadByte() -ne -1){exit 72};$pr.WaitForExit();if($pr.ExitCode){exit 72};$
 if(!(Matches $stage)){exit 72}
 if($version){$arg="upgrade --ssh --managed-ssh-from $version";if($hostId){$arg+=" --expected-host $hostId"};RunDaemon $stage $arg}
 try{[IO.File]::Move($stage,$exe)}catch [IO.IOException]{if(!(Exists $exe)){throw};if(!(Matches $exe)){exit 74}}
-}finally{[IO.File]::Delete($stage)}
+}finally{try{[IO.File]::Delete($stage)}catch{}}

@@ -4,6 +4,7 @@ pub mod providers;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use corvid_core::agent::ProviderId;
@@ -70,12 +71,15 @@ pub fn run_with_client_and_hub(
     let mut _hub_thread = None;
 
     if let Some(hub_dir) = hub_runtime_dir {
-        let hub = HubClient::connect(&hub_dir, "corvid.ai-agents")?;
-        let mut sub = hub.subscribe(
-            &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
-            true,
-        )?;
-        {
+        let mut initial_sub = HubClient::connect(&hub_dir, "corvid.ai-agents")
+            .and_then(|hub| {
+                hub.subscribe(
+                    &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                    true,
+                )
+            })
+            .ok();
+        if let Some(sub) = initial_sub.as_ref() {
             let mut guard = engine.lock().expect("agent state engine lock");
             guard.apply_hub_events(sub.initial_events());
         }
@@ -87,42 +91,102 @@ pub fn run_with_client_and_hub(
             std::thread::Builder::new()
                 .name("corvid-ai-agents-hub".into())
                 .spawn(move || {
-                    while !stop_bg.load(Ordering::Acquire) {
-                        let Ok(Some(batch)) = sub.next_batch() else {
-                            break;
-                        };
-                        if stop_bg.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let snapshot = {
-                            let mut guard = engine_bg.lock().expect("agent state engine lock");
-                            if !guard.apply_hub_events(&batch) {
-                                None
-                            } else {
-                                let catalog = load_catalog(providers_bg.as_deref());
-                                Some(guard.snapshot(&catalog, now_unix_ms()))
-                            }
-                        };
-                        if let Some(snapshot) = snapshot
-                            && client_bg
-                                .publish_service_event_json(
-                                    AI_AGENTS_SERVICE_ID,
-                                    TOPIC_AGENTS_UPDATED,
-                                    &snapshot,
+                    let mut backoff = Duration::from_millis(250);
+                    'reconnect: while !stop_bg.load(Ordering::Acquire) {
+                        let sub_result = if let Some(sub) = initial_sub.take() {
+                            Ok((sub, false))
+                        } else {
+                            HubClient::connect(&hub_dir, "corvid.ai-agents").and_then(|hub| {
+                                hub.subscribe(
+                                    &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                                    true,
                                 )
-                                .is_err()
-                        {
-                            break;
+                                .map(|sub| (sub, true))
+                            })
+                        };
+                        if let Ok((mut sub, reconnected)) = sub_result {
+                            backoff = Duration::from_millis(250);
+                            if reconnected {
+                                let initial_snapshot = {
+                                    let mut guard =
+                                        engine_bg.lock().expect("agent state engine lock");
+                                    guard.reset();
+                                    guard.apply_hub_events(sub.initial_events());
+                                    let catalog = load_catalog(providers_bg.as_deref());
+                                    guard.snapshot(&catalog, now_unix_ms())
+                                };
+                                if client_bg
+                                    .publish_service_event_json(
+                                        AI_AGENTS_SERVICE_ID,
+                                        TOPIC_AGENTS_UPDATED,
+                                        &initial_snapshot,
+                                    )
+                                    .is_err()
+                                {
+                                    break 'reconnect;
+                                }
+                            }
+                            while !stop_bg.load(Ordering::Acquire) {
+                                let Ok(Some(batch)) = sub.next_batch() else {
+                                    break;
+                                };
+                                if stop_bg.load(Ordering::Acquire) {
+                                    break 'reconnect;
+                                }
+                                let snapshot = {
+                                    let mut guard =
+                                        engine_bg.lock().expect("agent state engine lock");
+                                    if !guard.apply_hub_events(&batch) {
+                                        None
+                                    } else {
+                                        let catalog = load_catalog(providers_bg.as_deref());
+                                        Some(guard.snapshot(&catalog, now_unix_ms()))
+                                    }
+                                };
+                                if let Some(snapshot) = snapshot
+                                    && client_bg
+                                        .publish_service_event_json(
+                                            AI_AGENTS_SERVICE_ID,
+                                            TOPIC_AGENTS_UPDATED,
+                                            &snapshot,
+                                        )
+                                        .is_err()
+                                {
+                                    break 'reconnect;
+                                }
+                            }
                         }
+                        let mut slept = Duration::ZERO;
+                        while slept < backoff && !stop_bg.load(Ordering::Acquire) {
+                            let step = Duration::from_millis(100).min(backoff - slept);
+                            std::thread::sleep(step);
+                            slept += step;
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                 })?,
         );
-    } else if let Ok(initial) = client.subscribe_hub_events(
-        &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
-        true,
-    ) {
-        let mut guard = engine.lock().expect("agent state engine lock");
-        guard.apply_hub_events(&initial);
+    } else {
+        let mut initial = None;
+        for attempt in 0..3 {
+            match client.subscribe_hub_events(
+                &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                true,
+            ) {
+                Ok(events) => {
+                    initial = Some(events);
+                    break;
+                }
+                Err(_) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(initial) = initial {
+            let mut guard = engine.lock().expect("agent state engine lock");
+            guard.apply_hub_events(&initial);
+        }
     }
 
     while let Some(event) = events.next() {

@@ -30,10 +30,18 @@ struct DirectPane {
     terminal_id: String,
     title: String,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     screen: TerminalScreen,
     grid: Grid,
+}
+
+impl DirectPane {
+    fn write_bytes(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let _ = self.writer_tx.try_send(bytes);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -184,7 +192,7 @@ struct DirectWorkspace {
     tabs: Vec<DirectTab>,
     panes: HashMap<String, DirectPane>,
     selected: ViewSelection,
-    events_tx: mpsc::UnboundedSender<PtyEvent>,
+    events_tx: mpsc::Sender<PtyEvent>,
     grid: Grid,
     terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
 }
@@ -194,7 +202,7 @@ impl DirectWorkspace {
         destination: Destination,
         target: &AttachTarget,
         grid: Grid,
-        events_tx: mpsc::UnboundedSender<PtyEvent>,
+        events_tx: mpsc::Sender<PtyEvent>,
     ) -> Result<Self> {
         let (requested_workspace_id, workspace_label, directory) = match target {
             AttachTarget::Direct {
@@ -247,7 +255,17 @@ impl DirectWorkspace {
         let pty = native_pty_system();
         let pair = pty.openpty(pty_size(grid))?;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        std::thread::Builder::new()
+            .name("corvid-direct-pty-write".into())
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })?;
         let id = pane_id.to_owned();
         let tx = self.events_tx.clone();
         std::thread::Builder::new()
@@ -257,12 +275,12 @@ impl DirectWorkspace {
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) | Err(_) => {
-                            let _ = tx.send(PtyEvent::Exited(id));
+                            let _ = tx.send_blocking(PtyEvent::Exited(id));
                             break;
                         }
                         Ok(n) => {
                             if tx
-                                .send(PtyEvent::Output(id.clone(), buffer[..n].to_vec()))
+                                .send_blocking(PtyEvent::Output(id.clone(), buffer[..n].to_vec()))
                                 .is_err()
                             {
                                 break;
@@ -307,7 +325,7 @@ impl DirectWorkspace {
             terminal_id: Uuid::new_v4().to_string(),
             title,
             master: pair.master,
-            writer,
+            writer_tx,
             child,
             screen,
             grid,
@@ -336,8 +354,7 @@ impl DirectWorkspace {
             pane.screen
                 .resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
         if !replies.is_empty() {
-            let _ = pane.writer.write_all(&replies);
-            let _ = pane.writer.flush();
+            pane.write_bytes(replies);
         }
         pane.grid = grid;
         Ok(())
@@ -350,10 +367,11 @@ impl DirectWorkspace {
                 let pane_id = Uuid::new_v4().to_string();
                 let pane = self.spawn_pane(&pane_id, self.grid)?;
                 self.panes.insert(pane_id.clone(), pane);
-                let label = if label.trim().is_empty() {
+                let cleaned = corvid_core::layout::clean_title(&label);
+                let label = if cleaned.trim().is_empty() {
                     format!("Shell {}", self.tabs.len() + 1)
                 } else {
-                    label
+                    cleaned.trim().to_owned()
                 };
                 self.tabs.push(DirectTab {
                     tab_id: tab_id.clone(),
@@ -572,6 +590,8 @@ impl DirectWorkspace {
             terminals,
             agents: Vec::new(),
             clients: Vec::new(),
+            attention: Vec::new(),
+            sequence: 0,
         })
     }
 
@@ -666,6 +686,7 @@ impl DirectWorkspace {
             ui.naming_supported = true;
             ui.reorder_supported = true;
             ui.split_target_supported = true;
+            ui.command_history_supported = true;
             ui.restore_supported = false;
             ui.session_clients_supported = false;
             ui.daemon_upgrade_available = None;
@@ -745,7 +766,8 @@ pub(super) async fn run(
     shared: &Arc<Shared>,
 ) -> Result<String> {
     let (_, _, initial_grid) = *sizes.borrow();
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(64);
+    let mut deferred_event: Option<PtyEvent> = None;
     let mut workspace = DirectWorkspace::new(destination, &target, initial_grid, events_tx)?;
     workspace.publish_view(shared, true);
     let anim_epoch = std::time::Instant::now();
@@ -786,6 +808,13 @@ pub(super) async fn run(
                 std::future::pending::<()>().await;
             }
         };
+        let next_pty_event = async {
+            if let Some(ev) = deferred_event.take() {
+                Some(ev)
+            } else {
+                events_rx.recv().await
+            }
+        };
         corvid_async::select! {
             _ = anim_sleep => {
                 if let Some(pane) = workspace.active_pane_mut() {
@@ -804,8 +833,20 @@ pub(super) async fn run(
                     workspace.publish_active_screen(shared);
                 }
             },
-            event = events_rx.recv() => match event {
-                Some(PtyEvent::Output(pane_id, bytes)) => {
+            event = next_pty_event => match event {
+                Some(PtyEvent::Output(pane_id, mut bytes)) => {
+                    for _ in 0..32 {
+                        match events_rx.try_recv() {
+                            Ok(PtyEvent::Output(next_id, next_bytes)) if next_id == pane_id => {
+                                bytes.extend_from_slice(&next_bytes);
+                            }
+                            Ok(other) => {
+                                deferred_event = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     let is_active = pane_id == workspace.selected.pane_id;
                     let mut metadata_changed = false;
                     let mut screen_update = None;
@@ -821,13 +862,13 @@ pub(super) async fn run(
 
                         let replies = pane.screen.process(&bytes)?;
                         if !replies.is_empty() {
-                            let _ = pane.writer.write_all(&replies);
-                            let _ = pane.writer.flush();
+                            pane.write_bytes(replies);
                         }
                         clipboard = pane.screen.take_clipboard();
                         notifications = pane.screen.take_notifications();
                         dnd_requests = pane.screen.take_dnd_requests();
-                        let title = pane.screen.title().trim();
+                        let title = corvid_core::layout::clean_title(pane.screen.title());
+                        let title = title.trim();
                         if !title.is_empty() {
                             pane.title = title.to_owned();
                         }
@@ -918,8 +959,7 @@ pub(super) async fn run(
                                     bytes,
                                     paste && pane.screen.bracketed_paste(),
                                 );
-                                let _ = pane.writer.write_all(&data);
-                                let _ = pane.writer.flush();
+                                pane.write_bytes(data);
                             }
                         }
                         Action::Create(target, _, _) => {
@@ -953,7 +993,8 @@ pub(super) async fn run(
                                     .enumerate()
                                     .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
                             {
-                                let trimmed = rename.name.trim();
+                                let cleaned = corvid_core::layout::clean_title(&rename.name);
+                                let trimmed = cleaned.trim();
                                 if trimmed.is_empty() {
                                     tab.manual_name = None;
                                     tab.label = format!("Shell {}", index + 1);
@@ -1025,8 +1066,7 @@ pub(super) async fn run(
                                 if let Ok(replies) = pane.screen.set_colors(&colors)
                                     && !replies.is_empty()
                                 {
-                                    let _ = pane.writer.write_all(&replies);
-                                    let _ = pane.writer.flush();
+                                    pane.write_bytes(replies);
                                 }
                             }
                             workspace.publish_active_screen(shared);
@@ -1727,7 +1767,7 @@ mod tests {
 
     #[test]
     fn direct_workspace_inherits_terminal_colors_in_new_tabs() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(64);
         let grid = Grid::new(24, 80);
         let mut workspace = DirectWorkspace::new(
             Destination::DirectLocal,

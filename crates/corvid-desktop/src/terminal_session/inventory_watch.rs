@@ -77,6 +77,7 @@ fn apply_update(update: crate::snapshot_hub::SnapshotUpdate, epoch: &str, shared
 }
 
 fn publish(shared: &Shared, inventory: Inventory) {
+    let image_cache = Arc::clone(&shared.images);
     shared.edit(move |state| {
         let active_pane = state
             .ui
@@ -84,15 +85,33 @@ fn publish(shared: &Shared, inventory: Inventory) {
             .as_ref()
             .map(|selected| selected.pane_id.clone());
         let screens = Arc::make_mut(&mut state.pane_screens);
+        let mut removed = Vec::new();
         screens.retain(|pane, _| {
-            active_pane.as_deref() == Some(pane.as_str())
+            let keep = active_pane.as_deref() == Some(pane.as_str())
                 || inventory.terminals.iter().any(|terminal| {
                     terminal
                         .location
                         .as_ref()
                         .is_some_and(|location| &location.pane_id == pane)
-                })
+                });
+            if !keep {
+                removed.push(pane.clone());
+            }
+            keep
         });
+        if !removed.is_empty() {
+            let images = Arc::make_mut(&mut state.pane_images);
+            let cell_sizes = Arc::make_mut(&mut state.pane_cell_sizes);
+            for pane in &removed {
+                images.remove(pane);
+                cell_sizes.remove(pane);
+            }
+            if let Ok(mut cache) = image_cache.lock() {
+                for pane in &removed {
+                    cache.remove_pane(pane);
+                }
+            }
+        }
         state.pane_order.retain(|pane| screens.contains_key(pane));
         let ui = Arc::make_mut(&mut state.ui);
         ui.inventory = Some(Arc::new(inventory));

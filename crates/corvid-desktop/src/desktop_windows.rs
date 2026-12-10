@@ -5,17 +5,17 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use corvid_async::{mpsc, oneshot, watch};
-use corvid_client::ControlEndpoint;
 use corvid_client::view_state::ViewStore;
 use corvid_client::view_state::windows::{WindowRegistry, WindowState};
+use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
 use corvid_companion::monitor::Scope;
 use corvid_extension_host::{
     DiscoveredPlugin, ExtensionHostEvent, ExtensionHostSettings, ExtensionRegistry,
     ExtensionServer, ExtensionServerHandle, PluginSupervisor,
 };
 use corvid_hub::{
-    HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord, HubAttentionKey, HubHandle,
-    HubServer,
+    HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord, HubAttentionKey,
+    HubAttentionRecord, HubHandle, HubServer, MAX_ATTENTION_PER_HOST,
 };
 use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::{
@@ -64,8 +64,10 @@ struct PluginServices {
     extension_handle: ExtensionServerHandle,
     extension_stop: Option<async_channel::Sender<()>>,
     extension_runtime_dir: PathBuf,
-    supervisor: PluginSupervisor,
-    host_endpoints: HashMap<Uuid, ControlEndpoint>,
+    supervisor: std::sync::Arc<std::sync::Mutex<PluginSupervisor>>,
+    supervisor_stop: Option<async_channel::Sender<()>>,
+    host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
+    window_hosts: HashMap<WindowId, Uuid>,
     workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
 
@@ -173,7 +175,16 @@ impl DesktopWindows {
         let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
-        let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
+        let (ack_tx, mut ack_rx) = mpsc::channel::<HubAttentionKey>(16);
+        let host_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
+            Uuid,
+            ControlEndpoint,
+        >::new()));
+        let actions = std::sync::Arc::new(DesktopHubActions {
+            focus_tx,
+            ack_tx,
+            host_endpoints: std::sync::Arc::clone(&host_endpoints),
+        });
         let hub_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let (hub_server, hub_handle) =
@@ -214,6 +225,7 @@ impl DesktopWindows {
             }
         })?;
 
+        let (supervisor_stop, supervisor_stop_rx) = async_channel::bounded::<()>(1);
         *self.0.plugins.borrow_mut() = Some(PluginServices {
             hub_handle,
             hub_stop: Some(hub_stop),
@@ -221,8 +233,10 @@ impl DesktopWindows {
             extension_handle,
             extension_stop: Some(extension_stop),
             extension_runtime_dir: ext_runtime_dir,
-            supervisor,
-            host_endpoints: HashMap::new(),
+            supervisor: std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+            supervisor_stop: Some(supervisor_stop),
+            host_endpoints,
+            window_hosts: HashMap::new(),
             workspace_endpoints,
         });
 
@@ -236,19 +250,47 @@ impl DesktopWindows {
                 });
                 return;
             }
-            cx.update(|_| {
-                let mut guard = windows.0.plugins.borrow_mut();
-                let Some(services) = guard.as_mut() else {
-                    return;
-                };
-                for (plugin_id, error) in services.supervisor.spawn_background_services(
+            let bg_args = cx.update(|_| {
+                let guard = windows.0.plugins.borrow();
+                let services = guard.as_ref()?;
+                let mut supervisor = services.supervisor.lock().expect("desktop supervisor lock");
+                for (plugin_id, error) in supervisor.spawn_background_services(
                     &registry,
                     &services.extension_runtime_dir,
                     Some(&services.hub_runtime_dir),
                 ) {
                     eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
                 }
+                Some((
+                    std::sync::Arc::clone(&services.supervisor),
+                    services.extension_handle.clone(),
+                    services.extension_runtime_dir.clone(),
+                    services.hub_runtime_dir.clone(),
+                ))
             });
+            let Some((supervisor, extension_handle, ext_dir, hub_dir)) = bg_args else {
+                return;
+            };
+            let bg = cx.background_executor().clone();
+            let bg_timer = bg.clone();
+            bg.spawn(async move {
+                loop {
+                    let stop = supervisor_stop_rx.recv();
+                    let timer = bg_timer.timer(std::time::Duration::from_secs(2));
+                    corvid_async::select! {
+                        _ = stop => break,
+                        _ = timer => {}
+                    }
+                    let live_registry = extension_handle.registry_clone();
+                    let mut guard = supervisor.lock().expect("desktop supervisor lock");
+                    for (plugin_id, error) in
+                        guard.spawn_background_services(&live_registry, &ext_dir, Some(&hub_dir))
+                    {
+                        eprintln!("Could not restart background plugin '{plugin_id}': {error:#}");
+                    }
+                }
+            })
+            .await;
         })
         .detach();
 
@@ -268,11 +310,51 @@ impl DesktopWindows {
         })
         .detach();
 
+        let ack_endpoints = {
+            let guard = self.0.plugins.borrow();
+            guard
+                .as_ref()
+                .map(|services| std::sync::Arc::clone(&services.host_endpoints))
+        };
+        if let Some(ack_endpoints) = ack_endpoints {
+            let bg = cx.background_executor().clone();
+            bg.spawn(async move {
+                while let Some(key) = ack_rx.recv().await {
+                    let Ok(attention) = Uuid::parse_str(&key.attention_id) else {
+                        continue;
+                    };
+                    let endpoint = ack_endpoints
+                        .lock()
+                        .expect("desktop host_endpoints lock")
+                        .get(&key.host_id)
+                        .cloned();
+                    let Some(endpoint) = endpoint else {
+                        continue;
+                    };
+                    let run = key.agent_run_id;
+                    let scope = ControllerScope {
+                        controller_id: Uuid::new_v4().to_string(),
+                        host_id: key.host_id.to_string(),
+                        server_epoch: key.epoch.to_string(),
+                    };
+                    let _ = corvid_async::task::worker("corvid-hub-ack", move |runtime| {
+                        let _ = runtime.block_on(endpoint.controller(
+                            &scope,
+                            Uuid::new_v4().to_string(),
+                            ControllerRequest::Acknowledge { run, attention },
+                        ));
+                    });
+                }
+            })
+            .detach();
+        }
+
         Ok(())
     }
 
     pub fn publish_hub_inventory(
         &self,
+        window_id: WindowId,
         host_id: Uuid,
         epoch: Uuid,
         label: String,
@@ -283,7 +365,17 @@ impl DesktopWindows {
         let Some(services) = guard.as_mut() else {
             return;
         };
-        services.host_endpoints.insert(host_id, endpoint.clone());
+        let previous_host = services.window_hosts.insert(window_id, host_id);
+        if let Some(old_host) = previous_host.filter(|&old| old != host_id)
+            && !services.window_hosts.values().any(|&h| h == old_host)
+        {
+            prune_hub_host(services, old_host);
+        }
+        services
+            .host_endpoints
+            .lock()
+            .expect("desktop host_endpoints lock")
+            .insert(host_id, endpoint.clone());
         {
             let mut ws_map = services.workspace_endpoints.lock().unwrap();
             ws_map.retain(|_, (owner_host, _)| *owner_host != host_id);
@@ -300,6 +392,18 @@ impl DesktopWindows {
         );
     }
 
+    pub fn clear_window_hub_host(&self, window_id: WindowId) {
+        let mut guard = self.0.plugins.borrow_mut();
+        let Some(services) = guard.as_mut() else {
+            return;
+        };
+        if let Some(old_host) = services.window_hosts.remove(&window_id)
+            && !services.window_hosts.values().any(|&h| h == old_host)
+        {
+            prune_hub_host(services, old_host);
+        }
+    }
+
     pub fn current_extensions(&self) -> ExtensionRegistry {
         if let Some(services) = self.0.plugins.borrow().as_ref() {
             return services.extension_handle.registry_clone();
@@ -312,7 +416,13 @@ impl DesktopWindows {
             .plugins
             .borrow()
             .as_ref()
-            .map(|services| services.supervisor.sandbox_statuses())
+            .map(|services| {
+                services
+                    .supervisor
+                    .lock()
+                    .expect("desktop supervisor lock")
+                    .sandbox_statuses()
+            })
             .unwrap_or_default()
     }
 
@@ -331,11 +441,15 @@ impl DesktopWindows {
             .extension_handle
             .invoke_or_queue_action(&plugin.manifest.id, action_id.to_owned())?;
         if !delivered {
-            services.supervisor.spawn_plugin(
-                plugin,
-                &services.extension_runtime_dir,
-                Some(&services.hub_runtime_dir),
-            )?;
+            services
+                .supervisor
+                .lock()
+                .expect("desktop supervisor lock")
+                .spawn_plugin(
+                    plugin,
+                    &services.extension_runtime_dir,
+                    Some(&services.hub_runtime_dir),
+                )?;
         }
         Ok(())
     }
@@ -345,11 +459,16 @@ impl DesktopWindows {
         if let Some(services) = self.0.plugins.borrow_mut().as_mut() {
             services.extension_handle.replace_registry(registry);
             let live_registry = services.extension_handle.registry_clone();
-            for (plugin_id, error) in services.supervisor.reconcile(
-                &live_registry,
-                &services.extension_runtime_dir,
-                Some(&services.hub_runtime_dir),
-            ) {
+            for (plugin_id, error) in services
+                .supervisor
+                .lock()
+                .expect("desktop supervisor lock")
+                .reconcile(
+                    &live_registry,
+                    &services.extension_runtime_dir,
+                    Some(&services.hub_runtime_dir),
+                )
+            {
                 eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
             }
         }
@@ -435,6 +554,8 @@ impl DesktopWindows {
                 }
             }
             ExtensionHostEvent::SessionRestoreRequested(req) => {
+                let mode = corvid_protocol::wire::AgentRestoreMode::try_from(req.mode)
+                    .unwrap_or(corvid_protocol::wire::AgentRestoreMode::Resume);
                 let handles: Vec<_> = self
                     .0
                     .entries
@@ -447,7 +568,13 @@ impl DesktopWindows {
                     let pane_id = req.pane_id.clone();
                     let handled = handle
                         .update(cx, |view, window, cx| {
-                            view.restore_agents_by_id(&workspace_id, pane_id.as_deref(), window, cx)
+                            view.restore_agents_by_id(
+                                &workspace_id,
+                                pane_id.as_deref(),
+                                Some(mode),
+                                window,
+                                cx,
+                            )
                         })
                         .unwrap_or(false);
                     if handled {
@@ -468,12 +595,14 @@ impl DesktopWindows {
         agent_run_id: Uuid,
         cx: &mut App,
     ) {
-        let endpoint = self
-            .0
-            .plugins
-            .borrow()
-            .as_ref()
-            .and_then(|services| services.host_endpoints.get(&host_id).cloned());
+        let endpoint = self.0.plugins.borrow().as_ref().and_then(|services| {
+            services
+                .host_endpoints
+                .lock()
+                .expect("desktop host_endpoints lock")
+                .get(&host_id)
+                .cloned()
+        });
         let Some(endpoint) = endpoint else {
             return;
         };
@@ -819,6 +948,7 @@ impl DesktopWindows {
         let Some(mut entry) = self.0.entries.borrow_mut().remove(&id) else {
             return true;
         };
+        self.clear_window_hub_host(entry.handle.window_id());
         let storage = self.0.storage.clone();
         let state = entry.state.take();
         let closing = entry.lifetime.start_shutdown(move || {
@@ -878,10 +1008,20 @@ impl DesktopWindows {
     pub fn start_shutdown(&self) -> Vec<watch::Receiver<()>> {
         self.0.quitting.set(true);
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
-            services.extension_handle.retire_all();
+            services.supervisor_stop.take();
+            let notified = services.extension_handle.retire_all();
+            let grace = if notified.is_empty() {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(200)
+            };
             services.hub_stop.take();
             services.extension_stop.take();
-            services.supervisor.shutdown_all();
+            services
+                .supervisor
+                .lock()
+                .expect("desktop supervisor lock")
+                .shutdown_all_graceful(grace);
         }
         let mut pending = self.0.closing.borrow().clone();
         pending.extend(
@@ -1121,6 +1261,8 @@ async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint,
 
 struct DesktopHubActions {
     focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
+    ack_tx: mpsc::Sender<HubAttentionKey>,
+    host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
 }
 
 impl HubActionHandler for DesktopHubActions {
@@ -1132,16 +1274,70 @@ impl HubActionHandler for DesktopHubActions {
 
     fn acknowledge_attention(
         &self,
-        _key: HubAttentionKey,
+        key: HubAttentionKey,
     ) -> std::result::Result<(), (String, String)> {
-        Err((
-            "Unsupported".to_owned(),
-            "Attention acknowledgement is handled in the terminal".to_owned(),
-        ))
+        if Uuid::parse_str(&key.attention_id).is_err() {
+            return Err((
+                "InvalidArgument".to_owned(),
+                "Invalid attention ID".to_owned(),
+            ));
+        }
+        let has_host = self
+            .host_endpoints
+            .lock()
+            .expect("desktop host_endpoints lock")
+            .contains_key(&key.host_id);
+        if !has_host {
+            return Err((
+                "HostNotFound".to_owned(),
+                "Host is not connected".to_owned(),
+            ));
+        }
+        self.ack_tx.try_send(key).map_err(|_| {
+            (
+                "Busy".to_owned(),
+                "Desktop attention queue is full".to_owned(),
+            )
+        })
     }
 }
 
+fn prune_hub_host(services: &mut PluginServices, host_id: Uuid) {
+    services.hub_handle.remove_host(host_id);
+    services
+        .host_endpoints
+        .lock()
+        .expect("desktop host_endpoints lock")
+        .remove(&host_id);
+    services
+        .workspace_endpoints
+        .lock()
+        .expect("desktop workspace_endpoints lock")
+        .retain(|_, (owner_host, _)| *owner_host != host_id);
+}
+
 fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) -> HostSnapshot {
+    let mut pane_titles: HashMap<Uuid, String> = HashMap::new();
+    for workspace in &inventory.workspaces {
+        for tab in &workspace.tabs {
+            for node in &tab.nodes {
+                if let Some(corvid_protocol::wire::layout_node_state::Body::PaneId(pane)) =
+                    &node.body
+                    && let Ok(pane_uuid) = Uuid::parse_str(pane)
+                {
+                    let title = if tab.nodes.len() == 1 {
+                        tab.manual_name.as_deref().unwrap_or(&node.title)
+                    } else {
+                        &node.title
+                    };
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        pane_titles.insert(pane_uuid, trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
     let mut agents = BTreeMap::new();
     for agent in &inventory.agents {
         if agent.parent_run_id.is_some() {
@@ -1187,18 +1383,56 @@ fn inventory_to_hub_snapshot(host_id: Uuid, epoch: Uuid, inventory: &Inventory) 
                 pending_requests: agent.pending_requests,
                 unverified_requests: agent.unverified_requests,
                 terminal_available: agent.terminal_available,
-                session_title: None,
+                session_title: pane_titles.get(&pane_id).cloned(),
                 program_status,
                 last_observed_unix_ms: agent.prompt_observed_unix_ms,
                 response_observed_unix_ms: agent.response_observed_unix_ms,
             },
         );
     }
+    let mut attention = BTreeMap::new();
+    for alert in &inventory.attention {
+        if attention.len() >= MAX_ATTENTION_PER_HOST {
+            break;
+        }
+        if alert.acknowledged_unix_ms.is_some() {
+            continue;
+        }
+        let Ok(agent_run_id) = Uuid::parse_str(&alert.agent_run_id) else {
+            continue;
+        };
+        let agent_key = HubAgentKey {
+            host_id,
+            epoch,
+            agent_run_id,
+        };
+        let Some(agent) = agents.get(&agent_key) else {
+            continue;
+        };
+        let key = HubAttentionKey {
+            host_id,
+            epoch,
+            agent_run_id,
+            attention_id: alert.attention_id.clone(),
+        };
+        attention.insert(
+            key.clone(),
+            HubAttentionRecord {
+                key,
+                reason: alert.reason,
+                created_unix_ms: alert.created_unix_ms,
+                provider: agent.provider,
+                provider_id: agent.provider_id.clone(),
+                session_title: agent.session_title.clone(),
+                acknowledged: false,
+            },
+        );
+    }
     HostSnapshot {
         epoch,
-        sequence: 0,
+        sequence: inventory.sequence,
         agents,
-        attention: BTreeMap::new(),
+        attention,
     }
 }
 
@@ -1431,6 +1665,8 @@ mod tests {
                 ..Default::default()
             }],
             clients: Vec::new(),
+            attention: Vec::new(),
+            sequence: 0,
         };
 
         let snapshot = inventory_to_hub_snapshot(host_id, epoch, &inventory);

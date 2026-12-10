@@ -44,6 +44,26 @@ impl TerminalImageCache {
         std::mem::take(&mut self.evicted)
     }
 
+    pub(super) fn drain_all(&mut self) -> Vec<Arc<gpui::RenderImage>> {
+        self.pending.clear();
+        let mut all = std::mem::take(&mut self.evicted);
+        all.extend(self.entries.drain(..).map(|(_, image)| image));
+        all
+    }
+
+    pub(super) fn remove_pane(&mut self, pane_id: &str) {
+        self.pending.retain(|(p, _, _), _| p != pane_id);
+        let mut retained = VecDeque::with_capacity(self.entries.len());
+        while let Some((key, image)) = self.entries.pop_front() {
+            if key.0 == pane_id {
+                self.evicted.push(image);
+            } else {
+                retained.push_back((key, image));
+            }
+        }
+        self.entries = retained;
+    }
+
     pub(super) fn get(
         &mut self,
         pane_id: &str,

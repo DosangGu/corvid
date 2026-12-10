@@ -29,6 +29,7 @@ const MAX_CONSECUTIVE_CRASHES: u32 = 5;
 const INITIAL_CRASH_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_CRASH_BACKOFF: Duration = Duration::from_secs(16);
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutableFingerprint {
@@ -97,6 +98,7 @@ struct SpawnedMeta {
     provides: BTreeSet<String>,
     requires: BTreeSet<String>,
     sandbox: SandboxConfig,
+    effective_profile: ManifestSandboxProfile,
     fingerprint: Option<ExecutableFingerprint>,
 }
 
@@ -110,6 +112,7 @@ impl SpawnedMeta {
             provides: plugin.manifest.provides.clone(),
             requires: plugin.manifest.requires.clone(),
             sandbox: plugin.manifest.sandbox.clone(),
+            effective_profile: plugin.manifest.effective_sandbox_profile(),
             fingerprint: executable_fingerprint(executable, MAX_PLUGIN_ARCHIVE_BYTES as u64),
         }
     }
@@ -126,6 +129,7 @@ pub struct PluginSupervisor {
     children: HashMap<String, SandboxedChild>,
     sandbox_statuses: HashMap<String, SandboxStatus>,
     crash_states: HashMap<String, CrashState>,
+    spawned_at: HashMap<String, Instant>,
     spawned_meta: HashMap<String, SpawnedMeta>,
     dependency_blocked_reported: HashMap<String, String>,
     extension_handle: Option<ExtensionServerHandle>,
@@ -157,6 +161,56 @@ impl PluginSupervisor {
         base.saturating_mul(1u32 << shift).min(MAX_CRASH_BACKOFF)
     }
 
+    fn record_child_exit(&mut self, plugin_id: &str, status: std::process::ExitStatus) {
+        let uptime = self
+            .spawned_at
+            .remove(plugin_id)
+            .map(|started| started.elapsed());
+        if !status.success() {
+            let prior = if uptime.is_some_and(|d| d >= HEALTHY_UPTIME_RESET) {
+                0
+            } else {
+                self.crash_states
+                    .get(plugin_id)
+                    .map_or(0, |s| s.consecutive_crashes)
+            };
+            let next_count = prior.saturating_add(1);
+            let delay = self.backoff_for(next_count);
+            self.crash_states.insert(
+                plugin_id.to_owned(),
+                CrashState {
+                    consecutive_crashes: next_count,
+                    next_retry_at: Instant::now() + delay,
+                    paused_reported: false,
+                },
+            );
+        } else {
+            self.crash_states.remove(plugin_id);
+        }
+    }
+
+    pub fn reap_exited(&mut self) {
+        let keys: Vec<String> = self.children.keys().cloned().collect();
+        for plugin_id in keys {
+            let Some(child) = self.children.get_mut(&plugin_id) else {
+                continue;
+            };
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    self.children.remove(&plugin_id);
+                    self.sandbox_statuses.remove(&plugin_id);
+                    self.record_child_exit(&plugin_id, status);
+                }
+                Err(_) => {
+                    self.children.remove(&plugin_id);
+                    self.sandbox_statuses.remove(&plugin_id);
+                    self.spawned_at.remove(&plugin_id);
+                }
+            }
+        }
+    }
+
     pub fn spawn_plugin(
         &mut self,
         plugin: &DiscoveredPlugin,
@@ -170,27 +224,12 @@ impl PluginSupervisor {
                 Ok(Some(status)) => {
                     self.children.remove(plugin_id);
                     self.sandbox_statuses.remove(plugin_id);
-                    if !status.success() {
-                        let next_count = self
-                            .crash_states
-                            .get(plugin_id)
-                            .map_or(1, |s| s.consecutive_crashes.saturating_add(1));
-                        let delay = self.backoff_for(next_count);
-                        self.crash_states.insert(
-                            plugin_id.clone(),
-                            CrashState {
-                                consecutive_crashes: next_count,
-                                next_retry_at: Instant::now() + delay,
-                                paused_reported: false,
-                            },
-                        );
-                    } else {
-                        self.crash_states.remove(plugin_id);
-                    }
+                    self.record_child_exit(plugin_id, status);
                 }
                 Err(err) => {
                     self.children.remove(plugin_id);
                     self.sandbox_statuses.remove(plugin_id);
+                    self.spawned_at.remove(plugin_id);
                     return Err(err).context("checking plugin process state");
                 }
             }
@@ -311,6 +350,7 @@ impl PluginSupervisor {
         self.sandbox_statuses
             .insert(plugin_id.clone(), child.status().clone());
         self.children.insert(plugin_id.clone(), child);
+        self.spawned_at.insert(plugin_id.clone(), Instant::now());
         self.spawned_meta.insert(plugin_id.clone(), meta);
         #[cfg(all(test, unix))]
         self.spawn_history.push(plugin_id.clone());
@@ -386,6 +426,7 @@ impl PluginSupervisor {
         extension_runtime_dir: &Path,
         hub_runtime_dir: Option<&Path>,
     ) -> Vec<(String, anyhow::Error)> {
+        self.reap_exited();
         let mut errors = Vec::new();
         let (ordered_ids, blocked_map) = self.effective_dependency_plan(registry);
 
@@ -439,6 +480,7 @@ impl PluginSupervisor {
         }
         self.sandbox_statuses.remove(plugin_id);
         self.crash_states.remove(plugin_id);
+        self.spawned_at.remove(plugin_id);
         self.spawned_meta.remove(plugin_id);
     }
 
@@ -526,9 +568,16 @@ impl PluginSupervisor {
         };
         match child.try_wait() {
             Ok(None) => true,
-            _ => {
+            Ok(Some(status)) => {
                 self.children.remove(plugin_id);
                 self.sandbox_statuses.remove(plugin_id);
+                self.record_child_exit(plugin_id, status);
+                false
+            }
+            Err(_) => {
+                self.children.remove(plugin_id);
+                self.sandbox_statuses.remove(plugin_id);
+                self.spawned_at.remove(plugin_id);
                 false
             }
         }
@@ -1237,5 +1286,104 @@ mod tests {
         assert!(supervisor.is_running("corvid.z-provider"));
         assert!(supervisor.is_running("corvid.a-consumer"));
         supervisor.shutdown_all();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_sandbox_config_changes_and_resets_crash_count_after_healthy_uptime() {
+        let mut supervisor = PluginSupervisor::default();
+        supervisor.crash_states.insert(
+            "corvid.uptime".into(),
+            CrashState {
+                consecutive_crashes: 4,
+                next_retry_at: Instant::now(),
+                paused_reported: false,
+            },
+        );
+        supervisor.spawned_at.insert(
+            "corvid.uptime".into(),
+            Instant::now() - HEALTHY_UPTIME_RESET - Duration::from_secs(1),
+        );
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .status()
+            .unwrap();
+        supervisor.record_child_exit("corvid.uptime", status);
+        assert_eq!(
+            supervisor.crash_states["corvid.uptime"].consecutive_crashes,
+            1
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let pdir = plugins_dir.join("corvid.sandbox-change");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let bin = pdir.join("run.sh");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"schema_version":1,"id":"corvid.sandbox-change","name":"Sandbox","version":"0.1.0","publisher":"corvid","trust":"user","kind":["ui-surface","background-service"],"min_corvid_version":"0.14.0","permissions":["ui.surface"],"entrypoint":{"unix":"run.sh"}}"#,
+        )
+        .unwrap();
+        let reg1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        assert_eq!(reg1.plugins().len(), 1);
+        let plugin = reg1.plugins()[0].clone();
+        supervisor.spawned_meta.insert(
+            "corvid.sandbox-change".into(),
+            SpawnedMeta::capture(&plugin, &bin),
+        );
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"schema_version":1,"id":"corvid.sandbox-change","name":"Sandbox","version":"0.1.0","publisher":"corvid","trust":"user","kind":["ui-surface","background-service"],"min_corvid_version":"0.14.0","permissions":["ui.surface"],"sandbox":{"profile":"strict"},"entrypoint":{"unix":"run.sh"}}"#,
+        )
+        .unwrap();
+        let reg2 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        assert_eq!(reg2.plugins().len(), 1);
+        assert!(
+            supervisor
+                .changed_or_disabled_ids(&reg2)
+                .contains(&"corvid.sandbox-change".to_owned())
+        );
+
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"schema_version":1,"id":"corvid.sandbox-change","name":"Sandbox","version":"0.1.0","publisher":"corvid","trust":"user","kind":["background-service"],"min_corvid_version":"0.14.0","permissions":["net.http"],"sandbox":{"allow_http_domains":["a.example.com"]},"entrypoint":{"unix":"run.sh"}}"#,
+        )
+        .unwrap();
+        let reg_net1 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        assert_eq!(reg_net1.plugins().len(), 1);
+        supervisor.spawned_meta.insert(
+            "corvid.sandbox-change".into(),
+            SpawnedMeta::capture(&reg_net1.plugins()[0], &bin),
+        );
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"schema_version":1,"id":"corvid.sandbox-change","name":"Sandbox","version":"0.1.0","publisher":"corvid","trust":"user","kind":["background-service"],"min_corvid_version":"0.14.0","permissions":["net.http"],"sandbox":{"allow_http_domains":["b.example.com"]},"entrypoint":{"unix":"run.sh"}}"#,
+        )
+        .unwrap();
+        let reg_net2 = ExtensionRegistry::from_discovered(discover_in_dirs(
+            &[],
+            std::slice::from_ref(&plugins_dir),
+        ));
+        assert_eq!(reg_net2.plugins().len(), 1);
+        assert!(
+            supervisor
+                .changed_or_disabled_ids(&reg_net2)
+                .contains(&"corvid.sandbox-change".to_owned())
+        );
     }
 }
