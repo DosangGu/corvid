@@ -2,7 +2,6 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use corvid_core::Viewport;
-use corvid_core::agent::Provider;
 use corvid_core::layout::{Axis, CloseTarget, Layout, Location, Node, TabPlacement};
 use corvid_core::navigation::{
     Direction, Rect, WorkspaceCommand, agent_launcher_hint, pane_mode_hint, tab_mode_hint,
@@ -12,6 +11,7 @@ use uuid::Uuid;
 
 use super::keys::{KeyCommand, Keymap, TabCommand, shortcut_keys};
 use super::title_motion::{TitleMotion, TitleTarget, window};
+use crate::provider_registry::LaunchableProvider;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -33,6 +33,7 @@ pub(super) enum Overlay {
     Panes(Uuid),
     Agents {
         index: usize,
+        items: Vec<LaunchableProvider>,
     },
     ConfirmWorkspace(Uuid),
 }
@@ -62,11 +63,21 @@ impl Choice {
 }
 
 impl Overlay {
-    pub(super) fn open(kind: Kind, layout: &Layout, location: Location) -> Self {
+    pub(super) fn open(
+        kind: Kind,
+        layout: &Layout,
+        location: Location,
+        launchable_providers: Vec<LaunchableProvider>,
+    ) -> Self {
         let (kind, index, selected) = match kind {
             Kind::Tabs => return Self::Tabs(location.tab),
             Kind::Panes => return Self::Panes(location.pane),
-            Kind::Agents => return Self::Agents { index: 0 },
+            Kind::Agents => {
+                return Self::Agents {
+                    index: 0,
+                    items: launchable_providers,
+                };
+            }
             Kind::Commands => (ListKind::Commands, 0, None),
             Kind::Workspaces => (
                 ListKind::Workspaces,
@@ -103,7 +114,7 @@ impl Overlay {
                 tab_keys(shortcut_keys(bytes), layout, location, keymap, tab, reorder)
             }
             Self::Panes(pane) => pane_keys(shortcut_keys(bytes), layout, location, keymap, pane),
-            Self::Agents { index } => agent_keys(bytes, keymap, index),
+            Self::Agents { index, items } => agent_keys(bytes, keymap, index, items),
             Self::ConfirmWorkspace(workspace) if matches!(bytes, b"\r" | b"\n") => {
                 unfocused(KeyCommand::End(CloseTarget::Workspace(workspace)))
             }
@@ -272,23 +283,22 @@ impl Overlay {
                     .map_or_else(|| "Panes".into(), |index| format!("Pane {}", index + 1));
                 lines.push(format!("{label} · {}", pane_mode_hint(keymap.close)));
             }
-            Self::Agents { index } => {
+            Self::Agents { index, items } => {
                 lines.push(format!(
                     "Launch agent · {}",
                     agent_launcher_hint(keymap.panes)
                 ));
-                lines.extend(
-                    Provider::LAUNCHABLE
-                        .iter()
-                        .enumerate()
-                        .map(|(row, provider)| {
-                            format!(
-                                "{} {}",
-                                if row == *index { '>' } else { ' ' },
-                                provider.label()
-                            )
-                        }),
-                );
+                if items.is_empty() {
+                    lines.push("  (No launchable providers configured)".into());
+                } else {
+                    lines.extend(items.iter().enumerate().map(|(row, provider)| {
+                        format!(
+                            "{} {}",
+                            if row == *index { '>' } else { ' ' },
+                            provider.label
+                        )
+                    }));
+                }
             }
             Self::ConfirmWorkspace(_) => {
                 lines.push("End the current workspace and its terminals?".into());
@@ -303,18 +313,29 @@ fn agent_keys(
     bytes: &[u8],
     keymap: Keymap,
     mut index: usize,
+    items: Vec<LaunchableProvider>,
 ) -> (Option<Overlay>, Option<KeyCommand>) {
-    let count = Provider::LAUNCHABLE.len();
+    let count = items.len();
     if count == 0 {
         return (None, None);
     }
     index = index.min(count - 1);
-    let provider = Provider::LAUNCHABLE[index];
+    let selected = &items[index];
+    let make_command = |axis| {
+        if let Some(known) = selected.known {
+            KeyCommand::Tab(TabCommand::LaunchAgent(known, axis))
+        } else {
+            KeyCommand::Tab(TabCommand::LaunchAgentId {
+                provider_id: selected.id.clone(),
+                provider: None,
+                program: selected.program.clone(),
+                label: selected.label.clone(),
+                axis,
+            })
+        }
+    };
     if matches!(bytes, b"\r" | b"\n") {
-        return (
-            None,
-            Some(KeyCommand::Tab(TabCommand::LaunchAgent(provider, None))),
-        );
+        return (None, Some(make_command(None)));
     }
     match bytes {
         b"\x1b[A" | b"\x1bOA" => index = index.saturating_sub(1),
@@ -325,29 +346,17 @@ fn agent_keys(
                     b'k' => index = index.saturating_sub(1),
                     b'j' => index = (index + 1).min(count - 1),
                     b'r' if keymap.panes => {
-                        return (
-                            None,
-                            Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                                provider,
-                                Some(Axis::Horizontal),
-                            ))),
-                        );
+                        return (None, Some(make_command(Some(Axis::Horizontal))));
                     }
                     b'd' if keymap.panes => {
-                        return (
-                            None,
-                            Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                                provider,
-                                Some(Axis::Vertical),
-                            ))),
-                        );
+                        return (None, Some(make_command(Some(Axis::Vertical))));
                     }
                     _ => {}
                 }
             }
         }
     }
-    (Some(Overlay::Agents { index }), None)
+    (Some(Overlay::Agents { index, items }), None)
 }
 
 fn pane_keys(
@@ -723,11 +732,14 @@ mod tests {
 
     #[test]
     fn agent_launcher_overlay_navigates_and_launches() {
+        use corvid_core::agent::Provider;
         let (layout, location) = test_layout();
         let keymap = workspace_keymap();
         let reorder = |_, _| None;
+        let providers =
+            crate::provider_registry::ProviderRegistry::builtin().launchable_providers();
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location);
+        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
         let (next, cmd) = overlay.key(b"\x1b[B", &layout, location, keymap, reorder);
         assert!(cmd.is_none());
         let overlay = next.expect("overlay remains open");
@@ -742,7 +754,7 @@ mod tests {
             )))
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location);
+        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
         let (next, cmd) = overlay.key(b"r", &layout, location, keymap, reorder);
         assert!(next.is_none());
         assert!(matches!(
@@ -753,7 +765,7 @@ mod tests {
             )))
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location);
+        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
         let (next, cmd) = overlay.key(b"d", &layout, location, keymap, reorder);
         assert!(next.is_none());
         assert!(matches!(
@@ -764,8 +776,39 @@ mod tests {
             )))
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location);
+        let overlay = Overlay::open(Kind::Agents, &layout, location, providers);
         let (next, cmd) = overlay.key(b"\x1b", &layout, location, keymap, reorder);
+        assert!(next.is_none());
+        assert!(cmd.is_none());
+    }
+
+    #[test]
+    fn agent_launcher_overlay_supports_custom_providers_and_empty_list() {
+        let (layout, location) = test_layout();
+        let keymap = workspace_keymap();
+        let reorder = |_, _| None;
+        let custom = vec![LaunchableProvider {
+            id: corvid_core::agent::ProviderId::parse("aider").unwrap(),
+            label: "Aider".to_owned(),
+            program: "aider".to_owned(),
+            known: None,
+        }];
+
+        let overlay = Overlay::open(Kind::Agents, &layout, location, custom);
+        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, reorder);
+        assert!(next.is_none());
+        assert!(matches!(
+            cmd,
+            Some(KeyCommand::Tab(TabCommand::LaunchAgentId {
+                ref program,
+                ref label,
+                axis: None,
+                ..
+            })) if program == "aider" && label == "Aider"
+        ));
+
+        let empty = Overlay::open(Kind::Agents, &layout, location, Vec::new());
+        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, reorder);
         assert!(next.is_none());
         assert!(cmd.is_none());
     }
