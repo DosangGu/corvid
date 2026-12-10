@@ -28,6 +28,7 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
+#[allow(clippy::large_enum_variant)]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/corvid.protocol.v1.rs"));
 }

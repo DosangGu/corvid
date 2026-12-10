@@ -389,6 +389,27 @@ impl DesktopWindows {
                     });
                 }
             }
+            ExtensionHostEvent::SessionRestoreRequested(req) => {
+                let handles: Vec<_> = self
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
+                for handle in handles {
+                    let workspace_id = req.workspace_id.clone();
+                    let pane_id = req.pane_id.clone();
+                    let handled = handle
+                        .update(cx, |view, window, cx| {
+                            view.restore_agents_by_id(&workspace_id, pane_id.as_deref(), window, cx)
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        break;
+                    }
+                }
+            }
             ExtensionHostEvent::FocusRequested { .. }
             | ExtensionHostEvent::PluginConnected { .. }
             | ExtensionHostEvent::PluginDisconnected { .. } => {}

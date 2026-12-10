@@ -58,6 +58,7 @@ struct Report {
     app: String,
     title: String,
     message: String,
+    session_id: Option<String>,
 }
 
 impl Programs {
@@ -222,6 +223,7 @@ impl Programs {
                     app: status.app.clone(),
                     title: status.title.clone(),
                     message: status.message.clone(),
+                    session_id: status.session_id.clone(),
                 },
             ));
             programs.last_summary = Some(status);
@@ -271,6 +273,7 @@ impl Programs {
             title: report.title.clone(),
             message: report.message.clone(),
             osc_7501: self.received_status,
+            session_id: report.session_id.clone(),
         })
     }
 }
@@ -305,7 +308,9 @@ fn parse_status(raw: &str) -> Option<Command> {
             return None;
         }
         if !key.is_empty()
-            && key.bytes().all(|byte| byte.is_ascii_lowercase())
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.,+/=-".contains(&byte))
@@ -323,6 +328,14 @@ fn parse_status(raw: &str) -> Option<Command> {
     }
     let title = decode_text(fields.get("title").copied().unwrap_or_default(), 256, 192)?;
     let message = decode_text(fields.get("msg").copied().unwrap_or_default(), 2732, 2048)?;
+    let session_id = if let Some(encoded) = fields.get("session_b64").copied() {
+        let decoded = decode_text(encoded, 384, 256)?;
+        valid_session_id(&decoded).then_some(decoded)
+    } else if let Some(raw_session) = fields.get("session").copied() {
+        valid_session_id(raw_session).then(|| raw_session.to_owned())
+    } else {
+        None
+    };
     let id = id.unwrap_or_default().to_owned();
     let phase = match *fields.get("state")? {
         "clear" => return Some(Command::Clear(id)),
@@ -359,8 +372,16 @@ fn parse_status(raw: &str) -> Option<Command> {
             },
             title,
             message,
+            session_id,
         },
     ))
+}
+
+fn valid_session_id(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && !id.bytes().any(|byte| {
+            byte.is_ascii_control() || byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\')
+        })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -416,5 +437,41 @@ fn parse_progress(value: &str) -> Option<Command> {
         app: String::new(),
         title: String::new(),
         message: String::new(),
+        session_id: None,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_osc_7501_session_and_rejects_invalid_ids() {
+        let mut programs = Programs::default();
+        programs.advance(
+            b"\x1b]7501;state=working:app=claude:session=sess-7501\x07",
+            Some(Event::Osc),
+        );
+        let summary = programs.summary().expect("summary");
+        assert_eq!(summary.app, "claude");
+        assert_eq!(summary.session_id.as_deref(), Some("sess-7501"));
+
+        let b64 = general_purpose::STANDARD_NO_PAD.encode("sess_b64_99");
+        let mut programs_b64 = Programs::default();
+        programs_b64.advance(
+            format!("\x1b]7501;state=working:app=codex:session_b64={b64}\x07").as_bytes(),
+            Some(Event::Osc),
+        );
+        assert_eq!(
+            programs_b64.summary().unwrap().session_id.as_deref(),
+            Some("sess_b64_99")
+        );
+
+        let mut programs_bad = Programs::default();
+        programs_bad.advance(
+            b"\x1b]7501;state=working:app=claude:session=bad/id\x07",
+            Some(Event::Osc),
+        );
+        assert_eq!(programs_bad.summary().unwrap().session_id, None);
+    }
 }

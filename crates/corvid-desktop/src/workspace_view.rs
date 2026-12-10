@@ -690,6 +690,41 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn restore_agents_by_id(
+        &mut self,
+        workspace_id: &str,
+        pane_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ui) = self.session.as_ref().map(Session::ui) else {
+            return false;
+        };
+        let view = ui
+            .selected
+            .clone()
+            .filter(|s| s.workspace_id == workspace_id && pane_id.is_none_or(|p| s.pane_id == p))
+            .or_else(|| {
+                ui.inventory.as_ref().and_then(|inventory| {
+                    inventory
+                        .terminals
+                        .iter()
+                        .find_map(|terminal| {
+                            terminal.location.as_ref().filter(|loc| {
+                                loc.workspace_id == workspace_id
+                                    && pane_id.is_none_or(|p| loc.pane_id == p)
+                            })
+                        })
+                        .cloned()
+                })
+            });
+        let Some(view) = view else {
+            return false;
+        };
+        self.restore_agents(view, pane_id.is_some(), window, cx);
+        true
+    }
+
     fn restore_agents(
         &mut self,
         view: ViewSelection,

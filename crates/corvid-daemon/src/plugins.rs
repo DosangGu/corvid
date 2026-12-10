@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_extension_host::{
-    ExecutableFingerprint, ExtensionRegistry, ExtensionServer, MAX_MANIFEST_BYTES, MAX_PLUGINS,
-    PluginManifest, PluginPermission, PluginScope, PluginStoreState, PluginSupervisor,
-    default_plugin_dirs, executable_fingerprint, primary_user_plugins_dir, resolve_entrypoint,
+    ExecutableFingerprint, ExtensionHostEvent, ExtensionRegistry, ExtensionServer,
+    MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginManifest, PluginPermission, PluginScope,
+    PluginStoreState, PluginSupervisor, default_plugin_dirs, executable_fingerprint,
+    primary_user_plugins_dir, resolve_entrypoint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::COMMAND_TIMEOUT;
@@ -206,8 +207,20 @@ impl DaemonPlugins {
                         publish_snapshot(&workspaces, &hub_handle, host_id, epoch).await;
                     }
                     event = ext_events.recv() => {
-                        if event.is_err() {
-                            break;
+                        match event {
+                            Ok(ExtensionHostEvent::SessionRestoreRequested(req)) => {
+                                let request_id = format!("plugin-restore-{}", Uuid::new_v4());
+                                let restore = corvid_protocol::wire::RestoreWorkspace {
+                                    workspace_id: req.workspace_id,
+                                    pane_id: req.pane_id,
+                                    mode: req.mode,
+                                };
+                                if let Err(error) = workspaces.restore_workspace(&restore, &request_id).await {
+                                    eprintln!("corvidd: plugin '{}' session restore failed: {error:?}", req.plugin_id);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
                     }
                     _ = crate::executor::time::sleep(reconcile_interval) => {

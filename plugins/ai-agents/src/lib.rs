@@ -9,7 +9,7 @@ use anyhow::Result;
 use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
     HostClient, HostEvent, HostEventReceiver, HubClient, HubTopic, LauncherPresentation,
-    PluginPermission, ServiceCall,
+    PluginPermission, RestoreSessionMode, RestoreSessionRequest, ServiceCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,15 @@ use crate::providers::ProviderCatalog;
 struct ResolveResumeSpecRequest {
     provider_id: String,
     session_id: String,
+}
+
+#[derive(Deserialize)]
+struct RestoreSessionRpcRequest {
+    workspace_id: String,
+    #[serde(default)]
+    pane_id: Option<String>,
+    #[serde(default)]
+    mode: Option<RestoreSessionMode>,
 }
 
 pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
@@ -317,6 +326,40 @@ fn handle_service_call(
                     }
                 }
             }
+            "restore_session" => {
+                match serde_json::from_slice::<RestoreSessionRpcRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let sdk_req = RestoreSessionRequest {
+                            workspace_id: req.workspace_id,
+                            pane_id: req.pane_id,
+                            mode: req.mode.unwrap_or(RestoreSessionMode::Resume),
+                        };
+                        match client.request_session_restore(sdk_req) {
+                            Ok(()) => respond_json(
+                                client,
+                                &call.call_id,
+                                &serde_json::json!({ "ok": true }),
+                            ),
+                            Err(err) => {
+                                client.respond_service_error(
+                                    &call.call_id,
+                                    "RestoreFailed",
+                                    &err.to_string(),
+                                )?;
+                                Ok(())
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
             other => {
                 client.respond_service_error(
                     &call.call_id,
@@ -499,6 +542,28 @@ mod tests {
                 )
                 .is_err()
         );
+
+        let restore_ws = uuid::Uuid::new_v4().to_string();
+        let restore_resp: serde_json::Value = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "restore_session",
+                &serde_json::json!({ "workspace_id": restore_ws }),
+            )
+            .unwrap();
+        assert_eq!(restore_resp["ok"], true);
+        let mut saw_restore = false;
+        while let Ok(ev) = server_events.try_recv() {
+            if matches!(
+                ev,
+                corvid_extension_host::ExtensionHostEvent::SessionRestoreRequested(req)
+                    if req.workspace_id == restore_ws
+            ) {
+                saw_restore = true;
+                break;
+            }
+        }
+        assert!(saw_restore, "expected SessionRestoreRequested event");
 
         handle.retire_plugin("corvid.ai-agents", None).unwrap();
         plugin_thread.join().unwrap();

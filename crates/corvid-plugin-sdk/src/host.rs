@@ -6,9 +6,10 @@ use compio::time::timeout;
 use corvid_extension_host::{PluginPermission, connect_extension};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    CallService, FocusDesktopTarget, PluginLauncherItem, PluginRetired, PluginSurfaceOpened,
-    PresentPluginLauncher, PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem,
-    ServiceResponse, SubscribeService, UpsertToolbarItem,
+    AgentRestoreMode, CallService, FocusDesktopTarget, PluginLauncherItem, PluginRetired,
+    PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent, RegisterPlugin,
+    RegisterService, RemoveToolbarItem, RequestSessionRestore, ServiceResponse, SubscribeService,
+    UpsertToolbarItem,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -20,7 +21,8 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    FocusTarget, HostEvent, LauncherPresentation, ServiceCall, ServiceEvent, ToolbarItem,
+    FocusTarget, HostEvent, LauncherPresentation, RestoreSessionMode, RestoreSessionRequest,
+    ServiceCall, ServiceEvent, ToolbarItem,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
@@ -75,6 +77,10 @@ enum HostCommand {
     },
     PresentLauncher {
         presentation: LauncherPresentation,
+        reply: ReplyTx<()>,
+    },
+    RequestSessionRestore {
+        request: RestoreSessionRequest,
         reply: ReplyTx<()>,
     },
 }
@@ -436,6 +442,18 @@ impl HostClient {
             reply,
         })
         .await
+    }
+
+    pub fn request_session_restore(&self, request: RestoreSessionRequest) -> Result<(), SdkError> {
+        self.call_sync(|reply| HostCommand::RequestSessionRestore { request, reply })
+    }
+
+    pub async fn request_session_restore_async(
+        &self,
+        request: RestoreSessionRequest,
+    ) -> Result<(), SdkError> {
+        self.call_async(|reply| HostCommand::RequestSessionRestore { request, reply })
+            .await
     }
 
     pub fn publish_service_event_json<T: serde::Serialize>(
@@ -822,6 +840,19 @@ async fn run_host_session(
                                     provider_id: item.provider_id,
                                 })
                                 .collect(),
+                        }),
+                        PendingReply::Unit(reply),
+                    ),
+                    HostCommand::RequestSessionRestore { request, reply } => (
+                        Body::RequestSessionRestore(RequestSessionRestore {
+                            plugin_id: plugin_id.to_owned(),
+                            workspace_id: request.workspace_id,
+                            pane_id: request.pane_id,
+                            mode: match request.mode {
+                                RestoreSessionMode::Inspect => AgentRestoreMode::Inspect as i32,
+                                RestoreSessionMode::Resume => AgentRestoreMode::Resume as i32,
+                                RestoreSessionMode::Retry => AgentRestoreMode::Retry as i32,
+                            },
                         }),
                         PendingReply::Unit(reply),
                     ),

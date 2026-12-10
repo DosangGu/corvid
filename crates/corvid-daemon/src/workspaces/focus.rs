@@ -451,6 +451,7 @@ mod tests {
                         title: String::new(),
                         message: String::new(),
                         osc_7501: true,
+                        session_id: None,
                     }),
                 );
             })

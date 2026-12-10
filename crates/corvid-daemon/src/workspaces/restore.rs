@@ -704,6 +704,27 @@ mod tests {
             .await;
         assert!(!metadata.saved_session(first.pane).unwrap().verified);
 
+        // OSC 7501 ProgramStatus with session_id persists a verified SavedSession.
+        workspaces
+            .registry
+            .request(move |registry| {
+                registry.record_program_status(
+                    term1,
+                    Some(corvid_protocol::wire::ProgramStatus {
+                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                        app: "claude".into(),
+                        osc_7501: true,
+                        session_id: Some("ses_7501_live".into()),
+                        ..Default::default()
+                    }),
+                );
+            })
+            .await;
+        let saved7501 = metadata.saved_session(first.pane).unwrap();
+        assert_eq!(saved7501.resolved_provider_id().as_str(), "claude");
+        assert_eq!(saved7501.key.provider_session_id, "ses_7501_live");
+        assert!(saved7501.verified);
+
         workspaces.shutdown().await.unwrap();
     }
 }

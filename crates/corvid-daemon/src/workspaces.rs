@@ -1353,6 +1353,26 @@ impl Registry {
                 .record_program_status(id, location, status.as_ref());
         }
         self.sync_user_var_session(id, location, &user_vars);
+        for status in &transitions {
+            if let Some(sid) = status
+                .as_ref()
+                .and_then(|s| s.session_id.as_deref())
+                .filter(|sid| corvid_core::agent::valid_session_id(sid))
+                && let Some(provider_id) = self
+                    .agents
+                    .provider_id_for_terminal(id)
+                    .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
+            {
+                self.agents.record_session_id(
+                    id,
+                    location,
+                    Some(provider_id.clone()),
+                    Some(sid.to_owned()),
+                );
+                self.metadata
+                    .observe_provider_session(location, Some((provider_id, sid.to_owned())));
+            }
+        }
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
             .publish_program_status(location.pane, final_status.clone());
