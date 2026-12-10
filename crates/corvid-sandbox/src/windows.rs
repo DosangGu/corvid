@@ -1,12 +1,14 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::os::windows::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_QUERY,
@@ -18,14 +20,99 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
-    TerminateProcess,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION,
+    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::{
     SandboxEnforceMode, SandboxFallback, SandboxPolicy, SandboxStatus, SandboxedChild,
     build_scrubbed_env, configure_base_command,
 };
+
+pub(crate) struct RawProcessHandle {
+    handle: HANDLE,
+    pid: u32,
+}
+
+unsafe impl Send for RawProcessHandle {}
+unsafe impl Sync for RawProcessHandle {}
+
+impl Drop for RawProcessHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+pub(crate) enum WinChild {
+    Std(Child),
+    Raw(RawProcessHandle),
+}
+
+impl WinChild {
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Std(c) => c.id(),
+            Self::Raw(r) => r.pid,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Std(c) => c.try_wait(),
+            Self::Raw(r) => {
+                let wait_res = unsafe { WaitForSingleObject(r.handle, 0) };
+                if wait_res == WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if wait_res != WAIT_OBJECT_0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut code: u32 = 0;
+                if unsafe { GetExitCodeProcess(r.handle, &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+        }
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Std(c) => c.kill(),
+            Self::Raw(r) => {
+                if unsafe { TerminateProcess(r.handle, 1) } == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if matches!(self.try_wait(), Ok(Some(_))) {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            Self::Std(c) => c.wait(),
+            Self::Raw(r) => {
+                let wait_res = unsafe { WaitForSingleObject(r.handle, INFINITE) };
+                if wait_res != WAIT_OBJECT_0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut code: u32 = 0;
+                if unsafe { GetExitCodeProcess(r.handle, &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(ExitStatus::from_raw(code))
+            }
+        }
+    }
+}
 
 pub(crate) struct JobHandle(HANDLE);
 
@@ -116,7 +203,7 @@ fn build_win_env_block(policy: &SandboxPolicy) -> Vec<u16> {
     block
 }
 
-fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<std::process::Child> {
+fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<WinChild> {
     let mut cur_token: HANDLE = ptr::null_mut();
     let ok = unsafe {
         OpenProcessToken(
@@ -197,10 +284,10 @@ fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<std::
         CloseHandle(pi.hThread);
     }
 
-    // Wrap the process handle in std::process::Child via FromRawHandle.
-    use std::os::windows::io::FromRawHandle;
-    let child = unsafe { std::process::Child::from_raw_handle(pi.hProcess as _) };
-    Ok(child)
+    Ok(WinChild::Raw(RawProcessHandle {
+        handle: pi.hProcess,
+        pid: pi.dwProcessId,
+    }))
 }
 
 pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
@@ -237,7 +324,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 format!("Env scrub active; restricted token unavailable ({err})")
             };
             Ok(SandboxedChild {
-                child,
+                child: WinChild::Std(child),
                 status: SandboxStatus {
                     mode: SandboxEnforceMode::Degraded,
                     backend: "windows-job-only".to_owned(),

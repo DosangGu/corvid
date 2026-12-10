@@ -64,21 +64,16 @@ pub struct SandboxPolicy {
 }
 
 pub struct SandboxedChild {
+    #[cfg(not(windows))]
     child: Child,
+    #[cfg(windows)]
+    child: windows::WinChild,
     status: SandboxStatus,
     #[cfg(windows)]
     _job_handle: Option<windows::JobHandle>,
 }
 
 impl SandboxedChild {
-    pub fn child(&self) -> &Child {
-        &self.child
-    }
-
-    pub fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-
     pub fn status(&self) -> &SandboxStatus {
         &self.status
     }
@@ -224,12 +219,17 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         configure_base_command(&mut cmd, policy);
         let child = cmd.spawn()?;
         Ok(SandboxedChild {
+            #[cfg(not(windows))]
             child,
+            #[cfg(windows)]
+            child: windows::WinChild::Std(child),
             status: SandboxStatus {
                 mode: SandboxEnforceMode::Unsupported,
                 backend: "env-scrub-only".to_owned(),
                 detail: Some("OS process sandbox unsupported on this target".to_owned()),
             },
+            #[cfg(windows)]
+            _job_handle: None,
         })
     }
 }
