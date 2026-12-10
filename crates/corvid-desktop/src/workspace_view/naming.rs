@@ -1,36 +1,19 @@
 use super::*;
 use corvid_core::rename::{RenameOutcome, RenameState};
-use gpui::{
-    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, Pixels, Point, UTF16Selection,
-    canvas,
-};
-use std::ops::Range;
+use gpui::{MouseButton, Subscription};
+
+use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 
 pub(super) struct NameDraft {
     state: RenameState,
-    marked: String,
-    selected: bool,
     revision: u64,
+    input: Entity<TextInput>,
+    _sub: Subscription,
 }
 
 impl NameDraft {
-    fn new(display_label: &str, manual_name: Option<&str>, revision: u64) -> Self {
-        Self {
-            state: RenameState::new(display_label, manual_name),
-            marked: String::new(),
-            selected: true,
-            revision,
-        }
-    }
-
-    fn append(&mut self, text: &str) {
-        if self.selected {
-            self.state.replace(text);
-        } else {
-            self.state.append(text);
-        }
-        self.selected = false;
-        self.marked.clear();
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
     }
 }
 
@@ -64,16 +47,48 @@ impl WorkspaceView {
         else {
             return;
         };
-        self.naming = Some(NameDraft::new(
-            &tab.label,
-            tab.manual_name.as_deref(),
+        let state = RenameState::new(&tab.label, tab.manual_name.as_deref());
+        let initial_text = state.text().to_owned();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                TextInputOptions {
+                    placeholder: "Tab name".into(),
+                    max_bytes: 1024,
+                    filter: InputFilter::CleanTitle,
+                    height: Some(ui_px(38.)),
+                    ..Default::default()
+                },
+                cx,
+            );
+            input.set_text(initial_text, cx);
+            input.select_all(cx);
+            input.focus(window, cx);
+            input
+        });
+        let _sub = cx.subscribe_in(
+            &input,
+            window,
+            |view, input, event, window, cx| match event {
+                TextInputEvent::Changed { .. } => {
+                    let text = input.read(cx).text().to_owned();
+                    if let Some(draft) = &mut view.naming {
+                        draft.state.replace(&text);
+                    }
+                }
+                TextInputEvent::Submit => view.save_name(false, window, cx),
+                TextInputEvent::Cleared | TextInputEvent::Focus => {}
+            },
+        );
+        self.naming = Some(NameDraft {
+            state,
             revision,
-        ));
+            input,
+            _sub,
+        });
         self.navigation = None;
         self.set_leader(false, cx);
         self.menu_open = false;
         self.switcher_open = false;
-        window.focus(&self.setup_focus, cx);
         cx.notify();
     }
 
@@ -101,51 +116,21 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = &event.keystroke;
-        let Some(draft) = &mut self.naming else {
+        let Some(draft) = &self.naming else {
             return;
         };
-        match shortcuts::key(key) {
-            "escape" => self.dismiss_overlay(window, cx),
-            "enter" if draft.marked.is_empty() => self.save_name(false, window, cx),
-            "backspace" if draft.marked.is_empty() => {
-                if draft.selected {
-                    draft.state.clear();
-                } else {
-                    draft.state.pop();
-                }
-                draft.selected = false;
-            }
-            "a" if key.modifiers.control
-                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
-            {
-                draft.selected = true
-            }
-            "v" if key.modifiers.control
-                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
-            {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    draft.append(&text);
-                }
-            }
-            _ => return,
+        if draft.is_composing(cx) {
+            return;
         }
-        cx.stop_propagation();
-        cx.notify();
+        if shortcuts::key(&event.keystroke) == "escape" {
+            self.dismiss_overlay(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     pub(super) fn naming_panel(&self, cx: &mut Context<Self>) -> Div {
         let draft = self.naming.as_ref().expect("name editor is open");
-        let entity = cx.entity();
-        let focus = self.setup_focus.clone();
-        let input = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-            },
-        )
-        .absolute()
-        .inset_0();
         let panel = div()
             .id("rename-view")
             .occlude()
@@ -162,21 +147,7 @@ impl WorkspaceView {
             .rounded_md()
             .text_color(rgb(TEXT))
             .child(div().text_size(ui_px(18.)).child("Rename tab"))
-            .child(
-                div()
-                    .relative()
-                    .h(ui_px(38.))
-                    .px(ui_px(8.))
-                    .py(ui_px(6.))
-                    .overflow_hidden()
-                    .bg(rgb(if draft.selected {
-                        ACTIVE_FILL
-                    } else {
-                        BACKGROUND
-                    }))
-                    .child(format!("{}{}▏", draft.state.text(), draft.marked))
-                    .child(input),
-            )
+            .child(draft.input.clone())
             .child(
                 div()
                     .text_size(ui_px(12.))
@@ -200,153 +171,18 @@ impl WorkspaceView {
     }
 }
 
-impl EntityInputHandler for WorkspaceView {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        if let Some(draft) = &self.creation {
-            return Some(draft.text().content(range, actual));
-        }
-        let draft = self.naming.as_ref()?;
-        let units: Vec<_> = format!("{}{}", draft.state.text(), draft.marked)
-            .encode_utf16()
-            .collect();
-        let range = range.start.min(units.len())..range.end.min(units.len());
-        *actual = Some(range.clone());
-        Some(String::from_utf16_lossy(&units[range]))
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        if let Some(draft) = &self.creation {
-            return Some(draft.text().selected());
-        }
-        let draft = self.naming.as_ref()?;
-        let end = draft.state.text().encode_utf16().count();
-        Some(UTF16Selection {
-            range: if draft.selected { 0..end } else { end..end },
-            reversed: false,
-        })
-    }
-
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if let Some(draft) = &self.creation {
-            return draft.text().marked();
-        }
-        let draft = self.naming.as_ref()?;
-        let start = draft.state.text().encode_utf16().count();
-        (!draft.marked.is_empty()).then(|| start..start + draft.marked.encode_utf16().count())
-    }
-
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.creation.is_some() {
-            self.unmark_creation(cx);
-            return;
-        }
-        if let Some(draft) = &mut self.naming {
-            let marked = std::mem::take(&mut draft.marked);
-            if !marked.is_empty() {
-                draft.append(&marked);
-            }
-        }
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.creation.is_some() {
-            self.edit_creation(range, text, None, false, cx);
-            return;
-        }
-        if let Some(draft) = &mut self.naming {
-            draft.append(text);
-            cx.notify();
-            return;
-        }
-        if self.switcher_open {
-            if !text.is_empty() {
-                self.switcher.append_query(text);
-                self.filter_changed();
-                cx.notify();
-            }
-            return;
-        }
-        self.navigation_text(text, true, window, cx);
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.creation.is_some() {
-            self.edit_creation(range, text, selected, true, cx);
-            return;
-        }
-        if let Some(draft) = &mut self.naming {
-            if draft.selected {
-                draft.state.clear();
-                draft.selected = false;
-            }
-            draft.marked = corvid_core::layout::clean_title(text);
-            cx.notify();
-            return;
-        }
-        if !self.switcher_open {
-            self.navigation_text(text, false, window, cx);
-        }
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        bounds: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
-    }
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<usize> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use corvid_core::rename::{RenameOutcome, RenameState};
 
     #[test]
     fn unchanged_draft_preserves_automatic_and_manual_tabs() {
-        let auto_draft = NameDraft::new("Pane 1", None, 1);
-        assert_eq!(auto_draft.state.submit(), RenameOutcome::Unchanged);
+        let auto_state = RenameState::new("Pane 1", None);
+        assert_eq!(auto_state.submit(), RenameOutcome::Unchanged);
 
-        let mut manual_draft = NameDraft::new("Release notes", Some("Release notes"), 2);
-        assert_eq!(manual_draft.state.submit(), RenameOutcome::Unchanged);
-        manual_draft.append("v2");
-        assert_eq!(
-            manual_draft.state.submit(),
-            RenameOutcome::SetManual("v2".into())
-        );
+        let mut manual_state = RenameState::new("Release notes", Some("Release notes"));
+        assert_eq!(manual_state.submit(), RenameOutcome::Unchanged);
+        manual_state.replace("v2");
+        assert_eq!(manual_state.submit(), RenameOutcome::SetManual("v2".into()));
     }
 }

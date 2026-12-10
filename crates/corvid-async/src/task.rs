@@ -169,7 +169,7 @@ pub fn worker(
     Ok(worker)
 }
 
-type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Work = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
 pub struct SharedWorker(crate::mpsc::UnboundedSender<Work>);
 
@@ -182,7 +182,7 @@ impl SharedWorker {
                 loop {
                     crate::select! {
                         next = requests.recv() => match next {
-                            Some(future) => tasks.spawn(future),
+                            Some(make_future) => tasks.spawn(make_future()),
                             None => break,
                         },
                         _ = tasks.join_next(), if !tasks.is_empty() => {}
@@ -201,7 +201,14 @@ impl SharedWorker {
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let _ = self.0.send(Box::pin(task));
+        self.spawn_local(move || task);
+    }
+
+    pub fn spawn_local<F>(&self, make_task: impl FnOnce() -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        let _ = self.0.send(Box::new(move || Box::pin(make_task())));
     }
 }
 
@@ -255,6 +262,21 @@ mod tests {
             let _ = tx.send(true);
         });
         drop(worker);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn shared_worker_spawn_local_runs_non_send_future() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = SharedWorker::new("test-local").unwrap();
+        worker.spawn_local(move || {
+            let local_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+            async move {
+                yield_now().await;
+                local_flag.set(true);
+                let _ = tx.send(local_flag.get());
+            }
+        });
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
-use gpui::{Global, Pixels, SharedString, TextSystem, font, px};
+use gpui::{App, Global, Pixels, PromptLevel, SharedString, TextSystem, Window, font, px};
 
 use crate::preferences::PreferencesStore;
 
@@ -131,7 +131,6 @@ impl TerminalFonts {
         self.allow_clipboard_write.swap(allowed, Ordering::AcqRel)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn apply_font_local(
         &mut self,
         family: Option<SharedString>,
@@ -143,6 +142,85 @@ impl TerminalFonts {
             "The selected terminal font is unavailable."
         );
         Ok(std::mem::replace(&mut self.selected, family))
+    }
+
+    pub(crate) fn set_font_async(family: Option<SharedString>, window: &mut Window, cx: &mut App) {
+        let font_family = family.as_ref().map(ToString::to_string);
+        let (prev, store) = {
+            let fonts = cx.global_mut::<Self>();
+            match fonts.apply_font_local(family) {
+                Ok(prev) => (prev, fonts.store()),
+                Err(error) => {
+                    drop(window.prompt(
+                        PromptLevel::Warning,
+                        "Could not save the terminal font",
+                        Some(&format!("{error:#}")),
+                        &["OK"],
+                        cx,
+                    ));
+                    return;
+                }
+            }
+        };
+        cx.refresh_windows();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    store.update(|preferences| {
+                        preferences.font_family = font_family;
+                    })
+                })
+                .await;
+            if let Err(error) = res {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = cx.global_mut::<Self>().apply_font_local(prev);
+                    cx.refresh_windows();
+                    drop(window.prompt(
+                        PromptLevel::Warning,
+                        "Could not save the terminal font",
+                        Some(&format!("{error:#}")),
+                        &["OK"],
+                        cx,
+                    ));
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_clipboard_write_async(allowed: bool, window: &mut Window, cx: &mut App) {
+        let (prev, store) = {
+            let fonts = cx.global_mut::<Self>();
+            (fonts.apply_clipboard_write_local(allowed), fonts.store())
+        };
+        cx.refresh_windows();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    store.update(|preferences| {
+                        preferences.allow_clipboard_write = allowed;
+                    })
+                })
+                .await;
+            if let Err(error) = res {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    cx.global_mut::<Self>().apply_clipboard_write_local(prev);
+                    cx.refresh_windows();
+                    drop(window.prompt(
+                        PromptLevel::Warning,
+                        "Could not save the clipboard setting",
+                        Some(&format!("{error:#}")),
+                        &["OK"],
+                        cx,
+                    ));
+                });
+            }
+        })
+        .detach();
     }
 }
 

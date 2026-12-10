@@ -1,10 +1,10 @@
-use std::ops::Range;
-
 use corvid_async::{mpsc, watch};
 use corvid_protocol::wire::{
     BrowseDirectories, DirectoryEntry, DirectoryListing, WorkspaceCreation,
 };
-use gpui::{ElementInputHandler, Keystroke, MouseButton, ScrollHandle, UTF16Selection, canvas};
+use gpui::{Focusable as _, Keystroke, MouseButton, ScrollHandle, Subscription};
+
+use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 
 use super::switcher::machine_label;
 use super::*;
@@ -25,9 +25,7 @@ enum Field {
 #[derive(Default)]
 pub(super) struct Text {
     value: String,
-    marked: Option<Range<usize>>,
-    anchor: usize,
-    cursor: usize,
+    composing: bool,
 }
 
 impl Text {
@@ -40,113 +38,11 @@ impl Text {
                 (*len <= MAX_PATH).then_some(ch)
             })
             .collect();
-        let end = clamped.len();
         clamped.shrink_to_fit();
         *self = Self {
             value: clamped,
-            anchor: end,
-            cursor: end,
-            marked: None,
+            composing: false,
         };
-    }
-
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
-    }
-
-    fn utf16(&self, offset: usize) -> usize {
-        self.value[..offset].encode_utf16().count()
-    }
-
-    fn byte(&self, index: usize) -> usize {
-        let mut units = 0;
-        for (offset, ch) in self.value.char_indices() {
-            if units >= index {
-                return offset;
-            }
-            units += ch.len_utf16();
-        }
-        self.value.len()
-    }
-
-    fn prior(&self) -> usize {
-        self.value[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-
-    fn next(&self) -> usize {
-        self.cursor
-            + self.value[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8)
-    }
-
-    fn move_to(&mut self, position: usize, extend: bool) {
-        self.cursor = position;
-        if !extend {
-            self.anchor = position;
-        }
-    }
-
-    pub(super) fn content(&self, range: Range<usize>, actual: &mut Option<Range<usize>>) -> String {
-        let a = self.byte(range.start);
-        let b = self.byte(range.end);
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        *actual = Some(self.utf16(start)..self.utf16(end));
-        self.value[start..end].to_owned()
-    }
-
-    pub(super) fn selected(&self) -> UTF16Selection {
-        let selected = self.selection();
-        UTF16Selection {
-            range: self.utf16(selected.start)..self.utf16(selected.end),
-            reversed: self.cursor < self.anchor,
-        }
-    }
-
-    pub(super) fn marked(&self) -> Option<Range<usize>> {
-        let marked = self.marked.as_ref()?;
-        Some(self.utf16(marked.start)..self.utf16(marked.end))
-    }
-
-    fn replace(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-        composing: bool,
-    ) {
-        let range = range
-            .map(|range| {
-                let a = self.byte(range.start);
-                let b = self.byte(range.end);
-                if a <= b { a..b } else { b..a }
-            })
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection());
-        let budget = MAX_PATH.saturating_sub(self.value.len().saturating_sub(range.len()));
-        let text: String = text
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .scan(0, |len, ch| {
-                *len += ch.len_utf8();
-                (*len <= budget).then_some(ch)
-            })
-            .collect();
-        let end = range.start + text.len();
-        self.value.replace_range(range.clone(), &text);
-        self.marked = (composing && !text.is_empty()).then_some(range.start..end);
-        self.anchor = end;
-        self.cursor = end;
-        if let Some(selected) = selected {
-            let start = self.utf16(range.start);
-            let len = text.encode_utf16().count();
-            self.anchor = self.byte(start + selected.start.min(len));
-            self.cursor = self.byte(start + selected.end.min(len));
-        }
     }
 }
 
@@ -183,6 +79,9 @@ pub(super) struct Draft {
     status: Option<String>,
     connecting: bool,
     creating: Option<Option<String>>,
+    folder_input: Option<Entity<TextInput>>,
+    name_input: Option<Entity<TextInput>>,
+    _subs: Vec<Subscription>,
 }
 
 impl Draft {
@@ -210,20 +109,153 @@ impl Draft {
             status: None,
             connecting: false,
             creating: None,
+            folder_input: None,
+            name_input: None,
+            _subs: Vec::new(),
         }
+    }
+
+    fn attach_inputs(&mut self, window: &mut Window, cx: &mut Context<WorkspaceView>) {
+        let folder_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                TextInputOptions {
+                    placeholder: "Default workspace folder".into(),
+                    max_bytes: MAX_PATH,
+                    filter: InputFilter::NoControl,
+                    height: Some(ui_px(32.)),
+                    ..Default::default()
+                },
+                cx,
+            );
+            input.set_text(self.folder.value.clone(), cx);
+            input
+        });
+        let name_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                TextInputOptions {
+                    placeholder: "Workspace name".into(),
+                    max_bytes: 1024,
+                    filter: InputFilter::NoControl,
+                    height: Some(ui_px(32.)),
+                    ..Default::default()
+                },
+                cx,
+            );
+            input.set_text(self.name.value.clone(), cx);
+            input
+        });
+        let sub_folder =
+            cx.subscribe_in(&folder_input, window, |view, input, event, window, cx| {
+                let Some(draft) = &mut view.creation else {
+                    return;
+                };
+                match event {
+                    TextInputEvent::Changed { composing } => {
+                        let value = input.read(cx).text().to_owned();
+                        draft.folder.value = value;
+                        draft.folder.composing = *composing;
+                        draft.field = Field::Folder;
+                        draft.edited();
+                        cx.notify();
+                    }
+                    TextInputEvent::Submit => view.submit_workspace(window, cx),
+                    TextInputEvent::Focus => {
+                        if draft.creating.is_none() && !draft.is_composing(cx) {
+                            draft.field = Field::Folder;
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Cleared => {}
+                }
+            });
+        let sub_name = cx.subscribe_in(&name_input, window, |view, input, event, window, cx| {
+            let Some(draft) = &mut view.creation else {
+                return;
+            };
+            match event {
+                TextInputEvent::Changed { composing } => {
+                    let value = input.read(cx).text().to_owned();
+                    draft.name.value = value;
+                    draft.name.composing = *composing;
+                    draft.field = Field::Name;
+                    draft.edited();
+                    cx.notify();
+                }
+                TextInputEvent::Submit => view.submit_workspace(window, cx),
+                TextInputEvent::Focus => {
+                    if draft.creating.is_none() && !draft.is_composing(cx) {
+                        draft.field = Field::Name;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Cleared => {}
+            }
+        });
+        self.folder_input = Some(folder_input);
+        self.name_input = Some(name_input);
+        self._subs = vec![sub_folder, sub_name];
+    }
+
+    fn sync_inputs(&self, cx: &mut App) {
+        if let Some(folder_input) = &self.folder_input {
+            let next = self.folder.value.clone();
+            folder_input.update(cx, |input, cx| {
+                if input.text() != next {
+                    input.set_text(next, cx);
+                }
+            });
+        }
+        if let Some(name_input) = &self.name_input {
+            let next = self.name.value.clone();
+            name_input.update(cx, |input, cx| {
+                if input.text() != next {
+                    input.set_text(next, cx);
+                }
+            });
+        }
+    }
+
+    fn set_inputs_read_only(&self, read_only: bool, cx: &mut App) {
+        if let Some(folder_input) = &self.folder_input {
+            folder_input.update(cx, |input, cx| input.set_read_only(read_only, cx));
+        }
+        if let Some(name_input) = &self.name_input {
+            name_input.update(cx, |input, cx| input.set_read_only(read_only, cx));
+        }
+    }
+
+    fn focus_active_field(&self, window: &mut Window, cx: &mut App, setup_focus: &FocusHandle) {
+        match self.field {
+            Field::Folder => {
+                if let Some(input) = &self.folder_input {
+                    let focus = input.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
+            Field::Name => {
+                if let Some(input) = &self.name_input {
+                    let focus = input.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
+            Field::Folders => window.focus(setup_focus, cx),
+        }
+    }
+
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
+        self.folder_input
+            .as_ref()
+            .is_some_and(|i| i.read(cx).is_composing())
+            || self
+                .name_input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).is_composing())
     }
 
     pub(super) fn text(&self) -> &Text {
         match self.field {
             Field::Folder | Field::Folders => &self.folder,
             Field::Name => &self.name,
-        }
-    }
-
-    fn text_mut(&mut self) -> &mut Text {
-        match self.field {
-            Field::Folder | Field::Folders => &mut self.folder,
-            Field::Name => &mut self.name,
         }
     }
 
@@ -253,7 +285,7 @@ impl Draft {
     }
 
     fn browse_folder(&mut self, path: String, reselect: Option<String>) {
-        if self.creating.is_none() && self.pending.is_none() && self.text().marked.is_none() {
+        if self.creating.is_none() && self.pending.is_none() && !self.text().composing {
             self.field = Field::Folders;
             self.query(path, FolderQuery::Browse { reselect });
         }
@@ -289,7 +321,7 @@ impl Draft {
                 self.pending = None;
                 self.listing = None;
                 self.status = None;
-                if self.folder.marked.is_none() {
+                if !self.folder.composing {
                     self.query(self.folder.value.clone(), FolderQuery::Complete);
                 }
             }
@@ -302,8 +334,8 @@ impl Draft {
         self.prepared.is_some()
             && self.creating.is_none()
             && matches!(self.pending, None | Some(FolderQuery::Complete))
-            && self.folder.marked.is_none()
-            && self.name.marked.is_none()
+            && !self.folder.composing
+            && !self.name.composing
     }
 
     fn folder_key(&mut self, key: &Keystroke) -> bool {
@@ -354,51 +386,6 @@ impl Draft {
         }
         true
     }
-
-    fn edit_key(
-        &mut self,
-        key: &Keystroke,
-        command: bool,
-        cx: &mut Context<WorkspaceView>,
-    ) -> bool {
-        if self.field == Field::Folders {
-            return false;
-        }
-        let edit = self.text_mut();
-        let mut changed = false;
-        match shortcuts::key(key) {
-            "a" if command => {
-                edit.anchor = 0;
-                edit.cursor = edit.value.len();
-            }
-            "v" if command => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    edit.replace(None, &text, None, false);
-                    changed = true;
-                }
-            }
-            "left" => edit.move_to(edit.prior(), key.modifiers.shift),
-            "right" => edit.move_to(edit.next(), key.modifiers.shift),
-            "home" => edit.move_to(0, key.modifiers.shift),
-            "end" => edit.move_to(edit.value.len(), key.modifiers.shift),
-            "backspace" | "delete" => {
-                if edit.selection().is_empty() {
-                    edit.anchor = if key.key == "backspace" {
-                        edit.prior()
-                    } else {
-                        edit.next()
-                    };
-                }
-                edit.replace(None, "", None, false);
-                changed = true;
-            }
-            _ => return false,
-        }
-        if changed {
-            self.edited();
-        }
-        true
-    }
 }
 
 impl WorkspaceView {
@@ -425,11 +412,12 @@ impl WorkspaceView {
         let return_to_picker = std::mem::take(&mut self.switcher_open);
         self.menu_open = false;
         self.naming = None;
-        let draft = Draft::new(
+        let mut draft = Draft::new(
             destination,
             return_to_picker,
             format!("Workspace {}", count + 1),
         );
+        draft.attach_inputs(window, cx);
         self.creation = Some(draft);
         window.focus(&self.setup_focus, cx);
         self.prepare_folder_host(window, cx);
@@ -443,7 +431,9 @@ impl WorkspaceView {
         if draft.return_to_picker {
             self.creation = None;
             self.switcher_open = true;
-            window.focus(&self.setup_focus, cx);
+            if !self.switcher.focus_input(window, cx) {
+                window.focus(&self.setup_focus, cx);
+            }
             cx.notify();
         } else {
             self.dismiss_overlay(window, cx);
@@ -494,9 +484,16 @@ impl WorkspaceView {
                     update = updates.recv() => {
                         let Some(update) = update else { break };
                         if view.update_in(cx, |view, window, cx| {
+                            let setup_focus = view.setup_focus.clone();
                             if let Some(draft) = &mut view.creation {
+                                let prev_field = draft.field;
                                 if draft.update(update) {
                                     view.finish_workspace(window, cx);
+                                } else {
+                                    draft.sync_inputs(cx);
+                                    if draft.field != prev_field {
+                                        draft.focus_active_field(window, cx, &setup_focus);
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -516,33 +513,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn edit_creation(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-        composing: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(draft) = &mut self.creation
-            && draft.creating.is_none()
-            && draft.field != Field::Folders
-        {
-            draft.text_mut().replace(range, text, selected, composing);
-            draft.edited();
-            cx.notify();
-        }
-    }
-
-    pub(super) fn unmark_creation(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = &mut self.creation
-            && draft.text_mut().marked.take().is_some()
-        {
-            draft.edited();
-            cx.notify();
-        }
-    }
-
     pub(super) fn creation_key(
         &mut self,
         event: &KeyDownEvent,
@@ -550,24 +520,31 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
+        let setup_focus = self.setup_focus.clone();
+        let composing = self
+            .creation
+            .as_ref()
+            .expect("workspace editor")
+            .is_composing(cx);
         let draft = self.creation.as_ref().expect("workspace editor");
         if draft.creating.is_some() {
             cx.stop_propagation();
             return;
         }
-        if draft.text().marked.is_some() {
+        if composing || draft.text().composing {
             return;
         }
-        let command = key.modifiers.control || key.modifiers.platform;
         match key.key.as_str() {
             "enter" if !event.is_held => self.submit_workspace(window, cx),
             "enter" => {}
             "escape" => self.cancel_creation(window, cx),
             _ => {
                 let draft = self.creation.as_mut().expect("workspace editor");
-                if !draft.folder_key(key) && !draft.edit_key(key, command, cx) {
+                if !draft.folder_key(key) {
                     return;
                 }
+                draft.sync_inputs(cx);
+                draft.focus_active_field(window, cx, &setup_focus);
             }
         }
         cx.stop_propagation();
@@ -621,6 +598,7 @@ impl WorkspaceView {
             .filter(|_| self.destination.as_ref() == Some(&draft.destination))
             .map(|view| view.workspace_id.clone());
         draft.creating = Some(old);
+        draft.set_inputs_read_only(true, cx);
         draft.status = Some("Creating workspace…".into());
         if self.destination.as_ref() == Some(&draft.destination)
             && ui.is_some_and(|ui| {
@@ -645,10 +623,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn creation_failed(&mut self, error: String) {
+    pub(super) fn creation_failed(&mut self, error: String, cx: &mut Context<Self>) {
         if let Some(draft) = &mut self.creation
             && draft.creating.take().is_some()
         {
+            draft.set_inputs_read_only(false, cx);
             draft.status = Some(error);
         }
     }
@@ -676,7 +655,7 @@ impl WorkspaceView {
             }
             self.dismiss_overlay(window, cx);
         } else {
-            self.creation_failed(ui.message.clone());
+            self.creation_failed(ui.message.clone(), cx);
         }
     }
 
@@ -829,7 +808,7 @@ impl WorkspaceView {
                             let draft = view.creation.as_mut().expect("workspace editor");
                             if draft.pending.is_none()
                                 && draft.creating.is_none()
-                                && draft.text().marked.is_none()
+                                && !draft.text().composing
                             {
                                 draft.hidden = !draft.hidden;
                                 draft.refresh_folders();
@@ -839,6 +818,7 @@ impl WorkspaceView {
                     )
                     .child(button("workspace-default", "Use default", false).on_click(
                         cx.listener(|view, _, window, cx| {
+                            let setup_focus = view.setup_focus.clone();
                             let draft = view.creation.as_mut().expect("workspace editor");
                             if draft.creating.is_none() {
                                 draft.field = Field::Name;
@@ -848,7 +828,8 @@ impl WorkspaceView {
                                 draft.listing = None;
                                 draft.status = None;
                                 draft.propose_name(None);
-                                window.focus(&view.setup_focus, cx);
+                                draft.sync_inputs(cx);
+                                draft.focus_active_field(window, cx, &setup_focus);
                                 cx.notify();
                             }
                         }),
@@ -937,19 +918,14 @@ impl WorkspaceView {
         &self,
         field: Field,
         label: &'static str,
-        text: &Text,
-        cx: &mut Context<Self>,
+        _text: &Text,
+        _cx: &mut Context<Self>,
     ) -> Div {
         let draft = self.creation.as_ref().expect("workspace editor");
-        let active = draft.field == field;
-        let cursor = if active { "▏" } else { "" };
-        let content = format!(
-            "{}{cursor}{}",
-            &text.value[..text.cursor],
-            &text.value[text.cursor..]
-        );
-        let focus = self.setup_focus.clone();
-        let entity = cx.entity();
+        let input = match field {
+            Field::Folder | Field::Folders => draft.folder_input.as_ref(),
+            Field::Name => draft.name_input.as_ref(),
+        };
         div()
             .flex()
             .flex_col()
@@ -962,49 +938,7 @@ impl WorkspaceView {
                     .text_color(rgb(MUTED))
                     .child(label),
             )
-            .child(
-                div()
-                    .relative()
-                    .h(ui_px(32.))
-                    .px(ui_px(6.))
-                    .py(ui_px(4.))
-                    .overflow_hidden()
-                    .bg(rgb(if active && !text.selection().is_empty() {
-                        ACTIVE_FILL
-                    } else {
-                        BACKGROUND
-                    }))
-                    .border_1()
-                    .border_color(rgb(if active { ACTIVE } else { BORDER }))
-                    .child(content)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, window, cx| {
-                            let draft = view.creation.as_mut().expect("workspace editor");
-                            if draft.creating.is_none() && draft.text().marked.is_none() {
-                                draft.field = field;
-                                window.focus(&view.setup_focus, cx);
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .when(active, |field| {
-                        field.child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, _, window, cx| {
-                                    window.handle_input(
-                                        &focus,
-                                        ElementInputHandler::new(bounds, entity.clone()),
-                                        cx,
-                                    );
-                                },
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                    }),
-            )
+            .when_some(input.cloned(), |col, input| col.child(input))
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashSet;
 
 impl WorkspaceView {
-    pub(super) fn ssh_destinations(&self) -> Vec<Destination> {
+    pub(crate) fn ssh_destinations(&self) -> Vec<Destination> {
         let mut hosts = self.destinations(|destination| {
             matches!(destination, Destination::Ssh(_) | Destination::DirectSsh(_))
         });
@@ -11,7 +11,7 @@ impl WorkspaceView {
     }
 
     #[cfg(windows)]
-    pub(super) fn wsl_destinations(&self) -> Vec<Destination> {
+    pub(crate) fn wsl_destinations(&self) -> Vec<Destination> {
         let mut hosts = self.destinations(|destination| {
             matches!(destination, Destination::Wsl(_) | Destination::DirectWsl(_))
         });
@@ -35,7 +35,21 @@ impl WorkspaceView {
             .collect()
     }
 
-    pub(super) fn connections_panel(&self, ui: Option<&Ui>, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn connections_ui(
+        &self,
+        alias_input: gpui::Entity<crate::ui::text_input::TextInput>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = self.session_ui();
+        self.connections_panel(ui.as_ref(), alias_input, cx)
+    }
+
+    pub(super) fn connections_panel(
+        &self,
+        ui: Option<&Ui>,
+        alias_input: gpui::Entity<crate::ui::text_input::TextInput>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let changing = self.connecting(ui);
         div()
             .flex()
@@ -83,36 +97,21 @@ impl WorkspaceView {
                     .flex_none()
                     .gap(ui_px(8.))
                     .items_center()
-                    .child(
-                        div()
-                            .id("ssh-alias")
-                            .track_focus(&self.alias_focus)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .p(ui_px(8.))
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_color(rgb(TEXT))
-                            .child(if self.alias.is_empty() {
-                                "OpenSSH alias".into()
-                            } else {
-                                self.alias.clone()
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                window.focus(&view.alias_focus, cx)
-                            })),
-                    )
+                    .child(div().flex_1().min_w_0().child(alias_input.clone()))
                     .child(
                         button(
                             "connect",
                             if changing { "Connecting…" } else { "Connect" },
                             true,
                         )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.connect_host(view.alias.clone(), window, cx)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let alias = alias_input.read(cx).text().to_owned();
+                            let terminal = view.terminal_window;
+                            cx.defer(move |cx| {
+                                let _ = terminal.update(cx, |ws, window, cx| {
+                                    ws.connect_host(alias, window, cx);
+                                });
+                            });
                         })),
                     ),
             )

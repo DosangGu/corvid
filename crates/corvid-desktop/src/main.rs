@@ -8,6 +8,8 @@ mod appearance;
 mod daemon_prompt;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod desktop_font;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod desktop_update;
 mod desktop_windows;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod inventory_runtime;
@@ -20,9 +22,15 @@ mod macos;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod os_notifications;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod plugin_host;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod plugins_window;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod preferences;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod remote_bootstrap;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod settings_window;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod shortcuts;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -37,6 +45,8 @@ mod terminal_paint;
 mod terminal_session;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod terminal_view;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod ui;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod workspace_view;
 

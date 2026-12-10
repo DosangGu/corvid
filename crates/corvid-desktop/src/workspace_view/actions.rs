@@ -1,0 +1,361 @@
+use super::*;
+
+impl WorkspaceView {
+    pub(super) fn select(
+        &mut self,
+        target: ViewSelection,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.pending_pane_pointer = None;
+        if let Some(session) = &self.session
+            && session.ui().connected
+        {
+            let ui = session.ui();
+            if ui.changing {
+                return false;
+            }
+            if ui.selected.as_ref() != Some(&target)
+                && let Some(inventory) = &ui.inventory
+                && inventory.has_writer(&target)
+                && let Some(terminal) = inventory
+                    .terminals
+                    .iter()
+                    .find(|terminal| terminal.location.as_ref() == Some(&target))
+                && let (Some(destination), Some(host_id)) = (self.destination.clone(), ui.host_id)
+            {
+                self.switch_to(
+                    destination,
+                    AttachTarget::Takeover {
+                        view: target,
+                        host_id,
+                        terminal_id: terminal.terminal_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+                return false;
+            }
+            session.select(target, open);
+            self.focus_terminal(window, cx);
+            cx.notify();
+            return true;
+        }
+        if let Some(destination) = self.destination.clone() {
+            self.switch_to(destination, AttachTarget::Pane(target, open), window, cx);
+        }
+        false
+    }
+
+    pub(super) fn open_pane(
+        &mut self,
+        target: ViewSelection,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open
+            && let Some(destination) = self.destination.clone()
+            && let Some(ui) = self.session.as_ref().map(Session::ui)
+            && ui.recovery_supported
+            && let Some(host_id) = ui.host_id
+        {
+            self.switch_to(
+                destination,
+                AttachTarget::OpenPane {
+                    view: target,
+                    host_id,
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.select(target, open, window, cx);
+        }
+    }
+
+    pub(super) fn open_workspace(
+        &mut self,
+        destination: Destination,
+        host_id: String,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.destination.as_ref() == Some(&destination)
+            && let Some(ui) = self.session.as_ref().map(Session::ui).filter(Ui::can_write)
+        {
+            if ui.host_id.as_ref() == Some(&host_id)
+                && ui.inventory_ready
+                && let Some(inventory) = ui.inventory
+                && let Some(workspace) = inventory
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.workspace_id == id)
+                && let Some((target, open)) =
+                    self.choose_workspace(&destination, &host_id, workspace, &inventory)
+            {
+                self.open_pane(target, open, window, cx);
+            }
+            return;
+        }
+        let target = AttachTarget::Workspace {
+            id,
+            host_id,
+            new_tab: None,
+        };
+        self.switch_to(destination, target, window, cx);
+    }
+
+    fn choose_workspace(
+        &self,
+        destination: &Destination,
+        host_id: &str,
+        workspace: &WorkspaceState,
+        inventory: &Inventory,
+    ) -> Option<(ViewSelection, bool)> {
+        let target = destination.saved_target();
+        let id = &workspace.workspace_id;
+        let remembered = self
+            .preferred_tabs
+            .get(id)
+            .and_then(|tab_id| {
+                let view = ViewSelection {
+                    workspace_id: id.clone(),
+                    tab_id: tab_id.clone(),
+                    pane_id: self.preferred_panes.get(tab_id)?.clone(),
+                };
+                SavedView::new(target.clone(), host_id, &view).ok()
+            })
+            .or_else(|| self.store.for_workspace(&target, host_id, id));
+        if let Some(view) = remembered.and_then(|saved| {
+            saved.preferred_pane(workspace, |view| {
+                inventory.live(view)
+                    && (self.selected.as_ref() == Some(view) || !inventory.has_writer(view))
+            })
+        }) {
+            return Some((view, false));
+        }
+        self.choose(workspace, workspace.tabs.first()?, inventory)
+    }
+
+    pub(super) fn create(&self, target: Target) {
+        if let Some(session) = &self.session {
+            session.create(target);
+        }
+    }
+
+    pub(super) fn create_agent_by_id(&self, target: Target, provider_id: String) {
+        if let Some(session) = &self.session {
+            session.create_agent_by_id(target, provider_id);
+        }
+    }
+
+    pub(super) fn disconnect_others(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone().filter(|session| {
+            let ui = session.ui();
+            ui.can_write() && ui.session_clients_supported && !ui.changing
+        }) else {
+            return;
+        };
+        let revision = session.view_revision();
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "Disconnect other clients?",
+            Some("Applies to the current workspace.\nShells and agents keep running."),
+            &["Cancel", "Disconnect"],
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            if reply.await == Ok(1) {
+                session.disconnect_others(revision);
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn close_button(
+        id: &'static str,
+        title: &'static str,
+        target: CloseView,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .px(ui_px(6.))
+            .rounded_md()
+            .text_size(ui_px(15.))
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+            .child("×")
+            .on_click(cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                view.confirm_close(title, target.clone(), window, cx);
+            }))
+    }
+
+    pub(super) fn confirm_close(
+        &self,
+        title: &str,
+        mut target: CloseView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.ui().can_close())
+        else {
+            return;
+        };
+        target.expected_view_revision = Some(session.view_revision());
+        let end = PromptButton::ok("End terminals");
+        let cancel = PromptButton::cancel("Cancel");
+        let (buttons, confirm_index) = if target.tab_id.is_some() {
+            ([end, cancel], 0)
+        } else {
+            ([cancel, end], 1)
+        };
+        let detail = if session.ui().direct_mode {
+            "The selected terminals and their jobs will stop."
+        } else {
+            "The selected terminals and their jobs will stop.\nTo keep them running, use Detach or close the window."
+        };
+        let reply = window.prompt(PromptLevel::Warning, title, Some(detail), &buttons, cx);
+        cx.spawn(async move |_, _| {
+            if reply.await == Ok(confirm_index) {
+                session.close(target);
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn confirm_restart_panes(
+        &self,
+        title: &str,
+        targets: Vec<ViewSelection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.ui().can_restart())
+        else {
+            return;
+        };
+        let restart = PromptButton::ok("Restart pane");
+        let cancel = PromptButton::cancel("Cancel");
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some("Running processes in the selected pane(s) will stop and a fresh shell will start on the updated terminal host."),
+            &[cancel, restart],
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            if reply.await == Ok(1) {
+                for target in targets {
+                    session.restart_terminal(target);
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn choose(
+        &self,
+        workspace: &WorkspaceState,
+        tab: &TabState,
+        inventory: &Inventory,
+    ) -> Option<(ViewSelection, bool)> {
+        let mut panes = tab.nodes.iter().filter_map(|node| match &node.body {
+            Some(Node::PaneId(pane)) => Some(ViewSelection {
+                workspace_id: workspace.workspace_id.clone(),
+                tab_id: tab.tab_id.clone(),
+                pane_id: pane.clone(),
+            }),
+            _ => None,
+        });
+        let first = panes.next()?;
+        let preferred = self.preferred_panes.get(&tab.tab_id);
+        let mut live: Vec<_> = std::iter::once(first.clone())
+            .chain(panes)
+            .filter(|pane| inventory.live(pane))
+            .collect();
+        let available = |pane: &ViewSelection| {
+            self.selected.as_ref() == Some(pane) || !inventory.has_writer(pane)
+        };
+        if let Some(index) = live
+            .iter()
+            .position(|pane| preferred == Some(&pane.pane_id) && available(pane))
+            .or_else(|| live.iter().position(available))
+        {
+            return Some((live.swap_remove(index), false));
+        }
+        Some(
+            live.into_iter()
+                .next()
+                .map_or((first, true), |pane| (pane, false)),
+        )
+    }
+
+    pub(super) fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creation.is_some() {
+            self.creation_key(event, window, cx);
+            return;
+        }
+        if appearance::terminal_shortcut(event, window, cx) {
+            return;
+        }
+        if self.naming.is_some() {
+            self.naming_key(event, window, cx);
+            return;
+        }
+        if self.switcher_open {
+            self.switcher_key(event, window, cx);
+            return;
+        }
+        if self.menu_open {
+            self.menu_key(event, window, cx);
+            return;
+        }
+        self.navigation_key(event, window, cx);
+    }
+
+    pub(super) fn cycle_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((selected, inventory)) = self.navigation_target() else {
+            return;
+        };
+        let Some(workspace) = inventory
+            .workspaces
+            .iter()
+            .find(|ws| ws.workspace_id == selected.workspace_id)
+        else {
+            return;
+        };
+        let Some(index) = workspace
+            .tabs
+            .iter()
+            .position(|tab| tab.tab_id == selected.tab_id)
+        else {
+            return;
+        };
+        let len = workspace.tabs.len();
+        let tab = &workspace.tabs[(index + if reverse { len - 1 } else { 1 }) % len];
+        if let Some((target, open)) = self.choose(workspace, tab, &inventory) {
+            self.open_pane(target, open, window, cx);
+        }
+    }
+}

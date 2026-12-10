@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use std::time::SystemTime;
 
-use super::*;
+use corvid_update::{Installation, Installed, Release};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -164,6 +164,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corvid_update::{Installation, Installed, Release};
 
     #[test]
     fn failed_checks_can_be_retried_without_recreating_the_view() {
