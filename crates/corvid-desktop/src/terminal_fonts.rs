@@ -131,6 +131,7 @@ impl TerminalFonts {
         self.allow_clipboard_write.swap(allowed, Ordering::AcqRel)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_font_local(
         &mut self,
         family: Option<SharedString>,
@@ -144,6 +145,7 @@ impl TerminalFonts {
         Ok(std::mem::replace(&mut self.selected, family))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_font_async(family: Option<SharedString>, window: &mut Window, cx: &mut App) {
         let font_family = family.as_ref().map(ToString::to_string);
         let (prev, store) = {
@@ -190,6 +192,7 @@ impl TerminalFonts {
         .detach();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_clipboard_write_async(allowed: bool, window: &mut Window, cx: &mut App) {
         let (prev, store) = {
             let fonts = cx.global_mut::<Self>();
