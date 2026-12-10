@@ -51,6 +51,12 @@ impl TerminalImageCache {
         all
     }
 
+    pub(super) fn evict_all(&mut self) {
+        self.pending.clear();
+        self.evicted
+            .extend(self.entries.drain(..).map(|(_, image)| image));
+    }
+
     pub(super) fn remove_pane(&mut self, pane_id: &str) {
         self.pending.retain(|(p, _, _), _| p != pane_id);
         let mut retained = VecDeque::with_capacity(self.entries.len());

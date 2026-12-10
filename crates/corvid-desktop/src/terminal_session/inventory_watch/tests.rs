@@ -1,13 +1,25 @@
-use super::*;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
 use corvid_async::io::{AsyncRead, AsyncWrite};
+use corvid_async::mpsc;
+use corvid_async::time::{Instant, timeout};
 use corvid_protocol::snapshot::WATCH_CAPABILITY;
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::layout_node_state::Body as Node;
+use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     Envelope, LayoutNodeState, Ping, SnapshotBegin, SnapshotChunk, SnapshotDelta, SnapshotEnd,
-    SnapshotEntity, TabState, WatchReady,
+    SnapshotEntity, TabState, WatchReady, WorkspaceState,
 };
 use corvid_protocol::{FrameReader, FrameRole, FrameWriter, PeerRole, accept_hello};
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use uuid::Uuid;
+
+use super::super::{Destination, session_runtime};
+use super::*;
 
 enum Update {
     Title(usize, String),

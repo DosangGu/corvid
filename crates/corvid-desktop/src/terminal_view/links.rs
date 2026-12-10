@@ -1,45 +1,18 @@
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, Weak};
 
 use corvid_protocol::ansi_screen::{Hyperlink, Screen};
-use url::Url;
+use gpui::{Bounds, Context, Pixels, Point};
 
+use super::link_policy::{LinkTarget, classify_explicit_uri, is_auto_linkified, parse, trim_end};
+use super::mouse::hit_cell;
+use super::{CellPosition, CellRange, DisplayedScreen, TerminalView};
+use crate::terminal_paint::Metrics;
 use crate::terminal_session::Grid;
 
 const MAX_CELLS: usize = 4096;
 const MAX_BYTES: usize = 8192;
 type Position = (u16, u16);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum LinkTarget {
-    External(String),
-    LocalFile {
-        uri: String,
-        display: String,
-    },
-    RemoteFile {
-        uri: String,
-        host: Option<String>,
-        path: String,
-    },
-}
-
-impl LinkTarget {
-    pub(super) fn preview_label(&self) -> String {
-        match self {
-            Self::External(url) => url.clone(),
-            Self::LocalFile { display, .. } => display.clone(),
-            Self::RemoteFile { host, path, .. } => match host {
-                Some(host) => format!("remote ({host}): {path}"),
-                None => format!("remote: {path}"),
-            },
-        }
-    }
-
-    pub(super) fn is_remote_file(&self) -> bool {
-        matches!(self, Self::RemoteFile { .. })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Link {
@@ -194,14 +167,6 @@ fn explicit_link(
         spans,
         explicit: true,
     })
-}
-
-fn is_auto_linkified(visible_text: &str, uri: &str) -> bool {
-    visible_text == uri
-        || Url::parse(visible_text)
-            .ok()
-            .zip(Url::parse(uri).ok())
-            .is_some_and(|(visible, explicit)| visible == explicit)
 }
 
 fn explicit_spans(
@@ -417,268 +382,109 @@ fn is_boundary_char(ch: char) -> bool {
         )
 }
 
-fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Option<LinkTarget> {
-    if has_unsafe_uri_chars(raw) {
-        return None;
+pub(super) struct LinkHover {
+    screen: Weak<Screen>,
+    grid: Grid,
+    remote_host: Option<String>,
+    cell: CellPosition,
+    pub(super) link: Option<Link>,
+}
+
+impl LinkHover {
+    pub(super) fn update(
+        cache: &mut Option<Self>,
+        displayed: &DisplayedScreen,
+        grid: Grid,
+        remote_host: Option<&str>,
+        cell: CellPosition,
+    ) -> bool {
+        if cache.as_ref().is_some_and(|hover| {
+            std::ptr::eq(hover.screen.as_ptr(), Arc::as_ptr(&displayed.screen))
+                && hover.grid == grid
+                && hover.remote_host.as_deref() == remote_host
+                && (hover.cell == cell
+                    || hover.link.as_ref().is_some_and(|link| {
+                        cell.1 < displayed.screen.size().1.get()
+                            && link.spans.iter().any(|range| range.contains(&cell))
+                    }))
+        }) {
+            return false;
+        }
+        let link = at(
+            &displayed.screen,
+            grid,
+            displayed.history,
+            remote_host,
+            cell,
+        );
+        let changed = cache.as_ref().and_then(|hover| hover.link.as_ref()) != link.as_ref();
+        *cache = Some(Self {
+            screen: Arc::downgrade(&displayed.screen),
+            grid,
+            remote_host: remote_host.map(str::to_owned),
+            cell,
+            link,
+        });
+        changed
     }
-    let (_, target) = raw.split_once(':')?;
-    let uri = Url::parse(raw).ok()?;
-    match uri.scheme() {
-        "http" | "https" | "vscode"
-            if target
-                .strip_prefix("//")
-                .is_some_and(|host| !host.starts_with('/'))
-                && uri.host_str().is_some() =>
+}
+
+impl TerminalView {
+    pub(super) fn clear_link_hover(&self, cx: &mut Context<Self>) {
+        if self
+            .link_hover
+            .borrow_mut()
+            .take()
+            .is_some_and(|hover| hover.link.is_some())
         {
-            Some(LinkTarget::External(uri.into()))
+            cx.notify();
         }
-        "mailto" if !uri.path().is_empty() && !target.starts_with('/') => {
-            Some(LinkTarget::External(uri.into()))
-        }
-        "file" => {
-            let path = decode_file_uri_path(&uri);
-            if path.is_empty() || has_unsafe_path_chars(&path) {
-                return None;
-            }
-            if let Some(remote) = remote_host {
-                let host = uri
-                    .host_str()
-                    .filter(|host| !host.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| Some(remote.to_owned()));
-                if host.as_deref().is_some_and(has_unsafe_path_chars) {
-                    return None;
-                }
-                return Some(LinkTarget::RemoteFile {
-                    uri: uri.into(),
-                    host,
-                    path,
-                });
-            }
-            let has_double_slash_path = target
-                .strip_prefix("//")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, after_first_slash)| after_first_slash.starts_with('/'));
-            if target.starts_with("////")
-                || has_double_slash_path
-                || uri.path().starts_with("//")
-                || path.starts_with("//")
-                || path.starts_with("\\\\")
-            {
-                let trimmed = path.trim_start_matches('/').trim_start_matches('\\');
-                let unc_host = trimmed
-                    .split(['/', '\\'])
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if unc_host.as_deref().is_some_and(has_unsafe_path_chars) {
-                    return None;
-                }
-                return Some(LinkTarget::RemoteFile {
-                    uri: uri.into(),
-                    host: unc_host,
-                    path,
-                });
-            }
-            if is_local_file_host(uri.host_str()) {
-                Some(LinkTarget::LocalFile {
-                    uri: uri.into(),
-                    display: path,
-                })
-            } else {
-                let host = uri.host_str().map(str::to_owned);
-                if host.as_deref().is_some_and(has_unsafe_path_chars) {
-                    return None;
-                }
-                Some(LinkTarget::RemoteFile {
-                    uri: uri.into(),
-                    host,
-                    path,
-                })
-            }
-        }
-        _ => None,
     }
-}
 
-fn is_local_file_host(host: Option<&str>) -> bool {
-    let Some(host) = host.filter(|host| !host.is_empty()) else {
-        return true;
-    };
-    let host = host.trim_end_matches('.');
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    static LOCAL_HOST: OnceLock<Option<String>> = OnceLock::new();
-    let local = LOCAL_HOST.get_or_init(|| {
-        #[cfg(unix)]
+    pub(super) fn hovered_link(
+        &self,
+        bounds: Bounds<Pixels>,
+        metrics: Metrics,
+        position: Point<Pixels>,
+    ) -> Option<Vec<CellRange>> {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
         {
-            std::env::var("HOSTNAME")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('.').to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    let output = std::process::Command::new("hostname").output().ok()?;
-                    output.status.success().then_some(())?;
-                    std::str::from_utf8(&output.stdout)
-                        .ok()
-                        .map(|s| s.trim().trim_end_matches('.').to_owned())
-                        .filter(|s| !s.is_empty())
-                })
+            return None;
         }
-        #[cfg(not(unix))]
-        {
-            std::env::var("COMPUTERNAME")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('.').to_owned())
-                .filter(|s| !s.is_empty())
-        }
-    });
-    local
-        .as_deref()
-        .is_some_and(|local| host.eq_ignore_ascii_case(local))
-}
-
-fn decode_file_uri_path(uri: &Url) -> String {
-    if let Ok(path) = uri.to_file_path() {
-        return path.to_string_lossy().into_owned();
+        let displayed = self.displayed.borrow();
+        let displayed = displayed.as_ref()?;
+        let mut hover = self.link_hover.borrow_mut();
+        // Output can replace a hovered link. Refresh that location without
+        // scanning output when the pointer has not found a link.
+        hover.as_ref()?.link.as_ref()?;
+        let grid = metrics.grid(bounds);
+        let remote_host = self.session.remote_host_label();
+        LinkHover::update(
+            &mut hover,
+            displayed,
+            grid,
+            remote_host.as_deref(),
+            hit_cell(bounds, metrics, position)?,
+        );
+        Some(hover.as_ref()?.link.as_ref()?.spans.clone())
     }
-    percent_decode_lossy(uri.path())
-}
 
-fn percent_decode_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+    pub(super) fn current_hovered_link(&self) -> Option<Link> {
+        self.selection
+            .as_ref()
+            .is_none_or(|selection| !selection.is_dragging())
+            .then(|| {
+                self.link_hover
+                    .borrow()
+                    .as_ref()
+                    .and_then(|hover| hover.link.as_ref())
+                    .cloned()
+            })
+            .flatten()
     }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn has_unsafe_path_chars(text: &str) -> bool {
-    text.chars().any(is_unsafe_display_char)
-}
-
-fn has_unsafe_uri_chars(text: &str) -> bool {
-    text.chars()
-        .any(|ch| ch == '\\' || is_unsafe_display_char(ch))
-}
-
-fn is_unsafe_display_char(ch: char) -> bool {
-    corvid_core::layout::is_unsafe_display_char(ch)
-}
-
-fn is_scheme_prefix_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '_')
-}
-
-fn scheme_start_before(token: &str, colon: usize) -> Option<usize> {
-    let prefix = &token.as_bytes()[..colon];
-    let after = &token[colon + 1..];
-    let scheme_len = if after.starts_with("//") {
-        ["https", "http", "vscode"]
-            .into_iter()
-            .find(|scheme| {
-                prefix
-                    .len()
-                    .checked_sub(scheme.len())
-                    .is_some_and(|start| prefix[start..].eq_ignore_ascii_case(scheme.as_bytes()))
-            })?
-            .len()
-    } else if prefix
-        .len()
-        .checked_sub("mailto".len())
-        .is_some_and(|start| prefix[start..].eq_ignore_ascii_case(b"mailto"))
-    {
-        "mailto".len()
-    } else {
-        return None;
-    };
-    let start = colon - scheme_len;
-    token[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| !is_scheme_prefix_char(ch))
-        .then_some(start)
-}
-
-fn parse(token: &str, clicked_byte: usize) -> Option<(String, Range<usize>)> {
-    for (colon, _) in token.match_indices(':') {
-        let Some(scheme_start) = scheme_start_before(token, colon) else {
-            continue;
-        };
-        if scheme_start > clicked_byte {
-            break;
-        }
-        let candidate = trim_end(&token[scheme_start..]);
-        let bytes = scheme_start..scheme_start + candidate.len();
-        if !bytes.contains(&clicked_byte) || has_unsafe_uri_chars(candidate) {
-            continue;
-        }
-        let Some((_, target)) = candidate.split_once(':') else {
-            continue;
-        };
-        let Ok(uri) = Url::parse(candidate) else {
-            continue;
-        };
-        let valid = match uri.scheme() {
-            "http" | "https" | "vscode" => {
-                target
-                    .strip_prefix("//")
-                    .is_some_and(|host| !host.starts_with('/'))
-                    && uri.host_str().is_some()
-            }
-            "mailto" => !uri.path().is_empty() && !target.starts_with('/'),
-            _ => false,
-        };
-        if valid {
-            return Some((uri.into(), bytes));
-        }
-    }
-    None
-}
-
-fn trim_end(text: &str) -> &str {
-    let mut balance = [0_i32; 3];
-    let mut end = text.len();
-    for (index, ch) in text.bytes().enumerate() {
-        let (bracket, change) = match ch {
-            b'(' => (0, 1),
-            b')' => (0, -1),
-            b'[' => (1, 1),
-            b']' => (1, -1),
-            b'{' => (2, 1),
-            b'}' => (2, -1),
-            _ => continue,
-        };
-        balance[bracket] += change;
-        if balance[bracket] < 0 {
-            end = index;
-            break;
-        }
-    }
-    text[..end].trim_end_matches([
-        '.', ',', ';', ':', '!', '?', '。', '、', '，', '；', '：', '！', '？',
-    ])
 }
 
 #[cfg(test)]
@@ -788,21 +594,6 @@ mod tests {
             url_at(&display, grid, true, (2, 12)).as_deref(),
             Some("vscode://file/home/dev/foo.rs:42")
         );
-    }
-
-    #[test]
-    fn rejects_unsupported_or_malformed_uris() {
-        for text in [
-            "javascript:alert(1)",
-            "file:///tmp/readme",
-            "https:///example.test",
-            "https://invalid\\example.test",
-            "https://%broken",
-            "mailto:",
-            "vscode:///file",
-        ] {
-            assert_eq!(parse(text, 1), None, "{text}");
-        }
     }
 
     #[test]
@@ -1103,5 +894,57 @@ mod tests {
         );
         let link4 = at(&local_localhost, grid, false, None, (0, 1)).unwrap();
         assert!(matches!(link4.target, LinkTarget::LocalFile { .. }));
+    }
+
+    #[test]
+    fn keeps_the_underline_within_the_hovered_link_and_clears_it_on_new_output() {
+        let grid = Grid::new(4, 16);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process(b"https://example.test/path");
+        let displayed = DisplayedScreen {
+            screen: Arc::new(parser.screen().clone()),
+            history: false,
+        };
+        let mut hover = None;
+        assert!(LinkHover::update(
+            &mut hover,
+            &displayed,
+            grid,
+            None,
+            (0, 2)
+        ));
+        assert!(!LinkHover::update(
+            &mut hover,
+            &displayed,
+            grid,
+            None,
+            (1, 3)
+        ));
+        assert_eq!(hover.as_ref().unwrap().cell, (0, 2));
+
+        let wider_grid = Grid::new(4, 20);
+        assert!(LinkHover::update(
+            &mut hover,
+            &displayed,
+            wider_grid,
+            None,
+            (0, 17)
+        ));
+        assert!(hover.as_ref().unwrap().link.is_none());
+        assert!(LinkHover::update(
+            &mut hover,
+            &displayed,
+            grid,
+            None,
+            (0, 2)
+        ));
+
+        parser.process(b"\x1b[2J\x1b[Hreplacement");
+        let updated = DisplayedScreen {
+            screen: Arc::new(parser.screen().clone()),
+            history: false,
+        };
+        assert!(LinkHover::update(&mut hover, &updated, grid, None, (0, 2)));
+        assert!(hover.as_ref().unwrap().link.is_none());
     }
 }

@@ -389,6 +389,8 @@ mod tests {
     }
 
     fn page(host: Uuid, page: u32, epoch: u128) -> Snapshot {
+        use corvid_protocol::wire::CompanionConnection;
+
         Snapshot {
             link: Uuid::from_u128(1),
             host,

@@ -500,7 +500,16 @@ impl WorkspaceView {
             release_update: None,
             update: update::State::default(),
         };
-        cx.on_release(|view, _| view.lifetime.stop()).detach();
+        cx.on_release(|view, cx| {
+            if let Some(session) = &view.session {
+                session.drop_all_images(None, cx);
+            }
+            for live in view.direct_sessions.values() {
+                live.session.drop_all_images(None, cx);
+            }
+            view.lifetime.stop();
+        })
+        .detach();
         if picker {
             view.show_switcher(window, cx);
         } else {
@@ -521,6 +530,9 @@ impl WorkspaceView {
 
     pub(crate) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_switch = None;
+        for live in self.direct_sessions.values() {
+            live.session.drop_all_images(Some(window), cx);
+        }
         self.direct_sessions.clear();
         self.lifetime.resume();
         if let Some(destination) = self.destination.clone() {
@@ -646,7 +658,7 @@ impl WorkspaceView {
             cx.notify();
         } else if destination.is_direct() {
             let direct = destination.with_daemon_mode(false);
-            self.prune_direct_sessions();
+            self.prune_direct_sessions(cx);
             if self.destination.as_ref() == Some(&direct)
                 && self.live_direct_session(&direct).is_some()
             {
@@ -760,11 +772,15 @@ impl WorkspaceView {
         );
     }
 
-    fn prune_direct_sessions(&mut self) {
+    fn prune_direct_sessions(&mut self, cx: &mut Context<Self>) {
         self.lifetime.prune_direct();
         self.direct_sessions.retain(|destination, live| {
             let ui = live.session.ui();
-            !self.lifetime.direct_finished(destination) && (ui.connected || ui.changing)
+            let keep = !self.lifetime.direct_finished(destination) && (ui.connected || ui.changing);
+            if !keep {
+                live.session.drop_all_images(None, cx);
+            }
+            keep
         });
     }
 
@@ -830,16 +846,12 @@ impl WorkspaceView {
     fn end_direct_session(&mut self, destination: &Destination, cx: &mut Context<Self>) {
         let direct = destination.with_daemon_mode(false);
         if let Some(live) = self.direct_sessions.remove(&direct) {
-            for image in live.session.drain_all_images() {
-                cx.drop_image(image, None);
-            }
+            live.session.drop_all_images(None, cx);
         }
         self.lifetime.stop_direct(&direct);
         if self.destination.as_ref() == Some(&direct) {
             if let Some(session) = &self.session {
-                for image in session.drain_all_images() {
-                    cx.drop_image(image, None);
-                }
+                session.drop_all_images(None, cx);
             }
             self.naming = None;
             self.selected = None;
@@ -855,7 +867,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.prune_direct_sessions();
+        self.prune_direct_sessions(cx);
         let direct = destination.with_daemon_mode(false);
         let Some(live) = self.direct_sessions.get(&direct).cloned() else {
             return false;
@@ -888,9 +900,7 @@ impl WorkspaceView {
                 .values()
                 .any(|entry| entry.session.same_session(&previous_session))
         {
-            for image in previous_session.drain_all_images() {
-                cx.drop_image(image, Some(window));
-            }
+            previous_session.drop_all_images(Some(window), cx);
         }
         self.sync(window, cx);
         self.updates = Some(cx.spawn_in(window, async move |view, cx| {
@@ -1028,9 +1038,7 @@ impl WorkspaceView {
                 .values()
                 .any(|entry| entry.session.same_session(&previous_session))
         {
-            for image in previous_session.drain_all_images() {
-                cx.drop_image(image, Some(window));
-            }
+            previous_session.drop_all_images(Some(window), cx);
         }
         self.sync(window, cx);
         self.updates = Some(cx.spawn_in(window, async move |view, cx| {
@@ -1276,14 +1284,12 @@ impl WorkspaceView {
         self.sync_creation(&ui, window, cx);
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             if let Some(session) = &self.session {
-                for image in session.drain_all_images() {
-                    cx.drop_image(image, Some(window));
-                }
+                session.drop_all_images(Some(window), cx);
             }
             self.naming = None;
             self.selected = None;
             self.terminal = None;
-            self.prune_direct_sessions();
+            self.prune_direct_sessions(cx);
         }
         if ui.inventory_ready
             && let (Some(destination), Some(host_id), Some(endpoint), Some(inventory)) =

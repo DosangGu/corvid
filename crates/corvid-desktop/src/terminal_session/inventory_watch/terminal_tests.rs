@@ -1,5 +1,32 @@
-use super::*;
-use corvid_protocol::wire::Detach;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use corvid_async::oneshot;
+use corvid_async::time::timeout;
+#[cfg(target_os = "linux")]
+use corvid_client::SshAlias;
+use corvid_client::{ControlEndpoint, InteractiveConnection};
+#[cfg(target_os = "linux")]
+use corvid_protocol::wire::create_view::Target;
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::layout_node_state::Body as Node;
+#[cfg(target_os = "linux")]
+use corvid_protocol::wire::reorder_tab::Placement;
+use corvid_protocol::wire::{
+    Attach, Attached, Detach, FrameApplied, InputChunk, LaunchCommand, ViewSelection,
+};
+use corvid_protocol::{COMMAND_TIMEOUT, Frame, GRACEFUL_DETACH_CAPABILITY};
+
+use super::super::connect::{attach, envelope};
+use super::super::state::Shared;
+#[cfg(target_os = "linux")]
+use super::super::{AttachTarget, Session, Ui};
+use super::super::{Destination, Grid, ParkedConnections, session_runtime};
+use super::InventoryWatch;
 
 #[cfg(target_os = "linux")]
 #[compio::test]
