@@ -1,5 +1,7 @@
 use super::*;
-use gpui::{MouseButton, ScrollHandle};
+use gpui::{Focusable as _, MouseButton, ScrollHandle, Subscription};
+
+use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 
 const MAX_HOST_LOOKUPS: usize = 3;
 
@@ -9,6 +11,67 @@ pub(super) struct Picker {
     expanded: HashMap<Destination, bool>,
     selected: Option<RowKey>,
     scroll: ScrollHandle,
+    query_input: Option<Entity<TextInput>>,
+    _query_sub: Option<Subscription>,
+}
+
+impl Picker {
+    fn attach_input(&mut self, window: &mut Window, cx: &mut Context<WorkspaceView>) {
+        let input = cx.new(|cx| {
+            let input = TextInput::new(
+                TextInputOptions {
+                    placeholder: "Search machines and workspaces…".into(),
+                    max_bytes: 256,
+                    filter: InputFilter::NoControl,
+                    consume_horizontal_arrows: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            input.focus(window, cx);
+            input
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |view, input, event, window, cx| match event {
+                TextInputEvent::Changed { .. } => {
+                    view.switcher.query = input.read(cx).text().to_owned();
+                    view.filter_changed();
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    let rows = view.picker_rows();
+                    if let Some(row) = view
+                        .switcher
+                        .selected_index(&rows)
+                        .and_then(|index| rows.get(index))
+                    {
+                        view.activate_row(row.key.clone(), row.expanded, window, cx);
+                    }
+                }
+                TextInputEvent::Cleared | TextInputEvent::Focus => {}
+            },
+        );
+        self.query_input = Some(input);
+        self._query_sub = Some(sub);
+    }
+
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
+        self.query_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).is_composing())
+    }
+
+    pub(super) fn focus_input(&self, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(input) = &self.query_input {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -81,6 +144,7 @@ impl WorkspaceView {
         self.menu_open = false;
         self.switcher_open = true;
         self.switcher = Picker::default();
+        self.switcher.attach_input(window, cx);
         self.refresh_hosts(cx);
         #[cfg(windows)]
         self.refresh_wsl(cx);
@@ -98,7 +162,6 @@ impl WorkspaceView {
             self.select_row(&rows, index);
         }
 
-        window.focus(&self.setup_focus, cx);
         cx.notify();
     }
 
@@ -358,6 +421,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.switcher.is_composing(cx) {
+            return;
+        }
         let key = &event.keystroke;
         let rows = self.picker_rows();
         let index = self.switcher.selected_index(&rows);
@@ -400,25 +466,7 @@ impl WorkspaceView {
                     }
                 }
             }
-            "backspace" => {
-                self.switcher.query.pop();
-                self.filter_changed();
-            }
-            "v" if key.modifiers.control
-                || (cfg!(target_os = "macos") && key.modifiers.platform) =>
-            {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.switcher.append_query(&text);
-                    self.filter_changed();
-                }
-            }
-            _ if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform => {
-                if let Some(text) = &key.key_char {
-                    self.switcher.append_query(text);
-                    self.filter_changed();
-                }
-            }
-            _ => {}
+            _ => return,
         }
         cx.stop_propagation();
         cx.notify();
@@ -452,24 +500,9 @@ impl WorkspaceView {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex_none()
-                    .px(ui_px(10.))
-                    .py(ui_px(8.))
-                    .bg(rgb(BACKGROUND))
-                    .rounded_md()
-                    .text_color(rgb(if self.switcher.query.is_empty() {
-                        MUTED
-                    } else {
-                        TEXT
-                    }))
-                    .child(if self.switcher.query.is_empty() {
-                        "Search machines and workspaces…".to_owned()
-                    } else {
-                        format!("{}▏", self.switcher.query)
-                    }),
-            )
+            .when_some(self.switcher.query_input.clone(), |panel, input| {
+                panel.child(div().flex_none().child(input))
+            })
             .child(
                 div()
                     .flex_none()
@@ -687,7 +720,11 @@ impl WorkspaceView {
         actions.child(
             button("picker-settings", "Connections…", false).on_click(cx.listener(
                 |view, _, window, cx| {
-                    view.open_management(management::Page::Connections, window, cx)
+                    view.open_settings(
+                        crate::settings_window::SettingsPage::Connections,
+                        window,
+                        cx,
+                    )
                 },
             )),
         )
@@ -735,15 +772,6 @@ impl Picker {
     fn selected_index(&self, rows: &[Row]) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         rows.iter().position(|row| row.key == *selected)
-    }
-
-    pub(super) fn append_query(&mut self, text: &str) {
-        for ch in text.chars().filter(|ch| !ch.is_control()) {
-            if self.query.len() + ch.len_utf8() > 256 {
-                break;
-            }
-            self.query.push(ch);
-        }
     }
 }
 

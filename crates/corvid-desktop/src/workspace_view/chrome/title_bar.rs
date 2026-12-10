@@ -1,14 +1,15 @@
-use super::*;
+use super::super::*;
+use super::banners::{active_outdated_terminal, outdated_locations_in_workspace};
 use corvid_protocol::wire::AgentBadge;
 use gpui::{Anchor, MouseButton, anchored, deferred, px};
 
 #[cfg(windows)]
-use super::window_controls::{self, window_drag_region};
+use super::super::window_controls::{self, window_drag_region};
 #[cfg(target_os = "macos")]
 use crate::macos::window_drag_region;
 
 #[derive(Clone)]
-pub(super) enum MenuAction {
+pub(in crate::workspace_view) enum MenuAction {
     RestoreAgents,
     Plugin {
         plugin_id: String,
@@ -34,7 +35,7 @@ pub(super) enum MenuAction {
 }
 
 impl WorkspaceView {
-    pub(super) fn toggle_menu(
+    pub(in crate::workspace_view) fn toggle_menu(
         &mut self,
         create: bool,
         window: &mut Window,
@@ -194,7 +195,7 @@ impl WorkspaceView {
         items
     }
 
-    pub(super) fn menu_key(
+    pub(in crate::workspace_view) fn menu_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -253,7 +254,11 @@ impl WorkspaceView {
             MenuAction::SplitRight => self.create(Target::SplitAxis(SplitAxis::Horizontal as i32)),
             MenuAction::SplitDown => self.create(Target::SplitAxis(SplitAxis::Vertical as i32)),
             MenuAction::Zoom => self.zoom_pane = !self.zoom_pane,
-            MenuAction::Settings => self.open_management(management::Page::Connections, window, cx),
+            MenuAction::Settings => self.open_settings(
+                crate::settings_window::SettingsPage::Connections,
+                window,
+                cx,
+            ),
             MenuAction::Plugins => self.open_plugins(window, cx),
             MenuAction::UpgradeDaemon => {
                 if let Some(session) = &self.session {
@@ -333,7 +338,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn toolbar(
+    pub(super) fn toolbar(
         &self,
         ui: Option<&Ui>,
         workspace: Option<&WorkspaceState>,
@@ -627,7 +632,7 @@ impl WorkspaceView {
         }))
     }
 
-    fn action_menu(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn action_menu(&self, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .id("action-menu")
             .occlude()
@@ -676,382 +681,6 @@ impl WorkspaceView {
             ));
         self.overlay(panel, true, cx)
     }
-
-    fn status_message(&self, ui: Option<&Ui>) -> Option<String> {
-        if self.host_switch.is_some() {
-            return Some("Switching connection…".into());
-        }
-        if let Some(error) = &self.error {
-            return Some(error.clone());
-        }
-        ui_status_message(ui?)
-    }
-
-    fn restore_errors(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let inventory = ui.inventory.as_ref()?;
-        let errors: Vec<_> = ui
-            .restore_results
-            .iter()
-            .filter_map(|result| {
-                let target = result.location.as_ref()?;
-                let error = result.error.as_ref()?;
-                let shown_in_pane = !(self.zoom_pane && ui.connected)
-                    && ui.selected.as_ref().is_some_and(|view| {
-                        view.workspace_id == target.workspace_id && view.tab_id == target.tab_id
-                    });
-                if inventory.live(target) || shown_in_pane {
-                    return None;
-                }
-                let tab = inventory
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.workspace_id == target.workspace_id)?
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.tab_id == target.tab_id)?;
-                let ordinal = tab
-                    .nodes
-                    .iter()
-                    .filter_map(|node| match &node.body {
-                        Some(Node::PaneId(id)) => Some(id),
-                        _ => None,
-                    })
-                    .position(|id| id == &target.pane_id)?
-                    + 1;
-                Some((
-                    target.clone(),
-                    format!(
-                        "{} · Pane {ordinal}: {}",
-                        corvid_core::layout::clean_title(&tab.label),
-                        corvid_core::layout::clean_title(&error.message)
-                    ),
-                ))
-            })
-            .collect();
-        if errors.is_empty() {
-            return None;
-        }
-        Some(
-            div()
-                .id("restore-errors")
-                .flex()
-                .flex_col()
-                .flex_none()
-                .max_h(ui_px(160.))
-                .overflow_y_scroll()
-                .bg(rgb(PANEL))
-                .p(ui_px(8.))
-                .gap(ui_px(6.))
-                .children(errors.into_iter().map(|(target, message)| {
-                    let retry = target.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(ui_px(12.))
-                                .text_color(rgb(MUTED))
-                                .child(message),
-                        )
-                        .when(!ui.changing, |row| {
-                            row.child(
-                                button(format!("retry-{}", target.pane_id), "Retry", false)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.restore_agents(retry.clone(), true, None, window, cx);
-                                    })),
-                            )
-                            .child(
-                                button(format!("shell-{}", target.pane_id), "Open shell", false)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.select(target.clone(), true, window, cx);
-                                    })),
-                            )
-                        })
-                })),
-        )
-    }
-
-    fn legacy_host_banner(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if ui.direct_mode {
-            return None;
-        }
-        let (terminal_id, host_version, location) =
-            active_outdated_terminal(ui, &self.dismissed_legacy_hosts)?;
-        let label = match host_version {
-            Some(version) => format!(
-                "Legacy terminal host (v{version}) — restart pane to enable latest features"
-            ),
-            None => "Legacy terminal host — restart pane to enable latest features".to_owned(),
-        };
-        let dismiss_id = terminal_id;
-        Some(
-            div()
-                .id("legacy-host-banner")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(ui_px(10.))
-                .px(ui_px(12.))
-                .py(ui_px(6.))
-                .bg(rgb(PANEL))
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(rgb(TEXT))
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(ui_px(6.))
-                        .when(ui.can_restart(), |row| {
-                            row.child(
-                                button("restart-legacy-pane", "Restart pane", true).on_click(
-                                    cx.listener(move |view, _, window, cx| {
-                                        view.confirm_restart_panes(
-                                            "Restart this pane with the updated terminal host?",
-                                            vec![location.clone()],
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("dismiss-legacy-host-banner")
-                                .px(ui_px(6.))
-                                .rounded_md()
-                                .text_size(ui_px(15.))
-                                .text_color(rgb(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
-                                .child("×")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dismissed_legacy_hosts.insert(dismiss_id.clone());
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-    }
-}
-
-impl Render for WorkspaceView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(cx.global::<Appearance>().rem_size());
-        let ui = self.session.as_ref().map(Session::ui);
-        let selected = ui.as_ref().and_then(|ui| ui.selected.as_ref());
-        let highlighted = selected.and_then(|selected| {
-            self.navigation
-                .as_ref()?
-                .highlighted_tab(&selected.workspace_id)
-        });
-        let preview_tab = selected
-            .zip(highlighted)
-            .and_then(|(selected, tab)| (selected.tab_id != tab).then_some(tab));
-        if let Some(session) = &self.session {
-            session.set_preview_tab(preview_tab);
-        }
-        if !cx.has_active_drag() {
-            self.tab_bar.select(
-                highlighted.or_else(|| selected.map(|selected| selected.tab_id.as_str())),
-                highlighted.is_some(),
-            );
-        }
-        let inventory = ui.as_ref().and_then(|ui| ui.inventory.as_ref());
-        let workspace = ui
-            .as_ref()
-            .and_then(|ui| ui.selected.as_ref())
-            .and_then(|selected| {
-                inventory?
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.workspace_id == selected.workspace_id)
-            });
-        let status = self.status_message(ui.as_ref());
-        let reconnect = !self.connecting(ui.as_ref())
-            && ui
-                .as_ref()
-                .is_some_and(|ui| ui.ssh_offline || ui.inventory_offline);
-        let keep_terminal = ui
-            .as_ref()
-            .is_some_and(|ui| ui.connected || (ui.reconnecting && self.terminal.is_some()));
-        let content = if let Some((ui, inventory)) = ui.as_ref().zip(inventory) {
-            self.terminal_layout(ui, inventory, preview_tab, cx)
-                .into_any_element()
-        } else if keep_terminal {
-            div()
-                .flex_1()
-                .min_h_0()
-                .children(self.terminal.iter().cloned())
-                .into_any_element()
-        } else {
-            self.terminal_placeholder(ui.as_ref(), cx)
-                .into_any_element()
-        };
-        let mut root = div()
-            .id("corvid-workspace")
-            .font(crate::desktop_font::with_symbols(".SystemUIFont"))
-            .relative()
-            .track_focus(&self.setup_focus)
-            .capture_key_down(cx.listener(Self::key_down))
-            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, _| {
-                if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
-                    pending.record_move(
-                        event.position,
-                        event.pressed_button,
-                        event.modifiers,
-                        pending.surface.0.contains(&event.position),
-                    );
-                }
-            }));
-        for button in [
-            gpui::MouseButton::Left,
-            gpui::MouseButton::Middle,
-            gpui::MouseButton::Right,
-        ] {
-            root = root
-                .on_mouse_up(
-                    button,
-                    cx.listener(move |view, event: &gpui::MouseUpEvent, _, _| {
-                        if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
-                            pending.record_release(
-                                button,
-                                event.position,
-                                event.modifiers,
-                                pending.surface.0.contains(&event.position),
-                            );
-                        }
-                    }),
-                )
-                .on_mouse_up_out(
-                    button,
-                    cx.listener(move |view, event: &gpui::MouseUpEvent, _, _| {
-                        if let Some((_, pending)) = view.pending_pane_pointer.as_mut() {
-                            pending.record_release(button, event.position, event.modifiers, false);
-                        }
-                    }),
-                );
-        }
-        root.flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(BACKGROUND))
-            .child(self.toolbar(ui.as_ref(), workspace, window, cx))
-            .when_some(
-                ui.as_ref().and_then(|ui| self.restore_errors(ui, cx)),
-                |root, errors| root.child(errors),
-            )
-            .when_some(
-                ui.as_ref().and_then(|ui| self.legacy_host_banner(ui, cx)),
-                |root, banner| root.child(banner),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(content),
-            )
-            .when_some(status, |root, message| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .px(ui_px(12.))
-                        .py(ui_px(5.))
-                        .bg(rgb(PANEL))
-                        .text_size(ui_px(12.))
-                        .text_color(rgb(TEXT))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_px(8.))
-                        .child(message)
-                        .when(reconnect, |row| {
-                            row.child(button("reconnect-ssh", "Reconnect", true).on_click(
-                                cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
-                            ))
-                        }),
-                )
-            })
-            .when(
-                self.switcher_open || self.leader || self.navigation.is_some(),
-                |root| root.child(self.overlay_backdrop(cx)),
-            )
-            .when(self.menu_open, |root| root.child(self.action_menu(cx)))
-            .when(self.naming.is_some(), |root| {
-                root.child(self.naming_panel(cx))
-            })
-            .when(self.creation.is_some(), |root| {
-                root.child(self.creation_panel(window, cx))
-            })
-            .when(
-                self.naming.is_none()
-                    && self.creation.is_none()
-                    && (self.leader || self.navigation.is_some() || self.switcher_open),
-                |root| {
-                    let entity = cx.entity();
-                    let focus = self.setup_focus.clone();
-                    root.child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, cx| {
-                                window.handle_input(
-                                    &focus,
-                                    gpui::ElementInputHandler::new(bounds, entity.clone()),
-                                    cx,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .w_0()
-                        .h_0(),
-                    )
-                },
-            )
-    }
-}
-
-fn ui_status_message(ui: &Ui) -> Option<String> {
-    if ui.connected && ui.inventory_offline {
-        return Some("Workspace updates stopped. The terminal is still connected.".into());
-    }
-    if ui.connected && !ui.inventory_ready {
-        return Some("Syncing workspaces…".into());
-    }
-    if ui.connected && ui.changing {
-        return Some("Updating terminal view…".into());
-    }
-    if ui.restore_results.iter().any(|result| {
-        result.location == ui.selected
-            && result
-                .error
-                .as_ref()
-                .is_some_and(|error| error.message == ui.message)
-    }) {
-        return None;
-    }
-    if !ui.connected || (!ui.message.is_empty() && ui.message != "Attached to Corvid daemon") {
-        return Some(ui.message.clone());
-    }
-    None
 }
 
 fn workspace_header_title(location: &str, workspace_label: Option<&str>) -> String {
@@ -1070,54 +699,6 @@ fn toolbar_title(destination: Option<&Destination>, workspace_label: Option<&str
     }
 }
 
-fn active_outdated_terminal(
-    ui: &Ui,
-    dismissed: &std::collections::HashSet<String>,
-) -> Option<(String, Option<String>, ViewSelection)> {
-    if !ui.connected || !ui.inventory_ready {
-        return None;
-    }
-    let selected = ui.selected.as_ref()?;
-    let inventory = ui.inventory.as_ref()?;
-    let terminal = inventory.terminals.iter().find(|terminal| {
-        terminal.host_outdated
-            && terminal
-                .location
-                .as_ref()
-                .is_some_and(|location| location == selected)
-    })?;
-    if dismissed.contains(&terminal.terminal_id) {
-        return None;
-    }
-    Some((
-        terminal.terminal_id.clone(),
-        terminal.host_version.clone(),
-        selected.clone(),
-    ))
-}
-
-fn outdated_locations_in_workspace(ui: &Ui, workspace_id: &str) -> Vec<ViewSelection> {
-    let Some(inventory) = ui
-        .inventory
-        .as_ref()
-        .filter(|_| ui.connected && ui.inventory_ready)
-    else {
-        return Vec::new();
-    };
-    inventory
-        .terminals
-        .iter()
-        .filter(|terminal| terminal.host_outdated)
-        .filter_map(|terminal| {
-            terminal
-                .location
-                .as_ref()
-                .filter(|location| location.workspace_id == workspace_id)
-                .cloned()
-        })
-        .collect()
-}
-
 fn tab_display_title(tab_label: &str, program_summary: Option<&str>) -> String {
     let label = corvid_core::layout::clean_title(tab_label);
     program_summary.map_or(label.clone(), |summary| format!("{label} · {summary}"))
@@ -1126,70 +707,6 @@ fn tab_display_title(tab_label: &str, program_summary: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
-        Ui {
-            restore_supported: false,
-            recovery_supported: false,
-            restore_results: Vec::new(),
-            restore_unavailable: false,
-            naming_supported: true,
-            split_target_supported: true,
-            create_view_agent_supported: false,
-            command_history_supported: false,
-            host_id: None,
-            epoch: None,
-            endpoint: None,
-            terminal_id: None,
-            selected: None,
-            inventory: None,
-            inventory_ready: true,
-            message: message.into(),
-            connected,
-            changing: false,
-            close_supported: true,
-            restart_supported: true,
-            reorder_supported: false,
-            tab_preview_supported: false,
-            session_clients_supported: false,
-            closed_view: false,
-            reconnecting: false,
-            ssh_offline: false,
-            reconnect_target: None,
-            inventory_offline: false,
-            remote_host: None,
-            daemon_upgrade_available: None,
-            direct_mode,
-        }
-    }
-
-    #[test]
-    fn ui_status_message_hides_connected_daemon_and_direct_idle_messages() {
-        assert_eq!(
-            ui_status_message(&test_ui(true, false, "Attached to Corvid daemon")),
-            None
-        );
-        assert_eq!(ui_status_message(&test_ui(true, true, "")), None);
-        assert_eq!(
-            ui_status_message(&test_ui(true, true, "Temporary warning")),
-            Some("Temporary warning".into())
-        );
-        assert_eq!(
-            ui_status_message(&test_ui(false, true, "Direct terminal closed.")),
-            Some("Direct terminal closed.".into())
-        );
-
-        let mut reconnecting = test_ui(
-            false,
-            false,
-            "Reconnecting to the existing Corvid terminal…",
-        );
-        reconnecting.reconnecting = true;
-        assert_eq!(
-            ui_status_message(&reconnecting),
-            Some("Reconnecting to the existing Corvid terminal…".into())
-        );
-    }
 
     #[test]
     fn workspace_and_tab_titles_strip_bidi_and_control_chars_preserving_rtl() {
@@ -1228,62 +745,5 @@ mod tests {
             "work-box"
         );
         assert_eq!(toolbar_title(None, None), "Local");
-    }
-
-    #[test]
-    fn outdated_terminal_detection_respects_per_terminal_dismissal_and_workspace_scope() {
-        let mut ui = test_ui(true, false, "");
-        let sel1 = ViewSelection {
-            workspace_id: "w1".into(),
-            tab_id: "t1".into(),
-            pane_id: "p1".into(),
-        };
-        let sel2 = ViewSelection {
-            workspace_id: "w1".into(),
-            tab_id: "t2".into(),
-            pane_id: "p2".into(),
-        };
-        let other_ws = ViewSelection {
-            workspace_id: "w2".into(),
-            tab_id: "t3".into(),
-            pane_id: "p3".into(),
-        };
-        ui.selected = Some(sel1.clone());
-        ui.inventory = Some(Arc::new(Inventory {
-            terminals: vec![
-                corvid_protocol::wire::TerminalState {
-                    terminal_id: "term-old-1".into(),
-                    location: Some(sel1.clone()),
-                    host_version: Some("0.8.2".into()),
-                    host_outdated: true,
-                    ..Default::default()
-                },
-                corvid_protocol::wire::TerminalState {
-                    terminal_id: "term-old-2".into(),
-                    location: Some(sel2.clone()),
-                    host_version: None,
-                    host_outdated: true,
-                    ..Default::default()
-                },
-                corvid_protocol::wire::TerminalState {
-                    terminal_id: "term-other-ws".into(),
-                    location: Some(other_ws),
-                    host_version: Some("0.8.2".into()),
-                    host_outdated: true,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        }));
-
-        let mut dismissed = std::collections::HashSet::new();
-        assert_eq!(
-            active_outdated_terminal(&ui, &dismissed),
-            Some(("term-old-1".into(), Some("0.8.2".into()), sel1.clone()))
-        );
-        assert_eq!(outdated_locations_in_workspace(&ui, "w1"), vec![sel1, sel2]);
-
-        dismissed.insert("term-old-1".into());
-        assert_eq!(active_outdated_terminal(&ui, &dismissed), None);
     }
 }

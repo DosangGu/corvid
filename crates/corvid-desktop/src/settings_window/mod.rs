@@ -1,0 +1,241 @@
+use gpui::{
+    AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, rgb,
+};
+
+use crate::appearance::{self, ui_px};
+use crate::desktop_update::DesktopUpdate;
+use crate::desktop_windows::{DesktopWindows, WorkspaceOrigin};
+use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
+use crate::ui::widgets::{BACKGROUND, BORDER, MUTED, TEXT, button};
+
+mod about;
+#[path = "appearance.rs"]
+mod appearance_page;
+mod connections;
+mod shortcuts;
+mod terminal;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    Connections,
+    Appearance,
+    Terminal,
+    Shortcuts,
+    About,
+}
+
+pub(crate) struct SettingsView {
+    pub(super) page: SettingsPage,
+    pub(super) focus: FocusHandle,
+    pub(super) alias_input: Entity<TextInput>,
+    _alias_sub: Subscription,
+    _origin_sub: Option<Subscription>,
+    pub(super) windows: DesktopWindows,
+    pub(super) update: Entity<DesktopUpdate>,
+    pub(super) origin: WorkspaceOrigin,
+}
+
+impl SettingsView {
+    pub(crate) fn new(
+        page: SettingsPage,
+        windows: DesktopWindows,
+        update: Entity<DesktopUpdate>,
+        origin: WorkspaceOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let alias_input = cx.new(|cx| {
+            TextInput::new(
+                TextInputOptions {
+                    placeholder: "OpenSSH alias".into(),
+                    max_bytes: 253,
+                    filter: InputFilter::SshAlias,
+                    trim_on_paste: true,
+                    tab_stop: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let _alias_sub = cx.subscribe_in(
+            &alias_input,
+            window,
+            |view, input, event, _window, cx| match event {
+                TextInputEvent::Submit => {
+                    let alias = input.read(cx).text().to_owned();
+                    let terminal = view.origin.window;
+                    cx.defer(move |cx| {
+                        let _ = terminal.update(cx, |ws, window, cx| {
+                            ws.connect_host(alias, window, cx);
+                        });
+                    });
+                }
+                TextInputEvent::Changed { .. } => cx.notify(),
+                TextInputEvent::Cleared | TextInputEvent::Focus => {}
+            },
+        );
+        if let Some(ws) = origin.view.upgrade()
+            && let Some(initial) = ws.read(cx).current_ssh_alias()
+        {
+            alias_input.update(cx, |input, cx| input.set_text(initial, cx));
+        }
+        let _origin_sub = origin.view.upgrade().map(|ws| {
+            cx.observe(&ws, |view, _, cx| {
+                if matches!(
+                    view.page,
+                    SettingsPage::Connections | SettingsPage::Terminal
+                ) {
+                    cx.notify();
+                }
+            })
+        });
+        window.focus(&focus, cx);
+        Self {
+            page,
+            focus,
+            alias_input,
+            _alias_sub,
+            _origin_sub,
+            windows,
+            update,
+            origin,
+        }
+    }
+
+    pub(crate) fn set_target(
+        &mut self,
+        page: SettingsPage,
+        origin: WorkspaceOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        self.page = page;
+        self._origin_sub = origin.view.upgrade().map(|ws| {
+            cx.observe(&ws, |view, _, cx| {
+                if matches!(
+                    view.page,
+                    SettingsPage::Connections | SettingsPage::Terminal
+                ) {
+                    cx.notify();
+                }
+            })
+        });
+        self.origin = origin;
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if appearance::terminal_shortcut(event, window, cx) {
+            return;
+        }
+        if self.alias_input.read(cx).is_composing() {
+            return;
+        }
+        let key = &event.keystroke;
+        if key.key == "escape" {
+            window.remove_window();
+            let terminal = self.origin.window;
+            cx.defer(move |cx| {
+                let _ = terminal.update(cx, |view, window, cx| {
+                    window.activate_window();
+                    view.focus_terminal(window, cx);
+                });
+            });
+            cx.stop_propagation();
+            return;
+        }
+        if key.key == "tab" {
+            if key.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = [
+            (SettingsPage::Connections, "Connections"),
+            (SettingsPage::Appearance, "Appearance"),
+            (SettingsPage::Terminal, "Terminal"),
+            (SettingsPage::Shortcuts, "Shortcuts"),
+            (SettingsPage::About, "About"),
+        ];
+        div()
+            .id("management-window")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .text_size(ui_px(13.))
+            .child(
+                div()
+                    .w(ui_px(184.))
+                    .flex_none()
+                    .h_full()
+                    .p(ui_px(12.))
+                    .border_r_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(ui_px(6.))
+                    .child(
+                        div()
+                            .px(ui_px(8.))
+                            .py(ui_px(6.))
+                            .text_size(ui_px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("SETTINGS"),
+                    )
+                    .children(pages.into_iter().map(|(page, label)| {
+                        button(format!("settings-page-{label}"), label, self.page == page).on_click(
+                            cx.listener(move |view, _, _, cx| {
+                                view.page = page;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .id("settings-content")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(ui_px(24.))
+                    .child(match self.page {
+                        SettingsPage::Connections => self.connections_section(cx),
+                        SettingsPage::Appearance => self.appearance_settings(cx),
+                        SettingsPage::Terminal => self.terminal_settings(cx),
+                        SettingsPage::Shortcuts => shortcuts::shortcuts(),
+                        SettingsPage::About => self.about_settings(),
+                    }),
+            )
+    }
+}
+
+pub(super) fn settings_page(title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(ui_px(18.))
+        .w_full()
+        .max_w(ui_px(560.))
+        .child(div().text_size(ui_px(17.)).child(title))
+}
+
+pub(super) fn description(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(ui_px(12.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}

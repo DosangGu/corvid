@@ -49,9 +49,12 @@ impl WorkspaceView {
                 window,
                 cx,
             )),
-            Some(Overlay::Commands { query, index }) => {
-                Some(self.commands_popover(query, *index, window, cx))
-            }
+            Some(Overlay::Commands {
+                input,
+                query,
+                index,
+                ..
+            }) => Some(self.commands_popover(input, query, *index, window, cx)),
             None => None,
         }
     }
@@ -456,6 +459,7 @@ impl WorkspaceView {
 
     fn commands_popover(
         &self,
+        input: &Entity<crate::ui::text_input::TextInput>,
         query: &str,
         index: usize,
         window: &Window,
@@ -492,19 +496,7 @@ impl WorkspaceView {
             );
         }
 
-        let search_box = div()
-            .flex_none()
-            .px(ui_px(10.))
-            .py(ui_px(7.))
-            .bg(rgb(BACKGROUND))
-            .rounded_md()
-            .text_size(ui_px(13.))
-            .text_color(rgb(if query.is_empty() { MUTED } else { TEXT }))
-            .child(if query.is_empty() {
-                "Search commands…".to_owned()
-            } else {
-                format!("{query}▏")
-            });
+        let search_box = div().flex_none().child(input.clone());
 
         popover_shell(
             "command-popover-commands",

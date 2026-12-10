@@ -1,9 +1,18 @@
-use super::*;
-use gpui::{Animation, AnimationExt};
+use std::time::Duration;
 
-impl WorkspaceView {
-    pub(in crate::workspace_view) fn update_menu(&self, cx: &mut Context<Self>) -> Div {
-        let state = &self.update;
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    Animation, AnimationExt, Context, Div, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, rgb,
+};
+
+use super::{DesktopUpdate, Phase, State};
+use crate::appearance::ui_px;
+use crate::ui::widgets::{ACTIVE, BORDER, MUTED, PANEL, TEXT, button};
+
+impl DesktopUpdate {
+    pub(crate) fn update_menu(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
         let header = div()
             .flex()
             .flex_wrap()
@@ -89,7 +98,7 @@ impl WorkspaceView {
                     false,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.update.details_open = !view.update.details_open;
+                    view.state.details_open = !view.state.details_open;
                     cx.notify();
                 })),
             );
@@ -109,7 +118,7 @@ impl WorkspaceView {
     }
 
     fn update_actions(&self, cx: &mut Context<Self>) -> Div {
-        let state = &self.update;
+        let state = &self.state;
         let mut actions = div().flex().flex_wrap().items_center().gap(ui_px(8.));
         match state.phase {
             Phase::Checking | Phase::Installing => actions,
