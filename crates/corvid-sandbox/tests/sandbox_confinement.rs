@@ -185,4 +185,11 @@ fn sandbox_enforces_env_scrub_and_confinement() {
             "Seatbelt blocked AF_UNIX in runtime_dir:\n{report}"
         );
     }
+
+    #[cfg(windows)]
+    assert_ne!(
+        status.mode,
+        SandboxEnforceMode::Unsupported,
+        "expected Windows Job or RestrictedToken sandbox, got {status:?}"
+    );
 }
