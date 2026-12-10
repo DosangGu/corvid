@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use corvid_client::{DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost};
@@ -309,6 +310,7 @@ async fn install_and_connect(
     progress("Starting the Corvid daemon…");
     host.ensure_daemon(platform, DaemonInstallation::Managed)
         .await?;
+    sync_remote_ai_agents(&host, platform, DaemonInstallation::Managed, &progress).await;
     let link = host.interactive(capabilities).await?;
     Ok((host, link))
 }
@@ -329,8 +331,47 @@ async fn apply_upgrade(
         upgrade.expected_host,
     )
     .await?;
+    sync_remote_ai_agents(host, platform, DaemonInstallation::Managed, &progress).await;
     progress("Connecting to Corvid…");
     Ok(())
+}
+
+async fn sync_remote_ai_agents(
+    host: &RemoteHost,
+    platform: HostPlatform,
+    daemon: DaemonInstallation,
+    progress: &impl Fn(&str),
+) {
+    let (archive, sha256) = match read_ai_agents_bundle(host, platform).await {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("corvid-desktop: skipping remote ai-agents sync: {error:#}");
+            return;
+        }
+    };
+    progress("Installing bundled AI Agents plugin on the execution host…");
+    if let Err(error) = host
+        .run_plugin_command(
+            platform,
+            daemon,
+            &[
+                "install-stdin",
+                "--sha256",
+                &sha256,
+                "--id",
+                "corvid.ai-agents",
+                "--json",
+            ],
+            Some(&archive),
+        )
+        .await
+    {
+        eprintln!(
+            "corvid-desktop: failed to sync remote ai-agents plugin to {}: {error:#}",
+            host.name()
+        );
+    }
 }
 
 fn daemon_installation(host: &RemoteHost) -> Option<(HostPlatform, DaemonInstallation)> {
@@ -486,42 +527,90 @@ pub(crate) async fn read_bundle(
     };
     let exe = std::env::current_exe()?;
     let directory = corvid_update::layout::for_executable(&exe)?.remote_runtime(target);
-    let file = File::open(directory.join("manifest.json")).with_context(|| {
-        format!("The {target} daemon bundle is unavailable. Extract the matching daemon bundle beside Corvid Desktop")
-    })?;
+    let missing_msg = format!(
+        "The {target} daemon bundle is unavailable. Extract the matching daemon bundle beside Corvid Desktop"
+    );
+    read_verified_bundle_file(
+        &directory,
+        "manifest.json",
+        binary_name,
+        target,
+        &missing_msg,
+    )
+}
+
+pub(crate) async fn read_ai_agents_bundle(
+    host: &RemoteHost,
+    platform: HostPlatform,
+) -> Result<Option<(Vec<u8>, String)>> {
+    let target = host.probe_daemon_target(platform).await?;
+    let exe = std::env::current_exe()?;
+    let directory = corvid_update::layout::for_executable(&exe)?.remote_runtime(target);
+    read_ai_agents_bundle_for_target(&directory, target)
+}
+
+pub(crate) fn read_ai_agents_bundle_for_target(
+    directory: &Path,
+    target: &str,
+) -> Result<Option<(Vec<u8>, String)>> {
+    if !directory.join("ai-agents-manifest.json").is_file()
+        || !directory.join("ai-agents.tar.gz").is_file()
+    {
+        return Ok(None);
+    }
+    let missing_msg = format!("The {target} ai-agents plugin bundle is unavailable");
+    read_verified_bundle_file(
+        directory,
+        "ai-agents-manifest.json",
+        "ai-agents.tar.gz",
+        target,
+        &missing_msg,
+    )
+    .map(Some)
+}
+
+fn read_verified_bundle_file(
+    directory: &Path,
+    manifest_name: &str,
+    payload_name: &str,
+    target: &str,
+    missing_context: &str,
+) -> Result<(Vec<u8>, String)> {
+    let file =
+        File::open(directory.join(manifest_name)).with_context(|| missing_context.to_owned())?;
     let mut manifest_bytes = Vec::new();
     file.take(MAX_MANIFEST + 1)
         .read_to_end(&mut manifest_bytes)?;
     ensure!(
         manifest_bytes.len() as u64 <= MAX_MANIFEST,
-        "daemon manifest is too large"
+        "bundle manifest is too large"
     );
     let manifest: Manifest =
-        serde_json::from_slice(&manifest_bytes).context("reading the daemon manifest")?;
+        serde_json::from_slice(&manifest_bytes).context("reading the bundle manifest")?;
     ensure!(
         manifest.schema_version == 1
             && manifest.target == target
             && (1..=MAX_BINARY).contains(&manifest.size),
-        "invalid daemon bundle manifest"
+        "invalid bundle manifest"
     );
     ensure!(
         manifest.version == env!("CARGO_PKG_VERSION"),
-        "The daemon bundle is version {}. Use the bundle for this Desktop build ({})",
+        "The bundle is version {}. Use the bundle for this Desktop build ({})",
         manifest.version,
         env!("CARGO_PKG_VERSION")
     );
 
-    let file = File::open(directory.join(binary_name)).context("opening the bundled daemon")?;
-    let mut binary = Vec::new();
-    file.take(manifest.size + 1).read_to_end(&mut binary)?;
+    let file = File::open(directory.join(payload_name)).context("opening the bundled payload")?;
+    let mut bytes = Vec::new();
+    file.take(manifest.size + 1).read_to_end(&mut bytes)?;
     ensure!(
-        binary.len() as u64 == manifest.size,
-        "bundled daemon size did not match"
+        bytes.len() as u64 == manifest.size,
+        "bundled payload size did not match"
     );
-    let sha256 = hex::encode(Sha256::digest(&binary));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     ensure!(
         sha256 == manifest.sha256,
-        "bundled daemon SHA-256 did not match"
+        "bundled payload SHA-256 did not match"
     );
-    Ok((binary, sha256))
+    Ok((bytes, sha256))
 }
