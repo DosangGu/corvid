@@ -34,6 +34,7 @@ pub async fn refresh_profile(
     executable: &Path,
     root: &Path,
     requested: Option<Scope>,
+    extension_runtime_dir: Option<&Path>,
 ) -> Result<()> {
     let mut scopes = discover(root)?;
     let address_override = requested
@@ -83,6 +84,7 @@ pub async fn refresh_profile(
             &owner.address,
             &owner.config,
             Some(!any_visible),
+            extension_runtime_dir,
         )
         .await?
         .context("the shared Agent Deck did not start")?;
@@ -128,6 +130,7 @@ pub async fn ensure_current(
     address: &Path,
     config: &Config,
     start_if_missing: bool,
+    extension_runtime_dir: Option<&Path>,
 ) -> Result<Option<Client>> {
     ensure_current_or_start(
         executable,
@@ -135,6 +138,7 @@ pub async fn ensure_current(
         address,
         config,
         start_if_missing.then_some(false),
+        extension_runtime_dir,
     )
     .await
 }
@@ -145,6 +149,7 @@ async fn ensure_current_or_start(
     address: &Path,
     config: &Config,
     background_if_missing: Option<bool>,
+    extension_runtime_dir: Option<&Path>,
 ) -> Result<Option<Client>> {
     let executable = executable
         .canonicalize()
@@ -191,6 +196,12 @@ async fn ensure_current_or_start(
         .stderr(Stdio::null());
     if background {
         command.arg("--background");
+    }
+    if let Some(dir) = extension_runtime_dir {
+        command
+            .arg("--extension-runtime-dir")
+            .arg(dir)
+            .env("CORVID_EXTENSION_RUNTIME_DIR", dir);
     }
     let mut child = command
         .spawn()

@@ -373,7 +373,15 @@ fn start_fixture(
     let address = config.controller_id.simple().to_string();
     let signal = UiSignal::default();
     let (_, updates) = mpsc::channel(1);
-    let background = Background::start(state, address, config, updates, signal.clone(), start)?;
+    let background = Background::start(
+        state,
+        address,
+        config,
+        updates,
+        signal.clone(),
+        crate::ai_agents_client::AiAgentsBridge::disconnected(),
+        start,
+    )?;
     Ok((root, background, signal))
 }
 

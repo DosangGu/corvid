@@ -35,6 +35,15 @@ impl ExtensionHostSettings {
         &self.0.state
     }
 
+    pub fn with_extension_runtime_dir(mut self, dir: PathBuf) -> Self {
+        self.0.extension_runtime_dir = Some(dir);
+        self
+    }
+
+    pub fn extension_runtime_dir(&self) -> Option<&Path> {
+        self.0.extension_runtime_dir.as_deref()
+    }
+
     pub fn refresh_in_background(&self) -> Result<()> {
         self.0.refresh_in_background()
     }

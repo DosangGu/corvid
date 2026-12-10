@@ -1125,7 +1125,7 @@ impl WorkspaceView {
                 return;
             }
             if let Some(session) = &self.session {
-                session.open_plugin_surface(plugin_id.to_owned(), self.extension_host.clone());
+                session.open_plugin_surface(plugin_id.to_owned(), self.windows.settings());
             }
         } else if let Some(plugin) = self
             .extensions

@@ -53,6 +53,9 @@ struct Options {
 
 fn main() -> Result<()> {
     let options = Options::parse();
+    let extension_runtime_dir = options
+        .extension_runtime_dir
+        .or_else(|| std::env::var_os("CORVID_EXTENSION_RUNTIME_DIR").map(PathBuf::from));
     let root = corvid_protocol::paths::state_directory(
         corvid_protocol::paths::StateRole::AgentDeck,
         options.state_dir,
@@ -89,6 +92,7 @@ fn main() -> Result<()> {
             &std::env::current_exe()?,
             &profile,
             Some(scope),
+            extension_runtime_dir.as_deref(),
         ));
     }
     if !options.managed_start {
@@ -108,6 +112,7 @@ fn main() -> Result<()> {
             &address,
             &config,
             false,
+            extension_runtime_dir.as_deref(),
         ))?;
         return Ok(());
     }
@@ -119,6 +124,7 @@ fn main() -> Result<()> {
             &address,
             &config,
             false,
+            extension_runtime_dir.as_deref(),
         ))?
     {
         if !options.background {
@@ -135,6 +141,7 @@ fn main() -> Result<()> {
                 &address,
                 &config,
                 false,
+                extension_runtime_dir.as_deref(),
             ))?
     {
         if !options.background {
@@ -154,6 +161,8 @@ fn main() -> Result<()> {
     );
     let host_id = config.host_id;
     let signal = ui_signal::UiSignal::default();
+    let ai_agents =
+        ai_agents_client::AiAgentsBridge::connect_background(extension_runtime_dir, signal.clone());
     let preferences = shell::Window::load(&state, options.background)?;
     let (updates, update_rx) = corvid_async::mpsc::channel(16);
     let background = background::Background::start(
@@ -162,6 +171,7 @@ fn main() -> Result<()> {
         config,
         update_rx,
         signal.clone(),
+        ai_agents.clone(),
         platform::start,
     )?;
     let catalog = catalog::Catalog::start(
@@ -177,6 +187,7 @@ fn main() -> Result<()> {
             background,
             signal,
             catalog,
+            ai_agents,
         },
         preferences,
     );
