@@ -1,0 +1,431 @@
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::{
+    SandboxEnforceMode, SandboxFallback, SandboxPolicy, SandboxProfile, SandboxStatus,
+    SandboxedChild, configure_base_command,
+};
+
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+
+const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+
+fn bpf_stmt(code: u16, k: u32) -> SockFilter {
+    SockFilter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    SockFilter { code, jt, jf, k }
+}
+
+fn probe_landlock_abi() -> Option<u32> {
+    let ver = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if ver > 0 { Some(ver as u32) } else { None }
+}
+
+fn open_path_fd(path: &Path) -> Option<(OwnedFd, bool)> {
+    let is_dir = std::fs::metadata(path).ok()?.is_dir();
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        Some((unsafe { OwnedFd::from_raw_fd(fd) }, is_dir))
+    } else {
+        None
+    }
+}
+
+fn build_seccomp_filter() -> Option<Vec<SockFilter>> {
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_NR: Option<(u32, u32, u32)> = Some((0xC000_003E, 41, 101)); // AUDIT_ARCH_X86_64, SYS_socket, SYS_ptrace
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_NR: Option<(u32, u32, u32)> = Some((0xC000_00B7, 198, 117)); // AUDIT_ARCH_AARCH64, SYS_socket, SYS_ptrace
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const ARCH_NR: Option<(u32, u32, u32)> = None;
+
+    let (audit_arch, sys_socket, sys_ptrace) = ARCH_NR?;
+    let errno_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0xFFFF);
+    let errno_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xFFFF);
+
+    Some(vec![
+        // [0] Load arch (seccomp_data.arch at offset 4)
+        bpf_stmt(BPF_LD_W_ABS, 4),
+        // [1] Verify arch, else kill
+        bpf_jump(BPF_JMP_JEQ_K, audit_arch, 1, 0),
+        // [2] Kill mismatched arch
+        bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_THREAD),
+        // [3] Load syscall nr (seccomp_data.nr at offset 0)
+        bpf_stmt(BPF_LD_W_ABS, 0),
+        // [4] If ptrace -> deny with EPERM
+        bpf_jump(BPF_JMP_JEQ_K, sys_ptrace, 0, 1),
+        // [5] Deny ptrace
+        bpf_stmt(BPF_RET_K, errno_eperm),
+        // [6] If socket -> check domain, else allow
+        bpf_jump(BPF_JMP_JEQ_K, sys_socket, 0, 4),
+        // [7] Load args[0] (socket domain at offset 16)
+        bpf_stmt(BPF_LD_W_ABS, 16),
+        // [8] Block AF_INET (2)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET as u32, 3, 0),
+        // [9] Block AF_INET6 (10)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET6 as u32, 2, 0),
+        // [10] Block AF_PACKET (17)
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_PACKET as u32, 1, 0),
+        // [11] Allow other syscalls / socket domains (e.g. AF_UNIX)
+        bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        // [12] Deny blocked socket domain with EACCES
+        bpf_stmt(BPF_RET_K, errno_eacces),
+    ])
+}
+
+fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut ro = vec![
+        PathBuf::from("/usr"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
+        PathBuf::from("/etc/ld.so.cache"),
+        PathBuf::from("/etc/ld.so.conf"),
+        PathBuf::from("/etc/ld.so.conf.d"),
+        PathBuf::from("/etc/localtime"),
+        PathBuf::from("/etc/ssl"),
+        PathBuf::from("/proc/self"),
+        policy.install_dir.clone(),
+    ];
+    if let Some(exe_parent) = policy.executable_path.parent() {
+        ro.push(exe_parent.to_path_buf());
+    }
+    ro.extend(policy.extra_ro_dirs.iter().cloned());
+
+    let mut rw = vec![
+        policy.runtime_dir.clone(),
+        policy.plugin_data_dir.clone(),
+        PathBuf::from("/dev/null"),
+        PathBuf::from("/dev/urandom"),
+        PathBuf::from("/dev/zero"),
+    ];
+    rw.extend(policy.extra_rw_dirs.iter().cloned());
+
+    if policy.profile == SandboxProfile::UiSurface {
+        ro.extend([
+            PathBuf::from("/etc/fonts"),
+            PathBuf::from("/var/cache/fontconfig"),
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/share/icons"),
+        ]);
+        rw.extend([
+            PathBuf::from("/tmp/.X11-unix"),
+            PathBuf::from("/dev/dri"),
+            PathBuf::from("/dev/shm"),
+        ]);
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            rw.push(PathBuf::from(xdg));
+        }
+    }
+
+    (ro, rw)
+}
+
+pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
+    let landlock_abi = probe_landlock_abi();
+    let seccomp_filter = build_seccomp_filter();
+
+    let (status, use_landlock, use_seccomp) = match (landlock_abi, seccomp_filter.as_ref()) {
+        (Some(abi), Some(_)) => (
+            SandboxStatus {
+                mode: SandboxEnforceMode::Enforced,
+                backend: "landlock+seccomp".to_owned(),
+                detail: Some(format!("Landlock ABI v{abi} + seccomp-bpf")),
+            },
+            true,
+            true,
+        ),
+        (None, Some(_)) => {
+            if policy.fallback == SandboxFallback::FailClosed {
+                bail!(
+                    "Linux Landlock is unavailable on this kernel; refusing to spawn untrusted plugin '{}'",
+                    policy.plugin_id
+                );
+            }
+            (
+                SandboxStatus {
+                    mode: SandboxEnforceMode::Degraded,
+                    backend: "seccomp-only".to_owned(),
+                    detail: Some("Landlock unavailable; seccomp-bpf + env scrub active".to_owned()),
+                },
+                false,
+                true,
+            )
+        }
+        (Some(abi), None) => {
+            if policy.fallback == SandboxFallback::FailClosed {
+                bail!(
+                    "Linux seccomp-bpf filter unavailable on this architecture for '{}'",
+                    policy.plugin_id
+                );
+            }
+            (
+                SandboxStatus {
+                    mode: SandboxEnforceMode::Degraded,
+                    backend: "landlock-only".to_owned(),
+                    detail: Some(format!("Landlock ABI v{abi} active; seccomp unsupported")),
+                },
+                true,
+                false,
+            )
+        }
+        (None, None) => {
+            if policy.fallback == SandboxFallback::FailClosed {
+                bail!(
+                    "Linux Landlock and seccomp-bpf unavailable for '{}'",
+                    policy.plugin_id
+                );
+            }
+            (
+                SandboxStatus {
+                    mode: SandboxEnforceMode::Unsupported,
+                    backend: "env-scrub-only".to_owned(),
+                    detail: Some("Landlock and seccomp-bpf unavailable".to_owned()),
+                },
+                false,
+                false,
+            )
+        }
+    };
+
+    // Pre-open path fds before fork so `pre_exec` stays allocation-free.
+    let mut ro_fds: Vec<(OwnedFd, bool)> = Vec::new();
+    let mut rw_fds: Vec<(OwnedFd, bool)> = Vec::new();
+    let mut handled_fs = 0u64;
+    let mut ro_dir_access = 0u64;
+    let mut ro_file_access = 0u64;
+    let mut rw_dir_access = 0u64;
+    let mut rw_file_access = 0u64;
+
+    if use_landlock {
+        let abi = landlock_abi.unwrap_or(1);
+        handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_MAKE_CHAR
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_MAKE_SOCK
+            | LANDLOCK_ACCESS_FS_MAKE_FIFO
+            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+            | LANDLOCK_ACCESS_FS_MAKE_SYM;
+        if abi >= 3 {
+            handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        ro_file_access = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
+        ro_dir_access = ro_file_access | LANDLOCK_ACCESS_FS_READ_DIR;
+        rw_file_access = ro_file_access | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        if abi >= 3 {
+            rw_file_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        rw_dir_access = ro_dir_access
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_MAKE_SOCK
+            | LANDLOCK_ACCESS_FS_MAKE_FIFO
+            | LANDLOCK_ACCESS_FS_MAKE_SYM;
+        if abi >= 3 {
+            rw_dir_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+
+        let (ro_paths, rw_paths) = collect_landlock_paths(policy);
+        ro_fds = ro_paths.iter().filter_map(|p| open_path_fd(p)).collect();
+        rw_fds = rw_paths.iter().filter_map(|p| open_path_fd(p)).collect();
+    }
+
+    let raw_ro_fds: Vec<(RawFd, bool)> = ro_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
+    let raw_rw_fds: Vec<(RawFd, bool)> = rw_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
+    let seccomp_vec = if use_seccomp { seccomp_filter } else { None };
+
+    let mut cmd = Command::new(&policy.executable_path);
+    cmd.args(&policy.args);
+    configure_base_command(&mut cmd, policy);
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            if use_landlock {
+                let attr = LandlockRulesetAttr {
+                    handled_access_fs: handled_fs,
+                };
+                let ruleset_fd = libc::syscall(
+                    SYS_LANDLOCK_CREATE_RULESET,
+                    &attr as *const LandlockRulesetAttr,
+                    std::mem::size_of::<LandlockRulesetAttr>(),
+                    0u32,
+                );
+                if ruleset_fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let ruleset_fd = ruleset_fd as RawFd;
+
+                for &(fd, is_dir) in &raw_ro_fds {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: if is_dir {
+                            ro_dir_access
+                        } else {
+                            ro_file_access
+                        },
+                        parent_fd: fd,
+                    };
+                    if libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule as *const LandlockPathBeneathAttr,
+                        0u32,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        libc::close(ruleset_fd);
+                        return Err(err);
+                    }
+                }
+
+                for &(fd, is_dir) in &raw_rw_fds {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: if is_dir {
+                            rw_dir_access
+                        } else {
+                            rw_file_access
+                        },
+                        parent_fd: fd,
+                    };
+                    if libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule as *const LandlockPathBeneathAttr,
+                        0u32,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        libc::close(ruleset_fd);
+                        return Err(err);
+                    }
+                }
+
+                if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(ruleset_fd);
+                    return Err(err);
+                }
+                libc::close(ruleset_fd);
+            }
+
+            if let Some(ref filter) = seccomp_vec {
+                let prog = SockFprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_ptr(),
+                };
+                if libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    2, // SECCOMP_MODE_FILTER
+                    &prog as *const SockFprog,
+                    0,
+                    0,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
+            Ok(())
+        });
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning sandboxed plugin '{}'", policy.plugin_id))?;
+
+    // Drop parent-side O_PATH descriptors now that the child has been forked.
+    drop(ro_fds);
+    drop(rw_fds);
+
+    Ok(SandboxedChild { child, status })
+}

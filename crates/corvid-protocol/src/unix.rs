@@ -19,6 +19,13 @@ const DIRECTORY_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
+#[cfg(target_os = "linux")]
+const TRAVERSE_DIRECTORY_FLAGS: OFlag = OFlag::O_PATH
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+#[cfg(not(target_os = "linux"))]
+const TRAVERSE_DIRECTORY_FLAGS: OFlag = DIRECTORY_FLAGS;
 #[cfg(feature = "compio")]
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -292,7 +299,9 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
         "runtime directory must be an absolute path below the root"
     );
 
-    let mut parent = File::open("/")?;
+    let root_fd = nix::fcntl::open("/", TRAVERSE_DIRECTORY_FLAGS, Mode::empty())
+        .context("opening root directory")?;
+    let mut parent = File::from(root_fd);
     check_parent(&parent.metadata()?, uid)?;
     while let Some(component) = components.next() {
         let Component::Normal(name) = component else {
@@ -301,7 +310,12 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
         let is_final = components.peek().is_none();
         let may_create =
             matches!(create, Create::Parents) || (is_final && matches!(create, Create::Final));
-        parent = open_component(&parent, name, may_create)?;
+        let flags = if is_final {
+            DIRECTORY_FLAGS
+        } else {
+            TRAVERSE_DIRECTORY_FLAGS
+        };
+        parent = open_component(&parent, name, may_create, flags)?;
         let metadata = parent.metadata()?;
         if is_final {
             ensure!(
@@ -319,14 +333,19 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
     Ok(parent)
 }
 
-fn open_component(parent: &File, name: &std::ffi::OsStr, create: bool) -> Result<File> {
-    let fd = match openat(parent, name, DIRECTORY_FLAGS, Mode::empty()) {
+fn open_component(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    create: bool,
+    flags: OFlag,
+) -> Result<File> {
+    let fd = match openat(parent, name, flags, Mode::empty()) {
         Err(Errno::ENOENT) if create => {
             match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(error) => return Err(error).context("creating private directory"),
             }
-            openat(parent, name, DIRECTORY_FLAGS, Mode::empty())
+            openat(parent, name, flags, Mode::empty())
         }
         result => result,
     }

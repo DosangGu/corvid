@@ -277,6 +277,15 @@ impl DesktopWindows {
         ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref())
     }
 
+    pub fn sandbox_statuses(&self) -> HashMap<String, corvid_extension_host::SandboxStatus> {
+        self.0
+            .plugins
+            .borrow()
+            .as_ref()
+            .map(|services| services.supervisor.sandbox_statuses())
+            .unwrap_or_default()
+    }
+
     pub fn invoke_external_plugin_action(
         &self,
         window_id: WindowId,

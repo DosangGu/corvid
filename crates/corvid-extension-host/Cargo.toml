@@ -18,6 +18,7 @@ plugin-runtime = [
     "dep:async-channel",
     "dep:compio",
     "dep:corvid-async",
+    "dep:corvid-sandbox",
     "corvid-protocol/compio",
 ]
 host-runtime = [
@@ -38,6 +39,7 @@ corvid-client = { workspace = true, optional = true }
 corvid-companion = { workspace = true, optional = true }
 corvid-presentation = { workspace = true, optional = true }
 corvid-protocol.workspace = true
+corvid-sandbox = { workspace = true, optional = true }
 flate2.workspace = true
 hex.workspace = true
 semver.workspace = true
