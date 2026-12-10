@@ -550,6 +550,7 @@ mod tests {
             title: String::new(),
             message: String::new(),
             osc_7501,
+            session_id: None,
         }
     }
 

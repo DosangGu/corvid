@@ -9,7 +9,7 @@ use compio::runtime::spawn;
 use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    InvokePluginAction, OpenPluginSurface, PluginRegistered, Pong, RetirePlugin,
+    AgentRestoreMode, InvokePluginAction, OpenPluginSurface, PluginRegistered, Pong, RetirePlugin,
     ServiceCallRequest, ServiceEventBatch, ServiceEventItem, ServiceProviderChanged,
     ServiceRegistered, ServiceResponse,
 };
@@ -96,6 +96,14 @@ pub struct PluginLauncherState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRestoreRequest {
+    pub plugin_id: String,
+    pub workspace_id: String,
+    pub pane_id: Option<String>,
+    pub mode: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -117,6 +125,7 @@ pub enum ExtensionHostEvent {
         pane_id: Option<Uuid>,
     },
     LauncherPresented(PluginLauncherState),
+    SessionRestoreRequested(SessionRestoreRequest),
 }
 
 enum OutboundCommand {
@@ -1555,6 +1564,56 @@ fn handle_rpc(
                 .try_send(ExtensionHostEvent::LauncherPresented(state));
             Some(Body::Pong(Pong {}))
         }
+        Body::RequestSessionRestore(req) => {
+            if !granted.contains(&PluginPermission::ActionRestoreSession) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted action.restore_session permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let valid_mode = matches!(
+                AgentRestoreMode::try_from(req.mode),
+                Ok(AgentRestoreMode::Inspect | AgentRestoreMode::Resume | AgentRestoreMode::Retry)
+            );
+            let valid_ids = Uuid::parse_str(&req.workspace_id).is_ok()
+                && req
+                    .pane_id
+                    .as_deref()
+                    .is_none_or(|pane| Uuid::parse_str(pane).is_ok());
+            if req.plugin_id != plugin_id || !valid_mode || !valid_ids {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid session restore request")
+                        .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::ActionRestoreSession)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks action.restore_session permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::SessionRestoreRequested(
+                    SessionRestoreRequest {
+                        plugin_id: req.plugin_id,
+                        workspace_id: req.workspace_id,
+                        pane_id: req.pane_id,
+                        mode: req.mode,
+                    },
+                ));
+            Some(Body::Pong(Pong {}))
+        }
         _ => Some(Body::Error(
             ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
                 .into_wire(),
@@ -2324,6 +2383,136 @@ mod tests {
                         detail: None,
                         provider_id: "Bad/Id".into(),
                     }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        // RequestSessionRestore without action.restore_session must be rejected with PermissionDenied.
+        use corvid_protocol::wire::RequestSessionRestore;
+        let ws_id = Uuid::new_v4().to_string();
+        writer
+            .envelope(&session.envelope(
+                Some("restore-denied".into()),
+                Body::RequestSessionRestore(RequestSessionRestore {
+                    plugin_id: "corvid.ai-agents".into(),
+                    workspace_id: ws_id.clone(),
+                    pane_id: None,
+                    mode: AgentRestoreMode::Resume as i32,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Error(_))
+        ));
+
+        drop(writer);
+        drop(reader);
+        drop(stop_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[compio::test]
+    async fn request_session_restore_enforces_permission_and_validates_args() {
+        use corvid_protocol::wire::RequestSessionRestore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let pdir = plugins_dir.join("restorer");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "bin" },
+                "permissions": ["action.restore_session"]
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (server, _handle, events) =
+            ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let task = spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+        ready_rx.recv().await.unwrap();
+
+        let stream = connect_extension(&runtime).await.unwrap();
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let greeting = hello(
+            "hello-restore".into(),
+            Some("corvid.ai-agents".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+        writer
+            .envelope(&session.envelope(
+                Some("reg-1".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "corvid.ai-agents".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["action.restore_session".into()],
+                }),
+            ))
+            .await
+            .unwrap();
+        let _ = reader.next_envelope().await.unwrap().unwrap();
+        let _ = events.recv().await.unwrap();
+
+        let ws_id = Uuid::new_v4().to_string();
+        writer
+            .envelope(&session.envelope(
+                Some("restore-ok".into()),
+                Body::RequestSessionRestore(RequestSessionRestore {
+                    plugin_id: "corvid.ai-agents".into(),
+                    workspace_id: ws_id.clone(),
+                    pane_id: None,
+                    mode: AgentRestoreMode::Resume as i32,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ExtensionHostEvent::SessionRestoreRequested(req)
+                if req.workspace_id == ws_id && req.mode == AgentRestoreMode::Resume as i32
+        ));
+
+        writer
+            .envelope(&session.envelope(
+                Some("restore-bad-ws".into()),
+                Body::RequestSessionRestore(RequestSessionRestore {
+                    plugin_id: "corvid.ai-agents".into(),
+                    workspace_id: "not-a-uuid".into(),
+                    pane_id: None,
+                    mode: AgentRestoreMode::Resume as i32,
                 }),
             ))
             .await

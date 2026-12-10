@@ -154,6 +154,7 @@ message Envelope {
     ServiceEventBatch service_event_batch = 257;
     ServiceProviderChanged service_provider_changed = 258;
     PresentPluginLauncher present_plugin_launcher = 259;
+    RequestSessionRestore request_session_restore = 260;
   }
 }
 
@@ -844,6 +845,7 @@ message ProgramStatus {
   string title = 5;
   string message = 6;
   bool osc_7501 = 7;
+  optional string session_id = 8;
 }
 
 enum ProgramPhase {
@@ -1867,4 +1869,11 @@ message PresentPluginLauncher {
   optional string subtitle = 3;
   optional string leader_key = 4;
   repeated PluginLauncherItem items = 5;
+}
+
+message RequestSessionRestore {
+  string plugin_id = 1;
+  string workspace_id = 2;
+  optional string pane_id = 3;
+  AgentRestoreMode mode = 4;
 }

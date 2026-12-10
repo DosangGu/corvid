@@ -310,7 +310,8 @@ impl Session {
                 | Body::ServiceResponse(_)
                 | Body::SubscribeService(_)
                 | Body::PublishServiceEvent(_)
-                | Body::PresentPluginLauncher(_),
+                | Body::PresentPluginLauncher(_)
+                | Body::RequestSessionRestore(_),
             )
             | (
                 PeerRole::Hub,

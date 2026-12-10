@@ -313,6 +313,22 @@ pub struct LauncherPresentation {
     pub items: Vec<LauncherItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreSessionMode {
+    Inspect,
+    Resume,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSessionRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub pane_id: Option<String>,
+    pub mode: RestoreSessionMode,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     ActionInvoked {
