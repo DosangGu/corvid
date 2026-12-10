@@ -1,22 +1,26 @@
-#![allow(dead_code)]
-
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
 use corvid_ai_agents::intelligence::{
-    AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse, NormalizedAvailability,
-    NotificationKey, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
-    TOPIC_AGENTS_UPDATED,
+    AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse, NotificationKey,
+    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
 };
-use corvid_plugin_sdk::{
-    AgentBadge, AgentKey, AttentionReason, HostClient, HostEvent, HostEventReceiver,
-    PluginPermission,
-};
+#[cfg(test)]
+use corvid_ai_agents::intelligence::{NormalizedAvailability, PinAgentRequest};
+#[cfg(test)]
+use corvid_plugin_sdk::{AgentBadge, AgentKey, AttentionReason};
+use corvid_plugin_sdk::{HostClient, HostEvent, HostEventReceiver, PluginPermission};
+#[cfg(test)]
 use corvid_protocol::wire::{
     AgentBadge as WireAgentBadge, AgentCollection, AttentionReason as WireAttentionReason,
     EvidenceConfidence, PresentedAttention, PresentedRun, PresentedRunKey, RunAvailability,
 };
+
+use crate::ui_signal::UiSignal;
 
 pub(crate) const AGENT_DECK_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceConsume,
@@ -27,6 +31,176 @@ pub(crate) const AGENT_DECK_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::UiCommands,
     PluginPermission::UiSurface,
 ];
+
+#[derive(Default)]
+struct AiAgentsBridgeState {
+    client: Option<HostClient>,
+    snapshot: Option<AgentSnapshot>,
+    provider_names: BTreeMap<String, String>,
+}
+
+/// Live runtime bridge connecting `corvid-agent-deck` to `corvid.ai-agents` (`ai.agents.v1`)
+/// over the ExtensionHost Service Bus when launched from Corvid Desktop.
+#[derive(Clone, Default)]
+pub(crate) struct AiAgentsBridge {
+    state: Arc<Mutex<AiAgentsBridgeState>>,
+}
+
+impl AiAgentsBridge {
+    pub(crate) fn disconnected() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn connect_background(
+        extension_runtime_dir: Option<PathBuf>,
+        signal: UiSignal,
+    ) -> Self {
+        let Some(dir) = extension_runtime_dir else {
+            return Self::disconnected();
+        };
+        let bridge = Self::default();
+        let state = Arc::clone(&bridge.state);
+        if let Err(err) = std::thread::Builder::new()
+            .name("corvid-agent-deck-ai-agents".into())
+            .spawn(move || run_bridge_loop(&dir, state, signal))
+        {
+            eprintln!("corvid-agent-deck: failed to start ai.agents.v1 bridge thread: {err}");
+        }
+        bridge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ai_agents bridge lock")
+            .client
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Option<AgentSnapshot> {
+        self.state
+            .lock()
+            .expect("ai_agents bridge lock")
+            .snapshot
+            .clone()
+    }
+
+    pub(crate) fn provider_display_name(
+        &self,
+        provider_id: Option<&str>,
+        wire_provider: i32,
+    ) -> Option<String> {
+        let client = {
+            let guard = self.state.lock().expect("ai_agents bridge lock");
+            if let Some(id) = provider_id
+                && let Some(cached) = guard.provider_names.get(id)
+            {
+                return Some(cached.clone());
+            }
+            guard.client.clone()
+        }?;
+        let resolved: ResolvedProviderMetadata = client
+            .call_service_json(
+                AI_AGENTS_SERVICE_ID,
+                "resolve_provider",
+                &ResolveProviderRequest {
+                    provider_id: provider_id.map(str::to_owned),
+                    wire_provider: Some(wire_provider),
+                },
+            )
+            .ok()?;
+        let name = resolved.display_name.trim().to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(id) = provider_id {
+            self.state
+                .lock()
+                .expect("ai_agents bridge lock")
+                .provider_names
+                .insert(id.to_owned(), name.clone());
+        }
+        Some(name)
+    }
+
+    pub(crate) fn claim_notifications(
+        &self,
+        keys: Vec<NotificationKey>,
+    ) -> Option<Result<Vec<NotificationKey>>> {
+        let client = self
+            .state
+            .lock()
+            .expect("ai_agents bridge lock")
+            .client
+            .clone()?;
+        let result = client
+            .call_service_json::<_, ClaimNotificationsResponse>(
+                AI_AGENTS_SERVICE_ID,
+                "claim_notifications",
+                &ClaimNotificationsRequest { keys },
+            )
+            .map(|resp| resp.claimed)
+            .map_err(anyhow::Error::from);
+        Some(result)
+    }
+}
+
+fn cache_snapshot_providers(state: &mut AiAgentsBridgeState, snapshot: &AgentSnapshot) {
+    for agent in &snapshot.agents {
+        let name = agent.provider_display_name.trim();
+        if !name.is_empty() {
+            state
+                .provider_names
+                .insert(agent.provider_id.clone(), name.to_owned());
+        }
+    }
+    state.snapshot = Some(snapshot.clone());
+}
+
+fn run_bridge_loop(
+    extension_runtime_dir: &Path,
+    state: Arc<Mutex<AiAgentsBridgeState>>,
+    signal: UiSignal,
+) {
+    let mut session = None;
+    for attempt in 0..15 {
+        match AiAgentsSession::connect(extension_runtime_dir) {
+            Ok(connected) => {
+                session = Some(connected);
+                break;
+            }
+            Err(err) => {
+                if attempt == 14 {
+                    eprintln!(
+                        "corvid-agent-deck: ai.agents.v1 Service Bus unavailable, using standalone fallback: {err:#}"
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    let mut session = session.expect("session initialized");
+    {
+        let mut guard = state.lock().expect("ai_agents bridge lock");
+        guard.client = Some(session.client.clone());
+        cache_snapshot_providers(&mut guard, &session.snapshot);
+    }
+    signal.notify();
+
+    while let Ok(true) = session.next_event() {
+        {
+            let mut guard = state.lock().expect("ai_agents bridge lock");
+            cache_snapshot_providers(&mut guard, &session.snapshot);
+        }
+        signal.notify();
+    }
+
+    let mut guard = state.lock().expect("ai_agents bridge lock");
+    guard.client = None;
+}
 
 pub(crate) struct AiAgentsSession {
     client: HostClient,
@@ -79,10 +253,12 @@ impl AiAgentsSession {
         Ok(false)
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> &AgentSnapshot {
         &self.snapshot
     }
 
+    #[cfg(test)]
     pub(crate) fn pin_agent(&self, key: AgentKey) -> Result<bool> {
         let resp: serde_json::Value = self.client.call_service_json(
             AI_AGENTS_SERVICE_ID,
@@ -92,6 +268,7 @@ impl AiAgentsSession {
         Ok(resp["changed"].as_bool().unwrap_or(false))
     }
 
+    #[cfg(test)]
     pub(crate) fn unpin_agent(&self, key: AgentKey) -> Result<bool> {
         let resp: serde_json::Value = self.client.call_service_json(
             AI_AGENTS_SERVICE_ID,
@@ -101,6 +278,7 @@ impl AiAgentsSession {
         Ok(resp["changed"].as_bool().unwrap_or(false))
     }
 
+    #[cfg(test)]
     pub(crate) fn claim_notifications(
         &self,
         keys: Vec<NotificationKey>,
@@ -113,6 +291,7 @@ impl AiAgentsSession {
         Ok(resp.claimed)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_provider(
         &self,
         provider_id: Option<String>,
@@ -128,6 +307,7 @@ impl AiAgentsSession {
         )?)
     }
 
+    #[cfg(test)]
     pub(crate) fn presented_runs(&self) -> Vec<PresentedRun> {
         self.snapshot
             .agents
@@ -161,6 +341,7 @@ impl AiAgentsSession {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn presented_attention(&self) -> Vec<PresentedAttention> {
         self.snapshot
             .attention
@@ -189,6 +370,7 @@ impl AiAgentsSession {
     }
 }
 
+#[cfg(test)]
 fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
     match badge {
         AgentBadge::Unknown => WireAgentBadge::Unspecified,
@@ -402,11 +584,12 @@ mod tests {
             assert!(session.next_event().unwrap());
         }
 
-        // Pinning agent B moves it to index 0.
+        // Pinning agent B moves it to index 0; unpinning succeeds cleanly.
         assert!(session.pin_agent(key_b.into()).unwrap());
         while session.snapshot().agents[0].key != key_b.into() {
             assert!(session.next_event().unwrap());
         }
+        assert!(session.unpin_agent(key_b.into()).unwrap());
 
         // Claiming notifications deduplicates across calls.
         let nkey = NotificationKey {
@@ -456,5 +639,136 @@ mod tests {
         drop(hub_stop_tx);
         hub_thread.join().unwrap().unwrap();
         let _ = HostConnectionState::Ready;
+    }
+
+    #[test]
+    fn bridge_connects_in_background_and_handles_disconnected_fallback() {
+        let disconnected = AiAgentsBridge::disconnected();
+        assert!(!disconnected.is_connected());
+        assert!(disconnected.snapshot().is_none());
+        assert!(
+            disconnected
+                .provider_display_name(Some("aider"), 4)
+                .is_none()
+        );
+        assert!(disconnected.claim_notifications(Vec::new()).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        let ext_dir = dir.path().join("ext");
+        let plugins_dir = dir.path().join("plugins");
+        let providers_dir = dir.path().join("providers");
+        std::fs::create_dir_all(plugins_dir.join("ai-agents")).unwrap();
+        std::fs::create_dir_all(plugins_dir.join("agent-deck")).unwrap();
+        std::fs::create_dir_all(&providers_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("ai-agents/plugin.json"),
+            include_str!("../../ai-agents/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("agent-deck/plugin.json"),
+            include_str!("../plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            providers_dir.join("aider.json"),
+            r#"{
+                "id": "aider",
+                "display_name": "Aider",
+                "osc_app_names": ["aider"],
+                "command_names": ["aider"],
+                "launchable": true
+            }"#,
+        )
+        .unwrap();
+
+        let (hub_server, _hub_handle) = HubServer::new(
+            &hub_dir,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Arc::new(UnavailableActions),
+        )
+        .unwrap();
+        let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+        let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+        let hub_thread = std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx)))
+        });
+        hub_ready_rx.recv_blocking().unwrap();
+
+        let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+        let (ext_server, ext_handle, ext_events) =
+            ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+        let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+        let ext_thread = std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+        });
+        ext_ready_rx.recv_blocking().unwrap();
+
+        let (ai_client, ai_events) = HostClient::connect(
+            &ext_dir,
+            "corvid.ai-agents",
+            env!("CARGO_PKG_VERSION"),
+            REQUIRED_PERMISSIONS,
+        )
+        .unwrap();
+        let ai_thread = std::thread::spawn(move || {
+            run_with_client_and_hub(ai_client, ai_events, Some(providers_dir), Some(hub_dir))
+                .unwrap();
+        });
+        loop {
+            if matches!(
+                ext_events.recv_blocking().unwrap(),
+                ExtensionHostEvent::PluginConnected { ref plugin_id, .. } if plugin_id == "corvid.ai-agents"
+            ) {
+                break;
+            }
+        }
+
+        let signal = UiSignal::default();
+        let bridge = AiAgentsBridge::connect_background(Some(ext_dir), signal);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !bridge.is_connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bridge.is_connected());
+        assert_eq!(
+            bridge.provider_display_name(Some("aider"), 4).as_deref(),
+            Some("Aider")
+        );
+
+        let nkey = NotificationKey {
+            host_id: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            agent_run_id: Uuid::new_v4(),
+            attention_id: "att-bridge".to_owned(),
+        };
+        assert_eq!(
+            bridge
+                .claim_notifications(vec![nkey.clone()])
+                .unwrap()
+                .unwrap(),
+            vec![nkey.clone()]
+        );
+        assert!(
+            bridge
+                .claim_notifications(vec![nkey])
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ai_thread.join().unwrap();
+        drop(ext_stop_tx);
+        ext_thread.join().unwrap().unwrap();
+        drop(hub_stop_tx);
+        hub_thread.join().unwrap().unwrap();
     }
 }

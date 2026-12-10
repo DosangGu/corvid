@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gpui::AppContext;
 
+use crate::ai_agents_client::AiAgentsBridge;
 use crate::background::Background;
 use crate::catalog::Catalog;
 use crate::shell;
@@ -13,6 +14,7 @@ pub(crate) struct Session {
     pub background: Background,
     pub signal: UiSignal,
     pub catalog: Catalog,
+    pub ai_agents: AiAgentsBridge,
 }
 
 pub(crate) fn run(session: Session, preferences: shell::Window) {

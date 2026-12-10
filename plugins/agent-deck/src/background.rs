@@ -14,6 +14,7 @@ use corvid_presentation::{desktop_focus, ipc::Completion};
 use corvid_protocol::wire::PresentationAttention;
 use uuid::Uuid;
 
+use crate::ai_agents_client::AiAgentsBridge;
 use crate::delivery::Delivery;
 use crate::hosts;
 use crate::parent::{self, DesktopLink};
@@ -58,6 +59,7 @@ impl Background {
         config: Config,
         updates: mpsc::Receiver<Update>,
         ctx: UiSignal,
+        ai_agents: AiAgentsBridge,
         native: impl FnOnce(Callbacks, Uuid, &Path, &PresentationAddress) -> Result<N> + Send + 'static,
     ) -> Result<Self> {
         let desktop = DesktopLink::default();
@@ -81,7 +83,7 @@ impl Background {
                     started: started.clone(),
                     stopped,
                 };
-                if let Err(error) = run(state, address, config, channels, native).await {
+                if let Err(error) = run(state, address, config, channels, ai_agents, native).await {
                     let _ = started.try_send(Err(error.to_string()));
                     views.send_modify(|view| {
                         view.status = error.to_string();
@@ -152,6 +154,7 @@ async fn run<N: NativeServices>(
     address: <PresentationAddress as ToOwned>::Owned,
     config: Config,
     channels: Channels,
+    ai_agents: AiAgentsBridge,
     start_native: impl FnOnce(Callbacks, Uuid, &Path, &PresentationAddress) -> Result<N>,
 ) -> Result<()> {
     let Channels {
@@ -212,6 +215,7 @@ async fn run<N: NativeServices>(
     let mut monitor = Monitor {
         storage,
         delivery,
+        ai_agents,
         hosts: BTreeMap::new(),
         host_labels: BTreeMap::new(),
         ledger,
@@ -311,6 +315,7 @@ async fn run<N: NativeServices>(
 struct Monitor<N> {
     storage: StateDirectory,
     delivery: Delivery,
+    ai_agents: AiAgentsBridge,
     hosts: BTreeMap<Uuid, HostStatus>,
     host_labels: BTreeMap<Uuid, String>,
     ledger: Ledger,
@@ -382,7 +387,51 @@ impl<N: NativeServices> Monitor<N> {
             }
         };
         let notices = if self.capabilities.notifications.ready() {
-            self.delivery.claim(observation.notices).await?
+            let claimed = if !observation.notices.is_empty() {
+                let keys: Vec<_> = observation
+                    .notices
+                    .iter()
+                    .map(|notice| corvid_ai_agents::intelligence::NotificationKey {
+                        host_id: notice.key.host,
+                        epoch: notice.key.epoch,
+                        agent_run_id: notice.key.run,
+                        attention_id: notice.key.attention.to_string(),
+                    })
+                    .collect();
+                match self.ai_agents.claim_notifications(keys) {
+                    Some(Ok(claimed_keys)) => {
+                        let set: std::collections::BTreeSet<_> = claimed_keys.into_iter().collect();
+                        Some(
+                            observation
+                                .notices
+                                .iter()
+                                .filter(|notice| {
+                                    set.contains(&corvid_ai_agents::intelligence::NotificationKey {
+                                        host_id: notice.key.host,
+                                        epoch: notice.key.epoch,
+                                        agent_run_id: notice.key.run,
+                                        attention_id: notice.key.attention.to_string(),
+                                    })
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    Some(Err(err)) => {
+                        eprintln!(
+                            "corvid-agent-deck: ai.agents.v1 claim_notifications failed, falling back to local delivery: {err:#}"
+                        );
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match claimed {
+                Some(notices) => notices,
+                None => self.delivery.claim(observation.notices).await?,
+            }
         } else {
             Vec::new()
         };

@@ -39,6 +39,7 @@ pub async fn ensure_current(
     address: &str,
     config: &Config,
     start_if_missing: bool,
+    extension_runtime_dir: Option<&Path>,
 ) -> Result<Option<Client>> {
     // Serialize startup sweeps and Agents clicks from multiple Desktop windows.
     // This is separate from the Deck's own lifetime lock.
@@ -92,6 +93,12 @@ pub async fn ensure_current(
         .creation_flags(0x0800_0000);
     if background {
         command.arg("--background");
+    }
+    if let Some(dir) = extension_runtime_dir {
+        command
+            .arg("--extension-runtime-dir")
+            .arg(dir)
+            .env("CORVID_EXTENSION_RUNTIME_DIR", dir);
     }
     let mut child = command
         .spawn()

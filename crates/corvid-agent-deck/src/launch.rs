@@ -25,6 +25,7 @@ pub async fn open(instance: &str, state: &Path, alias: Option<&str>) -> Result<(
         &scope.address,
         &scope.config,
         true,
+        None,
     )
     .await?
     .context("Agent Deck was not started")?;

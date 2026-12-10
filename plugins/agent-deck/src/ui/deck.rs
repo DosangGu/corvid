@@ -203,6 +203,10 @@ impl DeckView {
             .hosts
             .get(&snapshot.host)
             .map(|host| host.label.clone());
+        let resolved_provider = self
+            .session
+            .ai_agents
+            .provider_display_name(run.provider_id.as_deref(), run.provider);
         let mut menu = column()
             .id("agent-actions")
             .p(px(16.))
@@ -216,7 +220,7 @@ impl DeckView {
             .bg(colors.panel)
             .child(
                 colors
-                    .describe(run, cached)
+                    .describe(run, cached, resolved_provider.as_deref())
                     .when_some(host_label, |view, label| view.child(colors.muted(label)))
                     .child(colors.muted(placement_label(Some(slot)))),
             )
@@ -1000,9 +1004,13 @@ impl RunDetails {
             .slots
             .iter()
             .find(|slot| slot.run.as_ref() == Some(run));
+        let resolved_provider = deck
+            .session
+            .ai_agents
+            .provider_display_name(run.provider_id.as_deref(), run.provider);
         Some(
             deck.colors
-                .describe(run, false)
+                .describe(run, false, resolved_provider.as_deref())
                 .child(deck.colors.muted(host.label.clone()))
                 .child(deck.colors.muted(placement_label(slot))),
         )
@@ -1026,7 +1034,10 @@ impl Render for RunDetails {
     }
 }
 
-fn provider(run: &PresentedRun) -> &str {
+fn provider<'a>(run: &'a PresentedRun, resolved_name: Option<&'a str>) -> &'a str {
+    if let Some(name) = resolved_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return name;
+    }
     if let Some(name) = corvid_agent_deck_core::provider::known_display_name_with_id(
         run.provider_id.as_deref(),
         run.provider,
@@ -1134,13 +1145,13 @@ impl Colors {
         }
     }
 
-    fn describe(self, run: &PresentedRun, cached: bool) -> Div {
+    fn describe(self, run: &PresentedRun, cached: bool, resolved_provider: Option<&str>) -> Div {
         let (label, color) = status(run, cached);
         let title = run.session_title.as_deref().unwrap_or("Untitled session");
         let mut view = column()
             .child(div().truncate().child(title.to_owned()))
             .child(div().text_color(self.status(color)).child(label))
-            .child(self.muted(provider(run).to_owned()))
+            .child(self.muted(provider(run, resolved_provider).to_owned()))
             .child(self.muted(evidence_label(run)))
             .child(self.muted(format!(
                 "{} pending · {} unverified · {} unseen",
@@ -1353,7 +1364,7 @@ mod tests {
         ] {
             let mut run = available(AgentBadge::Ready);
             run.provider = raw;
-            assert_eq!(provider(&run), label);
+            assert_eq!(provider(&run, None), label);
         }
 
         let mut terminal_with_app = available(AgentBadge::Working);
@@ -1362,12 +1373,12 @@ mod tests {
             app: "cargo".to_owned(),
             ..Default::default()
         });
-        assert_eq!(provider(&terminal_with_app), "cargo");
+        assert_eq!(provider(&terminal_with_app, None), "cargo");
 
         let mut terminal_with_title = available(AgentBadge::Ready);
         terminal_with_title.provider = AgentProvider::Terminal as i32;
         terminal_with_title.session_title = Some("build".to_owned());
-        assert_eq!(provider(&terminal_with_title), "build");
+        assert_eq!(provider(&terminal_with_title, None), "build");
 
         let renderer = SvgRenderer::new(Arc::new(chrome::DeckAssets));
         for (color, asset) in [
@@ -1445,6 +1456,7 @@ mod tests {
         let mut run = available(AgentBadge::Working);
         run.provider = corvid_protocol::wire::AgentProvider::Terminal as i32;
         run.provider_id = Some("aider".to_owned());
-        assert_eq!(provider(&run), "aider");
+        assert_eq!(provider(&run, None), "aider");
+        assert_eq!(provider(&run, Some("Aider")), "Aider");
     }
 }

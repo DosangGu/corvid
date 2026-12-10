@@ -133,7 +133,14 @@ impl DesktopWindows {
     }
 
     pub fn settings(&self) -> ExtensionHostSettings {
-        self.0.settings.clone()
+        if let Some(services) = self.0.plugins.borrow().as_ref() {
+            self.0
+                .settings
+                .clone()
+                .with_extension_runtime_dir(services.extension_runtime_dir.clone())
+        } else {
+            self.0.settings.clone()
+        }
     }
 
     pub fn listen_for_deck(&self, cx: &mut App) -> Result<()> {

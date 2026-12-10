@@ -57,6 +57,7 @@ pub struct Settings {
     pub state: PathBuf,
     #[cfg(windows)]
     pub pipe_instance: String,
+    pub extension_runtime_dir: Option<PathBuf>,
 }
 
 impl From<PathBuf> for Settings {
@@ -65,6 +66,7 @@ impl From<PathBuf> for Settings {
             state,
             #[cfg(windows)]
             pipe_instance: "main".into(),
+            extension_runtime_dir: None,
         }
     }
 }
@@ -91,6 +93,7 @@ async fn open(
             &scope.address,
             config,
             true,
+            settings.extension_runtime_dir.as_deref(),
         )
         .await?
         .context("Agent Deck was not started")?;
@@ -105,6 +108,7 @@ async fn open(
             &scope.address,
             config,
             true,
+            settings.extension_runtime_dir.as_deref(),
         )
         .await?
         .context("Agent Deck was not started")?;
@@ -197,8 +201,15 @@ impl Settings {
                     return Ok(());
                 }
                 let address = address.unwrap_or_else(|| config.controller_id.simple().to_string());
-                crate::lifecycle::ensure_current(executable, &state, &address, &config, false)
-                    .await?;
+                crate::lifecycle::ensure_current(
+                    executable,
+                    &state,
+                    &address,
+                    &config,
+                    false,
+                    self.extension_runtime_dir.as_deref(),
+                )
+                .await?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;
@@ -216,7 +227,13 @@ impl Settings {
 
     #[cfg(not(windows))]
     pub async fn refresh_running(&self, executable: &Path) -> Result<()> {
-        crate::unix_lifecycle::refresh_profile(executable, &self.state, None).await
+        crate::unix_lifecycle::refresh_profile(
+            executable,
+            &self.state,
+            None,
+            self.extension_runtime_dir.as_deref(),
+        )
+        .await
     }
 
     pub fn refresh_in_background(&self) -> Result<()> {
