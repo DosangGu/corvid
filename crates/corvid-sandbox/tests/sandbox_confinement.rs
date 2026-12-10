@@ -92,26 +92,29 @@ fn sandbox_enforces_env_scrub_and_confinement() {
     }
 
     let exe = std::env::current_exe().unwrap();
-    let mut env = vec![
-        (PROBE_ENV_KEY.to_owned(), "1".to_owned()),
-        (
-            "CORVID_PLUGIN_DATA_DIR".to_owned(),
-            data_dir.to_string_lossy().into_owned(),
-        ),
-        (
-            "CORVID_PROBE_SECRET_FILE".to_owned(),
-            secret_file.to_string_lossy().into_owned(),
-        ),
-        (
-            "CORVID_PROBE_RO_FILE".to_owned(),
-            ro_file.to_string_lossy().into_owned(),
-        ),
-    ];
-    #[cfg(unix)]
-    env.push((
-        "CORVID_PROBE_UNIX_SOCK".to_owned(),
-        runtime_dir.join("host.sock").to_string_lossy().into_owned(),
-    ));
+    let env = {
+        let mut env = vec![
+            (PROBE_ENV_KEY.to_owned(), "1".to_owned()),
+            (
+                "CORVID_PLUGIN_DATA_DIR".to_owned(),
+                data_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "CORVID_PROBE_SECRET_FILE".to_owned(),
+                secret_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "CORVID_PROBE_RO_FILE".to_owned(),
+                ro_file.to_string_lossy().into_owned(),
+            ),
+        ];
+        #[cfg(unix)]
+        env.push((
+            "CORVID_PROBE_UNIX_SOCK".to_owned(),
+            runtime_dir.join("host.sock").to_string_lossy().into_owned(),
+        ));
+        env
+    };
 
     let policy = SandboxPolicy {
         plugin_id: "corvid.sandbox-test".to_owned(),
