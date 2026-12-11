@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,17 +63,15 @@ pub fn reconcile_registry_update(
     supervisor: &Mutex<PluginSupervisor>,
     next_registry: ExtensionRegistry,
     ext_runtime_dir: &Path,
-    hub_runtime_dir: Option<&Path>,
     grace: Duration,
 ) -> Vec<(String, anyhow::Error)> {
     let changed_ids = supervisor
         .lock()
         .expect("plugin supervisor lock")
         .changed_or_disabled_ids(&next_registry);
-    handle.replace_registry(next_registry.clone());
-    let mut grace_ids = HashSet::new();
+    let mut grace_ids = handle.replace_registry(next_registry.clone());
     for id in changed_ids {
-        if handle.is_connected(&id) {
+        if !grace_ids.contains(&id) && handle.is_connected(&id) {
             let _ = handle.retire_plugin(&id, None);
             grace_ids.insert(id);
         }
@@ -82,13 +79,7 @@ pub fn reconcile_registry_update(
     supervisor
         .lock()
         .expect("plugin supervisor lock")
-        .reconcile_with_grace(
-            &next_registry,
-            ext_runtime_dir,
-            hub_runtime_dir,
-            &grace_ids,
-            grace,
-        )
+        .reconcile_with_grace(&next_registry, ext_runtime_dir, &grace_ids, grace)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -97,7 +88,6 @@ pub async fn run_reconcile_loop(
     supervisor: Arc<Mutex<PluginSupervisor>>,
     handle: ExtensionServerHandle,
     ext_runtime_dir: PathBuf,
-    hub_runtime_dir: Option<PathBuf>,
     interval: Duration,
     grace: Duration,
     mode: ReconcileMode,
@@ -182,7 +172,6 @@ pub async fn run_reconcile_loop(
                     let rec_sup = Arc::clone(&supervisor);
                     let rec_handle = handle.clone();
                     let rec_ext = ext_runtime_dir.clone();
-                    let rec_hub = hub_runtime_dir.clone();
                     if let Some(errors) = runner
                         .run(move || {
                             reconcile_registry_update(
@@ -190,7 +179,6 @@ pub async fn run_reconcile_loop(
                                 &rec_sup,
                                 next_registry,
                                 &rec_ext,
-                                rec_hub.as_deref(),
                                 grace,
                             )
                         })
@@ -206,13 +194,12 @@ pub async fn run_reconcile_loop(
                     let sp_sup = Arc::clone(&supervisor);
                     let sp_reg = handle.registry_clone();
                     let sp_ext = ext_runtime_dir.clone();
-                    let sp_hub = hub_runtime_dir.clone();
                     if let Some(errors) = runner
                         .run(move || {
                             sp_sup
                                 .lock()
                                 .expect("plugin supervisor lock")
-                                .spawn_background_services(&sp_reg, &sp_ext, sp_hub.as_deref())
+                                .spawn_background_services(&sp_reg, &sp_ext)
                         })
                         .await
                     {
@@ -226,13 +213,12 @@ pub async fn run_reconcile_loop(
                 let sp_sup = Arc::clone(&supervisor);
                 let sp_reg = handle.registry_clone();
                 let sp_ext = ext_runtime_dir.clone();
-                let sp_hub = hub_runtime_dir.clone();
                 if let Some(errors) = runner
                     .run(move || {
                         sp_sup
                             .lock()
                             .expect("plugin supervisor lock")
-                            .spawn_background_services(&sp_reg, &sp_ext, sp_hub.as_deref())
+                            .spawn_background_services(&sp_reg, &sp_ext)
                     })
                     .await
                 {

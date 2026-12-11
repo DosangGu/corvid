@@ -54,7 +54,7 @@ embed-resource.workspace = true
 
 [dev-dependencies]
 async-channel.workspace = true
-corvid-extension-host.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 tempfile.workspace = true
 resvg.workspace = true
 

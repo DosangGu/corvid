@@ -173,3 +173,126 @@ pub fn event_from_wire(item: &HubEventItem) -> Result<HubEvent> {
         }
     }
 }
+
+pub const HUB_BODY_BUDGET: usize = corvid_protocol::CONTROL_LIMIT - 4096;
+
+pub fn budget_agent_list(agents: Vec<WireAgentRecord>, max_items: usize) -> Vec<WireAgentRecord> {
+    use prost::Message as _;
+
+    let mut out = Vec::new();
+    let mut bytes = 16usize;
+    for agent in agents.into_iter().take(max_items) {
+        let item_bytes = agent.encoded_len() + 4;
+        if !out.is_empty() && bytes.saturating_add(item_bytes) > HUB_BODY_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(item_bytes);
+        out.push(agent);
+    }
+    out
+}
+
+pub fn budget_attention_list(
+    items: Vec<WireAttentionRecord>,
+    max_items: usize,
+) -> Vec<WireAttentionRecord> {
+    use prost::Message as _;
+
+    let mut out = Vec::new();
+    let mut bytes = 16usize;
+    for item in items.into_iter().take(max_items) {
+        let item_bytes = item.encoded_len() + 4;
+        if !out.is_empty() && bytes.saturating_add(item_bytes) > HUB_BODY_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(item_bytes);
+        out.push(item);
+    }
+    out
+}
+
+pub fn chunk_hub_event_batches(
+    events: &[HubEvent],
+    max_per_batch: usize,
+) -> Vec<corvid_protocol::wire::HubEventBatch> {
+    use prost::Message as _;
+
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_per_batch.max(1);
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = 16usize;
+    for event in events {
+        let wire_item = event_to_wire(event);
+        let item_bytes = wire_item.encoded_len() + 4;
+        if !current.is_empty()
+            && (current.len() >= limit || bytes.saturating_add(item_bytes) > HUB_BODY_BUDGET)
+        {
+            batches.push(corvid_protocol::wire::HubEventBatch {
+                events: std::mem::take(&mut current),
+            });
+            bytes = 16;
+        }
+        bytes = bytes.saturating_add(item_bytes);
+        current.push(wire_item);
+    }
+    if !current.is_empty() {
+        batches.push(corvid_protocol::wire::HubEventBatch { events: current });
+    }
+    batches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_and_chunk_helpers_stay_below_control_limit() {
+        use prost::Message as _;
+
+        let host_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let long_title = "x".repeat(4096);
+        let mut events = Vec::new();
+        let mut agents = Vec::new();
+        for _ in 0..100 {
+            let rec = HubAgentRecord {
+                key: HubAgentKey {
+                    host_id,
+                    epoch,
+                    agent_run_id: Uuid::new_v4(),
+                },
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_id: Uuid::new_v4(),
+                terminal_id: Uuid::new_v4(),
+                provider: 1,
+                provider_id: Some("claude".into()),
+                badge: 0,
+                pending_requests: 0,
+                unverified_requests: 0,
+                terminal_available: true,
+                session_title: Some(long_title.clone()),
+                program_status: None,
+                last_observed_unix_ms: Some(1),
+                response_observed_unix_ms: None,
+            };
+            agents.push(agent_to_wire(&rec));
+            events.push(HubEvent::AgentUpserted(rec));
+        }
+
+        let budgeted = budget_agent_list(agents, 1024);
+        assert!(!budgeted.is_empty());
+        assert!(budgeted.len() < 100);
+        let list_msg = corvid_protocol::wire::HubAgentList { agents: budgeted };
+        assert!(list_msg.encoded_len() < corvid_protocol::CONTROL_LIMIT);
+
+        let batches = chunk_hub_event_batches(&events, 256);
+        assert!(batches.len() > 1);
+        for batch in batches {
+            assert!(batch.encoded_len() < corvid_protocol::CONTROL_LIMIT);
+        }
+    }
+}

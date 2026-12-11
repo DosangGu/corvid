@@ -97,10 +97,6 @@ pub(super) enum OutboundCommand {
         controller_id: Option<String>,
         register_desktop: bool,
     },
-    Retire {
-        controller_id: Option<String>,
-        close_session: bool,
-    },
     ServiceCall(ServiceCallRequest),
     ServiceEvents(ServiceEventBatch),
     HubEvents(HubEventBatch),
@@ -118,6 +114,7 @@ pub(super) type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
 pub(super) struct PeerEntry {
     generation: Uuid,
     tx: async_channel::Sender<OutboundCommand>,
+    retire_tx: async_channel::Sender<(Option<String>, bool)>,
     pub(super) reply_tx: async_channel::Sender<ReplyCommand>,
 }
 
@@ -199,7 +196,8 @@ pub(super) struct ServerInner {
     pub(super) hub: Option<(HubHandle, Arc<dyn HubActionHandler>)>,
     pub(super) plugin_tokens: HashMap<String, String>,
     pub(super) require_auth_token: bool,
-    inflight_bg_rpcs: Arc<AtomicUsize>,
+    pub(super) inflight_bg_rpcs_global: usize,
+    pub(super) inflight_bg_rpcs_by_plugin: HashMap<String, usize>,
     pub(super) peers: HashMap<String, PeerEntry>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -280,7 +278,8 @@ impl ExtensionServer {
                 hub: None,
                 plugin_tokens: HashMap::new(),
                 require_auth_token: true,
-                inflight_bg_rpcs: Arc::new(AtomicUsize::new(0)),
+                inflight_bg_rpcs_global: 0,
+                inflight_bg_rpcs_by_plugin: HashMap::new(),
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
                 service_providers: HashMap::new(),

@@ -9,6 +9,8 @@ use corvid_protocol::wire::{ServiceProviderChanged, ServiceResponse};
 use corvid_protocol::{MAX_SERVICE_PAYLOAD_BYTES, ProtocolFault};
 use uuid::Uuid;
 
+use super::ExtensionHostEvent;
+
 use crate::host::{ExtensionRegistry, ToolbarItemState};
 
 use super::{
@@ -64,11 +66,13 @@ impl ExtensionServerHandle {
         self.inner.lock().unwrap().registry.clone()
     }
 
-    pub fn replace_registry(&self, mut registry: ExtensionRegistry) {
-        let (retire_txs, service_outbound, service_replies): (
-            Vec<async_channel::Sender<OutboundCommand>>,
+    pub fn replace_registry(&self, mut registry: ExtensionRegistry) -> HashSet<String> {
+        type RetireSender = async_channel::Sender<(Option<String>, bool)>;
+        let (retire_txs, service_outbound, service_replies, retired_connected): (
+            Vec<RetireSender>,
             Vec<OutboundPair>,
             Vec<ReplyPair>,
+            HashSet<String>,
         ) = {
             let mut inner = self.inner.lock().unwrap();
             let retired_ids: HashSet<String> = inner
@@ -117,15 +121,21 @@ impl ExtensionServerHandle {
             let mut retire_txs = Vec::new();
             let mut outbound = Vec::new();
             let mut replies = Vec::new();
+            let mut retired_connected = HashSet::new();
             for id in retired_ids {
                 if let Some(peer) = inner.peers.remove(&id) {
+                    inner.plugin_tokens.remove(&id);
                     let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
                     outbound.extend(out);
                     replies.extend(reps);
-                    retire_txs.push(peer.tx);
+                    retire_txs.push(peer.retire_tx);
+                    retired_connected.insert(id.clone());
+                    let _ = inner
+                        .events_tx
+                        .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id: id });
                 }
             }
-            (retire_txs, outbound, replies)
+            (retire_txs, outbound, replies, retired_connected)
         };
         for (tx, cmd) in service_outbound {
             let _ = tx.try_send(cmd);
@@ -134,11 +144,10 @@ impl ExtensionServerHandle {
             let _ = tx.try_send(rep);
         }
         for tx in retire_txs {
-            let _ = tx.try_send(OutboundCommand::Retire {
-                controller_id: None,
-                close_session: true,
-            });
+            let _ = tx.try_send((None, true));
+            tx.close();
         }
+        retired_connected
     }
 
     pub fn invoke_or_queue_action(&self, plugin_id: &str, action_id: String) -> Result<bool> {
@@ -209,17 +218,21 @@ impl ExtensionServerHandle {
     }
 
     pub fn retire_plugin(&self, plugin_id: &str, controller_id: Option<String>) -> Result<()> {
-        self.send_to(
-            plugin_id,
-            OutboundCommand::Retire {
-                controller_id,
-                close_session: false,
-            },
-        )
+        let retire_tx = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .peers
+                .get(plugin_id)
+                .map(|peer| peer.retire_tx.clone())
+                .with_context(|| format!("plugin '{plugin_id}' is not connected"))?
+        };
+        retire_tx
+            .try_send((controller_id, false))
+            .map_err(|_| anyhow::anyhow!("plugin '{plugin_id}' retire queue is full or closed"))
     }
 
     pub fn retire_all(&self) -> HashSet<String> {
-        type PeerSenderList = Vec<(String, async_channel::Sender<OutboundCommand>)>;
+        type PeerSenderList = Vec<(String, async_channel::Sender<(Option<String>, bool)>)>;
         let (peers, service_outbound, service_replies): (
             PeerSenderList,
             Vec<OutboundPair>,
@@ -231,10 +244,16 @@ impl ExtensionServerHandle {
             let mut replies = Vec::new();
             let mut peers = Vec::with_capacity(drained.len());
             for (id, peer) in drained {
+                inner.plugin_tokens.remove(&id);
                 let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
                 outbound.extend(out);
                 replies.extend(reps);
-                peers.push((id, peer.tx));
+                let _ = inner
+                    .events_tx
+                    .try_send(ExtensionHostEvent::PluginDisconnected {
+                        plugin_id: id.clone(),
+                    });
+                peers.push((id, peer.retire_tx));
             }
             (peers, outbound, replies)
         };
@@ -246,15 +265,10 @@ impl ExtensionServerHandle {
         }
         let mut notified = HashSet::new();
         for (id, tx) in peers {
-            if tx
-                .try_send(OutboundCommand::Retire {
-                    controller_id: None,
-                    close_session: true,
-                })
-                .is_ok()
-            {
+            if tx.try_send((None, true)).is_ok() {
                 notified.insert(id);
             }
+            tx.close();
         }
         notified
     }

@@ -159,12 +159,7 @@ impl std::fmt::Display for EndpointUnavailable {
 impl std::error::Error for EndpointUnavailable {}
 
 fn missing_endpoint(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-        )
-    })
+    corvid_protocol::is_endpoint_absent(error)
 }
 
 async fn request_on_stream<S>(

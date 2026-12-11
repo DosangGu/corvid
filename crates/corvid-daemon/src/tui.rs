@@ -4,14 +4,13 @@ use crate::executor::time::timeout;
 use crate::platform::{FrameWriter, Stream, WriteHalf};
 use anyhow::Result;
 use corvid_async::{Semaphore, SemaphoreGuard, mpsc, oneshot};
-use corvid_core::agent::Provider;
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentResponded, Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab,
-    TabMoved, TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
+    Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab, TabMoved,
+    TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
     WorkspaceClientsDisconnected, WorkspaceRestored, WriterClaimed,
 };
 use corvid_protocol::{
@@ -207,37 +206,23 @@ async fn serve_attachment(
     let client = Uuid::new_v4();
     let (focus_tx, focuses) = mpsc::channel(1);
     let (disconnect, disconnected) = oneshot::channel();
-    let (notice_tx, notices) = mpsc::channel(8);
     let target = match session.validate_request(&request) {
         Ok(Body::Attach(attach)) => {
             let pane_stream_enabled = attach
                 .terminal_capabilities
                 .iter()
                 .any(|capability| capability == PANE_PREVIEW_CAPABILITY);
-            attach_target(attach).await.map(|target| {
-                let enabled = attach
-                    .terminal_capabilities
-                    .iter()
-                    .any(|capability| capability == RESPONSE_NOTIFICATION_CAPABILITY);
-                (target, enabled, pane_stream_enabled)
-            })
+            attach_target(attach)
+                .await
+                .map(|target| (target, pane_stream_enabled))
         }
         Ok(_) => Err(invalid("expected Attach request")),
         Err(error) => Err(error),
     };
     let (active, pane_stream_enabled) = match target {
-        Ok((target, enabled, pane_stream_enabled)) => {
-            #[cfg(windows)]
-            let _ = (enabled, notice_tx);
+        Ok((target, pane_stream_enabled)) => {
             let active = workspaces
-                .attach(
-                    client,
-                    target,
-                    focus_tx,
-                    Some(disconnect),
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    enabled.then_some(notice_tx),
-                )
+                .attach(client, target, focus_tx, Some(disconnect))
                 .await;
             (active, pane_stream_enabled)
         }
@@ -266,7 +251,6 @@ async fn serve_attachment(
         workspaces,
         ClientEvents {
             focuses,
-            notices,
             disconnected,
             pane_stream_enabled,
         },
@@ -327,7 +311,6 @@ struct TuiConnection<'a> {
 
 struct ClientEvents {
     focuses: mpsc::Receiver<FocusDispatch>,
-    notices: mpsc::Receiver<Provider>,
     disconnected: oneshot::Receiver<()>,
     pane_stream_enabled: bool,
 }
@@ -354,12 +337,6 @@ impl TuiConnection<'_> {
                 command = self.client_events.focuses.recv() => {
                     let Some(command) = command else { return Ok(None) };
                     if self.focus(command).await? { return Ok(None) }
-                }
-                Some(provider) = self.client_events.notices.recv() => {
-                    self.send(None, Body::AgentResponded(AgentResponded {
-                        provider: crate::projection::provider(provider) as i32,
-                        provider_id: None,
-                    })).await?;
                 }
                 ready = self.pane_stream.next_ready() => {
                     if let Some((pane_id, handle, version)) = ready {

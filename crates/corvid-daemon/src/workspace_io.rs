@@ -1,8 +1,8 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use corvid_protocol::wire::{
     WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
@@ -768,18 +768,31 @@ fn new_git_command(root: &Path) -> Command {
 }
 
 fn ensure_inside_git_work_tree(root: &Path) -> Result<(), ProtocolFault> {
-    let out = new_git_command(root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|err| {
-            ProtocolFault::new(
-                "Internal",
-                &sanitize_fault_message(&format!("spawning git failed: {err}")),
-            )
-        })?;
+    let mut cmd = new_git_command(root);
+    cmd.args(["rev-parse", "--is-inside-work-tree"]);
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: None,
+            max_stdout: Some(64),
+            max_stderr: None,
+            timeout: GIT_TIMEOUT,
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .map_err(|err| match err {
+        corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("spawning git failed: {err}")),
+        ),
+        corvid_protocol::subprocess::RunError::TimedOut => {
+            ProtocolFault::new("Timeout", "git command timed out on target host")
+        }
+        corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("waiting for git failed: {err}")),
+        ),
+    })?;
     if !out.status.success() || out.stdout.trim_ascii() != b"true" {
         return Err(ProtocolFault::new(
             "InvalidArgument",
@@ -791,18 +804,31 @@ fn ensure_inside_git_work_tree(root: &Path) -> Result<(), ProtocolFault> {
 
 fn ensure_non_blob_show_revs(root: &Path, revs: &[String]) -> Result<(), ProtocolFault> {
     for rev in revs {
-        let out = new_git_command(root)
-            .args(["cat-file", "-t", rev])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|err| {
-                ProtocolFault::new(
-                    "Internal",
-                    &sanitize_fault_message(&format!("spawning git failed: {err}")),
-                )
-            })?;
+        let mut cmd = new_git_command(root);
+        cmd.args(["cat-file", "-t", rev]);
+        let out = corvid_protocol::subprocess::run_bounded(
+            cmd,
+            corvid_protocol::subprocess::RunOptions {
+                stdin: None,
+                max_stdout: Some(64),
+                max_stderr: None,
+                timeout: GIT_TIMEOUT,
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .map_err(|err| match err {
+            corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
+                "Internal",
+                &sanitize_fault_message(&format!("spawning git failed: {err}")),
+            ),
+            corvid_protocol::subprocess::RunError::TimedOut => {
+                ProtocolFault::new("Timeout", "git command timed out on target host")
+            }
+            corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+                "Internal",
+                &sanitize_fault_message(&format!("waiting for git failed: {err}")),
+            ),
+        })?;
         if out.status.success() {
             let kind = out.stdout.trim_ascii();
             if kind == b"blob" || kind == b"tree" {
@@ -847,52 +873,31 @@ pub(crate) fn query_workspace_git(
         }
         cmd.arg(".").args(SENSITIVE_GIT_EXCLUDES);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().map_err(|err| {
-        ProtocolFault::new(
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: None,
+            max_stdout: Some(max_bytes.saturating_add(1)),
+            max_stderr: None,
+            timeout: GIT_TIMEOUT,
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .map_err(|err| match err {
+        corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
             "Internal",
             &sanitize_fault_message(&format!("spawning git failed: {err}")),
-        )
+        ),
+        corvid_protocol::subprocess::RunError::TimedOut => {
+            ProtocolFault::new("Timeout", "git command timed out on target host")
+        }
+        corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("waiting for git failed: {err}")),
+        ),
     })?;
-    let mut stdout_pipe = child.stdout.take();
-    let reader_handle = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe
-                .take((max_bytes as u64).saturating_add(1))
-                .read_to_end(&mut out);
-        }
-        out
-    });
 
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                return Err(ProtocolFault::new(
-                    "Timeout",
-                    "git command timed out on target host",
-                ));
-            }
-            Err(err) => {
-                let _ = reader_handle.join();
-                return Err(ProtocolFault::new(
-                    "Internal",
-                    &sanitize_fault_message(&format!("waiting for git failed: {err}")),
-                ));
-            }
-        }
-    };
-
-    let mut stdout = reader_handle.join().unwrap_or_default();
+    let mut stdout = out.stdout;
     let truncated = stdout.len() > max_bytes;
     if truncated {
         stdout.truncate(max_bytes);
@@ -901,7 +906,7 @@ pub(crate) fn query_workspace_git(
     Ok(WorkspaceGitQueryResponse {
         stdout,
         truncated,
-        exit_code: status.code().unwrap_or(-1),
+        exit_code: out.status.code().unwrap_or(-1),
     })
 }
 

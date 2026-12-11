@@ -58,11 +58,16 @@ impl HubClient {
                     };
 
                 while let Ok(req) = rx.recv().await {
-                    let res = client
-                        .raw_call(req.body)
-                        .await
-                        .map_err(SdkError::from_anyhow);
+                    let raw = client.raw_call(req.body).await;
+                    let is_fatal = matches!(
+                        &raw,
+                        Err(err) if !err.is::<corvid_protocol::ProtocolFault>()
+                    );
+                    let res = raw.map_err(SdkError::from_anyhow);
                     let _ = req.reply.try_send(res);
+                    if is_fatal {
+                        break;
+                    }
                 }
             });
         })
@@ -257,11 +262,13 @@ impl HubClient {
                     };
 
                 let (batch_tx, batch_rx) = async_channel::bounded(64);
+                let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
                 let initial_events = initial.into_iter().map(Into::into).collect();
                 if ready_tx
                     .send(Ok(HubSubscription {
                         initial: initial_events,
                         rx: batch_rx,
+                        _cancel_tx: cancel_tx,
                     }))
                     .await
                     .is_err()
@@ -269,20 +276,29 @@ impl HubClient {
                     return;
                 }
 
-                loop {
-                    match stream.next_batch().await {
-                        Ok(Some(batch)) => {
-                            let events = batch.into_iter().map(Into::into).collect();
-                            if batch_tx.send(Ok(events)).await.is_err() {
+                let mut reader_task = corvid_async::task::spawn(async move {
+                    loop {
+                        match stream.next_batch().await {
+                            Ok(Some(batch)) => {
+                                let events = batch.into_iter().map(Into::into).collect();
+                                if batch_tx.send(Ok(events)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = batch_tx.send(Err(SdkError::from_anyhow(err))).await;
                                 break;
                             }
                         }
-                        Ok(None) => break,
-                        Err(err) => {
-                            let _ = batch_tx.send(Err(SdkError::from_anyhow(err))).await;
-                            break;
-                        }
                     }
+                });
+                corvid_async::select! {
+                    _ = cancel_rx.recv() => {
+                        reader_task.abort();
+                        let _ = reader_task.await;
+                    }
+                    _ = &mut reader_task => {}
                 }
             });
         })
@@ -295,6 +311,7 @@ impl HubClient {
 pub struct HubSubscription {
     initial: Vec<HubEvent>,
     rx: async_channel::Receiver<Result<Vec<HubEvent>, SdkError>>,
+    _cancel_tx: async_channel::Sender<()>,
 }
 
 impl HubSubscription {

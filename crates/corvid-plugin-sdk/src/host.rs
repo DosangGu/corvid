@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use compio::io::util::Splittable;
 use compio::time::timeout;
-use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission, connect_extension};
+use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AgentRestoreMode, CallService, FocusDesktopTarget, HubAcknowledgeAttention, HubFocusAgent,
@@ -119,15 +119,16 @@ impl HostClient {
             .collect();
 
         let (cmd_tx, cmd_rx) = async_channel::bounded::<Outbound>(32);
-        let (stage_tx, stage_rx) = async_channel::unbounded::<HostEvent>();
+        let (stage_tx, stage_rx) = async_channel::bounded::<HostEvent>(256);
         let (event_tx, event_rx) = async_channel::bounded::<HostEvent>(64);
         let (ready_tx, ready_rx) =
             async_channel::bounded::<Result<(Vec<PluginPermission>, bool), SdkError>>(1);
 
         corvid_async::task::worker("corvid-sdk-host", move |runtime| {
             runtime.block_on(async move {
+                let stage_rx_for_forward = stage_rx.clone();
                 let mut forward_task = corvid_async::task::spawn(async move {
-                    while let Ok(ev) = stage_rx.recv().await {
+                    while let Ok(ev) = stage_rx_for_forward.recv().await {
                         if event_tx.send(ev).await.is_err() {
                             break;
                         }
@@ -142,6 +143,7 @@ impl HostClient {
                     auth_token,
                     cmd_rx,
                     stage_tx_ref,
+                    stage_rx,
                     &ready_tx,
                 )
                 .await
@@ -1097,11 +1099,15 @@ async fn run_host_session(
     auth_token: Option<String>,
     cmd_rx: async_channel::Receiver<Outbound>,
     event_tx: async_channel::Sender<HostEvent>,
+    event_rx: async_channel::Receiver<HostEvent>,
     ready_tx: &async_channel::Sender<Result<(Vec<PluginPermission>, bool), SdkError>>,
 ) -> Result<(), SdkError> {
-    let stream = connect_extension(runtime_dir)
-        .await
-        .map_err(|e| SdkError::Connection(e.to_string()))?;
+    let stream = corvid_protocol::local::connect_runtime(
+        runtime_dir,
+        corvid_protocol::local::LocalRole::Extension,
+    )
+    .await
+    .map_err(|e| SdkError::Connection(e.to_string()))?;
     let (read, write) = stream.split();
     let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
         .await
@@ -1189,20 +1195,28 @@ async fn run_host_session(
     let mut next_req: u64 = 1;
 
     loop {
-        corvid_async::select! {
-            _ = compio::time::sleep(Duration::from_secs(1)) => {
-                let now = Instant::now();
-                let expired_ids: Vec<String> = pending
-                    .iter()
-                    .filter(|(_, (deadline, _))| now >= *deadline)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in expired_ids {
-                    if let Some((_, reply)) = pending.remove(&id) {
-                        let _ = reply.try_send(Err(SdkError::Timeout));
-                    }
-                }
+        let now = Instant::now();
+        let expired_ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, (deadline, _))| now >= *deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_ids {
+            if let Some((_, reply)) = pending.remove(&id) {
+                let _ = reply.try_send(Err(SdkError::Timeout));
             }
+        }
+        let next_deadline = pending.values().map(|(deadline, _)| *deadline).min();
+        let timeout_sleep = async {
+            if let Some(deadline) = next_deadline {
+                corvid_async::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        corvid_async::select! {
+            _ = timeout_sleep => {}
             incoming = in_rx.recv() => {
                 let Ok(Some(env)) = incoming else {
                     break;
@@ -1226,9 +1240,13 @@ async fn run_host_session(
 
                 match env.body {
                     Some(Body::InvokePluginAction(act)) => {
-                        let _ = event_tx.try_send(HostEvent::ActionInvoked {
-                            action_id: act.action_id,
-                        });
+                        stage_event(
+                            &event_tx,
+                            &event_rx,
+                            HostEvent::ActionInvoked {
+                                action_id: act.action_id,
+                            },
+                        );
                     }
                     Some(Body::OpenPluginSurface(open)) => {
                         let ack = session.envelope(
@@ -1236,11 +1254,17 @@ async fn run_host_session(
                             Body::PluginSurfaceOpened(PluginSurfaceOpened {}),
                         );
                         let _ = writer.envelope(&ack).await;
-                        let _ = event_tx.try_send(HostEvent::OpenSurface {
-                            host_id: open.host_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                            controller_id: open.controller_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                            register_desktop: open.register_desktop,
-                        });
+                        stage_event(
+                            &event_tx,
+                            &event_rx,
+                            HostEvent::OpenSurface {
+                                host_id: open.host_id.and_then(|s| Uuid::parse_str(&s).ok()),
+                                controller_id: open
+                                    .controller_id
+                                    .and_then(|s| Uuid::parse_str(&s).ok()),
+                                register_desktop: open.register_desktop,
+                            },
+                        );
                     }
                     Some(Body::RetirePlugin(retire)) => {
                         let ack = session.envelope(
@@ -1248,36 +1272,54 @@ async fn run_host_session(
                             Body::PluginRetired(PluginRetired {}),
                         );
                         let _ = writer.envelope(&ack).await;
-                        let _ = event_tx.try_send(HostEvent::Retire {
-                            controller_id: retire.controller_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                        });
+                        stage_event(
+                            &event_tx,
+                            &event_rx,
+                            HostEvent::Retire {
+                                controller_id: retire
+                                    .controller_id
+                                    .and_then(|s| Uuid::parse_str(&s).ok()),
+                            },
+                        );
                         break;
                     }
                     Some(Body::ServiceCallRequest(req)) => {
-                        let _ = event_tx.try_send(HostEvent::ServiceCall(ServiceCall {
-                            call_id: req.call_id,
-                            caller_plugin_id: req.caller_plugin_id,
-                            service_id: req.service_id,
-                            method: req.method,
-                            payload_json: req.payload_json,
-                        }));
+                        stage_event(
+                            &event_tx,
+                            &event_rx,
+                            HostEvent::ServiceCall(ServiceCall {
+                                call_id: req.call_id,
+                                caller_plugin_id: req.caller_plugin_id,
+                                service_id: req.service_id,
+                                method: req.method,
+                                payload_json: req.payload_json,
+                            }),
+                        );
                     }
                     Some(Body::ServiceEventBatch(batch)) => {
                         for ev in batch.events {
-                            let _ = event_tx.try_send(HostEvent::ServiceEvent(ServiceEvent {
-                                service_id: ev.service_id,
-                                topic: ev.topic,
-                                payload_json: ev.payload_json,
-                                sequence: ev.sequence,
-                            }));
+                            stage_event(
+                                &event_tx,
+                                &event_rx,
+                                HostEvent::ServiceEvent(ServiceEvent {
+                                    service_id: ev.service_id,
+                                    topic: ev.topic,
+                                    payload_json: ev.payload_json,
+                                    sequence: ev.sequence,
+                                }),
+                            );
                         }
                     }
                     Some(Body::ServiceProviderChanged(changed)) => {
-                        let _ = event_tx.try_send(HostEvent::ServiceProviderChanged {
-                            service_id: changed.service_id,
-                            available: changed.available,
-                            provider_plugin_id: changed.provider_plugin_id,
-                        });
+                        stage_event(
+                            &event_tx,
+                            &event_rx,
+                            HostEvent::ServiceProviderChanged {
+                                service_id: changed.service_id,
+                                available: changed.available,
+                                provider_plugin_id: changed.provider_plugin_id,
+                            },
+                        );
                     }
                     Some(Body::HubEventBatch(batch)) => {
                         let events: Vec<HubEvent> = batch
@@ -1287,7 +1329,7 @@ async fn run_host_session(
                             .map(Into::into)
                             .collect();
                         if !events.is_empty() {
-                            let _ = event_tx.try_send(HostEvent::HubEvents(events));
+                            stage_event(&event_tx, &event_rx, HostEvent::HubEvents(events));
                         }
                     }
                     _ => {}
@@ -1346,4 +1388,17 @@ async fn run_host_session(
         drop(writer);
     }
     Ok(())
+}
+
+fn stage_event(
+    tx: &async_channel::Sender<HostEvent>,
+    rx: &async_channel::Receiver<HostEvent>,
+    event: HostEvent,
+) {
+    if let Err(async_channel::TrySendError::Full(ev)) = tx.try_send(event)
+        && matches!(ev, HostEvent::Retire { .. })
+    {
+        let _ = rx.try_recv();
+        let _ = tx.try_send(ev);
+    }
 }

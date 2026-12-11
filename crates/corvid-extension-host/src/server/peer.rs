@@ -100,6 +100,7 @@ pub(super) async fn serve_peer(
     let plugin_id = reg.plugin_id.clone();
     let generation = Uuid::new_v4();
     let (cmd_tx, cmd_rx) = async_channel::bounded(OUTBOUND_QUEUE_LIMIT);
+    let (retire_tx, retire_rx) = async_channel::bounded::<(Option<String>, bool)>(4);
     let (reply_tx, reply_rx) = async_channel::unbounded::<ReplyCommand>();
     enum RegistrationDecision {
         Accepted {
@@ -107,7 +108,7 @@ pub(super) async fn serve_peer(
             pending_actions: Vec<String>,
             cleanup_outbound: Vec<OutboundPair>,
             cleanup_replies: Vec<ReplyPair>,
-            replaced_peer_tx: Option<async_channel::Sender<OutboundCommand>>,
+            replaced_peer_retire_tx: Option<async_channel::Sender<(Option<String>, bool)>>,
         },
         Unauthorized,
         Disabled,
@@ -153,14 +154,15 @@ pub(super) async fn serve_peer(
                         PeerEntry {
                             generation,
                             tx: cmd_tx.clone(),
+                            retire_tx,
                             reply_tx: reply_tx.clone(),
                         },
                     );
-                    let (cleanup_outbound, cleanup_replies, replaced_peer_tx) =
+                    let (cleanup_outbound, cleanup_replies, replaced_peer_retire_tx) =
                         if let Some(old) = old_peer {
                             let (out, reps) =
                                 cleanup_peer_services(&mut inner, &plugin_id, old.generation);
-                            (out, reps, Some(old.tx))
+                            (out, reps, Some(old.retire_tx))
                         } else {
                             (Vec::new(), Vec::new(), None)
                         };
@@ -177,26 +179,26 @@ pub(super) async fn serve_peer(
                         pending_actions,
                         cleanup_outbound,
                         cleanup_replies,
-                        replaced_peer_tx,
+                        replaced_peer_retire_tx,
                     }
                 }
             }
         }
     };
-    let (granted, pending_actions, cleanup_outbound, cleanup_replies, replaced_peer_tx) =
+    let (granted, pending_actions, cleanup_outbound, cleanup_replies, replaced_peer_retire_tx) =
         match decision {
             RegistrationDecision::Accepted {
                 granted,
                 pending_actions,
                 cleanup_outbound,
                 cleanup_replies,
-                replaced_peer_tx,
+                replaced_peer_retire_tx,
             } => (
                 granted,
                 pending_actions,
                 cleanup_outbound,
                 cleanup_replies,
-                replaced_peer_tx,
+                replaced_peer_retire_tx,
             ),
             RegistrationDecision::Unauthorized => {
                 let fault = ProtocolFault::new(
@@ -247,11 +249,9 @@ pub(super) async fn serve_peer(
     for (tx, rep) in cleanup_replies {
         let _ = tx.try_send(rep);
     }
-    if let Some(old_tx) = replaced_peer_tx {
-        let _ = old_tx.try_send(OutboundCommand::Retire {
-            controller_id: None,
-            close_session: true,
-        });
+    if let Some(old_retire_tx) = replaced_peer_retire_tx {
+        let _ = old_retire_tx.try_send((None, true));
+        old_retire_tx.close();
     }
 
     send_reply(
@@ -287,6 +287,23 @@ pub(super) async fn serve_peer(
     let mut next_server_req: u64 = 1;
     loop {
         corvid_async::select! {
+            biased;
+            retire = retire_rx.recv() => {
+                let (controller_id, close_session) = match retire {
+                    Ok(pair) => pair,
+                    Err(_) => (None, true),
+                };
+                let req_id = format!("ext-host-{next_server_req}");
+                next_server_req += 1;
+                let body = Body::RetirePlugin(RetirePlugin {
+                    plugin_id: plugin_id.clone(),
+                    controller_id,
+                });
+                let _ = send_reply(&session, &mut writer, Some(req_id), body).await;
+                if close_session {
+                    break;
+                }
+            }
             incoming = in_rx.recv() => {
                 let Ok(Some(envelope)) = incoming else {
                     break;
@@ -358,20 +375,6 @@ pub(super) async fn serve_peer(
                         controller_id,
                         register_desktop,
                     }),
-                    OutboundCommand::Retire {
-                        controller_id,
-                        close_session,
-                    } => {
-                        let body = Body::RetirePlugin(RetirePlugin {
-                            plugin_id: plugin_id.clone(),
-                            controller_id,
-                        });
-                        send_reply(&session, &mut writer, Some(req_id), body).await?;
-                        if close_session {
-                            break;
-                        }
-                        continue;
-                    }
                     OutboundCommand::ServiceCall(req) => Body::ServiceCallRequest(req),
                     OutboundCommand::ServiceEvents(batch) => Body::ServiceEventBatch(batch),
                     OutboundCommand::HubEvents(batch) => Body::HubEventBatch(batch),

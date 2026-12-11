@@ -134,7 +134,6 @@ impl PluginSupervisor {
         &mut self,
         plugin: &DiscoveredPlugin,
         extension_runtime_dir: &Path,
-        hub_runtime_dir: Option<&Path>,
     ) -> Result<()> {
         let plugin_id = &plugin.manifest.id;
         if let Some(child) = self.children.get_mut(plugin_id) {
@@ -174,7 +173,6 @@ impl PluginSupervisor {
             .as_ref()
             .with_context(|| format!("plugin '{plugin_id}' has no executable entrypoint"))?;
 
-        let _ = hub_runtime_dir;
         let profile = match plugin.manifest.effective_sandbox_profile() {
             ManifestSandboxProfile::Strict => SandboxProfile::Strict,
             ManifestSandboxProfile::UiSurface => SandboxProfile::UiSurface,
@@ -261,7 +259,6 @@ impl PluginSupervisor {
         &mut self,
         registry: &ExtensionRegistry,
         extension_runtime_dir: &Path,
-        hub_runtime_dir: Option<&Path>,
     ) -> Vec<(String, anyhow::Error)> {
         self.reap_exited();
         let mut errors = Vec::new();
@@ -296,7 +293,7 @@ impl PluginSupervisor {
                     .manifest
                     .kind
                     .contains(&PluginKind::BackgroundService)
-                && let Err(err) = self.spawn_plugin(plugin, extension_runtime_dir, hub_runtime_dir)
+                && let Err(err) = self.spawn_plugin(plugin, extension_runtime_dir)
             {
                 errors.push((plugin.manifest.id.clone(), err));
             }
@@ -360,12 +357,10 @@ impl PluginSupervisor {
         &mut self,
         registry: &ExtensionRegistry,
         extension_runtime_dir: &Path,
-        hub_runtime_dir: Option<&Path>,
     ) -> Vec<(String, anyhow::Error)> {
         self.reconcile_with_grace(
             registry,
             extension_runtime_dir,
-            hub_runtime_dir,
             &HashSet::new(),
             Duration::ZERO,
         )
@@ -375,7 +370,6 @@ impl PluginSupervisor {
         &mut self,
         registry: &ExtensionRegistry,
         extension_runtime_dir: &Path,
-        hub_runtime_dir: Option<&Path>,
         grace_ids: &HashSet<String>,
         grace: Duration,
     ) -> Vec<(String, anyhow::Error)> {
@@ -388,7 +382,7 @@ impl PluginSupervisor {
             };
             self.stop_plugin_graceful(&id, item_grace);
         }
-        self.spawn_background_services(registry, extension_runtime_dir, hub_runtime_dir)
+        self.spawn_background_services(registry, extension_runtime_dir)
     }
 
     pub fn sandbox_statuses(&self) -> HashMap<String, SandboxStatus> {
@@ -608,7 +602,7 @@ mod tests {
             std::slice::from_ref(&plugins_dir),
         ));
         let mut supervisor = PluginSupervisor::default();
-        let errs = supervisor.reconcile(&reg, &dir.path().join("ext"), None);
+        let errs = supervisor.reconcile(&reg, &dir.path().join("ext"));
         assert!(errs.is_empty());
         assert_eq!(
             supervisor.spawn_history,

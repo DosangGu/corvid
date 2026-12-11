@@ -17,7 +17,7 @@ anyhow.workspace = true
 async-channel.workspace = true
 compio.workspace = true
 corvid-async.workspace = true
-corvid-extension-host.workspace = true
+corvid-extension-host = { workspace = true, default-features = false }
 corvid-hub.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 serde = { workspace = true, features = ["derive"] }
@@ -26,6 +26,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 tempfile.workspace = true
 
 [lints]

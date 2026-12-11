@@ -185,7 +185,10 @@ impl HubState {
 
     pub fn remove_host(&mut self, host_id: Uuid) -> Vec<HubEvent> {
         let mut events = Vec::new();
-        self.hosts.remove(&host_id);
+        if let Some(mut record) = self.hosts.remove(&host_id) {
+            record.connection = HostConnectionState::Offline;
+            events.push(HubEvent::HostStateChanged(record));
+        }
         let removed_agents: Vec<HubAgentKey> = self
             .agents
             .keys()
@@ -341,7 +344,7 @@ mod tests {
         assert_eq!(hub.hosts().len(), 2);
         assert_eq!(hub.agents(None).len(), 2);
         assert_eq!(hub.agents(Some(host_a)), vec![a_rec.clone()]);
-        assert_eq!(hub.agents(Some(host_b)), vec![b_rec]);
+        assert_eq!(hub.agents(Some(host_b)), vec![b_rec.clone()]);
 
         // Epoch rotation on host A removes old agent & attention and inserts new ones.
         let epoch_a2 = Uuid::new_v4();
@@ -359,5 +362,14 @@ mod tests {
         assert!(events.contains(&HubEvent::AgentRemoved(a_rec.key)));
         assert!(events.contains(&HubEvent::AgentUpserted(a_rec_v2)));
         assert!(events.contains(&HubEvent::AttentionRemoved(a_att.key)));
+
+        // Removing a host emits HostStateChanged(Offline) as well as removing its agents/attention.
+        let remove_events = hub.remove_host(host_b);
+        assert!(remove_events.iter().any(|ev| matches!(
+            ev,
+            HubEvent::HostStateChanged(rec)
+                if rec.host_id == host_b && rec.connection == HostConnectionState::Offline
+        )));
+        assert!(remove_events.contains(&HubEvent::AgentRemoved(b_rec.key)));
     }
 }

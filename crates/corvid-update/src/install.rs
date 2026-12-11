@@ -355,8 +355,8 @@ impl Installation {
         let product = self.package.product;
         #[cfg(windows)]
         {
-            let powershell =
-                crate::download::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe");
+            let powershell = corvid_protocol::windows::system_directory()?
+                .join(r"WindowsPowerShell\v1.0\powershell.exe");
             let mut command = download::command(powershell);
             command.env_remove("PSModulePath");
             command.args([

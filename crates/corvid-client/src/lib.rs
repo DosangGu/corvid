@@ -26,10 +26,7 @@ mod restore;
 mod runtime;
 mod snapshot;
 mod ssh_retry;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod tty;
-#[cfg(windows)]
-#[path = "tty/windows.rs"]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod tty;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod tty_colors;

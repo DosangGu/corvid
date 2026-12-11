@@ -36,6 +36,7 @@ struct RestoreSessionRpcRequest {
     mode: Option<RestoreSessionMode>,
 }
 
+pub const AI_AGENTS_PLUGIN_ID: &str = "corvid.ai-agents";
 pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
 pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
 pub const LAUNCH_AGENT_ACTION: &str = "launch_agent";
@@ -115,15 +116,23 @@ pub fn run_with_client_and_hub(
                                     let catalog = load_catalog(providers_bg.as_deref());
                                     guard.snapshot(&catalog, now_unix_ms())
                                 };
-                                if client_bg
-                                    .publish_service_event_json(
-                                        AI_AGENTS_SERVICE_ID,
-                                        TOPIC_AGENTS_UPDATED,
-                                        &initial_snapshot,
-                                    )
-                                    .is_err()
-                                {
-                                    break 'reconnect;
+                                match client_bg.publish_service_event_json(
+                                    AI_AGENTS_SERVICE_ID,
+                                    TOPIC_AGENTS_UPDATED,
+                                    &initial_snapshot,
+                                ) {
+                                    Ok(()) => {}
+                                    Err(
+                                        corvid_plugin_sdk::SdkError::Closed
+                                        | corvid_plugin_sdk::SdkError::Connection(_),
+                                    ) => {
+                                        break 'reconnect;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "corvid-ai-agents: transient error publishing initial snapshot: {err}"
+                                        );
+                                    }
                                 }
                             }
                             while !stop_bg.load(Ordering::Acquire) {
@@ -143,16 +152,25 @@ pub fn run_with_client_and_hub(
                                         Some(guard.snapshot(&catalog, now_unix_ms()))
                                     }
                                 };
-                                if let Some(snapshot) = snapshot
-                                    && client_bg
-                                        .publish_service_event_json(
-                                            AI_AGENTS_SERVICE_ID,
-                                            TOPIC_AGENTS_UPDATED,
-                                            &snapshot,
-                                        )
-                                        .is_err()
-                                {
-                                    break 'reconnect;
+                                if let Some(snapshot) = snapshot {
+                                    match client_bg.publish_service_event_json(
+                                        AI_AGENTS_SERVICE_ID,
+                                        TOPIC_AGENTS_UPDATED,
+                                        &snapshot,
+                                    ) {
+                                        Ok(()) => {}
+                                        Err(
+                                            corvid_plugin_sdk::SdkError::Closed
+                                            | corvid_plugin_sdk::SdkError::Connection(_),
+                                        ) => {
+                                            break 'reconnect;
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "corvid-ai-agents: transient error publishing snapshot: {err}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -415,6 +433,14 @@ fn handle_service_call(
                 }
             }
             "restore_session" => {
+                if call.caller_plugin_id != AI_AGENTS_PLUGIN_ID {
+                    client.respond_service_error(
+                        &call.call_id,
+                        "PermissionDenied",
+                        "restore_session cannot be delegated over service bus; callers must request action.restore_session directly",
+                    )?;
+                    return Ok(());
+                }
                 match serde_json::from_slice::<RestoreSessionRpcRequest>(&call.payload_json) {
                     Ok(req) => {
                         let sdk_req = RestoreSessionRequest {
@@ -632,26 +658,17 @@ mod tests {
         );
 
         let restore_ws = uuid::Uuid::new_v4().to_string();
-        let restore_resp: serde_json::Value = consumer
-            .call_service_json(
+        let restore_err = consumer
+            .call_service_json::<serde_json::Value, serde_json::Value>(
                 AI_SESSIONS_SERVICE_ID,
                 "restore_session",
                 &serde_json::json!({ "workspace_id": restore_ws }),
             )
-            .unwrap();
-        assert_eq!(restore_resp["ok"], true);
-        let mut saw_restore = false;
-        while let Ok(ev) = server_events.try_recv() {
-            if matches!(
-                ev,
-                corvid_extension_host::ExtensionHostEvent::SessionRestoreRequested(req)
-                    if req.workspace_id == restore_ws
-            ) {
-                saw_restore = true;
-                break;
-            }
-        }
-        assert!(saw_restore, "expected SessionRestoreRequested event");
+            .unwrap_err();
+        assert!(matches!(
+            restore_err,
+            corvid_plugin_sdk::SdkError::Protocol { ref code, .. } if code == "PermissionDenied"
+        ));
 
         handle.retire_plugin("corvid.ai-agents", None).unwrap();
         plugin_thread.join().unwrap();

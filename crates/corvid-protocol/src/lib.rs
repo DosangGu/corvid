@@ -25,6 +25,8 @@ pub mod reported_directory;
 mod session;
 pub mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod subprocess;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod upgrade;
 pub mod user_vars;
 
@@ -241,6 +243,23 @@ fn is_unsafe_char(ch: char) -> bool {
             ch,
             '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub fn is_endpoint_absent(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if cause.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) {
+            return true;
+        }
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                io_err.kind() == std::io::ErrorKind::NotFound
+                    || (cfg!(any(target_os = "linux", target_os = "macos"))
+                        && io_err.kind() == std::io::ErrorKind::ConnectionRefused)
+            })
+    })
 }
 
 #[cfg(test)]

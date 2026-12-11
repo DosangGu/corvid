@@ -1,6 +1,5 @@
 //! Reuse or retire the running Deck of a verified Unix controller.
 use std::fs::File;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -321,14 +320,7 @@ async fn inspect(
 ) -> Result<Option<(Client, platform::Peer)>> {
     let stream = match directory.connect(SocketRole::Presentation).await {
         Ok(stream) => stream,
-        Err(error)
-            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                )
-            }) =>
-        {
+        Err(error) if corvid_protocol::is_endpoint_absent(&error) => {
             return Ok(None);
         }
         Err(error) => return Err(error),

@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use compio::runtime::spawn;
@@ -215,13 +214,21 @@ pub(super) async fn handle_rpc(
                 }
                 Arc::clone(&inner.storage)
             };
-            match storage.get(plugin_id, &req.key) {
-                Ok(value) => Some(Body::PluginStorageResult(PluginStorageResult {
-                    found: value.is_some(),
-                    value,
-                })),
-                Err(fault) => Some(Body::Error(fault.into_wire())),
-            }
+            let plugin_id_owned = plugin_id.to_owned();
+            spawn_async_rpc(
+                handle,
+                plugin_id,
+                reply_tx,
+                request_id,
+                "corvid-plugin-storage",
+                move || match storage.get(&plugin_id_owned, &req.key) {
+                    Ok(value) => Ok(Body::PluginStorageResult(PluginStorageResult {
+                        found: value.is_some(),
+                        value,
+                    })),
+                    Err(fault) => Err(fault),
+                },
+            )
         }
         Body::PluginStorageSet(req) => {
             if !granted.contains(&PluginPermission::StoragePrivate) {
@@ -254,13 +261,21 @@ pub(super) async fn handle_rpc(
                 }
                 Arc::clone(&inner.storage)
             };
-            match storage.set(plugin_id, &req.key, &req.value) {
-                Ok(()) => Some(Body::PluginStorageResult(PluginStorageResult {
-                    found: true,
-                    value: None,
-                })),
-                Err(fault) => Some(Body::Error(fault.into_wire())),
-            }
+            let plugin_id_owned = plugin_id.to_owned();
+            spawn_async_rpc(
+                handle,
+                plugin_id,
+                reply_tx,
+                request_id,
+                "corvid-plugin-storage",
+                move || {
+                    storage.set(&plugin_id_owned, &req.key, &req.value)?;
+                    Ok(Body::PluginStorageResult(PluginStorageResult {
+                        found: true,
+                        value: None,
+                    }))
+                },
+            )
         }
         Body::PluginStorageDelete(req) => {
             if !granted.contains(&PluginPermission::StoragePrivate) {
@@ -293,13 +308,21 @@ pub(super) async fn handle_rpc(
                 }
                 Arc::clone(&inner.storage)
             };
-            match storage.delete(plugin_id, &req.key) {
-                Ok(found) => Some(Body::PluginStorageResult(PluginStorageResult {
-                    found,
-                    value: None,
-                })),
-                Err(fault) => Some(Body::Error(fault.into_wire())),
-            }
+            let plugin_id_owned = plugin_id.to_owned();
+            spawn_async_rpc(
+                handle,
+                plugin_id,
+                reply_tx,
+                request_id,
+                "corvid-plugin-storage",
+                move || {
+                    let found = storage.delete(&plugin_id_owned, &req.key)?;
+                    Ok(Body::PluginStorageResult(PluginStorageResult {
+                        found,
+                        value: None,
+                    }))
+                },
+            )
         }
         Body::PluginHttpRequest(req) => {
             if !granted.contains(&PluginPermission::NetHttp) {
@@ -337,6 +360,7 @@ pub(super) async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
+                plugin_id,
                 reply_tx,
                 request_id,
                 "corvid-http-proxy",
@@ -361,6 +385,7 @@ pub(super) async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
+                plugin_id,
                 reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
@@ -389,6 +414,7 @@ pub(super) async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
+                plugin_id,
                 reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
@@ -417,6 +443,7 @@ pub(super) async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
+                plugin_id,
                 reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
@@ -429,6 +456,8 @@ pub(super) async fn handle_rpc(
         }
         Body::ScmPrQueryRequest(req) => {
             let is_write = req.op == "review_comment";
+            // `scm.pr.write` is granted at plugin install/enable time; `req.confirmed`
+            // is a plugin-side safety latch rather than an interactive host UI prompt.
             if is_write && !req.confirmed {
                 return Some(Body::Error(
                     ProtocolFault::new(
@@ -455,6 +484,7 @@ pub(super) async fn handle_rpc(
             };
             spawn_async_rpc(
                 handle,
+                plugin_id,
                 reply_tx,
                 request_id,
                 "corvid-workspace-mediator",
@@ -983,12 +1013,12 @@ pub(super) async fn handle_rpc(
                 },
                 None => None,
             };
-            let mut agents: Vec<_> = hub
+            let raw_agents: Vec<_> = hub
                 .agents(filter)
                 .iter()
                 .map(hub_wire::agent_to_wire)
                 .collect();
-            agents.truncate(1024);
+            let agents = hub_wire::budget_agent_list(raw_agents, 1024);
             Some(Body::HubAgentList(HubAgentList { agents }))
         }
         Body::ListHubAttention(query) => {
@@ -1014,12 +1044,12 @@ pub(super) async fn handle_rpc(
                 },
                 None => None,
             };
-            let mut attention: Vec<_> = hub
+            let raw_attention: Vec<_> = hub
                 .attention(filter)
                 .iter()
                 .map(hub_wire::attention_to_wire)
                 .collect();
-            attention.truncate(1024);
+            let attention = hub_wire::budget_attention_list(raw_attention, 1024);
             Some(Body::HubAttentionList(HubAttentionList { attention }))
         }
         Body::HubFocusAgent(req) => {
@@ -1161,34 +1191,37 @@ pub(super) async fn handle_rpc(
 
             let (sub_id, mut rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
             let sub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(sub_id));
-            let mut initial_iter = initial.chunks(MAX_HUB_EVENTS_PER_BATCH);
-            let first_chunk = initial_iter
-                .next()
-                .map(|c| c.iter().map(hub_wire::event_to_wire).collect())
-                .unwrap_or_default();
-            for chunk in initial_iter {
-                let wire_batch = HubEventBatch {
-                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
-                };
-                let _ = cmd_tx.try_send(OutboundCommand::HubEvents(wire_batch));
-            }
+            let mut initial_batches =
+                hub_wire::chunk_hub_event_batches(&initial, MAX_HUB_EVENTS_PER_BATCH).into_iter();
+            let first_batch = initial_batches.next().unwrap_or_default();
+            let remaining_initial: Vec<HubEventBatch> = initial_batches.collect();
             let forward_tx = cmd_tx.clone();
             let forward_hub = hub.clone();
             let forward_topics = requested_topics.clone();
             let forward_sub_id = Arc::clone(&sub_id_cell);
             let forward_task = corvid_async::task::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                for wire_batch in remaining_initial {
+                    if forward_tx
+                        .send(OutboundCommand::HubEvents(wire_batch))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                while let Some(ev) = rx.recv().await {
                     match ev {
                         SubscriberEvent::Batch(batch) => {
-                            let wire_batch = HubEventBatch {
-                                events: batch.iter().map(hub_wire::event_to_wire).collect(),
-                            };
-                            if forward_tx
-                                .send(OutboundCommand::HubEvents(wire_batch))
-                                .await
-                                .is_err()
+                            for wire_batch in
+                                hub_wire::chunk_hub_event_batches(&batch, MAX_HUB_EVENTS_PER_BATCH)
                             {
-                                break;
+                                if forward_tx
+                                    .send(OutboundCommand::HubEvents(wire_batch))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         SubscriberEvent::Overflowed => {
@@ -1198,10 +1231,10 @@ pub(super) async fn handle_rpc(
                                 forward_hub.subscribe(&forward_topics, true);
                             forward_sub_id.store(new_id, std::sync::atomic::Ordering::Release);
                             rx = new_rx;
-                            for chunk in resync_initial.chunks(MAX_HUB_EVENTS_PER_BATCH) {
-                                let wire_batch = HubEventBatch {
-                                    events: chunk.iter().map(hub_wire::event_to_wire).collect(),
-                                };
+                            for wire_batch in hub_wire::chunk_hub_event_batches(
+                                &resync_initial,
+                                MAX_HUB_EVENTS_PER_BATCH,
+                            ) {
                                 if forward_tx
                                     .send(OutboundCommand::HubEvents(wire_batch))
                                     .await
@@ -1215,9 +1248,7 @@ pub(super) async fn handle_rpc(
                 }
             });
             *hub_sub = Some((hub, sub_id_cell, forward_task));
-            Some(Body::HubEventBatch(HubEventBatch {
-                events: first_chunk,
-            }))
+            Some(Body::HubEventBatch(first_batch))
         }
         _ => Some(Body::Error(
             ProtocolFault::new("UnsupportedCapability", "unsupported ExtensionHost RPC")
@@ -1290,38 +1321,62 @@ fn authorize_hub(
 }
 
 const MAX_INFLIGHT_BACKGROUND_RPCS: usize = 16;
+const MAX_INFLIGHT_BACKGROUND_RPCS_PER_PLUGIN: usize = 4;
 
-struct InflightGuard(Arc<AtomicUsize>);
+struct InflightGuard {
+    inner: Arc<Mutex<super::ServerInner>>,
+    plugin_id: String,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut inner = self.inner.lock().unwrap();
+        inner.inflight_bg_rpcs_global = inner.inflight_bg_rpcs_global.saturating_sub(1);
+        if let Some(count) = inner.inflight_bg_rpcs_by_plugin.get_mut(&self.plugin_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.inflight_bg_rpcs_by_plugin.remove(&self.plugin_id);
+            }
+        }
     }
 }
 
 fn spawn_async_rpc(
     handle: &ExtensionServerHandle,
+    plugin_id: &str,
     reply_tx: &async_channel::Sender<ReplyCommand>,
     request_id: Option<String>,
     thread_name: &str,
     op: impl FnOnce() -> Result<Body, ProtocolFault> + Send + 'static,
 ) -> Option<Body> {
-    let counter = Arc::clone(&handle.inner.lock().unwrap().inflight_bg_rpcs);
-    if counter
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_INFLIGHT_BACKGROUND_RPCS).then_some(n + 1)
-        })
-        .is_err()
     {
-        return Some(Body::Error(
-            ProtocolFault::new(
-                "ResourceExhausted",
-                "too many concurrent background plugin RPCs",
-            )
-            .into_wire(),
-        ));
+        let mut inner = handle.inner.lock().unwrap();
+        let per_plugin = inner
+            .inflight_bg_rpcs_by_plugin
+            .get(plugin_id)
+            .copied()
+            .unwrap_or(0);
+        if inner.inflight_bg_rpcs_global >= MAX_INFLIGHT_BACKGROUND_RPCS
+            || per_plugin >= MAX_INFLIGHT_BACKGROUND_RPCS_PER_PLUGIN
+        {
+            return Some(Body::Error(
+                ProtocolFault::new(
+                    "ResourceExhausted",
+                    "too many concurrent background plugin RPCs",
+                )
+                .into_wire(),
+            ));
+        }
+        inner.inflight_bg_rpcs_global += 1;
+        *inner
+            .inflight_bg_rpcs_by_plugin
+            .entry(plugin_id.to_owned())
+            .or_insert(0) += 1;
     }
-    let guard = InflightGuard(counter);
+    let guard = InflightGuard {
+        inner: Arc::clone(&handle.inner),
+        plugin_id: plugin_id.to_owned(),
+    };
     let tx = reply_tx.clone();
     if std::thread::Builder::new()
         .name(thread_name.to_owned())

@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -65,16 +64,7 @@ async fn remembered_runtime_reachable(path: PathBuf) -> bool {
 }
 
 pub fn daemon_missing(error: &anyhow::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if error.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) {
-        return true;
-    }
-
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        error.kind() == io::ErrorKind::NotFound
-            || (cfg!(any(target_os = "linux", target_os = "macos"))
-                && error.kind() == io::ErrorKind::ConnectionRefused)
-    })
+    corvid_protocol::is_endpoint_absent(error)
 }
 
 #[cfg(test)]

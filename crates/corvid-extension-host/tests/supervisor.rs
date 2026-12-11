@@ -50,9 +50,8 @@ fn spawns_plugin_with_env_vars_and_shuts_down() {
     let registry =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     let ext_dir = dir.path().join("ext");
-    let hub_dir = dir.path().join("hub");
     let mut supervisor = PluginSupervisor::default();
-    let errs = supervisor.spawn_background_services(&registry, &ext_dir, Some(&hub_dir));
+    let errs = supervisor.spawn_background_services(&registry, &ext_dir);
     assert!(errs.is_empty());
     assert!(supervisor.is_running("community.dummy"));
 
@@ -112,7 +111,7 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
     let mut supervisor = PluginSupervisor::default();
     assert!(
         supervisor
-            .reconcile(&reg_v1, &dir.path().join("ext"), None)
+            .reconcile(&reg_v1, &dir.path().join("ext"))
             .is_empty()
     );
     assert!(supervisor.is_running("community.dummy"));
@@ -127,7 +126,7 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     assert!(
         supervisor
-            .reconcile(&reg_v2, &dir.path().join("ext"), None)
+            .reconcile(&reg_v2, &dir.path().join("ext"))
             .is_empty()
     );
     for _ in 0..40 {
@@ -190,7 +189,7 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
     let mut supervisor = PluginSupervisor::with_scope(PluginScope::Remote);
     assert!(
         supervisor
-            .spawn_background_services(&reg, &dir.path().join("ext"), None)
+            .spawn_background_services(&reg, &dir.path().join("ext"))
             .is_empty()
     );
     assert!(supervisor.is_running("community.remote"));
@@ -252,7 +251,7 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
     let mut supervisor = PluginSupervisor::default();
     assert!(
         supervisor
-            .reconcile(&reg_v1, &dir.path().join("ext"), None)
+            .reconcile(&reg_v1, &dir.path().join("ext"))
             .is_empty()
     );
 
@@ -286,7 +285,7 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     assert!(
         supervisor
-            .reconcile(&reg_v2, &dir.path().join("ext"), None)
+            .reconcile(&reg_v2, &dir.path().join("ext"))
             .is_empty()
     );
 
@@ -347,7 +346,7 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
 
     let mut paused_errors = 0;
     for _ in 0..12 {
-        let errs = supervisor.spawn_background_services(&reg, &dir.path().join("ext"), None);
+        let errs = supervisor.spawn_background_services(&reg, &dir.path().join("ext"));
         paused_errors += errs.len();
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -357,7 +356,7 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
     );
     assert!(
         supervisor
-            .spawn_background_services(&reg, &dir.path().join("ext"), None)
+            .spawn_background_services(&reg, &dir.path().join("ext"))
             .is_empty()
     );
 
@@ -378,7 +377,7 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     assert!(
         supervisor
-            .reconcile(&reg_fixed, &dir.path().join("ext"), None)
+            .reconcile(&reg_fixed, &dir.path().join("ext"))
             .is_empty()
     );
     assert!(supervisor.is_running("community.crashy"));
@@ -443,7 +442,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     let mut supervisor = PluginSupervisor::default();
     assert!(
         supervisor
-            .reconcile(&reg_1, &dir.path().join("ext"), None)
+            .reconcile(&reg_1, &dir.path().join("ext"))
             .is_empty()
     );
 
@@ -471,7 +470,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     assert!(
         supervisor
-            .reconcile(&reg_2, &dir.path().join("ext"), None)
+            .reconcile(&reg_2, &dir.path().join("ext"))
             .is_empty()
     );
 
@@ -550,7 +549,7 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         std::slice::from_ref(&plugins_dir),
     ));
     let mut supervisor = PluginSupervisor::default();
-    let errs = supervisor.reconcile(&reg_both, &dir.path().join("ext"), None);
+    let errs = supervisor.reconcile(&reg_both, &dir.path().join("ext"));
     assert!(errs.is_empty());
     assert!(supervisor.is_running("corvid.z-provider"));
     assert!(supervisor.is_running("corvid.a-consumer"));
@@ -577,17 +576,17 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         discover_in_dirs(&[], std::slice::from_ref(&plugins_dir)),
         BTreeSet::from(["corvid.z-provider".to_owned()]),
     );
-    let errs_once = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"), None);
+    let errs_once = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"));
     assert_eq!(errs_once.len(), 1);
     assert_eq!(errs_once[0].0, "corvid.a-consumer");
     assert!(!supervisor.is_running("corvid.z-provider"));
     assert!(!supervisor.is_running("corvid.a-consumer"));
 
-    let errs_repeat = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"), None);
+    let errs_repeat = supervisor.reconcile(&reg_disabled, &dir.path().join("ext"));
     assert!(errs_repeat.is_empty());
 
     // Re-enable provider -> both start again.
-    let errs_re_enabled = supervisor.reconcile(&reg_both, &dir.path().join("ext"), None);
+    let errs_re_enabled = supervisor.reconcile(&reg_both, &dir.path().join("ext"));
     assert!(errs_re_enabled.is_empty());
     assert!(supervisor.is_running("corvid.z-provider"));
     assert!(supervisor.is_running("corvid.a-consumer"));

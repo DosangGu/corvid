@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use corvid_core::agent::Provider;
 
@@ -237,43 +235,23 @@ fn run_shell_env_probe(
     script: &str,
     timeout: Duration,
 ) -> Option<ShellEnvironment> {
-    let mut child = Command::new(shell)
-        .args([flag, script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout
-            .by_ref()
-            .take(PROBE_OUTPUT_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => {
-                let _ = reader.join();
-                return None;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(shell);
+    cmd.args([flag, script]);
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: None,
+            max_stdout: Some(PROBE_OUTPUT_LIMIT + 1),
+            max_stderr: None,
+            timeout,
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    let bytes = reader.join().ok()?;
-    extract_marked_env(&bytes)
+    extract_marked_env(&out.stdout)
 }
 
 fn extract_marked_env(bytes: &[u8]) -> Option<ShellEnvironment> {

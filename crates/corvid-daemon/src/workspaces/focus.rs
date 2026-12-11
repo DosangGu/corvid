@@ -450,7 +450,7 @@ mod tests {
     ) -> (Active, mpsc::Receiver<FocusDispatch>) {
         let (sender, receiver) = mpsc::channel(1);
         let active = workspaces
-            .attach(Uuid::new_v4(), attach_target(tab, None), sender, None, None)
+            .attach(Uuid::new_v4(), attach_target(tab, None), sender, None)
             .await
             .unwrap();
         (active, receiver)
@@ -491,7 +491,6 @@ mod tests {
                 attach_target(None, Some(run)),
                 sender.clone(),
                 None,
-                None,
             )
             .await
             .err()
@@ -506,7 +505,6 @@ mod tests {
                 attach_target(None, Some(Uuid::new_v4())),
                 sender.clone(),
                 None,
-                None,
             )
             .await
             .err()
@@ -519,13 +517,7 @@ mod tests {
         target.terminal.retire_view(target.route).await.unwrap();
         workspaces.release(target.route.client_id).await;
         let active = workspaces
-            .attach(
-                Uuid::new_v4(),
-                attach_target(None, Some(run)),
-                sender,
-                None,
-                None,
-            )
+            .attach(Uuid::new_v4(), attach_target(None, Some(run)), sender, None)
             .await
             .unwrap();
         assert_eq!(active.location, location);

@@ -24,7 +24,7 @@ uuid.workspace = true
 [dev-dependencies]
 async-channel.workspace = true
 compio.workspace = true
-corvid-extension-host.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 corvid-hub.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

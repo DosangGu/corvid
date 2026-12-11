@@ -22,18 +22,15 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 
+use super::TtyResetState;
+
 pub(crate) struct Tty {
     output_mode: u32,
     mouse: bool,
     input: RefCell<ConsoleInput>,
     input_handle: Arc<OwnedHandle>,
     input_wait: RefCell<Option<compio::runtime::Submit<WaitForConsoleInput>>>,
-    kitty_graphics: std::cell::Cell<bool>,
-    kitty_dnd: std::cell::Cell<bool>,
-    kitty_keyboard: std::cell::Cell<bool>,
-    focus_events: std::cell::Cell<bool>,
-    pointer_shape: std::cell::Cell<bool>,
-    alternate_screen: std::cell::Cell<bool>,
+    reset: TtyResetState,
 }
 
 impl Tty {
@@ -55,27 +52,27 @@ impl Tty {
     }
 
     pub(crate) fn enable_kitty_graphics(&self) {
-        self.kitty_graphics.set(true);
+        self.reset.enable_kitty_graphics();
     }
 
     pub(crate) fn enable_kitty_dnd(&self) {
-        self.kitty_dnd.set(true);
+        self.reset.enable_kitty_dnd();
     }
 
     pub(crate) fn set_kitty_keyboard_active(&self, active: bool) {
-        self.kitty_keyboard.set(active);
+        self.reset.set_kitty_keyboard_active(active);
     }
 
     pub(crate) fn set_focus_events_active(&self, active: bool) {
-        self.focus_events.set(active);
+        self.reset.set_focus_events_active(active);
     }
 
     pub(crate) fn set_pointer_shape_active(&self, active: bool) {
-        self.pointer_shape.set(active);
+        self.reset.set_pointer_shape_active(active);
     }
 
     pub(crate) fn set_alternate_screen_active(&self, active: bool) {
-        self.alternate_screen.set(active);
+        self.reset.set_alternate_screen_active(active);
     }
 
     pub(crate) fn enter(mouse: bool) -> Result<Self> {
@@ -96,12 +93,7 @@ impl Tty {
             input: RefCell::new(ConsoleInput::default()),
             input_handle,
             input_wait: RefCell::new(None),
-            kitty_graphics: std::cell::Cell::new(false),
-            kitty_dnd: std::cell::Cell::new(false),
-            kitty_keyboard: std::cell::Cell::new(false),
-            focus_events: std::cell::Cell::new(false),
-            pointer_shape: std::cell::Cell::new(false),
-            alternate_screen: std::cell::Cell::new(false),
+            reset: TtyResetState::default(),
         };
         enable_raw_mode()?;
         let input = io::stdin().as_raw_handle();
@@ -227,29 +219,7 @@ unsafe impl compio::driver::OpCode for WaitForConsoleInput {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        let mut reset = Vec::with_capacity(128);
-        reset.extend_from_slice(b"\x1b\\\x1b[?2026l");
-        if self.kitty_graphics.get() {
-            reset.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
-        }
-        if self.kitty_dnd.get() {
-            reset.extend_from_slice(b"\x1b]72;t=A\x1b\\");
-        }
-        if self.kitty_keyboard.get() {
-            reset.extend_from_slice(b"\x1b[=0;1u");
-        }
-        if self.focus_events.get() {
-            reset.extend_from_slice(b"\x1b[?1004l");
-        }
-        if self.pointer_shape.get() {
-            reset.extend_from_slice(b"\x1b]22;\x1b\\");
-        }
-        reset.extend_from_slice(
-            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[r",
-        );
-        if self.alternate_screen.get() {
-            reset.extend_from_slice(b"\x1b[?1049l");
-        }
+        let reset = self.reset.build_reset_sequence();
         let mut output = io::stdout().lock();
         let _ = output.write_all(&reset);
         let _ = output.flush();

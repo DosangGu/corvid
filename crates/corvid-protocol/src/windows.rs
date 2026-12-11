@@ -68,3 +68,20 @@ impl DaemonPipe {
         compio::time::timeout(COMMAND_TIMEOUT, pipe::open_scoped(self.prefix(), &instance)).await?
     }
 }
+
+pub fn system_directory() -> anyhow::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut directory = [0u16; 1024];
+    let len =
+        unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
+    anyhow::ensure!(
+        (1..directory.len()).contains(&len),
+        "Windows system directory is unavailable"
+    );
+    Ok(std::path::PathBuf::from(OsString::from_wide(
+        &directory[..len],
+    )))
+}

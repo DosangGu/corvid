@@ -35,7 +35,7 @@ nix = { workspace = true, features = ["fs", "poll", "term"] }
 [target.'cfg(windows)'.dependencies]
 crossterm = { workspace = true, features = ["events", "windows"] }
 windows-sys = { workspace = true, features = [
-    "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 

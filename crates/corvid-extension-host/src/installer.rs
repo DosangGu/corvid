@@ -294,38 +294,62 @@ pub fn list_installed_plugins(
         .collect())
 }
 
-pub fn enabled_dependents_of(
-    inventory: &[PluginInventoryRecord],
+pub(crate) fn enabled_dependents_from<'a, I>(
+    plugins: I,
     target_plugin_id: &str,
-) -> Vec<(String, Vec<String>)> {
-    let Some(target) = inventory.iter().find(|p| p.id == target_plugin_id) else {
+) -> Vec<(String, Vec<String>)>
+where
+    I: IntoIterator<
+        Item = (
+            &'a str,
+            bool,
+            &'a std::collections::BTreeSet<String>,
+            &'a std::collections::BTreeSet<String>,
+        ),
+    >,
+{
+    let items: Vec<_> = plugins.into_iter().collect();
+    let Some((_, _, target_provides, _)) =
+        items.iter().find(|(id, _, _, _)| *id == target_plugin_id)
+    else {
         return Vec::new();
     };
-    if target.provides.is_empty() {
+    if target_provides.is_empty() {
         return Vec::new();
     }
-    let remaining_provided: BTreeSet<&str> = inventory
+    let remaining_provided: BTreeSet<&str> = items
         .iter()
-        .filter(|p| p.enabled && p.id != target_plugin_id)
-        .flat_map(|p| p.provides.iter().map(String::as_str))
+        .filter(|(id, enabled, _, _)| *enabled && *id != target_plugin_id)
+        .flat_map(|(_, _, provides, _)| provides.iter().map(String::as_str))
         .collect();
-    let mut dependents: Vec<(String, Vec<String>)> = inventory
+    let mut dependents: Vec<(String, Vec<String>)> = items
         .iter()
-        .filter(|p| p.enabled && p.id != target_plugin_id)
-        .filter_map(|p| {
-            let missing: Vec<String> = p
-                .requires
+        .filter(|(id, enabled, _, _)| *enabled && *id != target_plugin_id)
+        .filter_map(|(id, _, _, requires)| {
+            let missing: Vec<String> = requires
                 .iter()
                 .filter(|req| {
-                    target.provides.contains(*req) && !remaining_provided.contains(req.as_str())
+                    target_provides.contains(*req) && !remaining_provided.contains(req.as_str())
                 })
                 .cloned()
                 .collect();
-            (!missing.is_empty()).then(|| (p.id.clone(), missing))
+            (!missing.is_empty()).then(|| ((*id).to_owned(), missing))
         })
         .collect();
     dependents.sort_by(|a, b| a.0.cmp(&b.0));
     dependents
+}
+
+pub fn enabled_dependents_of(
+    inventory: &[PluginInventoryRecord],
+    target_plugin_id: &str,
+) -> Vec<(String, Vec<String>)> {
+    enabled_dependents_from(
+        inventory
+            .iter()
+            .map(|p| (p.id.as_str(), p.enabled, &p.provides, &p.requires)),
+        target_plugin_id,
+    )
 }
 
 fn verify_archive_bytes(archive_bytes: &[u8], expected_sha256: &str) -> Result<()> {
@@ -413,6 +437,10 @@ fn extract_tar_stream<R: Read>(reader: R, dest: &Path) -> Result<()> {
 
 fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
+    ensure!(
+        archive.len() <= MAX_ARCHIVE_FILES * 2,
+        "plugin archive exceeds maximum entry count"
+    );
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
 
@@ -443,9 +471,9 @@ fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
             "plugin archive exceeds maximum of {MAX_ARCHIVE_FILES} files"
         );
         let size = entry.size();
-        total_bytes = total_bytes.saturating_add(size);
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_bytes);
         ensure!(
-            total_bytes <= MAX_EXTRACTED_BYTES,
+            size <= remaining,
             "plugin archive extracted size exceeds {MAX_EXTRACTED_BYTES} bytes"
         );
         let out_path = dest.join(&rel);
@@ -453,9 +481,10 @@ fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let mut out = fs::File::create(&out_path)?;
-        let mut limited = (&mut entry).take(MAX_EXTRACTED_BYTES.saturating_add(1));
+        let mut limited = (&mut entry).take(size.min(remaining).saturating_add(1));
         let copied = std::io::copy(&mut limited, &mut out)?;
         ensure!(copied == size, "plugin zip entry size mismatch");
+        total_bytes = total_bytes.saturating_add(copied);
     }
     Ok(())
 }
@@ -676,5 +705,23 @@ mod tests {
         let zip_bytes = zip_buf.into_inner();
         let zip_sha = sha256_hex(&zip_bytes);
         assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
+
+        // Lying entry size (claims 0 bytes, actually decompresses > 0 bytes) is rejected.
+        let mut lying_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut lying_buf);
+            writer
+                .start_file("a.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut writer, b"actual payload bytes").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut raw = lying_buf.into_inner();
+        let lfh = raw.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        raw[lfh + 22..lfh + 26].copy_from_slice(&0u32.to_le_bytes());
+        let cdh = raw.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        raw[cdh + 24..cdh + 28].copy_from_slice(&0u32.to_le_bytes());
+        let dest = tempfile::tempdir().unwrap();
+        assert!(extract_zip_stream(&raw, dest.path()).is_err());
     }
 }

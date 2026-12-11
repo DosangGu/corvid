@@ -14,12 +14,10 @@ use crate::manifest::{
 };
 use crate::permissions::PluginPermission;
 
-pub const ENV_PLUGIN_ID: &str = "CORVID_PLUGIN_ID";
-pub const ENV_PLUGIN_VERSION: &str = "CORVID_PLUGIN_VERSION";
-pub const ENV_EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
-pub const ENV_HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
-pub const ENV_PLUGIN_DATA_DIR: &str = "CORVID_PLUGIN_DATA_DIR";
-pub const ENV_PLUGIN_AUTH_TOKEN: &str = "CORVID_PLUGIN_AUTH_TOKEN";
+pub use crate::env::{
+    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR,
+    ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SpawnedMeta {

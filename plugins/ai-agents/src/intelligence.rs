@@ -252,11 +252,27 @@ pub struct AgentStateEngine {
     claims: NotificationClaimStore,
 }
 
+const MAX_PINNED_AGENTS: usize = 256;
+const MAX_SESSION_TITLE_BYTES: usize = 256;
+const AGENT_SNAPSHOT_BUDGET_BYTES: usize = 60 * 1024;
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
 impl AgentStateEngine {
     pub fn reset(&mut self) {
         self.hosts.clear();
         self.agents.clear();
         self.attention.clear();
+        self.pinned.clear();
     }
 
     pub fn apply_hub_events(&mut self, events: &[HubEvent]) -> bool {
@@ -316,7 +332,10 @@ impl AgentStateEngine {
     }
 
     pub fn pin(&mut self, key: AgentKey) -> bool {
-        if self.pinned.contains(&key) {
+        let exists = self
+            .agents
+            .contains_key(&(key.host_id, key.epoch, key.agent_run_id));
+        if !exists || self.pinned.contains(&key) || self.pinned.len() >= MAX_PINNED_AGENTS {
             return false;
         }
         self.pinned.push(key);
@@ -409,7 +428,10 @@ impl AgentStateEngine {
                     unseen_attention,
                     latest_unseen_attention_id: latest_alert.map(|(_, id)| id.to_owned()),
                     terminal_available: agent.terminal_available,
-                    session_title: agent.session_title.clone(),
+                    session_title: agent
+                        .session_title
+                        .as_deref()
+                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
                     last_observed_unix_ms: agent.last_observed_unix_ms,
                     response_observed_unix_ms: agent.response_observed_unix_ms,
                     pinned: pin_index.is_some(),
@@ -444,18 +466,39 @@ impl AgentStateEngine {
                     created_unix_ms: att.created_unix_ms,
                     provider_id: provider_meta.provider_id,
                     provider_display_name: provider_meta.display_name,
-                    session_title: att.session_title.clone(),
+                    session_title: att
+                        .session_title
+                        .as_deref()
+                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
                 }
             })
             .collect();
         attention.sort_by_key(|a| std::cmp::Reverse(a.created_unix_ms));
 
-        AgentSnapshot {
+        let mut snapshot = AgentSnapshot {
             hosts: self.hosts.values().cloned().collect(),
             agents: agents.into_iter().map(|(_, _, _, _, item)| item).collect(),
             attention,
             generated_unix_ms: now_unix_ms,
+        };
+        while serde_json::to_vec(&snapshot)
+            .is_ok_and(|bytes| bytes.len() > AGENT_SNAPSHOT_BUDGET_BYTES)
+        {
+            if !snapshot.attention.is_empty() {
+                let drop_count = (snapshot.attention.len() / 4).max(1);
+                let keep = snapshot.attention.len().saturating_sub(drop_count);
+                snapshot.attention.truncate(keep);
+            } else if !snapshot.agents.is_empty() {
+                let drop_count = (snapshot.agents.len() / 4).max(1);
+                let keep = snapshot.agents.len().saturating_sub(drop_count);
+                snapshot.agents.truncate(keep);
+            } else if !snapshot.hosts.is_empty() {
+                snapshot.hosts.pop();
+            } else {
+                break;
+            }
         }
+        snapshot
     }
 }
 
@@ -463,6 +506,60 @@ impl AgentStateEngine {
 mod tests {
     use super::*;
     use crate::providers::ProviderCatalogEntry;
+
+    #[test]
+    fn pin_rejects_nonexistent_and_enforces_cap_and_snapshot_budget() {
+        let mut engine = AgentStateEngine::default();
+        let host_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let missing = AgentKey {
+            host_id,
+            epoch,
+            agent_run_id: Uuid::new_v4(),
+        };
+        assert!(!engine.pin(missing));
+
+        let mut events = vec![HubEvent::HostStateChanged(HostInfo {
+            host_id,
+            label: "h1".into(),
+            connection: HostConnection::Ready,
+            epoch: Some(epoch),
+            sequence: 1,
+        })];
+        let mut keys = Vec::new();
+        for i in 0..300 {
+            let run_id = Uuid::new_v4();
+            let key = AgentKey {
+                host_id,
+                epoch,
+                agent_run_id: run_id,
+            };
+            keys.push(key);
+            events.push(HubEvent::AgentUpserted(AgentInfo {
+                key,
+                terminal_id: Uuid::new_v4(),
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_id: Uuid::new_v4(),
+                provider_id: "claude".into(),
+                badge: AgentBadge::Working,
+                pending_requests: 0,
+                unverified_requests: 0,
+                terminal_available: true,
+                session_title: Some(format!("session-{i}-{}", "x".repeat(512))),
+                last_observed_unix_ms: Some(1000 + i as u64),
+                response_observed_unix_ms: None,
+            }));
+        }
+        engine.apply_hub_events(&events);
+        for (idx, key) in keys.iter().enumerate() {
+            let expected = idx < MAX_PINNED_AGENTS;
+            assert_eq!(engine.pin(*key), expected);
+        }
+        let snapshot = engine.snapshot(&ProviderCatalog::default(), 2000);
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert!(bytes.len() <= AGENT_SNAPSHOT_BUDGET_BYTES);
+    }
     use corvid_core::agent::ProviderId;
     use corvid_plugin_sdk::AttentionKey;
 

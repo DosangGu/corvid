@@ -201,25 +201,7 @@ pub fn check_system_openssh() -> Result<()> {
 
 #[cfg(windows)]
 fn system_openssh() -> Result<PathBuf> {
-    Ok(system_directory()?.join(r"OpenSSH\ssh.exe"))
-}
-
-#[cfg(windows)]
-fn system_directory() -> Result<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut directory = [0; 1024];
-    // The buffer is writable for the supplied number of UTF-16 code units.
-    let len =
-        unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
-    ensure!(
-        (1..directory.len()).contains(&len),
-        "Windows system directory is unavailable"
-    );
-    Ok(PathBuf::from(OsString::from_wide(&directory[..len])))
+    Ok(corvid_protocol::windows::system_directory()?.join(r"OpenSSH\ssh.exe"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

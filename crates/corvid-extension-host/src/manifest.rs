@@ -142,16 +142,34 @@ impl PluginManifest {
     }
 
     pub fn load_from_file(path: &Path, expected_trust: PluginTrust) -> Result<Self> {
-        let meta = std::fs::metadata(path)
+        use std::io::Read as _;
+
+        let link_meta = std::fs::symlink_metadata(path)
             .with_context(|| format!("failed to stat manifest {}", path.display()))?;
+        ensure!(
+            !link_meta.file_type().is_symlink() && link_meta.file_type().is_file(),
+            "plugin manifest must be a regular non-symlink file"
+        );
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open manifest {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat opened manifest {}", path.display()))?;
         ensure!(meta.is_file(), "plugin manifest must be a regular file");
         ensure!(
             meta.len() <= MAX_MANIFEST_BYTES,
             "plugin manifest exceeds {} bytes",
             MAX_MANIFEST_BYTES
         );
-        let bytes = std::fs::read(path)
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_BYTES as usize));
+        file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed to read manifest {}", path.display()))?;
+        ensure!(
+            bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+            "plugin manifest exceeds {} bytes",
+            MAX_MANIFEST_BYTES
+        );
         let mut manifest: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid plugin manifest JSON in {}", path.display()))?;
         // Never allow a user-installed manifest to elevate itself to Bundled trust.
@@ -670,5 +688,14 @@ pub(crate) mod tests {
             r#""min_corvid_version": "99.0.0""#,
         );
         assert!(write("future-min.json", &future_min).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.json");
+            std::fs::write(&target, valid_consumer).unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(PluginManifest::load_from_file(&link, PluginTrust::User).is_err());
+        }
     }
 }
