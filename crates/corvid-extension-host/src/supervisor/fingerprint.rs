@@ -38,7 +38,15 @@ pub struct ExecutableFingerprint {
 }
 
 pub fn executable_fingerprint(path: &Path, max_hash_bytes: u64) -> Option<ExecutableFingerprint> {
-    let meta = std::fs::metadata(path).ok()?;
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let len = meta.len();
     let mtime_nanos = meta
         .modified()
@@ -50,8 +58,8 @@ pub fn executable_fingerprint(path: &Path, max_hash_bytes: u64) -> Option<Execut
         use std::os::unix::fs::MetadataExt;
         (meta.ctime(), meta.ctime_nsec(), meta.ino())
     };
-    let sha256 = if meta.is_file() && len <= max_hash_bytes {
-        hash_file_sha256(path).ok()
+    let sha256 = if len <= max_hash_bytes {
+        hash_file_sha256(file, max_hash_bytes).ok().flatten()
     } else {
         None
     };
@@ -68,18 +76,40 @@ pub fn executable_fingerprint(path: &Path, max_hash_bytes: u64) -> Option<Execut
     })
 }
 
-fn hash_file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)?;
+fn hash_file_sha256(file: std::fs::File, max_hash_bytes: u64) -> std::io::Result<Option<[u8; 32]>> {
+    let mut limited = file.take(max_hash_bytes.saturating_add(1));
     let mut hasher = Sha256::new();
+    let mut total = 0u64;
     let mut buf = [0u8; 16384];
     loop {
-        let read = file.read(&mut buf)?;
+        let read = limited.read(&mut buf)?;
         if read == 0 {
             break;
         }
+        total = total.saturating_add(read as u64);
+        if total > max_hash_bytes {
+            return Ok(None);
+        }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher.finalize().into())
+    Ok(Some(hasher.finalize().into()))
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
 }
 
 pub fn store_fingerprint(
@@ -89,8 +119,7 @@ pub fn store_fingerprint(
 ) -> StoreFingerprint {
     let state_bytes = state_dir.and_then(|dir| {
         let path = PluginStoreState::state_path(dir);
-        let meta = std::fs::metadata(&path).ok()?;
-        (meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES).then(|| std::fs::read(&path).ok())?
+        read_bounded_regular_file(&path, MAX_MANIFEST_BYTES)
     });
 
     let mut entries = Vec::new();
@@ -100,7 +129,11 @@ pub fn store_fingerprint(
         };
         let mut children: Vec<PathBuf> = read_dir
             .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_dir())
+            .filter(|path| {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            })
             .collect();
         children.sort();
         for child in children {
@@ -112,14 +145,12 @@ pub fn store_fingerprint(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let manifest_path = child.join("plugin.json");
-            let manifest_bytes = std::fs::metadata(&manifest_path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_MANIFEST_BYTES)
-                .and_then(|_| std::fs::read(&manifest_path).ok());
+            let manifest_bytes = read_bounded_regular_file(&manifest_path, MAX_MANIFEST_BYTES);
 
             let executable_fp = manifest_bytes
                 .as_deref()
                 .and_then(|bytes| serde_json::from_slice::<PluginManifest>(bytes).ok())
+                .filter(|manifest| manifest.validate().is_ok())
                 .and_then(|manifest| resolve_entrypoint(&child, &manifest.entrypoint))
                 .and_then(|path| executable_fingerprint(&path, FINGERPRINT_HASH_LIMIT_BYTES));
 

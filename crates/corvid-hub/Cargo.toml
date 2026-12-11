@@ -18,6 +18,7 @@ async-channel.workspace = true
 compio.workspace = true
 corvid-async.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
+prost.workspace = true
 serde.workspace = true
 uuid.workspace = true
 

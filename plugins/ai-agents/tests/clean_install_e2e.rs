@@ -168,7 +168,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     let mut supervisor = PluginSupervisor::with_scope(PluginScope::Local);
     supervisor.set_extension_handle(ext_handle.clone());
-    let spawn_errors = supervisor.spawn_background_services(&registry, &ext_dir, Some(&hub_dir));
+    let spawn_errors = supervisor.spawn_background_services(&registry, &ext_dir);
     assert!(
         spawn_errors.is_empty(),
         "unexpected spawn errors: {spawn_errors:?}"

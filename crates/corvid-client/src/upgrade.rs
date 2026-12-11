@@ -1,4 +1,3 @@
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -61,14 +60,7 @@ async fn request_upgrade(
     }
     let mut connection = match local_wire(runtime, PeerRole::Upgrade, required, None).await {
         Ok(connection) => connection,
-        Err(error)
-            if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                )
-            }) =>
-        {
+        Err(error) if corvid_protocol::is_endpoint_absent(&error) => {
             bail!(ProtocolFault::new(
                 "UnsupportedCapability",
                 "this daemon requires a manual restart. Close live terminals, then restart it with its service manager or the updated binary"

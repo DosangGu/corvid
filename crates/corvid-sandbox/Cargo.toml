@@ -10,7 +10,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "OS-level process sandboxing for Corvid plugin workers"
-publish = false
+publish = ["crates-io"]
 
 [dependencies]
 anyhow.workspace = true

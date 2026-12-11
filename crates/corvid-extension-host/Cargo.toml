@@ -14,7 +14,16 @@ publish = ["crates-io"]
 
 [features]
 default = ["host-runtime"]
+installer = [
+    "dep:flate2",
+    "dep:hex",
+    "dep:sha2",
+    "dep:tar",
+    "dep:url",
+    "dep:zip",
+]
 plugin-runtime = [
+    "installer",
     "dep:async-channel",
     "dep:compio",
     "dep:corvid-async",
@@ -42,17 +51,17 @@ corvid-hub = { workspace = true, optional = true }
 corvid-presentation = { workspace = true, optional = true }
 corvid-protocol.workspace = true
 corvid-sandbox = { workspace = true, optional = true }
-flate2.workspace = true
-hex.workspace = true
+flate2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-tar.workspace = true
+sha2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
 tempfile.workspace = true
-url.workspace = true
+url = { workspace = true, optional = true }
 uuid.workspace = true
-zip.workspace = true
+zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,8 +1,9 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
+use corvid_protocol::subprocess::{RunError, RunOptions, run_bounded};
 use corvid_protocol::wire::{PluginHttpHeader, PluginHttpRequest, PluginHttpResponse};
 use corvid_protocol::{ProtocolFault, sanitize_fault_message};
 use url::Url;
@@ -210,18 +211,25 @@ pub fn execute_http_proxy(
         )
     })?;
     let headers_path = temp_dir.path().join("headers.txt");
+    let req_headers_path = temp_dir.path().join("req-headers.txt");
+    write_request_headers_file(&req_headers_path, &req.headers)?;
 
     let resolve_pin = match pinned_ip {
         IpAddr::V4(v4) => format!("{host}:443:{v4}"),
         IpAddr::V6(v6) => format!("{host}:443:[{v6}]"),
     };
 
-    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    let curl_bin = corvid_protocol::windows::system_directory()
+        .map(|dir| dir.join("curl.exe"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("curl.exe"));
+    #[cfg(not(windows))]
+    let curl_bin = std::path::PathBuf::from("curl");
+
+    let mut req_header_arg = std::ffi::OsString::from("@");
+    req_header_arg.push(&req_headers_path);
+
+    let mut cmd = Command::new(curl_bin);
     cmd.args([
         "--disable",
         "--globoff",
@@ -242,109 +250,47 @@ pub fn execute_http_proxy(
         "--request",
         &req.method,
         "--header",
-        "Expect:",
-        "--dump-header",
     ])
+    .arg(req_header_arg)
+    .arg("--dump-header")
     .arg(&headers_path);
 
-    for h in &req.headers {
-        let header_arg = if h.value.is_empty() {
-            format!("{};", h.name.trim())
-        } else {
-            format!("{}: {}", h.name.trim(), h.value)
-        };
-        cmd.arg("--header").arg(header_arg);
-    }
     if !req.body.is_empty() {
         cmd.args(["--data-binary", "@-"]);
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
     }
     cmd.arg(url.as_str());
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|err| {
-        ProtocolFault::new(
+    let output = run_bounded(
+        cmd,
+        RunOptions {
+            stdin: (!req.body.is_empty()).then_some(req.body.as_slice()),
+            max_stdout: Some(MAX_HTTP_RESPONSE_BODY_BYTES + 1),
+            max_stderr: Some(16 * 1024),
+            timeout: Duration::from_millis(u64::from(timeout_ms).saturating_add(2_000)),
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .map_err(|err| match err {
+        RunError::Spawn(err) => ProtocolFault::new(
             "NetworkError",
             &sanitize_fault_message(&format!("failed to start curl: {err}")),
-        )
+        ),
+        RunError::TimedOut => ProtocolFault::new("Timeout", "HTTP proxy request timed out"),
+        RunError::Wait(err) => ProtocolFault::new(
+            "NetworkError",
+            &sanitize_fault_message(&format!("HTTP proxy wait failed: {err}")),
+        ),
     })?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe
-                .take((MAX_HTTP_RESPONSE_BODY_BYTES as u64).saturating_add(1))
-                .read_to_end(&mut out);
-        }
-        out
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut err = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(16 * 1024).read_to_end(&mut err);
-        }
-        err
-    });
-    let stdin_handle = if !req.body.is_empty() {
-        let stdin_pipe = child.stdin.take();
-        let req_body = req.body.clone();
-        Some(std::thread::spawn(move || {
-            if let Some(mut stdin) = stdin_pipe {
-                let _ = stdin.write_all(&req_body);
-            }
-        }))
-    } else {
-        None
-    };
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64 + 2_000);
-    let child_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ProtocolFault::new(
-                    "Timeout",
-                    "HTTP proxy request timed out",
-                ));
-            }
-            Err(err) => {
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ProtocolFault::new(
-                    "NetworkError",
-                    &sanitize_fault_message(&format!("HTTP proxy wait failed: {err}")),
-                ));
-            }
-        }
-    };
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-
-    let body = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let body = output.stdout;
+    let stderr_bytes = output.stderr;
     if body.len() > MAX_HTTP_RESPONSE_BODY_BYTES {
         return Err(ProtocolFault::new(
             "NetworkError",
             "HTTP response body exceeded limit",
         ));
     }
-    if !child_status.success() {
+    if !output.status.success() {
         let err_msg = sanitize_fault_message(&String::from_utf8_lossy(&stderr_bytes));
         return Err(ProtocolFault::new("NetworkError", &err_msg));
     }
@@ -379,6 +325,45 @@ pub fn execute_http_proxy(
         headers,
         body,
     })
+}
+
+fn write_request_headers_file(
+    path: &std::path::Path,
+    headers: &[PluginHttpHeader],
+) -> Result<(), ProtocolFault> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        ProtocolFault::new(
+            "NetworkError",
+            &sanitize_fault_message(&format!("failed to create request headers file: {err}")),
+        )
+    })?;
+    writeln!(file, "Expect:").map_err(|err| {
+        ProtocolFault::new(
+            "NetworkError",
+            &sanitize_fault_message(&format!("failed to write request headers file: {err}")),
+        )
+    })?;
+    for h in headers {
+        let line = if h.value.is_empty() {
+            format!("{};", h.name.trim())
+        } else {
+            format!("{}: {}", h.name.trim(), h.value)
+        };
+        writeln!(file, "{line}").map_err(|err| {
+            ProtocolFault::new(
+                "NetworkError",
+                &sanitize_fault_message(&format!("failed to write request headers file: {err}")),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn parse_final_http_response_headers(

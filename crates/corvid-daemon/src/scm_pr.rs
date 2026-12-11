@@ -1,7 +1,7 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use corvid_protocol::wire::{ScmPrQueryRequest, ScmPrQueryResponse};
 use corvid_protocol::{MAX_SCM_OUTPUT_BYTES, ProtocolFault, sanitize_fault_message};
@@ -73,6 +73,9 @@ fn validate_scm_request(req: &ScmPrQueryRequest) -> Result<Vec<String>, Protocol
                 _ => unreachable!(),
             })
         }
+        // Note: `scm.pr.write` is granted at plugin install/enable time.
+        // `req.confirmed` is a plugin-side acknowledgement safety latch (not an
+        // interactive host UI prompt).
         "review_comment" => {
             if !req.confirmed {
                 return Err(ProtocolFault::new(
@@ -119,105 +122,42 @@ pub(crate) fn query_scm_pr(
     let is_write = req.op == "review_comment";
 
     let mut cmd = Command::new("gh");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.current_dir(root)
-        .args(&argv)
-        .stdin(if is_write {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(root).args(&argv);
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(ProtocolFault::new(
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: is_write
+                .then(|| req.body_text.as_deref().map(str::as_bytes))
+                .flatten(),
+            max_stdout: Some(MAX_SCM_OUTPUT_BYTES + 1),
+            max_stderr: Some(MAX_SCM_STDERR_BYTES),
+            timeout: GH_TIMEOUT,
+            poll_interval: Duration::from_millis(15),
+        },
+    )
+    .map_err(|err| match err {
+        corvid_protocol::subprocess::RunError::Spawn(err) if err.kind() == ErrorKind::NotFound => {
+            ProtocolFault::new(
                 "UnsupportedCapability",
                 "gh CLI is not installed on target host",
-            ));
+            )
         }
-        Err(err) => {
-            return Err(ProtocolFault::new(
-                "Internal",
-                &sanitize_fault_message(&format!("spawning gh failed: {err}")),
-            ));
+        corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("spawning gh failed: {err}")),
+        ),
+        corvid_protocol::subprocess::RunError::TimedOut => {
+            ProtocolFault::new("Timeout", "gh command timed out on target host")
         }
-    };
+        corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("waiting for gh failed: {err}")),
+        ),
+    })?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe
-                .take((MAX_SCM_OUTPUT_BYTES as u64).saturating_add(1))
-                .read_to_end(&mut out);
-        }
-        out
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut err = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_SCM_STDERR_BYTES as u64).read_to_end(&mut err);
-        }
-        err
-    });
-    let stdin_handle = if is_write {
-        let stdin_pipe = child.stdin.take();
-        let body = req.body_text.clone();
-        Some(std::thread::spawn(move || {
-            if let (Some(mut stdin), Some(body)) = (stdin_pipe, body) {
-                let _ = stdin.write_all(body.as_bytes());
-            }
-        }))
-    } else {
-        None
-    };
-
-    let deadline = Instant::now() + GH_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ProtocolFault::new(
-                    "Timeout",
-                    "gh command timed out on target host",
-                ));
-            }
-            Err(err) => {
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ProtocolFault::new(
-                    "Internal",
-                    &sanitize_fault_message(&format!("waiting for gh failed: {err}")),
-                ));
-            }
-        }
-    };
-
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-
-    let mut stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let mut stdout = out.stdout;
+    let stderr = out.stderr;
     let truncated = stdout.len() > MAX_SCM_OUTPUT_BYTES;
     if truncated {
         stdout.truncate(MAX_SCM_OUTPUT_BYTES);
@@ -226,7 +166,7 @@ pub(crate) fn query_scm_pr(
     Ok(ScmPrQueryResponse {
         stdout,
         stderr,
-        exit_code: status.code().unwrap_or(-1),
+        exit_code: out.status.code().unwrap_or(-1),
         truncated,
     })
 }

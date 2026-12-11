@@ -267,15 +267,5 @@ impl PresentationClient {
 }
 
 fn presentation_absent(error: &anyhow::Error) -> bool {
-    use std::io::{Error, ErrorKind};
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if error.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) {
-        return true;
-    }
-    error.downcast_ref::<Error>().is_some_and(|error| {
-        error.kind() == ErrorKind::NotFound
-            || (cfg!(any(target_os = "linux", target_os = "macos"))
-                && error.kind() == ErrorKind::ConnectionRefused)
-    })
+    corvid_protocol::is_endpoint_absent(error)
 }

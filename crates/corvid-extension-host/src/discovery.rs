@@ -110,23 +110,56 @@ fn scan_root(
     }
 }
 
+fn is_confined_file(root_dir: &Path, candidate: &Path) -> bool {
+    let Ok(canonical_root) = std::fs::canonicalize(root_dir) else {
+        return false;
+    };
+    let Ok(canonical_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canonical_candidate.starts_with(&canonical_root) && canonical_candidate.is_file()
+}
+
+fn is_confined_dir(root_dir: &Path, candidate: &Path) -> bool {
+    let Ok(canonical_root) = std::fs::canonicalize(root_dir) else {
+        return false;
+    };
+    let Ok(canonical_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canonical_candidate.starts_with(&canonical_root) && canonical_candidate.is_dir()
+}
+
 pub fn resolve_entrypoint(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Option<PathBuf> {
     if cfg!(windows) {
-        let candidate = root_dir.join(entrypoint.windows.as_deref()?);
-        return candidate.is_file().then_some(candidate);
+        let rel = entrypoint.windows.as_deref()?;
+        if !crate::manifest::valid_relative_subpath(rel) {
+            return None;
+        }
+        let candidate = root_dir.join(rel);
+        return is_confined_file(root_dir, &candidate).then_some(candidate);
     }
     if cfg!(target_os = "macos") {
         if let Some(macos_app) = entrypoint.macos_app.as_deref()
+            && crate::manifest::valid_relative_subpath(macos_app)
             && let Some(resolved) =
                 resolve_macos_app_executable(root_dir, macos_app, entrypoint.unix.as_deref())
         {
             return Some(resolved);
         }
-        let candidate = root_dir.join(entrypoint.unix.as_deref()?);
-        return candidate.is_file().then_some(candidate);
+        let rel = entrypoint.unix.as_deref()?;
+        if !crate::manifest::valid_relative_subpath(rel) {
+            return None;
+        }
+        let candidate = root_dir.join(rel);
+        return is_confined_file(root_dir, &candidate).then_some(candidate);
     }
-    let candidate = root_dir.join(entrypoint.unix.as_deref()?);
-    candidate.is_file().then_some(candidate)
+    let rel = entrypoint.unix.as_deref()?;
+    if !crate::manifest::valid_relative_subpath(rel) {
+        return None;
+    }
+    let candidate = root_dir.join(rel);
+    is_confined_file(root_dir, &candidate).then_some(candidate)
 }
 
 fn resolve_macos_app_executable(
@@ -134,20 +167,26 @@ fn resolve_macos_app_executable(
     macos_app: &str,
     unix_fallback: Option<&str>,
 ) -> Option<PathBuf> {
+    if !crate::manifest::valid_relative_subpath(macos_app) {
+        return None;
+    }
     let candidate = root_dir.join(macos_app);
-    if candidate.is_file() {
+    if is_confined_file(root_dir, &candidate) {
         return Some(candidate);
     }
-    if !candidate.is_dir() {
+    if !is_confined_dir(root_dir, &candidate) {
         return None;
     }
     let macos_dir = candidate.join("Contents").join("MacOS");
-    if !macos_dir.is_dir() {
+    if !is_confined_dir(root_dir, &macos_dir) {
         return None;
     }
-    if let Some(name) = unix_fallback.and_then(|raw| Path::new(raw).file_name()) {
+    if let Some(name) = unix_fallback
+        .filter(|raw| crate::manifest::valid_relative_subpath(raw))
+        .and_then(|raw| Path::new(raw).file_name())
+    {
         let preferred = macos_dir.join(name);
-        if preferred.is_file() {
+        if is_confined_file(root_dir, &preferred) {
             return Some(preferred);
         }
     }
@@ -155,7 +194,7 @@ fn resolve_macos_app_executable(
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file());
+        .filter(|path| is_confined_file(root_dir, path));
     let first = files.next()?;
     if files.next().is_none() {
         return Some(first);
@@ -231,5 +270,39 @@ mod tests {
             resolve_macos_app_executable(root.path(), "Corvid Agent Deck.app", None),
             Some(binary)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_entrypoint_rejects_traversal_and_escaping_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside-bin");
+        std::fs::write(&target, b"secret").unwrap();
+        std::os::unix::fs::symlink(&target, root.path().join("escaped-bin")).unwrap();
+
+        let escaped = PluginEntrypoint {
+            unix: Some("escaped-bin".into()),
+            windows: Some("escaped-bin".into()),
+            macos_app: None,
+            args: Vec::new(),
+        };
+        assert_eq!(resolve_entrypoint(root.path(), &escaped), None);
+
+        let traversal = PluginEntrypoint {
+            unix: Some("../outside-bin".into()),
+            windows: Some("../outside-bin".into()),
+            macos_app: None,
+            args: Vec::new(),
+        };
+        assert_eq!(resolve_entrypoint(root.path(), &traversal), None);
+
+        let absolute = PluginEntrypoint {
+            unix: Some(target.to_string_lossy().into_owned()),
+            windows: Some(target.to_string_lossy().into_owned()),
+            macos_app: None,
+            args: Vec::new(),
+        };
+        assert_eq!(resolve_entrypoint(root.path(), &absolute), None);
     }
 }

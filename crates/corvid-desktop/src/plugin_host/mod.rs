@@ -19,7 +19,6 @@ use crate::terminal_session::Inventory;
 pub(crate) struct PluginServices {
     pub(crate) hub_handle: HubHandle,
     pub(crate) hub_stop: Option<async_channel::Sender<()>>,
-    pub(crate) hub_runtime_dir: PathBuf,
     pub(crate) extension_handle: ExtensionServerHandle,
     pub(crate) extension_stop: Option<async_channel::Sender<()>>,
     pub(crate) extension_runtime_dir: PathBuf,
@@ -94,7 +93,6 @@ impl DesktopWindows {
         *self.0.plugins.borrow_mut() = Some(PluginServices {
             hub_handle,
             hub_stop: Some(hub_stop),
-            hub_runtime_dir,
             extension_handle,
             extension_stop: Some(extension_stop),
             extension_runtime_dir: ext_runtime_dir,
@@ -122,21 +120,18 @@ impl DesktopWindows {
                     .supervisor
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (plugin_id, error) in supervisor.spawn_background_services(
-                    &registry,
-                    &services.extension_runtime_dir,
-                    Some(&services.hub_runtime_dir),
-                ) {
+                for (plugin_id, error) in
+                    supervisor.spawn_background_services(&registry, &services.extension_runtime_dir)
+                {
                     eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
                 }
                 Some((
                     std::sync::Arc::clone(&services.supervisor),
                     services.extension_handle.clone(),
                     services.extension_runtime_dir.clone(),
-                    services.hub_runtime_dir.clone(),
                 ))
             });
-            let Some((supervisor, extension_handle, ext_dir, hub_dir)) = bg_args else {
+            let Some((supervisor, extension_handle, ext_dir)) = bg_args else {
                 return;
             };
             let bg = cx.background_executor().clone();
@@ -145,7 +140,6 @@ impl DesktopWindows {
                 supervisor,
                 extension_handle,
                 ext_dir,
-                Some(hub_dir),
                 DEFAULT_RECONCILE_INTERVAL,
                 DEFAULT_GRACEFUL_STOP_TIMEOUT,
                 ReconcileMode::RestartOnly,
@@ -335,11 +329,7 @@ impl DesktopWindows {
                 .supervisor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .spawn_plugin(
-                    plugin,
-                    &services.extension_runtime_dir,
-                    Some(&services.hub_runtime_dir),
-                )?;
+                .spawn_plugin(plugin, &services.extension_runtime_dir)?;
         }
         Ok(())
     }
@@ -350,7 +340,6 @@ impl DesktopWindows {
                 services.extension_handle.clone(),
                 std::sync::Arc::clone(&services.supervisor),
                 services.extension_runtime_dir.clone(),
-                services.hub_runtime_dir.clone(),
             )
         });
         let windows = self.clone();
@@ -359,13 +348,12 @@ impl DesktopWindows {
             cx.background_executor()
                 .spawn(async move {
                     let registry = ExtensionRegistry::discover_default(exe.as_deref());
-                    if let Some((extension_handle, supervisor, ext_dir, hub_dir)) = services {
+                    if let Some((extension_handle, supervisor, ext_dir)) = services {
                         for (plugin_id, error) in reconcile_registry_update(
                             &extension_handle,
                             &supervisor,
                             registry,
                             &ext_dir,
-                            Some(&hub_dir),
                             DEFAULT_GRACEFUL_STOP_TIMEOUT,
                         ) {
                             eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");

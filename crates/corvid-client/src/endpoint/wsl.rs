@@ -94,7 +94,7 @@ pub(super) fn shell_command(remote: &str) -> String {
 
 #[cfg(windows)]
 fn wsl_command() -> Result<Command> {
-    let mut command = Command::new(super::system_directory()?.join("wsl.exe"));
+    let mut command = Command::new(corvid_protocol::windows::system_directory()?.join("wsl.exe"));
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     Ok(command)
 }

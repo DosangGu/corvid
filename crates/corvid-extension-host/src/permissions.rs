@@ -39,6 +39,9 @@ pub enum PluginPermission {
     ReadWorkspaceGit,
     #[serde(rename = "scm.pr.read")]
     ScmPrRead,
+    /// High-trust PR write permission (e.g. posting review comments via `gh`).
+    /// Granted at install/enable time; `ScmPrQueryRequest::confirmed` is a
+    /// plugin-side acknowledgement safety latch, not an interactive host prompt.
     #[serde(rename = "scm.pr.write")]
     ScmPrWrite,
     #[serde(rename = "storage.private")]

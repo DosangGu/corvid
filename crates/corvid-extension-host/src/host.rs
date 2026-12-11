@@ -386,42 +386,17 @@ impl ExtensionRegistry {
     }
 
     pub fn enabled_dependents_of(&self, target_plugin_id: &str) -> Vec<(String, Vec<String>)> {
-        let Some(target) = self
-            .plugins
-            .iter()
-            .find(|p| p.manifest.id == target_plugin_id)
-        else {
-            return Vec::new();
-        };
-        if target.manifest.provides.is_empty() {
-            return Vec::new();
-        }
-        let remaining_provided: BTreeSet<&str> = self
-            .plugins
-            .iter()
-            .filter(|p| self.is_enabled(&p.manifest.id) && p.manifest.id != target_plugin_id)
-            .flat_map(|p| p.manifest.provides.iter().map(String::as_str))
-            .collect();
-        let mut dependents: Vec<(String, Vec<String>)> = self
-            .plugins
-            .iter()
-            .filter(|p| self.is_enabled(&p.manifest.id) && p.manifest.id != target_plugin_id)
-            .filter_map(|p| {
-                let missing: Vec<String> = p
-                    .manifest
-                    .requires
-                    .iter()
-                    .filter(|req| {
-                        target.manifest.provides.contains(*req)
-                            && !remaining_provided.contains(req.as_str())
-                    })
-                    .cloned()
-                    .collect();
-                (!missing.is_empty()).then(|| (p.manifest.id.clone(), missing))
-            })
-            .collect();
-        dependents.sort_by(|a, b| a.0.cmp(&b.0));
-        dependents
+        crate::installer::enabled_dependents_from(
+            self.plugins.iter().map(|p| {
+                (
+                    p.manifest.id.as_str(),
+                    self.is_enabled(&p.manifest.id),
+                    &p.manifest.provides,
+                    &p.manifest.requires,
+                )
+            }),
+            target_plugin_id,
+        )
     }
 
     pub fn startup_order_for_scope(&self, scope: Option<PluginScope>) -> DependencyPlan {

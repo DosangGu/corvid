@@ -190,16 +190,14 @@ impl DaemonPlugins {
             let init_supervisor = Arc::clone(&supervisor);
             let init_registry = current_registry;
             let init_ext_dir = ext_runtime_dir.clone();
-            let init_hub_dir = hub_runtime_dir.clone();
             let init_bundled = bundled_dirs.clone();
             let init_user = user_dirs.clone();
             let init_state = user_dir.clone();
             let (init_errors, initial_fp) = crate::executor::blocking(move || {
-                let errors = init_supervisor.lock().unwrap().spawn_background_services(
-                    &init_registry,
-                    &init_ext_dir,
-                    Some(&init_hub_dir),
-                );
+                let errors = init_supervisor
+                    .lock()
+                    .unwrap()
+                    .spawn_background_services(&init_registry, &init_ext_dir);
                 let fp = store_fingerprint(&init_bundled, &init_user, init_state.as_deref());
                 (errors, Some(fp))
             })
@@ -219,7 +217,6 @@ impl DaemonPlugins {
                 Arc::clone(&supervisor),
                 ext_handle.clone(),
                 ext_runtime_dir,
-                Some(hub_runtime_dir),
                 reconcile_interval,
                 DEFAULT_GRACEFUL_STOP_TIMEOUT,
                 ReconcileMode::WatchStore {

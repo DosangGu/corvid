@@ -15,8 +15,6 @@ use crate::executor::Task;
 use crate::executor::time::timeout;
 use anyhow::{Context, Result};
 use corvid_async::{mpsc, oneshot};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_core::agent::Provider;
 use corvid_core::layout::{CloseTarget, CwdObservation, CwdSource, Layout, Location, TabPlacement};
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
@@ -182,9 +180,6 @@ struct Client {
     workspaces: HashMap<Uuid, Location>,
     focuses: mpsc::Sender<FocusDispatch>,
     disconnect: Option<oneshot::Sender<()>>,
-    #[allow(dead_code)]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    notices: Option<mpsc::Sender<Provider>>,
 }
 
 struct ClientView {
@@ -472,9 +467,6 @@ impl Workspaces {
         mut target: AttachTarget,
         focuses: mpsc::Sender<FocusDispatch>,
         disconnect: Option<oneshot::Sender<()>>,
-        #[cfg(any(target_os = "linux", target_os = "macos"))] notices: Option<
-            mpsc::Sender<Provider>,
-        >,
     ) -> Result<Active, AttachFailure> {
         target.keymap.agent_launcher =
             target.keymap.agent_launcher && self.agent_launcher_enabled();
@@ -587,8 +579,6 @@ impl Workspaces {
                                 workspaces: HashMap::new(),
                                 focuses,
                                 disconnect,
-                                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                                notices,
                             },
                         );
                         if let Some(previous) = previous {
@@ -1126,19 +1116,13 @@ impl Workspaces {
 }
 
 fn terminal_host_ended(error: &anyhow::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if error.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) {
-        return true;
-    }
-    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::UnexpectedEof
-        )
-    })
+    corvid_protocol::is_endpoint_absent(error)
+        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
+            )
+        })
 }
 
 impl Registry {
@@ -2195,8 +2179,6 @@ mod restart_tests {
                     terminal_colors: None,
                 },
                 focus_tx,
-                None,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 None,
             )
             .await

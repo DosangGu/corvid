@@ -1489,6 +1489,7 @@ dependencies = [
  "compio",
  "corvid-async",
  "corvid-protocol",
+ "prost",
  "serde",
  "tempfile",
  "uuid",
