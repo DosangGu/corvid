@@ -51,7 +51,7 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     );
     let _ = writeln!(
         sbpl,
-        "(allow process-exec\n  (literal \"{}\")\n  (literal \"{}\")\n  (subpath \"{}\"))",
+        "(allow process-exec\n  (literal \"{}\")\n  (literal \"{}\")\n  (subpath \"{}\")\n  (subpath \"/bin\")\n  (subpath \"/usr/bin\")\n  (subpath \"/sbin\")\n  (subpath \"/usr/sbin\"))",
         escape_sbpl_string(&canonical_exe),
         escape_sbpl_string(&policy.executable_path),
         escape_sbpl_string(&install_dir)
@@ -222,4 +222,35 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         },
         reaped: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn sbpl_profile_allows_system_exec_dirs_and_denies_ip_network() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.test".to_owned(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::FailClosed,
+            executable_path: PathBuf::from("/tmp/plugins/test/run.sh"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/plugins/test"),
+            runtime_dir: PathBuf::from("/tmp/runtime"),
+            plugin_data_dir: PathBuf::from("/tmp/plugin-data"),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let profile = build_sbpl_profile(&policy);
+        assert!(profile.contains("(allow process-exec"));
+        assert!(profile.contains("(subpath \"/bin\")"));
+        assert!(profile.contains("(subpath \"/usr/bin\")"));
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
+    }
 }
