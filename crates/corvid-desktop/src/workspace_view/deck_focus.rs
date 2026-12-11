@@ -139,11 +139,8 @@ impl WorkspaceView {
             let _ = reply.send(Err("The selected terminal pane is unavailable.".into()));
             return;
         };
-        self.naming = None;
-        self.creation = None;
-        self.menu_open = false;
-        self.switcher_open = false;
         let focus = terminal.read(cx).focus_handle().clone();
+        self.clear_overlays(cx);
         window.focus(&focus, cx);
         activate(window, cx, reply);
     }

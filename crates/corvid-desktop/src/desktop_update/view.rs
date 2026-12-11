@@ -7,11 +7,12 @@ use gpui::{
 };
 
 use super::{DesktopUpdate, Phase, State};
-use crate::appearance::ui_px;
-use crate::ui::widgets::{ACTIVE, BORDER, MUTED, PANEL, TEXT, button};
+use crate::appearance::{Appearance, ThemePalette, ui_px};
+use crate::ui::widgets::button;
 
 impl DesktopUpdate {
     pub(crate) fn update_menu(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let state = &self.state;
         let header = div()
             .flex()
@@ -29,7 +30,7 @@ impl DesktopUpdate {
             )
             .child(
                 div()
-                    .text_color(rgb(ACTIVE))
+                    .text_color(rgb(theme.text))
                     .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
             );
         let mut card = div()
@@ -39,32 +40,32 @@ impl DesktopUpdate {
             .p(ui_px(16.))
             .rounded_md()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.panel))
             .child(header)
-            .child(hint(format!(
-                "{} · Stable channel",
-                state.installation_label()
-            )))
+            .child(hint(
+                format!("{} · Stable channel", state.installation_label()),
+                theme,
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(ui_px(10.))
                     .text_color(rgb(if state.error.is_some() {
-                        0xeeb47b
+                        theme.attention
                     } else {
-                        TEXT
+                        theme.text
                     }))
-                    .when(state.busy(), |row| row.child(loading_indicator()))
+                    .when(state.busy(), |row| row.child(loading_indicator(theme)))
                     .child(status(state)),
             );
 
         if let Some(checked) = state.last_checked.and_then(format_local_time) {
-            card = card.child(hint(format!("Last checked at {checked}")));
+            card = card.child(hint(format!("Last checked at {checked}"), theme));
         }
         if !state.busy() {
-            card = card.child(self.update_actions(cx));
+            card = card.child(self.update_actions(theme, cx));
         }
         if !state.busy()
             && let Some(release) = &state.release
@@ -77,7 +78,7 @@ impl DesktopUpdate {
         {
             let url = release.url();
             card = card.child(
-                button("release-notes", "View release notes ↗", false)
+                button("release-notes", "View release notes ↗", false, theme)
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
             );
         }
@@ -96,6 +97,7 @@ impl DesktopUpdate {
                         "Show details"
                     },
                     false,
+                    theme,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.state.details_open = !view.state.details_open;
@@ -103,7 +105,7 @@ impl DesktopUpdate {
                 })),
             );
             if state.details_open {
-                card = card.child(hint(wrap_detail(detail)));
+                card = card.child(hint(wrap_detail(detail), theme));
             }
         }
         div()
@@ -111,29 +113,30 @@ impl DesktopUpdate {
             .flex_col()
             .gap(ui_px(12.))
             .child(card)
-            .child(hint(installation_hint(state)))
+            .child(hint(installation_hint(state), theme))
             .child(hint(
                 "Server updates are managed separately for each connection.",
+                theme,
             ))
     }
 
-    fn update_actions(&self, cx: &mut Context<Self>) -> Div {
+    fn update_actions(&self, theme: ThemePalette, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let mut actions = div().flex().flex_wrap().items_center().gap(ui_px(8.));
         match state.phase {
             Phase::Checking | Phase::Installing => actions,
-            Phase::Ready => {
-                actions
-                    .child(button("restart-update", "Restart to apply", true).on_click(
+            Phase::Ready => actions
+                .child(
+                    button("restart-update", "Restart to apply", true, theme).on_click(
                         cx.listener(|view, _, window, cx| {
                             view.restart_updated_desktop(window, cx);
                         }),
-                    ))
-                    .child(
-                        button("defer-update", "Later", false)
-                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
-                    )
-            }
+                    ),
+                )
+                .child(
+                    button("defer-update", "Later", false, theme)
+                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                ),
             _ => {
                 if state.phase == Phase::Available
                     && let Some(release) = &state.release
@@ -149,6 +152,7 @@ impl DesktopUpdate {
                                         "Download update"
                                     },
                                     true,
+                                    theme,
                                 )
                                 .on_click(cx.listener(|view, _, _, cx| view.download_update(cx))),
                             );
@@ -156,7 +160,7 @@ impl DesktopUpdate {
                         _ => {
                             let url = release.url();
                             actions = actions.child(
-                                button("open-update-release", "Open release ↗", true)
+                                button("open-update-release", "Open release ↗", true, theme)
                                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
                             );
                         }
@@ -171,6 +175,7 @@ impl DesktopUpdate {
                             "Check for updates"
                         },
                         state.phase == Phase::Idle,
+                        theme,
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.check_for_updates(cx))),
                 )
@@ -179,10 +184,10 @@ impl DesktopUpdate {
     }
 }
 
-fn hint(text: impl Into<SharedString>) -> Div {
+fn hint(text: impl Into<SharedString>, theme: ThemePalette) -> Div {
     div()
         .text_size(ui_px(12.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme.muted))
         .child(text.into())
 }
 
@@ -234,7 +239,7 @@ fn installation_hint(state: &State) -> &'static str {
     }
 }
 
-fn loading_indicator() -> Div {
+fn loading_indicator(theme: ThemePalette) -> Div {
     let track = 72.;
     let segment = 24.;
     div()
@@ -244,14 +249,14 @@ fn loading_indicator() -> Div {
         .h(ui_px(4.))
         .overflow_hidden()
         .rounded_full()
-        .bg(rgb(BORDER))
+        .bg(rgb(theme.border))
         .child(
             div()
                 .absolute()
                 .w(ui_px(segment))
                 .h_full()
                 .rounded_full()
-                .bg(rgb(ACTIVE))
+                .bg(rgb(theme.text))
                 .with_animation(
                     "update-loading",
                     Animation::new(Duration::from_millis(1100)).repeat(),

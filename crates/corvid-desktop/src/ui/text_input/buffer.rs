@@ -129,6 +129,7 @@ impl TextBuffer {
     }
 
     pub fn backspace(&mut self) -> bool {
+        self.marked = None;
         if self.anchor != self.cursor {
             let range = self.selection();
             self.replace_byte_range(range, "");
@@ -144,6 +145,7 @@ impl TextBuffer {
     }
 
     pub fn delete(&mut self) -> bool {
+        self.marked = None;
         if self.anchor != self.cursor {
             let range = self.selection();
             self.replace_byte_range(range, "");
@@ -165,6 +167,7 @@ impl TextBuffer {
 
     pub fn cut_selection(&mut self) -> Option<String> {
         let selected = self.copy_selection()?;
+        self.marked = None;
         let range = self.selection();
         self.replace_byte_range(range, "");
         Some(selected)
@@ -172,15 +175,23 @@ impl TextBuffer {
 
     pub fn paste(&mut self, raw: &str) -> bool {
         let clean = self.sanitize(raw, self.trim_on_paste);
-        if clean.is_empty() && self.selection().is_empty() {
+        if !raw.is_empty() && clean.is_empty() && self.marked.is_none() {
+            return false;
+        }
+        if clean.is_empty() && self.selection().is_empty() && self.marked.is_none() {
             return false;
         }
         let before = self.value.clone();
         let before_anchor = self.anchor;
         let before_cursor = self.cursor;
-        let range = self.marked.take().unwrap_or_else(|| self.selection());
+        let marked = self.marked.take();
+        let was_marked = marked.is_some();
+        let range = marked.unwrap_or_else(|| self.selection());
         self.replace_byte_range(range, &clean);
-        self.value != before || self.anchor != before_anchor || self.cursor != before_cursor
+        was_marked
+            || self.value != before
+            || self.anchor != before_anchor
+            || self.cursor != before_cursor
     }
 
     pub fn selected_text_range(&self) -> (Range<usize>, bool) {
@@ -208,13 +219,21 @@ impl TextBuffer {
         new_text: &str,
     ) -> bool {
         let clean = self.sanitize(new_text, false);
+        if !new_text.is_empty()
+            && clean.is_empty()
+            && range_utf16.is_none()
+            && self.marked.is_none()
+        {
+            return false;
+        }
+        let was_marked = self.marked.is_some();
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection());
         self.marked = None;
-        self.replace_byte_range(range, &clean)
+        self.replace_byte_range(range, &clean) || was_marked
     }
 
     pub fn replace_and_mark_text_in_range(
@@ -222,14 +241,25 @@ impl TextBuffer {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-    ) {
+    ) -> bool {
         let clean = self.sanitize(new_text, false);
+        if !new_text.is_empty()
+            && clean.is_empty()
+            && range_utf16.is_none()
+            && self.marked.is_none()
+        {
+            return false;
+        }
+        let before_value = self.value.clone();
+        let before_marked = self.marked.clone();
+        let before_anchor = self.anchor;
+        let before_cursor = self.cursor;
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection());
-        let start = range.start;
+        let start = self.clamp_boundary(range.start);
         let inserted = self.insert_clamped(range, &clean);
         if inserted.is_empty() {
             self.marked = None;
@@ -240,8 +270,10 @@ impl TextBuffer {
             self.marked = Some(start..end);
             if let Some(sel) = new_selected_range_utf16 {
                 let start_utf16 = self.offset_to_utf16(start);
-                let sel_start = self.offset_from_utf16(start_utf16 + sel.start.min(sel.end));
-                let sel_end = self.offset_from_utf16(start_utf16 + sel.start.max(sel.end));
+                let sel_start =
+                    self.offset_from_utf16(start_utf16.saturating_add(sel.start.min(sel.end)));
+                let sel_end =
+                    self.offset_from_utf16(start_utf16.saturating_add(sel.start.max(sel.end)));
                 self.anchor = sel_start.clamp(start, end);
                 self.cursor = sel_end.clamp(start, end);
             } else {
@@ -249,6 +281,10 @@ impl TextBuffer {
                 self.cursor = end;
             }
         }
+        self.value != before_value
+            || self.marked != before_marked
+            || self.anchor != before_anchor
+            || self.cursor != before_cursor
     }
 
     pub fn offset_to_utf16(&self, byte_offset: usize) -> usize {
@@ -291,11 +327,12 @@ impl TextBuffer {
     fn replace_byte_range(&mut self, range: Range<usize>, replacement: &str) -> bool {
         let start = self.clamp_boundary(range.start);
         let end = self.clamp_boundary(range.end.max(start));
+        let before = self.value.clone();
         let inserted = self.insert_clamped(start..end, replacement);
         let next_pos = start + inserted.len();
         self.anchor = next_pos;
         self.cursor = next_pos;
-        true
+        self.value != before
     }
 
     fn insert_clamped<'a>(&mut self, range: Range<usize>, replacement: &'a str) -> &'a str {
@@ -415,5 +452,34 @@ mod tests {
         assert_eq!(buf.text(), "x");
         assert!(buf.delete());
         assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn filtered_input_preserves_selection_and_noop_returns_false() {
+        let mut alias = TextBuffer::new(64, InputFilter::SshAlias, true);
+        alias.set_text("prod");
+        alias.select_all();
+        assert!(!alias.replace_text_in_range(None, "한글"));
+        assert!(!alias.paste("   "));
+        assert!(!alias.replace_and_mark_text_in_range(None, " ", None));
+        assert_eq!(alias.text(), "prod");
+        assert_eq!(alias.selection(), 0..4);
+    }
+
+    #[test]
+    fn edits_clear_marked_range_and_saturate_large_utf16_selection() {
+        let mut buf = TextBuffer::new(64, InputFilter::NoControl, false);
+        assert!(buf.replace_and_mark_text_in_range(None, "가나다", Some(0..usize::MAX)));
+        assert!(buf.is_composing());
+        assert_eq!(buf.selection(), 0..buf.text().len());
+        assert!(buf.backspace());
+        assert!(!buf.is_composing());
+        assert_eq!(buf.text(), "");
+
+        assert!(buf.replace_and_mark_text_in_range(None, "abc", None));
+        assert!(buf.is_composing());
+        buf.move_home(false);
+        assert!(buf.delete());
+        assert!(!buf.is_composing());
     }
 }

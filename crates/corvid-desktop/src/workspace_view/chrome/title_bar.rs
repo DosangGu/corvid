@@ -45,9 +45,7 @@ impl WorkspaceView {
             self.dismiss_overlay(window, cx);
             return;
         }
-        self.navigation = None;
-        self.set_leader(false, cx);
-        self.switcher_open = false;
+        self.clear_overlays(cx);
         self.menu_open = true;
         self.menu_create = create;
         self.menu_index = 0;
@@ -357,7 +355,12 @@ impl WorkspaceView {
                 .max_w(ui_px(250.))
                 .child(
                     title::button(
-                        button_frame("workspaces", self.switcher_open).max_w(ui_px(250.)),
+                        button_frame(
+                            "workspaces",
+                            self.switcher_open,
+                            cx.global::<crate::appearance::Appearance>().palette(),
+                        )
+                        .max_w(ui_px(250.)),
                         title.clone(),
                         Some("▾"),
                     )
@@ -424,7 +427,13 @@ impl WorkspaceView {
             .when(switcher_on_right, |bar| bar.child(switcher(cx)))
             .when(ui.is_some_and(Ui::can_write), |bar| {
                 bar.child(
-                    button("create-menu", "+", self.menu_open && self.menu_create).on_click(
+                    button(
+                        "create-menu",
+                        "+",
+                        self.menu_open && self.menu_create,
+                        cx.global::<crate::appearance::Appearance>().palette(),
+                    )
+                    .on_click(
                         cx.listener(|view, _, window, cx| view.toggle_menu(true, window, cx)),
                     ),
                 )
@@ -432,6 +441,7 @@ impl WorkspaceView {
             .when(
                 ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
                 |bar| {
+                    let theme = cx.global::<crate::appearance::Appearance>().palette();
                     bar.children(self.extensions.toolbar_items().iter().map(|item| {
                         let plugin_id = item.plugin_id.clone();
                         let action_id = item.action_id.clone();
@@ -440,6 +450,7 @@ impl WorkspaceView {
                             format!("plugin-toolbar-{}-{}", item.plugin_id, item.item_id),
                             item.label.clone(),
                             highlighted,
+                            theme,
                         )
                         .when(highlighted, |btn| btn.text_color(rgb(NAVIGATION_HIGHLIGHT)))
                         .on_click(cx.listener(
@@ -465,6 +476,7 @@ impl WorkspaceView {
                             "commands",
                             "Ctrl+] Commands",
                             self.leader || self.navigation.is_some(),
+                            cx.global::<crate::appearance::Appearance>().palette(),
                         )
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.toggle_commands(window, cx);
@@ -487,9 +499,13 @@ impl WorkspaceView {
                     }),
             )
             .child(
-                button("workspace-menu", "⋯", self.menu_open && !self.menu_create).on_click(
-                    cx.listener(|view, _, window, cx| view.toggle_menu(false, window, cx)),
-                ),
+                button(
+                    "workspace-menu",
+                    "⋯",
+                    self.menu_open && !self.menu_create,
+                    cx.global::<crate::appearance::Appearance>().palette(),
+                )
+                .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(false, window, cx))),
             );
         #[cfg(windows)]
         let bar = bar.when(!window.is_fullscreen(), |bar| {
@@ -572,11 +588,15 @@ impl WorkspaceView {
                 None
             };
             let button = title::button(
-                button_frame("select-tab", active)
-                    .bg(rgb(fill))
-                    .when(previewed && !active, |button| button.text_color(rgb(TEXT)))
-                    .min_w_0()
-                    .flex_shrink(1.),
+                button_frame(
+                    "select-tab",
+                    active,
+                    cx.global::<crate::appearance::Appearance>().palette(),
+                )
+                .bg(rgb(fill))
+                .when(previewed && !active, |button| button.text_color(rgb(TEXT)))
+                .min_w_0()
+                .flex_shrink(1.),
                 title.clone(),
                 badge,
             )

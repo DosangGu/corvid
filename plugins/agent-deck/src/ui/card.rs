@@ -195,7 +195,7 @@ impl Colors {
                         .text_color(title_color),
                 )
                 .child(self.marquee_title(
-                    title,
+                    &title,
                     anim_seed,
                     available_width,
                     font_size,
@@ -302,18 +302,25 @@ impl Colors {
         resolved_provider: Option<&str>,
     ) -> Div {
         let (label, color) = status(run, cached);
-        let title = run.session_title.as_deref().unwrap_or("Untitled session");
+        let title = run
+            .session_title
+            .as_deref()
+            .map(sanitize_display_text)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Untitled session".to_owned());
+        let provider_label = sanitize_display_text(provider(run, resolved_provider));
         let mut view = column()
-            .child(div().truncate().child(title.to_owned()))
+            .child(div().truncate().child(title))
             .child(div().text_color(self.status(color)).child(label))
-            .child(self.muted(provider(run, resolved_provider).to_owned()))
+            .child(self.muted(provider_label))
             .child(self.muted(evidence_label(run)))
             .child(self.muted(format!(
                 "{} pending · {} unverified · {} unseen",
                 run.pending_requests, run.unverified_requests, run.unseen_attention
             )));
         if let Some(status) = &run.program_status {
-            view = view.child(self.muted(status.detail()));
+            view = view.child(self.muted(sanitize_display_text(&status.detail())));
         }
         if let Some(age) = run.prompt_observed_unix_ms.and_then(observation_age) {
             view = view.child(self.muted(format!("Prompt activity observed {age} ago")));

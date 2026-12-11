@@ -11,6 +11,7 @@ use crate::ui::{DeckAssets, DeckView};
 use crate::ui_signal::UiSignal;
 
 pub(crate) struct Session {
+    pub state_dir: std::path::PathBuf,
     pub background: Background,
     pub signal: UiSignal,
     pub catalog: Catalog,

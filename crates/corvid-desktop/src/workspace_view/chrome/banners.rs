@@ -71,17 +71,25 @@ impl WorkspaceView {
                                 .child(message),
                         )
                         .when(!ui.changing, |row| {
+                            let theme = cx.global::<crate::appearance::Appearance>().palette();
                             row.child(
-                                button(format!("retry-{}", target.pane_id), "Retry", false)
+                                button(format!("retry-{}", target.pane_id), "Retry", false, theme)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.restore_agents(retry.clone(), true, None, window, cx);
                                     })),
                             )
                             .child(
-                                button(format!("shell-{}", target.pane_id), "Open shell", false)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                button(
+                                    format!("shell-{}", target.pane_id),
+                                    "Open shell",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.select(target.clone(), true, window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                         })
                 })),
@@ -133,17 +141,17 @@ impl WorkspaceView {
                         .items_center()
                         .gap(ui_px(6.))
                         .when(ui.can_restart(), |row| {
+                            let theme = cx.global::<crate::appearance::Appearance>().palette();
                             row.child(
-                                button("restart-legacy-pane", "Restart pane", true).on_click(
-                                    cx.listener(move |view, _, window, cx| {
+                                button("restart-legacy-pane", "Restart pane", true, theme)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.confirm_restart_panes(
                                             "Restart this pane with the updated terminal host?",
                                             vec![location.clone()],
                                             window,
                                             cx,
                                         );
-                                    }),
-                                ),
+                                    })),
                             )
                         })
                         .child(

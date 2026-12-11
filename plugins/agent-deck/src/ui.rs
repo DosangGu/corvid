@@ -4,7 +4,8 @@ use corvid_agent_deck_core::notifications::{Notice, now_ms};
 use corvid_agent_deck_core::provider::run_display_name as provider;
 use corvid_agent_deck_core::status::{
     StatusColor, binding_label, card_title, connection_text, evidence_label, observation_age,
-    placement_label, safe_code, short_id, status, working_with_unverified_input,
+    placement_label, safe_code, sanitize_display_text, short_id, status,
+    working_with_unverified_input,
 };
 use corvid_agent_deck_core::{
     actions::{Actions, FocusAction},
@@ -41,6 +42,7 @@ use deck::{column, row};
 pub(crate) struct DeckView {
     session: Rc<Session>,
     focus: FocusHandle,
+    theme_cache: colors::ThemeCache,
     colors: Colors,
     held: Gesture,
     selected: usize,
@@ -111,9 +113,12 @@ impl DeckView {
         #[cfg(target_os = "macos")]
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        let mut theme_cache = colors::ThemeCache::new(&session.state_dir);
+        let initial_colors = Colors::for_window(window, theme_cache.theme());
         let mut result = Self {
             session,
-            colors: Colors::for_window(window),
+            theme_cache,
+            colors: initial_colors,
             view: Display::default(),
             binding: None,
             section: Section::Slots,
@@ -250,6 +255,10 @@ impl DeckView {
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.background.view.borrow().notifications_open != self.notifications_seen {
+            self.held.cancel();
+            self.menu = None;
+        }
         if !self.held.active() && self.menu.is_none() {
             self.refresh_view();
         }
@@ -303,7 +312,7 @@ impl DeckView {
 
 impl Render for DeckView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.colors = Colors::for_window(window);
+        self.colors = Colors::for_window(window, self.theme_cache.theme());
         let content = if self.window.expanded {
             self.expanded(window, cx)
         } else {

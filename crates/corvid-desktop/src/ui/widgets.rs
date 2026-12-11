@@ -3,7 +3,7 @@ use gpui::{
     Styled, div, px, rgb,
 };
 
-use crate::appearance::ui_px;
+use crate::appearance::{ThemePalette, ui_px};
 
 pub(crate) const BACKGROUND: u32 = 0x141416;
 pub(crate) const PANEL: u32 = 0x18181b;
@@ -20,26 +20,43 @@ pub(crate) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     selected: bool,
+    theme: ThemePalette,
 ) -> Stateful<Div> {
-    button_frame(id, selected).child(label.into())
+    button_frame(id, selected, theme).child(label.into())
 }
 
-pub(crate) fn button_frame(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+pub(crate) fn button_frame(
+    id: impl Into<SharedString>,
+    selected: bool,
+    theme: ThemePalette,
+) -> Stateful<Div> {
     div()
         .id(id.into())
         .focusable()
         .tab_index(0)
-        .focus(|style| style.bg(rgb(ACTIVE_FILL)).text_color(rgb(TEXT)))
+        .focus(move |style| {
+            style
+                .bg(rgb(theme.active_surface))
+                .text_color(rgb(theme.text))
+        })
         .flex_none()
         .px(ui_px(10.))
         .py(ui_px(5.))
         .rounded_md()
-        .bg(rgb(if selected { ACTIVE_FILL } else { PANEL }))
-        .text_color(rgb(if selected { ACTIVE } else { MUTED }))
+        .bg(rgb(if selected {
+            theme.active_surface
+        } else {
+            theme.panel
+        }))
+        .text_color(rgb(if selected { theme.text } else { theme.muted }))
         .text_size(ui_px(13.))
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(HOVER_FILL)).text_color(rgb(TEXT)))
+        .hover(move |style| {
+            style
+                .bg(rgb(theme.hover_surface))
+                .text_color(rgb(theme.text))
+        })
 }
 
 pub(crate) fn notice_banner(message: String, bg: u32, border: u32, text: u32) -> Div {

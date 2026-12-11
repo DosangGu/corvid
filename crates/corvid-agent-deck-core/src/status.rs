@@ -132,12 +132,17 @@ pub fn evidence_label(run: &PresentedRun) -> &'static str {
     }
 }
 
-pub fn card_title(run: &PresentedRun) -> &str {
+pub fn sanitize_display_text(text: &str) -> String {
+    corvid_core::layout::sanitize_for_terminal_display(text, None)
+}
+
+pub fn card_title(run: &PresentedRun) -> String {
     run.session_title
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_display_text)
+        .map(|title| title.trim().to_owned())
         .filter(|title| !title.is_empty())
-        .unwrap_or("Untitled")
+        .unwrap_or_else(|| "Untitled".to_owned())
 }
 
 pub fn placement_label(slot: Option<&PresentedSlot>) -> String {
@@ -398,6 +403,9 @@ mod tests {
         assert_eq!(card_title(&run), "Untitled");
         run.session_title = Some("  Fix auth bug  ".into());
         assert_eq!(card_title(&run), "Fix auth bug");
+        run.session_title = Some(" \u{202e}Fix\x1b[31m\n auth\u{2066} ".into());
+        assert_eq!(card_title(&run), "Fix[31m auth");
+        assert_eq!(sanitize_display_text("a\x00\u{202e}b"), "ab");
     }
 
     #[test]

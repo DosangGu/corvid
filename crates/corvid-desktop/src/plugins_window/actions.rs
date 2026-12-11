@@ -98,7 +98,7 @@ impl PluginsView {
                     Err(error) => {
                         view.state.remote_info = None;
                         view.state.installed.clear();
-                        view.state.installed_error = Some(format!("{error:#}"));
+                        view.state.installed_error = Some(sanitize_display(&format!("{error:#}")));
                     }
                 }
                 cx.notify();
@@ -123,7 +123,7 @@ impl PluginsView {
                         view.state.catalog_error = None;
                     }
                     Err(error) => {
-                        view.state.catalog_error = Some(format!("{error:#}"));
+                        view.state.catalog_error = Some(sanitize_display(&format!("{error:#}")));
                     }
                 }
                 cx.notify();
@@ -148,7 +148,8 @@ impl PluginsView {
                         view.state.github_search_error = None;
                     }
                     Err(error) => {
-                        view.state.github_search_error = Some(format!("{error:#}"));
+                        view.state.github_search_error =
+                            Some(sanitize_display(&format!("{error:#}")));
                     }
                 }
                 cx.notify();
@@ -183,12 +184,20 @@ impl PluginsView {
                 let remote_info = self.state.remote_info.clone();
                 let deps_text: Vec<String> = dependents
                     .into_iter()
-                    .map(|(dep_id, svcs)| format!("{dep_id} (requires {})", svcs.join(", ")))
+                    .map(|(dep_id, svcs)| {
+                        let clean_svcs: Vec<String> =
+                            svcs.iter().map(|s| sanitize_display(s)).collect();
+                        format!(
+                            "{} (requires {})",
+                            sanitize_display(&dep_id),
+                            clean_svcs.join(", ")
+                        )
+                    })
                     .collect();
                 let detail = format!(
                     "Disabling '{}' on {} will stop dependent plugins that require its services:\n{}",
-                    plugin_id,
-                    target.label(),
+                    sanitize_display(&plugin_id),
+                    sanitize_display(&target.label()),
                     deps_text.join("\n")
                 );
                 self.state.busy = true;
@@ -241,32 +250,52 @@ impl PluginsView {
         cx: &mut Context<Self>,
     ) {
         let Some(remote) = target.to_remote_host() else {
-            let result = (|| -> anyhow::Result<()> {
-                let user_dir = primary_user_plugins_dir()?;
-                let mut state = PluginStoreState::load(&user_dir)?;
-                state.set_enabled(&plugin_id, enable);
-                state.save(&user_dir)?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    let _ = self.windows.reload_plugins(cx);
-                    self.state.status_message = Some(format!(
-                        "{} {}",
-                        plugin_id,
-                        if enable { "enabled" } else { "disabled" }
-                    ));
-                    self.refresh_installed_plugins(false, cx);
+            self.state.busy = true;
+            self.state.action_task = Some(cx.spawn(async move |view, cx| {
+                let save_id = plugin_id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let user_dir = primary_user_plugins_dir()?;
+                        let mut state = PluginStoreState::load(&user_dir)?;
+                        state.set_enabled(&save_id, enable);
+                        state.save(&user_dir)?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await;
+                if result.is_ok()
+                    && let Ok(reload) =
+                        view.update(cx, |view, cx| view.windows.reload_plugins_async(cx))
+                {
+                    let _ = reload.await;
                 }
-                Err(error) => {
-                    self.state.installed_error = Some(format!("{error:#}"));
-                }
-            }
+                let _ = view.update(cx, |view, cx| {
+                    view.state.busy = false;
+                    match result {
+                        Ok(()) => {
+                            view.state.status_message = Some(format!(
+                                "{} {}",
+                                plugin_id,
+                                if enable { "enabled" } else { "disabled" }
+                            ));
+                            if view.state.target == target {
+                                view.refresh_installed_plugins(false, cx);
+                            }
+                        }
+                        Err(error) => {
+                            view.state.installed_error =
+                                Some(sanitize_display(&format!("{error:#}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
             cx.notify();
             return;
         };
 
         let Some((platform, daemon, _)) = remote_info else {
+            self.state.busy = false;
             self.state.installed_error = Some("Remote host is not ready.".into());
             cx.notify();
             return;
@@ -328,21 +357,29 @@ impl PluginsView {
         let detail = if has_dependents {
             let deps_text: Vec<String> = dependents
                 .into_iter()
-                .map(|(dep_id, svcs)| format!("{dep_id} (requires {})", svcs.join(", ")))
+                .map(|(dep_id, svcs)| {
+                    let clean_svcs: Vec<String> =
+                        svcs.iter().map(|s| sanitize_display(s)).collect();
+                    format!(
+                        "{} (requires {})",
+                        sanitize_display(&dep_id),
+                        clean_svcs.join(", ")
+                    )
+                })
                 .collect();
             format!(
                 "Remove '{}' ({}) from {}?\n\nEnabled dependents rely on its services:\n{}",
-                plugin_name,
-                plugin_id,
-                target.label(),
+                sanitize_display(&plugin_name),
+                sanitize_display(&plugin_id),
+                sanitize_display(&target.label()),
                 deps_text.join("\n")
             )
         } else {
             format!(
                 "Remove '{}' ({}) from {}?",
-                plugin_name,
-                plugin_id,
-                target.label()
+                sanitize_display(&plugin_name),
+                sanitize_display(&plugin_id),
+                sanitize_display(&target.label())
             )
         };
         self.state.busy = true;
@@ -363,20 +400,32 @@ impl PluginsView {
                 return;
             }
             let Some(remote) = target.to_remote_host() else {
+                let remove_id = plugin_id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        primary_user_plugins_dir()
+                            .and_then(|dir| uninstall_plugin(&dir, &remove_id))
+                    })
+                    .await;
+                if result.is_ok()
+                    && let Ok(reload) =
+                        view.update(cx, |view, cx| view.windows.reload_plugins_async(cx))
+                {
+                    let _ = reload.await;
+                }
                 let _ = view.update(cx, |view, cx| {
                     view.state.busy = false;
-                    match primary_user_plugins_dir()
-                        .and_then(|dir| uninstall_plugin(&dir, &plugin_id))
-                    {
+                    match result {
                         Ok(_) => {
-                            let _ = view.windows.reload_plugins(cx);
                             view.state.status_message = Some(format!("Removed {plugin_id}."));
                             if view.state.target == target {
                                 view.refresh_installed_plugins(false, cx);
                             }
                         }
                         Err(error) => {
-                            view.state.installed_error = Some(format!("{error:#}"));
+                            view.state.installed_error =
+                                Some(sanitize_display(&format!("{error:#}")));
                         }
                     }
                     cx.notify();
@@ -515,7 +564,8 @@ impl PluginsView {
                         PromptLevel::Info,
                         &format!(
                             "Install {} v{}?",
-                            package.manifest.name, package.manifest.version
+                            sanitize_display(&package.manifest.name),
+                            sanitize_display(&package.manifest.version),
                         ),
                         Some(&detail),
                         &["Install", "Cancel"],
@@ -622,14 +672,21 @@ impl PluginsView {
                     })
                     .await;
 
+                if local_res.is_ok()
+                    && let Ok(reload) =
+                        view.update(cx, |view, cx| view.windows.reload_plugins_async(cx))
+                {
+                    let _ = reload.await;
+                }
+
                 let _ = view.update(cx, |view, cx| {
                     view.state.busy = false;
                     match local_res {
                         Ok(record) => {
-                            let _ = view.windows.reload_plugins(cx);
                             view.state.status_message = Some(format!(
                                 "Installed {} v{} locally.",
-                                record.name, record.version
+                                sanitize_display(&record.name),
+                                sanitize_display(&record.version),
                             ));
                             view.state.page = PluginPage::Installed;
                             if view.state.target == target {
@@ -638,7 +695,8 @@ impl PluginsView {
                         }
                         Err(error) => {
                             view.state.status_message = None;
-                            view.state.catalog_error = Some(format!("{error:#}"));
+                            view.state.catalog_error =
+                                Some(sanitize_display(&format!("{error:#}")));
                         }
                     }
                     cx.notify();
@@ -713,6 +771,10 @@ pub(super) fn format_scope(scope: &BTreeSet<PluginScope>) -> String {
         .join(" / ")
 }
 
+pub(super) fn sanitize_display(text: &str) -> String {
+    corvid_core::layout::sanitize_for_terminal_display(text, None)
+}
+
 pub(super) fn format_install_confirmation(
     package: &PreparedPluginPackage,
     target: &PluginTargetHost,
@@ -730,12 +792,12 @@ pub(super) fn format_install_confirmation(
     };
     format!(
         "Target host: {}\nRepository: {} ({})\nPlugin ID: {}\nScope: {}\nSHA-256: {}\n\nRequested permissions:\n{}",
-        target.label(),
-        package.repo,
-        package.tag_name,
-        package.manifest.id,
+        sanitize_display(&target.label()),
+        sanitize_display(&package.repo),
+        sanitize_display(&package.tag_name),
+        sanitize_display(&package.manifest.id),
         format_scope(&package.manifest.scope),
-        package.sha256,
+        sanitize_display(&package.sha256),
         perms,
     )
 }

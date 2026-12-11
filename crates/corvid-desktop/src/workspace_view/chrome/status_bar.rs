@@ -33,8 +33,9 @@ impl WorkspaceView {
             .gap(ui_px(8.))
             .child(message)
             .when(reconnect, |row| {
+                let theme = cx.global::<crate::appearance::Appearance>().palette();
                 row.child(
-                    button("reconnect-ssh", "Reconnect", true).on_click(
+                    button("reconnect-ssh", "Reconnect", true, theme).on_click(
                         cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
                     ),
                 )

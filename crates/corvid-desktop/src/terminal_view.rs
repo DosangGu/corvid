@@ -120,7 +120,12 @@ impl TerminalView {
                     let _ = cx.update(|window, cx| {
                         cx.global::<TerminalFonts>()
                             .sync_clipboard_write_cache(allowed);
-                        if allowed && window.is_window_active() {
+                        if allowed
+                            && window.is_window_active()
+                            && view
+                                .upgrade()
+                                .is_some_and(|view| view.read(cx).focus.is_focused(window))
+                        {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
                     });

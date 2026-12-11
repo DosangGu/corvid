@@ -1,11 +1,11 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use gpui::{App, Global, Pixels, PromptLevel, SharedString, TextSystem, Window, font, px};
 
-use crate::preferences::PreferencesStore;
+use crate::preferences::{Preferences, PreferencesStore};
 
 pub const DEFAULT_FONT_SIZE: u16 = 15;
 pub const FONT_SIZE: Pixels = px(DEFAULT_FONT_SIZE as f32);
@@ -23,6 +23,9 @@ pub struct TerminalFonts {
     default: SharedString,
     selected: Option<SharedString>,
     allow_clipboard_write: Arc<AtomicBool>,
+    write_lock: Arc<Mutex<()>>,
+    font_generation: u64,
+    clipboard_generation: u64,
 }
 
 impl Global for TerminalFonts {}
@@ -44,7 +47,10 @@ impl TerminalFonts {
             .unwrap_or_else(|| DEFAULT_FONT.into());
         let preference = store.load().unwrap_or_else(|error| {
             eprintln!("Could not read the Desktop terminal font preference: {error:#}");
-            Default::default()
+            Preferences {
+                font_family: None,
+                allow_clipboard_write: false,
+            }
         });
         let selected = available
             .iter()
@@ -57,6 +63,9 @@ impl TerminalFonts {
             default,
             selected,
             allow_clipboard_write: Arc::new(AtomicBool::new(preference.allow_clipboard_write)),
+            write_lock: Arc::new(Mutex::new(())),
+            font_generation: 0,
+            clipboard_generation: 0,
         }
     }
 
@@ -148,10 +157,18 @@ impl TerminalFonts {
     #[allow(dead_code)]
     pub(crate) fn set_font_async(family: Option<SharedString>, window: &mut Window, cx: &mut App) {
         let font_family = family.as_ref().map(ToString::to_string);
-        let (prev, store) = {
+        let (prev, store, write_lock, generation) = {
             let fonts = cx.global_mut::<Self>();
             match fonts.apply_font_local(family) {
-                Ok(prev) => (prev, fonts.store()),
+                Ok(prev) => {
+                    fonts.font_generation = fonts.font_generation.wrapping_add(1);
+                    (
+                        prev,
+                        fonts.store(),
+                        Arc::clone(&fonts.write_lock),
+                        fonts.font_generation,
+                    )
+                }
                 Err(error) => {
                     drop(window.prompt(
                         PromptLevel::Warning,
@@ -170,23 +187,36 @@ impl TerminalFonts {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _guard = write_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     store.update(|preferences| {
                         preferences.font_family = font_family;
                     })
                 })
                 .await;
             if let Err(error) = res {
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    let _ = cx.global_mut::<Self>().apply_font_local(prev);
-                    cx.refresh_windows();
-                    drop(window.prompt(
-                        PromptLevel::Warning,
-                        "Could not save the terminal font",
-                        Some(&format!("{error:#}")),
-                        &["OK"],
-                        cx,
-                    ));
+                cx.update(|cx| {
+                    let fonts = cx.global_mut::<Self>();
+                    if fonts.font_generation == generation {
+                        let _ = fonts.apply_font_local(prev);
+                        cx.refresh_windows();
+                    }
                 });
+                if window_handle
+                    .update(cx, |_, window, cx| {
+                        drop(window.prompt(
+                            PromptLevel::Warning,
+                            "Could not save the terminal font",
+                            Some(&format!("{error:#}")),
+                            &["OK"],
+                            cx,
+                        ));
+                    })
+                    .is_err()
+                {
+                    eprintln!("Could not save the terminal font: {error:#}");
+                }
             }
         })
         .detach();
@@ -194,9 +224,16 @@ impl TerminalFonts {
 
     #[allow(dead_code)]
     pub(crate) fn set_clipboard_write_async(allowed: bool, window: &mut Window, cx: &mut App) {
-        let (prev, store) = {
+        let (prev, store, write_lock, generation) = {
             let fonts = cx.global_mut::<Self>();
-            (fonts.apply_clipboard_write_local(allowed), fonts.store())
+            let prev = fonts.apply_clipboard_write_local(allowed);
+            fonts.clipboard_generation = fonts.clipboard_generation.wrapping_add(1);
+            (
+                prev,
+                fonts.store(),
+                Arc::clone(&fonts.write_lock),
+                fonts.clipboard_generation,
+            )
         };
         cx.refresh_windows();
         let window_handle = window.window_handle();
@@ -204,23 +241,36 @@ impl TerminalFonts {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _guard = write_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     store.update(|preferences| {
                         preferences.allow_clipboard_write = allowed;
                     })
                 })
                 .await;
             if let Err(error) = res {
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    cx.global_mut::<Self>().apply_clipboard_write_local(prev);
-                    cx.refresh_windows();
-                    drop(window.prompt(
-                        PromptLevel::Warning,
-                        "Could not save the clipboard setting",
-                        Some(&format!("{error:#}")),
-                        &["OK"],
-                        cx,
-                    ));
+                cx.update(|cx| {
+                    let fonts = cx.global_mut::<Self>();
+                    if fonts.clipboard_generation == generation {
+                        fonts.apply_clipboard_write_local(prev);
+                        cx.refresh_windows();
+                    }
                 });
+                if window_handle
+                    .update(cx, |_, window, cx| {
+                        drop(window.prompt(
+                            PromptLevel::Warning,
+                            "Could not save the clipboard setting",
+                            Some(&format!("{error:#}")),
+                            &["OK"],
+                            cx,
+                        ));
+                    })
+                    .is_err()
+                {
+                    eprintln!("Could not save the clipboard setting: {error:#}");
+                }
             }
         })
         .detach();
@@ -254,6 +304,9 @@ mod tests {
             default: DEFAULT_FONT.into(),
             selected: None,
             allow_clipboard_write: Arc::new(AtomicBool::new(true)),
+            write_lock: Arc::new(Mutex::new(())),
+            font_generation: 0,
+            clipboard_generation: 0,
         };
         assert!(fonts.select(Some("Unavailable".into())).is_err());
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
@@ -288,6 +341,9 @@ mod tests {
             default: DEFAULT_FONT.into(),
             selected: None,
             allow_clipboard_write: Arc::new(AtomicBool::new(true)),
+            write_lock: Arc::new(Mutex::new(())),
+            font_generation: 0,
+            clipboard_generation: 0,
         };
         let mut process_b = TerminalFonts {
             store: store.clone(),
@@ -295,6 +351,9 @@ mod tests {
             default: DEFAULT_FONT.into(),
             selected: None,
             allow_clipboard_write: Arc::new(AtomicBool::new(true)),
+            write_lock: Arc::new(Mutex::new(())),
+            font_generation: 0,
+            clipboard_generation: 0,
         };
 
         process_a.set_clipboard_write(false)?;
@@ -307,6 +366,19 @@ mod tests {
 
         process_a.set_clipboard_write(true)?;
         assert!(process_b.allows_clipboard_write());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_preferences_fail_closed_for_clipboard_writes() -> anyhow::Result<()> {
+        use super::*;
+
+        let temporary = tempfile::tempdir()?;
+        let prefs_dir = temporary.path().join("desktop-preferences");
+        std::fs::create_dir_all(&prefs_dir)?;
+        std::fs::write(prefs_dir.join("terminal.json"), b"{not valid json")?;
+        let store = PreferencesStore::new(temporary.path());
+        assert!(!store.allows_clipboard_write());
         Ok(())
     }
 }

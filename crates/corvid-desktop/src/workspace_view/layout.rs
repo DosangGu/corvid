@@ -34,11 +34,15 @@ impl WorkspaceView {
             })
             .when(!changing && !ui.is_some_and(|ui| ui.ssh_offline), |panel| {
                 panel.child(
-                    button("open-terminal", "Open Terminal", true).on_click(cx.listener(
-                        move |view, _, window, cx| {
-                            view.switch_to(destination.clone(), AttachTarget::Default, window, cx)
-                        },
-                    )),
+                    button(
+                        "open-terminal",
+                        "Open Terminal",
+                        true,
+                        cx.global::<crate::appearance::Appearance>().palette(),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.switch_to(destination.clone(), AttachTarget::Default, window, cx)
+                    })),
                 )
             })
     }
@@ -248,6 +252,7 @@ impl WorkspaceView {
                                             SharedString::from(format!("resume-{pane}")),
                                             "Restore / retry agent session",
                                             false,
+                                            cx.global::<crate::appearance::Appearance>().palette(),
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, window, cx| {
@@ -267,6 +272,7 @@ impl WorkspaceView {
                                         SharedString::from(pane.clone()),
                                         if live { "Focus pane" } else { "Open shell" },
                                         false,
+                                        cx.global::<crate::appearance::Appearance>().palette(),
                                     )
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {

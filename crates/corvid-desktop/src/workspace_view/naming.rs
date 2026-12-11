@@ -58,6 +58,7 @@ impl WorkspaceView {
                     height: Some(ui_px(38.)),
                     ..Default::default()
                 },
+                window,
                 cx,
             );
             input.set_text(initial_text, cx);
@@ -79,16 +80,13 @@ impl WorkspaceView {
                 TextInputEvent::Cleared | TextInputEvent::Focus => {}
             },
         );
+        self.clear_overlays(cx);
         self.naming = Some(NameDraft {
             state,
             revision,
             input,
             _sub,
         });
-        self.navigation = None;
-        self.set_leader(false, cx);
-        self.menu_open = false;
-        self.switcher_open = false;
         cx.notify();
     }
 
@@ -159,13 +157,27 @@ impl WorkspaceView {
                     .flex()
                     .justify_between()
                     .child(
-                        button("automatic-title", "Use automatic title", false).on_click(
+                        button(
+                            "automatic-title",
+                            "Use automatic title",
+                            false,
+                            cx.global::<crate::appearance::Appearance>().palette(),
+                        )
+                        .on_click(
                             cx.listener(|view, _, window, cx| view.save_name(true, window, cx)),
                         ),
                     )
-                    .child(button("save-title", "Save name", true).on_click(
-                        cx.listener(|view, _, window, cx| view.save_name(false, window, cx)),
-                    )),
+                    .child(
+                        button(
+                            "save-title",
+                            "Save name",
+                            true,
+                            cx.global::<crate::appearance::Appearance>().palette(),
+                        )
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.save_name(false, window, cx)),
+                        ),
+                    ),
             );
         self.overlay(panel, false, cx)
     }

@@ -4,11 +4,11 @@ use gpui::{
     div, rgb,
 };
 
-use crate::appearance::{self, ui_px};
+use crate::appearance::{self, Appearance, ThemePalette, ui_px};
 use crate::desktop_update::DesktopUpdate;
 use crate::desktop_windows::{DesktopWindows, WorkspaceOrigin};
 use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
-use crate::ui::widgets::{BACKGROUND, BORDER, MUTED, TEXT, button};
+use crate::ui::widgets::button;
 
 mod about;
 #[path = "appearance.rs"]
@@ -57,6 +57,7 @@ impl SettingsView {
                     tab_stop: true,
                     ..Default::default()
                 },
+                window,
                 cx,
             )
         });
@@ -66,7 +67,10 @@ impl SettingsView {
             |view, input, event, _window, cx| match event {
                 TextInputEvent::Submit => {
                     let alias = input.read(cx).text().to_owned();
-                    let terminal = view.origin.window;
+                    let Some(origin) = view.live_origin() else {
+                        return;
+                    };
+                    let terminal = origin.window;
                     cx.defer(move |cx| {
                         let _ = terminal.update(cx, |ws, window, cx| {
                             ws.connect_host(alias, window, cx);
@@ -77,10 +81,15 @@ impl SettingsView {
                 TextInputEvent::Cleared | TextInputEvent::Focus => {}
             },
         );
-        if let Some(ws) = origin.view.upgrade()
-            && let Some(initial) = ws.read(cx).current_ssh_alias()
-        {
-            alias_input.update(cx, |input, cx| input.set_text(initial, cx));
+        if let Some(ws) = origin.view.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.refresh_hosts(cx);
+                #[cfg(windows)]
+                ws.refresh_wsl(cx);
+            });
+            if let Some(initial) = ws.read(cx).current_ssh_alias() {
+                alias_input.update(cx, |input, cx| input.set_text(initial, cx));
+            }
         }
         let _origin_sub = origin.view.upgrade().map(|ws| {
             cx.observe(&ws, |view, _, cx| {
@@ -105,6 +114,14 @@ impl SettingsView {
         }
     }
 
+    pub(super) fn live_origin(&self) -> Option<WorkspaceOrigin> {
+        if self.origin.view.upgrade().is_some() {
+            Some(self.origin.clone())
+        } else {
+            self.windows.fallback_workspace_origin()
+        }
+    }
+
     pub(crate) fn set_target(
         &mut self,
         page: SettingsPage,
@@ -112,6 +129,16 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.page = page;
+        if let Some(ws) = origin.view.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.refresh_hosts(cx);
+                #[cfg(windows)]
+                ws.refresh_wsl(cx);
+            });
+            let initial = ws.read(cx).current_ssh_alias().unwrap_or_default();
+            self.alias_input
+                .update(cx, |input, cx| input.set_text(initial, cx));
+        }
         self._origin_sub = origin.view.upgrade().map(|ws| {
             cx.observe(&ws, |view, _, cx| {
                 if matches!(
@@ -136,13 +163,15 @@ impl SettingsView {
         let key = &event.keystroke;
         if key.key == "escape" {
             window.remove_window();
-            let terminal = self.origin.window;
-            cx.defer(move |cx| {
-                let _ = terminal.update(cx, |view, window, cx| {
-                    window.activate_window();
-                    view.focus_terminal(window, cx);
+            if let Some(origin) = self.live_origin() {
+                let terminal = origin.window;
+                cx.defer(move |cx| {
+                    let _ = terminal.update(cx, |view, window, cx| {
+                        window.activate_window();
+                        view.focus_terminal(window, cx);
+                    });
                 });
-            });
+            }
             cx.stop_propagation();
             return;
         }
@@ -158,7 +187,9 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(cx.global::<Appearance>().rem_size());
+        let theme = cx.global::<Appearance>().palette();
         let pages = [
             (SettingsPage::Connections, "Connections"),
             (SettingsPage::Appearance, "Appearance"),
@@ -168,13 +199,15 @@ impl Render for SettingsView {
         ];
         div()
             .id("management-window")
+            .font(crate::desktop_font::with_symbols(".SystemUIFont"))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down))
+            .tab_group()
+            .capture_key_down(cx.listener(Self::key_down))
             .flex()
             .flex_row()
             .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
             .text_size(ui_px(13.))
             .child(
                 div()
@@ -183,7 +216,7 @@ impl Render for SettingsView {
                     .h_full()
                     .p(ui_px(12.))
                     .border_r_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .flex()
                     .flex_col()
                     .gap(ui_px(6.))
@@ -192,16 +225,23 @@ impl Render for SettingsView {
                             .px(ui_px(8.))
                             .py(ui_px(6.))
                             .text_size(ui_px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme.muted))
                             .child("SETTINGS"),
                     )
                     .children(pages.into_iter().map(|(page, label)| {
-                        button(format!("settings-page-{label}"), label, self.page == page).on_click(
-                            cx.listener(move |view, _, _, cx| {
-                                view.page = page;
-                                cx.notify();
-                            }),
+                        button(
+                            format!("settings-page-{label}"),
+                            label,
+                            self.page == page,
+                            theme,
                         )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.page = page;
+                                window.focus(&view.focus, cx);
+                                cx.notify();
+                            },
+                        ))
                     })),
             )
             .child(
@@ -216,8 +256,8 @@ impl Render for SettingsView {
                         SettingsPage::Connections => self.connections_section(cx),
                         SettingsPage::Appearance => self.appearance_settings(cx),
                         SettingsPage::Terminal => self.terminal_settings(cx),
-                        SettingsPage::Shortcuts => shortcuts::shortcuts(),
-                        SettingsPage::About => self.about_settings(),
+                        SettingsPage::Shortcuts => shortcuts::shortcuts(theme),
+                        SettingsPage::About => self.about_settings(theme),
                     }),
             )
     }
@@ -233,9 +273,9 @@ pub(super) fn settings_page(title: &'static str) -> Div {
         .child(div().text_size(ui_px(17.)).child(title))
 }
 
-pub(super) fn description(text: impl Into<SharedString>) -> Div {
+pub(super) fn description(text: impl Into<SharedString>, theme: ThemePalette) -> Div {
     div()
         .text_size(ui_px(12.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme.muted))
         .child(text.into())
 }

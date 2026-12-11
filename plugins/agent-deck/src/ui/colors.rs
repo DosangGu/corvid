@@ -1,4 +1,82 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
 use gpui::{Rgba, Window, rgb, rgba};
+
+const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_APPEARANCE_BYTES: u64 = 4096;
+
+pub(super) struct ThemeCache {
+    path: PathBuf,
+    last_checked: Option<Instant>,
+    last_mtime: Option<SystemTime>,
+    theme: Option<String>,
+}
+
+impl ThemeCache {
+    pub(super) fn new(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("desktop-preferences/appearance.json"),
+            last_checked: None,
+            last_mtime: None,
+            theme: None,
+        }
+    }
+
+    pub(super) fn theme(&mut self) -> Option<&str> {
+        let now = Instant::now();
+        if self
+            .last_checked
+            .is_some_and(|checked| now.duration_since(checked) < THEME_CHECK_INTERVAL)
+        {
+            return self.theme.as_deref();
+        }
+        self.refresh_at(now);
+        self.theme.as_deref()
+    }
+
+    fn refresh_at(&mut self, now: Instant) {
+        use std::io::Read;
+
+        self.last_checked = Some(now);
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            self.last_mtime = None;
+            self.theme = None;
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            self.last_mtime = None;
+            self.theme = None;
+            return;
+        };
+        if !meta.is_file() || meta.len() > MAX_APPEARANCE_BYTES {
+            return;
+        }
+        let mtime = meta.modified().ok();
+        if mtime.is_some() && mtime == self.last_mtime {
+            return;
+        }
+        self.last_mtime = mtime;
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_APPEARANCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_APPEARANCE_BYTES as usize
+        {
+            self.theme = None;
+            return;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            self.theme = None;
+            return;
+        };
+        self.theme = value
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Colors {
@@ -21,7 +99,7 @@ pub(super) struct Colors {
 }
 
 impl Colors {
-    pub fn for_window(window: &Window) -> Self {
+    pub fn for_window(window: &Window, theme_name: Option<&str>) -> Self {
         #[cfg(target_os = "macos")]
         if let Some(
             [
@@ -63,7 +141,7 @@ impl Colors {
         }
 
         let _ = window;
-        match load_ui_theme().as_deref() {
+        match theme_name {
             Some("warm-graphite") => Self {
                 background: rgb(0x171615),
                 panel: rgb(0x1d1b19),
@@ -132,12 +210,29 @@ impl Colors {
     }
 }
 
-fn load_ui_theme() -> Option<String> {
-    let state =
-        corvid_protocol::paths::state_directory(corvid_protocol::paths::StateRole::AgentDeck, None)
-            .ok()?;
-    let path = state.join("desktop-preferences/appearance.json");
-    let bytes = std::fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("theme")?.as_str().map(str::to_owned)
+#[cfg(test)]
+mod tests {
+    use super::ThemeCache;
+
+    #[test]
+    fn theme_cache_reads_custom_state_dir_and_rejects_oversized_files() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let prefs = temp.path().join("desktop-preferences");
+        std::fs::create_dir_all(&prefs)?;
+        let path = prefs.join("appearance.json");
+        std::fs::write(&path, r#"{"theme":"corvid-ink"}"#)?;
+
+        let mut cache = ThemeCache::new(temp.path());
+        assert_eq!(cache.theme(), Some("corvid-ink"));
+
+        // Overwriting with an oversized file should not be read.
+        let big = format!(
+            r#"{{"theme":"warm-graphite","pad":"{}"}}"#,
+            "a".repeat(5000)
+        );
+        std::fs::write(&path, big)?;
+        cache.last_checked = None;
+        assert_eq!(cache.theme(), Some("corvid-ink"));
+        Ok(())
+    }
 }

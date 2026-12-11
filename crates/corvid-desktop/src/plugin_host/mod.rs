@@ -118,7 +118,10 @@ impl DesktopWindows {
             let bg_args = cx.update(|_| {
                 let guard = windows.0.plugins.borrow();
                 let services = guard.as_ref()?;
-                let mut supervisor = services.supervisor.lock().expect("desktop supervisor lock");
+                let mut supervisor = services
+                    .supervisor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (plugin_id, error) in supervisor.spawn_background_services(
                     &registry,
                     &services.extension_runtime_dir,
@@ -258,10 +261,13 @@ impl DesktopWindows {
         services
             .host_endpoints
             .lock()
-            .expect("desktop host_endpoints lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(host_id, endpoint.clone());
         {
-            let mut ws_map = services.workspace_endpoints.lock().unwrap();
+            let mut ws_map = services
+                .workspace_endpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ws_map.retain(|_, (owner_host, _)| *owner_host != host_id);
             for ws in &inventory.workspaces {
                 if let Ok(ws_id) = Uuid::parse_str(&ws.workspace_id) {
@@ -304,7 +310,7 @@ impl DesktopWindows {
                 services
                     .supervisor
                     .lock()
-                    .expect("desktop supervisor lock")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .sandbox_statuses()
             })
             .unwrap_or_default()
@@ -328,7 +334,7 @@ impl DesktopWindows {
             services
                 .supervisor
                 .lock()
-                .expect("desktop supervisor lock")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .spawn_plugin(
                     plugin,
                     &services.extension_runtime_dir,
@@ -338,40 +344,53 @@ impl DesktopWindows {
         Ok(())
     }
 
-    pub fn reload_plugins(&self, cx: &mut App) -> Result<ExtensionRegistry> {
-        let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
-        if let Some(services) = self.0.plugins.borrow_mut().as_mut() {
-            for (plugin_id, error) in reconcile_registry_update(
-                &services.extension_handle,
-                &services.supervisor,
-                registry,
-                &services.extension_runtime_dir,
-                Some(&services.hub_runtime_dir),
-                DEFAULT_GRACEFUL_STOP_TIMEOUT,
-            ) {
-                eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
-            }
-        }
-        let live = self.current_extensions();
-        let handles: Vec<_> = self
-            .0
-            .entries
-            .borrow()
-            .values()
-            .map(|entry| entry.handle)
-            .collect();
-        if !handles.is_empty() {
-            let updated = live.clone();
-            cx.defer(move |cx| {
+    pub fn reload_plugins_async(&self, cx: &mut App) -> gpui::Task<Result<ExtensionRegistry>> {
+        let services = self.0.plugins.borrow().as_ref().map(|services| {
+            (
+                services.extension_handle.clone(),
+                std::sync::Arc::clone(&services.supervisor),
+                services.extension_runtime_dir.clone(),
+                services.hub_runtime_dir.clone(),
+            )
+        });
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            let exe = std::env::current_exe().ok();
+            cx.background_executor()
+                .spawn(async move {
+                    let registry = ExtensionRegistry::discover_default(exe.as_deref());
+                    if let Some((extension_handle, supervisor, ext_dir, hub_dir)) = services {
+                        for (plugin_id, error) in reconcile_registry_update(
+                            &extension_handle,
+                            &supervisor,
+                            registry,
+                            &ext_dir,
+                            Some(&hub_dir),
+                            DEFAULT_GRACEFUL_STOP_TIMEOUT,
+                        ) {
+                            eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
+                        }
+                    }
+                })
+                .await;
+            cx.update(|cx| {
+                let live = windows.current_extensions();
+                let handles: Vec<_> = windows
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
                 for handle in handles {
-                    let registry = updated.clone();
+                    let registry = live.clone();
                     let _ = handle.update(cx, |view, _, cx| {
                         view.apply_plugin_registry_reload(registry, cx);
                     });
                 }
-            });
-        }
-        Ok(live)
+                Ok(live)
+            })
+        })
     }
 
     fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
@@ -495,7 +514,7 @@ impl HubActionHandler for DesktopHubActions {
         let has_host = self
             .host_endpoints
             .lock()
-            .expect("desktop host_endpoints lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&key.host_id);
         if !has_host {
             return Err((
@@ -517,12 +536,12 @@ fn prune_hub_host(services: &mut PluginServices, host_id: Uuid) {
     services
         .host_endpoints
         .lock()
-        .expect("desktop host_endpoints lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&host_id);
     services
         .workspace_endpoints
         .lock()
-        .expect("desktop workspace_endpoints lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, (owner_host, _)| *owner_host != host_id);
 }
 
@@ -540,7 +559,7 @@ impl DesktopMediator {
         })?;
         self.workspace_endpoints
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&ws_uuid)
             .map(|(_, endpoint)| endpoint.clone())
             .ok_or_else(|| {

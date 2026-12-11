@@ -116,6 +116,7 @@ pub(crate) struct PluginsView {
     pub(super) focus: FocusHandle,
     pub(super) search_input: gpui::Entity<TextInput>,
     _search_sub: Subscription,
+    _origin_sub: Option<Subscription>,
     pub(super) windows: DesktopWindows,
     pub(super) origin: Option<WorkspaceOrigin>,
     ssh_hosts: Vec<SshAlias>,
@@ -142,6 +143,7 @@ impl PluginsView {
                     tab_stop: true,
                     ..Default::default()
                 },
+                window,
                 cx,
             )
         });
@@ -165,11 +167,16 @@ impl PluginsView {
                 },
             );
         window.focus(&focus, cx);
+        let _origin_sub = origin
+            .as_ref()
+            .and_then(|o| o.view.upgrade())
+            .map(|ws| cx.observe(&ws, |_, _, cx| cx.notify()));
         let mut view = Self {
             state: PluginsState::default(),
             focus,
             search_input,
             _search_sub,
+            _origin_sub,
             windows,
             origin,
             ssh_hosts: Vec::new(),
@@ -185,11 +192,23 @@ impl PluginsView {
     }
 
     pub(crate) fn set_origin(&mut self, origin: Option<WorkspaceOrigin>, cx: &mut Context<Self>) {
+        self._origin_sub = origin
+            .as_ref()
+            .and_then(|o| o.view.upgrade())
+            .map(|ws| cx.observe(&ws, |_, _, cx| cx.notify()));
         self.origin = origin;
         self.refresh_hosts(cx);
         #[cfg(windows)]
         self.refresh_wsl(cx);
         cx.notify();
+    }
+
+    pub(super) fn live_origin(&self) -> Option<WorkspaceOrigin> {
+        self.origin
+            .as_ref()
+            .filter(|o| o.view.upgrade().is_some())
+            .cloned()
+            .or_else(|| self.windows.fallback_workspace_origin())
     }
 
     fn refresh_hosts(&self, cx: &mut Context<Self>) {
@@ -240,7 +259,7 @@ impl PluginsView {
                 targets.push(candidate);
             }
         }
-        if let Some(origin) = &self.origin
+        if let Some(origin) = self.live_origin()
             && let Some(view) = origin.view.upgrade()
         {
             for dest in view.read(cx).ssh_destinations() {
@@ -277,7 +296,7 @@ impl PluginsView {
         cx: &mut Context<Self>,
     ) {
         if plugin_id == AGENT_DECK_PLUGIN_ID {
-            if let Some(workspace_origin) = self.origin.clone() {
+            if let Some(workspace_origin) = self.live_origin() {
                 let plugin_id = plugin_id.to_owned();
                 let action_id = action_id.to_owned();
                 cx.defer(move |cx| {
@@ -288,17 +307,19 @@ impl PluginsView {
             }
             return;
         }
+        let target_window_id = self
+            .live_origin()
+            .map(|o| o.window.window_id())
+            .unwrap_or_else(|| window.window_handle().window_id());
         if let Some(plugin) = self
             .windows
             .current_extensions()
             .plugins()
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
-            && let Err(error) = self.windows.invoke_external_plugin_action(
-                window.window_handle().window_id(),
-                plugin,
-                action_id,
-            )
+            && let Err(error) =
+                self.windows
+                    .invoke_external_plugin_action(target_window_id, plugin, action_id)
         {
             drop(window.prompt(
                 gpui::PromptLevel::Warning,
@@ -325,7 +346,7 @@ impl PluginsView {
         let key = &event.keystroke;
         if key.key == "escape" {
             window.remove_window();
-            if let Some(origin) = &self.origin {
+            if let Some(origin) = self.live_origin() {
                 let terminal = origin.window;
                 cx.defer(move |cx| {
                     let _ = terminal.update(cx, |view, window, cx| {
@@ -350,6 +371,7 @@ impl PluginsView {
 
 impl Render for PluginsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(cx.global::<appearance::Appearance>().rem_size());
         self.plugins_ui(window, cx)
     }
 }
