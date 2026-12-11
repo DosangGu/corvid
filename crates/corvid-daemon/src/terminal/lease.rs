@@ -373,7 +373,7 @@ impl Lease {
             self.notice = None;
             self.input_sequence = sequence;
             if matches!(bytes.as_slice(), b"y" | b"Y") {
-                return Ok(Some(KeyCommand::RestartPane));
+                return Ok(Some(KeyCommand::ConfirmRestartPane));
             }
             return Ok(None);
         }

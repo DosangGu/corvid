@@ -256,12 +256,21 @@ impl Perform for DecodeState {
         }
         let width = width as u16;
         if self.screen.cursor.wrap_pending
-            || (self.wrap && self.screen.cursor.col + width > self.cols() && width <= self.cols())
+            || (self.wrap
+                && self
+                    .screen
+                    .cursor
+                    .col
+                    .checked_add(width)
+                    .is_none_or(|end| end > self.cols())
+                && width <= self.cols())
         {
             self.wrap_line();
         }
         let cursor = self.screen.cursor;
-        let end = cursor.col + width;
+        let Some(end) = cursor.col.checked_add(width) else {
+            return;
+        };
         if end > self.cols() {
             return;
         }
@@ -594,5 +603,14 @@ mod tests {
         }
         assert_eq!(screen.cell(0, 4).unwrap().hyperlink(), None);
         assert_eq!(screen.cell(0, 5).unwrap().hyperlink(), None);
+    }
+
+    #[test]
+    fn wide_char_near_u16_max_column_does_not_overflow() {
+        let mut dec = decoder(1, u16::MAX);
+        dec.state.screen.cursor.col = u16::MAX;
+        dec.state.wrap = false;
+        dec.state.print('한');
+        assert_eq!(dec.screen().cursor_position(), (0, u16::MAX));
     }
 }

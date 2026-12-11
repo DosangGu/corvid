@@ -143,7 +143,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn show_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune_direct_sessions(cx);
+        self.prune_direct_sessions(window, cx);
         self.clear_overlays(cx);
         self.switcher_open = true;
         self.switcher = Picker::default();

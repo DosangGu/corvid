@@ -97,10 +97,12 @@ impl Interactive {
         self.restoring = true;
         self.keys.retire();
         tty.discard_input()?;
-        self.send(Body::RedrawView(RedrawView {
-            view_revision: Some(self.route.view_revision),
-        }))
-        .await?;
+        let request_id = self
+            .send(Body::RedrawView(RedrawView {
+                view_revision: Some(self.route.view_revision),
+            }))
+            .await?;
+        self.pending_redraw_id = Some(request_id);
         Ok(())
     }
 

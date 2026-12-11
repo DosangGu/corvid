@@ -170,6 +170,7 @@ pub(super) fn format_tty_notification(
     };
     raw.chars()
         .filter(|ch| !corvid_core::layout::is_unsafe_display_char(*ch))
+        .map(|ch| if ch == ';' { ' ' } else { ch })
         .take(200)
         .collect()
 }
@@ -193,4 +194,22 @@ pub(super) fn wrap_synchronized_frame(ansi: &[u8]) -> Vec<u8> {
     framed.extend_from_slice(ansi);
     framed.extend_from_slice(END_SYNC);
     framed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_tty_notification_strips_semicolons_and_unsafe_chars() {
+        let notif = corvid_protocol::wire::TerminalNotification {
+            title: "9;/cwd\x1b[31m".into(),
+            body: "4;1;50\u{202e}".into(),
+            ..Default::default()
+        };
+        let summary = format_tty_notification(&notif);
+        assert!(!summary.contains(';'));
+        assert!(!summary.contains('\x1b'));
+        assert!(!summary.contains('\u{202e}'));
+    }
 }

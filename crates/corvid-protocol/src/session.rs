@@ -398,6 +398,7 @@ impl Session {
                 | Body::RestartTerminal(_)
                 | Body::FocusViewAgent(_)
                 | Body::SetPreviewTab(_)
+                | Body::UpdateTerminalColors(_)
                 | Body::ReadTerminalHistory(_)
                 | Body::DisconnectWorkspaceClients(_)
                 | Body::ClaimWorkspaceWriter(_)
@@ -807,4 +808,37 @@ fn require_id<'a>(value: Option<&'a str>, error: &str) -> Result<&'a str, Protoc
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_role_allows_update_terminal_colors() {
+        let session = Session {
+            role: PeerRole::Tui,
+            protocol_minor: PROTOCOL_MINOR,
+            host_id: "host-1".into(),
+            server_epoch: "epoch-1".into(),
+            controller_id: None,
+            capabilities: Vec::new(),
+            provider_profiles: Vec::new(),
+            daemon_version: None,
+            client_version: None,
+            min_compatible_client_version: None,
+        };
+        let env = session.envelope(
+            Some("req-1".into()),
+            Body::UpdateTerminalColors(crate::wire::UpdateTerminalColors {
+                route_token: None,
+                terminal_colors: Some(crate::wire::TerminalColors {
+                    foreground_rgb: Some(0xd4d4d8),
+                    background_rgb: Some(0x1c1c20),
+                    ..Default::default()
+                }),
+            }),
+        );
+        assert!(session.validate_request(&env).is_ok());
+    }
 }

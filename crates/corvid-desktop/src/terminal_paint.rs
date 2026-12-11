@@ -159,6 +159,7 @@ struct PaintCursor {
 pub struct Frame {
     spans: Vec<Span>,
     cursor: Option<PaintCursor>,
+    ime_cursor: Option<(u16, u16)>,
     background: u32,
     pub images: Vec<(
         corvid_protocol::wire::TerminalImagePlacement,
@@ -172,6 +173,7 @@ impl Default for Frame {
         Self {
             spans: Vec::new(),
             cursor: None,
+            ime_cursor: None,
             background: BACKGROUND,
             images: Vec::new(),
             image_cell_size: None,
@@ -337,9 +339,11 @@ impl Frame {
                 shape: screen.cursor.shape,
                 color: cursor_color,
             });
+        let ime_cursor = (row < grid.rows.get()).then_some((row, cursor_col));
         Self {
             spans,
             cursor,
+            ime_cursor,
             background: colors.background,
             images: Vec::new(),
             image_cell_size: None,
@@ -419,14 +423,14 @@ impl Frame {
                 }
             }
         });
-        if let Some(marked) = marked
-            && let Some(cursor) = self.cursor
-        {
+        if let Some(marked) = marked {
             if marked.is_empty() {
-                let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, cursor.width);
-                paint_cursor(cell, cursor, window);
-            } else {
-                let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, 1);
+                if let Some(cursor) = self.cursor {
+                    let cell = metrics.cell(bounds.origin, cursor.row, cursor.col, cursor.width);
+                    paint_cursor(cell, cursor, window);
+                }
+            } else if let Some((row, col)) = self.ime_cursor {
+                let cell = metrics.cell(bounds.origin, row, col, 1);
                 let style = Style {
                     fg: 0xededf0,
                     bg: 0x252529,
@@ -982,5 +986,20 @@ mod tests {
         p_obs.pixel_height = 16;
         let b_obs = image_dest_bounds(origin, metrics, 1.0, Some((8, 16)), &p_obs);
         assert_eq!(b_obs.size.height, px(17.));
+    }
+
+    #[test]
+    fn frame_preserves_ime_cursor_when_terminal_hides_cursor() {
+        let grid = Grid::new(10, 20);
+        let mut decoder = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        decoder.process(b"abc\x1b[?25l");
+        let frame = Frame::with_colors(
+            decoder.screen(),
+            grid,
+            None,
+            PaintColors::from_effective(BACKGROUND, FOREGROUND, None),
+        );
+        assert!(frame.cursor.is_none());
+        assert_eq!(frame.ime_cursor, Some((0, 3)));
     }
 }

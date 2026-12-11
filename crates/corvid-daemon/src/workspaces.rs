@@ -541,6 +541,7 @@ impl Workspaces {
                 .map(|active| (active, None))
         };
 
+        let metadata = self.metadata.clone();
         let outcome = self
             .registry
             .request(move |registry| {
@@ -604,6 +605,20 @@ impl Workspaces {
                     }
                     Err(fault) => {
                         registry.release_claims(client);
+                        if (target.new_workspace.is_some() || target.new_tab.is_some())
+                            && !registry.has_live_at(location)
+                        {
+                            if let Some(slot) = registry.slots.remove(&location.pane) {
+                                registry.retired.push(slot.task);
+                            }
+                            let mut current = metadata.layout();
+                            if Arc::make_mut(&mut current)
+                                .close(CloseTarget::Pane(location))
+                                .is_ok()
+                            {
+                                registry.publish_layout(current, Vec::new());
+                            }
+                        }
                         if target.resume_token.is_some()
                             && matches!(
                                 fault.code.as_str(),
@@ -702,7 +717,8 @@ impl Workspaces {
                     fault
                 }
             })?;
-        if target.new_workspace.is_some() || target.new_tab.is_some() {
+        let created_layout = target.new_workspace.is_some() || target.new_tab.is_some();
+        if created_layout {
             registry.publish_layout(layout, Vec::new());
         }
         if previous.is_none() {
@@ -719,7 +735,8 @@ impl Workspaces {
                 pane: location.pane,
                 release_pane_claim: None,
                 release_all_claims: previous.is_none().then_some(client),
-                cleanup_created_layout: None,
+                release_workspace_claim: None,
+                cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
         })
@@ -990,6 +1007,14 @@ impl Workspaces {
                 registry.record_view(&switched.active.view());
             } else {
                 registry.remove_pane_claim(location.pane, client);
+                if registry
+                    .claims
+                    .get(&location.workspace)
+                    .is_some_and(|claim| claim.client == client)
+                    && !workspaces.metadata.layout().contains(location)
+                {
+                    registry.claims.remove(&location.workspace);
+                }
                 if created_layout && !registry.has_live_at(location) {
                     if let Some(slot) = registry.slots.remove(&location.pane) {
                         registry.retired.push(slot.task);
@@ -1000,6 +1025,18 @@ impl Workspaces {
                         .is_ok()
                     {
                         registry.publish_layout(current, Vec::new());
+                    }
+                    if registry
+                        .claims
+                        .get(&location.workspace)
+                        .is_some_and(|claim| claim.client == client)
+                        && workspaces
+                            .metadata
+                            .layout()
+                            .locate(Some(location.workspace), None)
+                            .is_none()
+                    {
+                        registry.claims.remove(&location.workspace);
                     }
                 }
             }
@@ -1043,7 +1080,7 @@ impl Workspaces {
                 registry.require_writer(client, location.workspace)?
             };
             let existed = workspaces.metadata.layout().contains(location);
-            let reserved = workspaces.reserve_view(
+            let mut reserved = workspaces.reserve_view(
                 registry,
                 &old,
                 location,
@@ -1059,6 +1096,7 @@ impl Workspaces {
                         generation: lease_generation,
                     },
                 );
+                reserved.reservation.release_workspace_claim = Some((location.workspace, client));
             }
             if reserved.spec.launch.is_some() {
                 registry.publish_layout(layout, Vec::new());

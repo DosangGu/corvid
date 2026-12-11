@@ -79,7 +79,21 @@ pub async fn connect(
             let upgrade = match available_upgrade(&host, platform, &host_id, running_version).await
             {
                 Ok(Some(upgrade)) => upgrade,
-                Ok(None) => return Ok((host, link)),
+                Ok(None) => {
+                    prompts
+                        .manual_upgrade(
+                            host.name(),
+                            &format!(
+                                "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}) and no compatible managed upgrade is available. Update the remote daemon manually and reconnect."
+                            ),
+                        )
+                        .await;
+                    return Err(ProtocolFault::new(
+                        "UpgradeRequired",
+                        "no compatible remote daemon upgrade available",
+                    )
+                    .into());
+                }
                 Err(error) => {
                     prompts
                         .manual_upgrade(host.name(), &format!("{error:#}"))
@@ -243,6 +257,7 @@ async fn connect_daemon(
                     },
                     Err(error)
                         if daemon == DaemonInstallation::PathCli
+                            && expected_host.is_none()
                             && has_fault(&error, "DaemonMissing") =>
                     {
                         return install_and_connect(

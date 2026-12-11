@@ -69,7 +69,26 @@ impl Snapshot {
     }
 }
 
+#[cfg(test)]
 pub(super) fn cache_pane_screen(state: &mut Snapshot, pane_id: String, screen: Arc<Screen>) {
+    cache_pane_screen_inner(state, None, pane_id, screen);
+}
+
+fn cache_pane_screen_with_images(
+    state: &mut Snapshot,
+    images: &std::sync::Mutex<TerminalImageCache>,
+    pane_id: String,
+    screen: Arc<Screen>,
+) {
+    cache_pane_screen_inner(state, Some(images), pane_id, screen);
+}
+
+fn cache_pane_screen_inner(
+    state: &mut Snapshot,
+    images: Option<&std::sync::Mutex<TerminalImageCache>>,
+    pane_id: String,
+    screen: Arc<Screen>,
+) {
     let screens = Arc::make_mut(&mut state.pane_screens);
     screens.insert(pane_id.clone(), screen);
     state.pane_order.retain(|id| id != &pane_id);
@@ -93,6 +112,11 @@ pub(super) fn cache_pane_screen(state: &mut Snapshot, pane_id: String, screen: A
         screens.remove(&oldest);
         Arc::make_mut(&mut state.pane_images).remove(&oldest);
         Arc::make_mut(&mut state.pane_cell_sizes).remove(&oldest);
+        if let Some(images) = images
+            && let Ok(mut cache) = images.lock()
+        {
+            cache.remove_pane(&oldest);
+        }
     }
 }
 
@@ -202,8 +226,19 @@ impl Shared {
     }
 
     pub(super) fn ingest_terminal_image(&self, chunk: corvid_protocol::wire::TerminalImage) {
+        let assembled = self
+            .images
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.assemble_chunk(chunk));
+        let Some(((pane_id, image_id, generation), png_bytes)) = assembled else {
+            return;
+        };
+        let Some(image) = super::image_cache::decode_png_to_render_image(&png_bytes) else {
+            return;
+        };
         if let Ok(mut cache) = self.images.lock()
-            && cache.ingest_chunk(chunk)
+            && cache.insert_decoded(&pane_id, image_id, generation, image)
         {
             self.screen_changed.send_replace(());
         }
@@ -223,8 +258,14 @@ impl Shared {
         generation: u64,
         png_bytes: &[u8],
     ) {
+        if self.has_cached_image(pane_id, image_id, generation) {
+            return;
+        }
+        let Some(image) = super::image_cache::decode_png_to_render_image(png_bytes) else {
+            return;
+        };
         if let Ok(mut cache) = self.images.lock() {
-            cache.insert_png(pane_id, image_id, generation, png_bytes);
+            cache.insert_decoded(pane_id, image_id, generation, image);
         }
     }
 
@@ -289,19 +330,52 @@ impl Shared {
         screen: Arc<Screen>,
         meta: corvid_protocol::TerminalFrameMeta,
     ) {
+        self.publish_active_screen_with_cell_size(pane_id, screen, meta, None);
+    }
+
+    pub(super) fn publish_active_screen_with_cell_size(
+        &self,
+        pane_id: String,
+        screen: Arc<Screen>,
+        meta: corvid_protocol::TerminalFrameMeta,
+        cell_size: Option<(u32, u32)>,
+    ) {
+        let cached_images = Arc::clone(&self.images);
         self.edit(move |state| {
             let images = meta.image_placements.clone();
             state.meta = meta;
             state.active_screen_ready = true;
             Arc::make_mut(&mut state.pane_images).insert(pane_id.clone(), images);
-            cache_pane_screen(state, pane_id, screen);
+            if let Some(size) = cell_size {
+                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id.clone(), size);
+            }
+            cache_pane_screen_with_images(state, &cached_images, pane_id, screen);
             Changed::Screen
         });
     }
 
     pub(super) fn publish_pane_preview(&self, pane_id: String, screen: Arc<Screen>) {
+        let cached_images = Arc::clone(&self.images);
         self.edit(move |state| {
-            cache_pane_screen(state, pane_id, screen);
+            cache_pane_screen_with_images(state, &cached_images, pane_id, screen);
+            Changed::Ui
+        });
+    }
+
+    pub(super) fn publish_pane_preview_with_images(
+        &self,
+        pane_id: String,
+        screen: Arc<Screen>,
+        image_placements: Vec<corvid_protocol::wire::TerminalImagePlacement>,
+        cell_size: Option<(u32, u32)>,
+    ) {
+        let cached_images = Arc::clone(&self.images);
+        self.edit(move |state| {
+            Arc::make_mut(&mut state.pane_images).insert(pane_id.clone(), image_placements);
+            if let Some(size) = cell_size {
+                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id.clone(), size);
+            }
+            cache_pane_screen_with_images(state, &cached_images, pane_id, screen);
             Changed::Ui
         });
     }

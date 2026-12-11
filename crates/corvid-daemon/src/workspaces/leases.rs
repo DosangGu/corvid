@@ -19,6 +19,7 @@ pub(super) struct SlotReservation {
     pub(super) pane: Uuid,
     pub(super) release_pane_claim: Option<Uuid>,
     pub(super) release_all_claims: Option<Uuid>,
+    pub(super) release_workspace_claim: Option<(Uuid, Uuid)>,
     pub(super) cleanup_created_layout: Option<Location>,
     pub(super) armed: bool,
 }
@@ -30,6 +31,7 @@ impl SlotReservation {
             pane,
             release_pane_claim: None,
             release_all_claims: None,
+            release_workspace_claim: None,
             cleanup_created_layout: None,
             armed: true,
         }
@@ -48,6 +50,7 @@ impl Drop for SlotReservation {
         let pane = self.pane;
         let release_pane_claim = self.release_pane_claim;
         let release_all_claims = self.release_all_claims;
+        let release_workspace_claim = self.release_workspace_claim;
         let cleanup_created_layout = self.cleanup_created_layout;
         self.registry.defer(move |registry| {
             if let Some(slot) = registry.slots.get_mut(&pane) {
@@ -58,6 +61,14 @@ impl Drop for SlotReservation {
             }
             if let Some(client) = release_all_claims {
                 registry.release_claims(client);
+            }
+            if let Some((workspace, client)) = release_workspace_claim
+                && registry
+                    .claims
+                    .get(&workspace)
+                    .is_some_and(|claim| claim.client == client)
+            {
+                registry.claims.remove(&workspace);
             }
             if let Some(location) = cleanup_created_layout
                 && !registry.has_live_at(location)
@@ -212,6 +223,7 @@ impl Workspaces {
                 registry: self.registry.clone(),
                 pane: location.pane,
                 release_pane_claim: keymap.pane_writer.then_some(old.route.client_id),
+                release_workspace_claim: None,
                 release_all_claims: None,
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,

@@ -83,7 +83,11 @@ impl TuiKittyGraphics {
     pub(crate) fn set_cell_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
         self.cell_size = (cell_width_px, cell_height_px);
     }
-    pub(crate) fn ingest_image(&mut self, chunk: TerminalImage) -> Option<Vec<u8>> {
+    pub(crate) fn ingest_image(
+        &mut self,
+        chunk: TerminalImage,
+        emit_upload: bool,
+    ) -> Option<Vec<u8>> {
         let key = (
             chunk.pane_id.clone(),
             chunk.image_id,
@@ -92,7 +96,7 @@ impl TuiKittyGraphics {
         if !self.ingest_chunk(chunk) {
             return None;
         }
-        if key.0 != self.current_pane {
+        if !emit_upload || key.0 != self.current_pane {
             return None;
         }
         let needs_emit = self.desired_placements.iter().any(|p| {
@@ -375,7 +379,7 @@ fn clip_and_normalize_placement(
 ) -> Option<TerminalImagePlacement> {
     let mut p = *placement;
     if p.viewport_col < 0 {
-        let trim_cols = (-p.viewport_col) as u32;
+        let trim_cols = p.viewport_col.unsigned_abs();
         if trim_cols >= p.grid_cols {
             return None;
         }
@@ -410,7 +414,7 @@ fn clip_and_normalize_placement(
         p.viewport_col = 0;
     }
     if p.viewport_row < 0 {
-        let trim_rows = (-p.viewport_row) as u32;
+        let trim_rows = p.viewport_row.unsigned_abs();
         if trim_rows >= p.grid_rows {
             return None;
         }
@@ -447,13 +451,17 @@ fn clip_and_normalize_placement(
     }
     if cell_width_px > 0 && p.cell_offset_x >= cell_width_px {
         let advance_cols = p.cell_offset_x / cell_width_px;
-        p.viewport_col = p.viewport_col.saturating_add(advance_cols as i32);
+        p.viewport_col = p
+            .viewport_col
+            .saturating_add(i32::try_from(advance_cols).unwrap_or(i32::MAX));
         p.grid_cols = p.grid_cols.saturating_sub(advance_cols).max(1);
         p.cell_offset_x %= cell_width_px;
     }
     if cell_height_px > 0 && p.cell_offset_y >= cell_height_px {
         let advance_rows = p.cell_offset_y / cell_height_px;
-        p.viewport_row = p.viewport_row.saturating_add(advance_rows as i32);
+        p.viewport_row = p
+            .viewport_row
+            .saturating_add(i32::try_from(advance_rows).unwrap_or(i32::MAX));
         p.grid_rows = p.grid_rows.saturating_sub(advance_rows).max(1);
         p.cell_offset_y %= cell_height_px;
     }
@@ -558,29 +566,35 @@ mod tests {
         let split = png.len() / 2;
 
         assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 7,
-                image_generation: 1,
-                width: 1,
-                height: 1,
-                total_bytes: png.len() as u32,
-                offset: 0,
-                png_chunk: png[..split].to_vec(),
-            })
+            kg.ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 7,
+                    image_generation: 1,
+                    width: 1,
+                    height: 1,
+                    total_bytes: png.len() as u32,
+                    offset: 0,
+                    png_chunk: png[..split].to_vec(),
+                },
+                true,
+            )
             .is_none()
         );
         assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 7,
-                image_generation: 1,
-                width: 1,
-                height: 1,
-                total_bytes: png.len() as u32,
-                offset: split as u32,
-                png_chunk: png[split..].to_vec(),
-            })
+            kg.ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 7,
+                    image_generation: 1,
+                    width: 1,
+                    height: 1,
+                    total_bytes: png.len() as u32,
+                    offset: split as u32,
+                    png_chunk: png[split..].to_vec(),
+                },
+                true,
+            )
             .is_none()
         );
 
@@ -630,16 +644,19 @@ mod tests {
 
         let png = b"\x89PNG\r\n\x1a\nlate-image".to_vec();
         let deferred = kg
-            .ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 9,
-                image_generation: 2,
-                width: 1,
-                height: 1,
-                total_bytes: png.len() as u32,
-                offset: 0,
-                png_chunk: png,
-            })
+            .ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 9,
+                    image_generation: 2,
+                    width: 1,
+                    height: 1,
+                    total_bytes: png.len() as u32,
+                    offset: 0,
+                    png_chunk: png,
+                },
+                true,
+            )
             .unwrap();
         let text = String::from_utf8(deferred).unwrap();
         assert!(text.contains("\x1b_Ga=t,f=100,i=1,q=2,m=0;"));
@@ -657,7 +674,28 @@ mod tests {
         // First half arrives twice (duplicate/overlap must not prematurely finish).
         for _ in 0..2 {
             assert!(
-                kg.ingest_image(TerminalImage {
+                kg.ingest_image(
+                    TerminalImage {
+                        pane_id: "p1".into(),
+                        image_id: 11,
+                        image_generation: 1,
+                        width: 1,
+                        height: 1,
+                        total_bytes: png.len() as u32,
+                        offset: 0,
+                        png_chunk: png[..split].to_vec(),
+                    },
+                    true,
+                )
+                .is_none()
+            );
+        }
+        assert!(kg.entries.is_empty());
+
+        // Retry from offset 0 resets pending state cleanly, then second half completes it.
+        assert!(
+            kg.ingest_image(
+                TerminalImage {
                     pane_id: "p1".into(),
                     image_id: 11,
                     image_generation: 1,
@@ -666,37 +704,25 @@ mod tests {
                     total_bytes: png.len() as u32,
                     offset: 0,
                     png_chunk: png[..split].to_vec(),
-                })
-                .is_none()
-            );
-        }
-        assert!(kg.entries.is_empty());
-
-        // Retry from offset 0 resets pending state cleanly, then second half completes it.
-        assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 11,
-                image_generation: 1,
-                width: 1,
-                height: 1,
-                total_bytes: png.len() as u32,
-                offset: 0,
-                png_chunk: png[..split].to_vec(),
-            })
+                },
+                true,
+            )
             .is_none()
         );
         assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 11,
-                image_generation: 1,
-                width: 1,
-                height: 1,
-                total_bytes: png.len() as u32,
-                offset: split as u32,
-                png_chunk: png[split..].to_vec(),
-            })
+            kg.ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 11,
+                    image_generation: 1,
+                    width: 1,
+                    height: 1,
+                    total_bytes: png.len() as u32,
+                    offset: split as u32,
+                    png_chunk: png[split..].to_vec(),
+                },
+                true,
+            )
             .is_none()
         );
         assert_eq!(kg.entries.len(), 1);
@@ -708,16 +734,19 @@ mod tests {
         let mut kg = TuiKittyGraphics::default();
         let png = b"\x89PNG\r\n\x1a\nmulti-strip".to_vec();
         assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 7,
-                image_generation: 1,
-                width: 16,
-                height: 32,
-                total_bytes: png.len() as u32,
-                offset: 0,
-                png_chunk: png,
-            })
+            kg.ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 7,
+                    image_generation: 1,
+                    width: 16,
+                    height: 32,
+                    total_bytes: png.len() as u32,
+                    offset: 0,
+                    png_chunk: png,
+                },
+                true,
+            )
             .is_none()
         );
 
@@ -758,16 +787,19 @@ mod tests {
         kg.set_cell_size(8, 16);
         let png = b"\x89PNG\r\n\x1a\naspect".to_vec();
         assert!(
-            kg.ingest_image(TerminalImage {
-                pane_id: "p1".into(),
-                image_id: 21,
-                image_generation: 1,
-                width: 100,
-                height: 100,
-                total_bytes: png.len() as u32,
-                offset: 0,
-                png_chunk: png,
-            })
+            kg.ingest_image(
+                TerminalImage {
+                    pane_id: "p1".into(),
+                    image_id: 21,
+                    image_generation: 1,
+                    width: 100,
+                    height: 100,
+                    total_bytes: png.len() as u32,
+                    offset: 0,
+                    png_chunk: png,
+                },
+                true,
+            )
             .is_none()
         );
 
@@ -873,5 +905,43 @@ mod tests {
             !out_scroll.contains("p=2,"),
             "offscreen placement must be dropped"
         );
+    }
+
+    #[test]
+    fn deferred_ingest_uploads_on_next_frame_and_extreme_coords_do_not_overflow() {
+        let mut kg = TuiKittyGraphics::default();
+        kg.set_cell_size(8, 16);
+        let chunk = TerminalImage {
+            pane_id: "p1".into(),
+            image_id: 7,
+            image_generation: 1,
+            width: 1,
+            height: 1,
+            total_bytes: 4,
+            offset: 0,
+            png_chunk: b"PNG!".to_vec(),
+        };
+        assert!(kg.ingest_image(chunk, false).is_none());
+        let placement = TerminalImagePlacement {
+            image_id: 7,
+            image_generation: 1,
+            placement_id: 1,
+            viewport_col: 0,
+            viewport_row: 0,
+            grid_cols: 1,
+            grid_rows: 1,
+            ..Default::default()
+        };
+        let frame = String::from_utf8(kg.render_frame(b"", "p1", &[placement], false)).unwrap();
+        assert!(frame.contains("\x1b_Ga=t,f=100,i="));
+
+        let extreme = TerminalImagePlacement {
+            viewport_col: i32::MIN,
+            viewport_row: i32::MIN,
+            grid_cols: 1,
+            grid_rows: 1,
+            ..placement
+        };
+        assert!(clip_and_normalize_placement(&extreme, 8, 16).is_none());
     }
 }

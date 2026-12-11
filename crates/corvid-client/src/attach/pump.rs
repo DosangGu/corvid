@@ -37,6 +37,7 @@ pub(super) struct Interactive {
     pub(super) applied: Option<(u64, u64)>,
     pub(super) pairing: Option<PairingDisplay>,
     pub(super) restoring: bool,
+    pub(super) pending_redraw_id: Option<String>,
     pub(super) notification: Option<ResponseNotification>,
     pub(super) clipboard_write: bool,
     pub(super) command_history: bool,
@@ -78,6 +79,7 @@ impl Interactive {
             applied: None,
             pairing: None,
             restoring: false,
+            pending_redraw_id: None,
             notification,
             clipboard_write,
             command_history,
@@ -330,7 +332,7 @@ impl Interactive {
                         ResponseNotification::Osc9 => {
                             let summary = format_tty_notification(&notification);
                             if !summary.is_empty() {
-                                let osc = format!("\x1b]9;{summary}\x1b\\");
+                                let osc = format!("\x1b]9;Corvid: {summary}\x1b\\");
                                 timeout(COMMAND_TIMEOUT, tty.write_all(osc.as_bytes())).await??;
                             }
                         }
@@ -338,10 +340,9 @@ impl Interactive {
                 }
             }
             Some(Body::TerminalImage(image)) => {
+                let emit_upload = self.pairing.is_none() && !self.restoring;
                 if let Some(kg) = &mut self.kitty_graphics
-                    && let Some(bytes) = kg.ingest_image(image)
-                    && self.pairing.is_none()
-                    && !self.restoring
+                    && let Some(bytes) = kg.ingest_image(image, emit_upload)
                 {
                     timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
                 }
@@ -375,6 +376,19 @@ impl Interactive {
                         | "ObserverRequired"
                 ) =>
             {
+                if self.pending_resize.as_ref().is_some_and(|resize| {
+                    envelope.request_id.as_deref() == Some(resize.request_id.as_str())
+                }) {
+                    self.pending_resize = None;
+                }
+                if self
+                    .pending_redraw_id
+                    .as_deref()
+                    .is_some_and(|id| envelope.request_id.as_deref() == Some(id))
+                {
+                    self.pending_redraw_id = None;
+                    self.restoring = false;
+                }
                 timeout(COMMAND_TIMEOUT, tty.write_all(b"\x07")).await??;
             }
             Some(Body::Error(error)) => return Err(ProtocolFault::from_wire(&error).into()),
@@ -438,6 +452,7 @@ impl Interactive {
                 timeout(COMMAND_TIMEOUT, tty.write_all(&mode_bytes)).await??;
             }
             self.restoring = false;
+            self.pending_redraw_id = None;
         }
         self.applied = Some((header.render_generation, header.frame_id));
         Ok(FrameApplied {

@@ -123,7 +123,7 @@ pub use extension::{
     valid_workspace_relative_path,
 };
 pub use provider::{valid_provider_descriptors, valid_provider_id};
-pub const TERMINAL_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
 pub const TERMINAL_IMAGE_MAX_PLACEMENTS: usize = 256;

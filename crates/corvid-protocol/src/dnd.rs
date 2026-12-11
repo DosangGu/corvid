@@ -165,22 +165,28 @@ pub fn encode_dnd_request(req: &crate::wire::TerminalDndRequest) -> Vec<u8> {
     format!("\x1b]72;{meta};\x1b\\").into_bytes()
 }
 
-pub fn encode_dnd_data_chunks(mime_index: u32, data: &[u8]) -> Vec<u8> {
+pub fn encode_dnd_data_chunk_frames(mime_index: u32, data: &[u8]) -> Vec<Vec<u8>> {
     let encoded = STANDARD.encode(data);
     let bytes = encoded.as_bytes();
     if bytes.is_empty() {
-        return format!("\x1b]72;t=r:x={mime_index}:m=0;\x1b\\").into_bytes();
+        return vec![format!("\x1b]72;t=r:x={mime_index}:m=0;\x1b\\").into_bytes()];
     }
     let chunks: Vec<&[u8]> = bytes.chunks(MAX_DND_CHUNK_BYTES).collect();
     let last_idx = chunks.len().saturating_sub(1);
-    let mut out = Vec::with_capacity(bytes.len() + chunks.len() * 24);
+    let mut frames = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let more = u8::from(idx < last_idx);
-        let _ = write!(out, "\x1b]72;t=r:x={mime_index}:m={more};");
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(b"\x1b\\");
+        let mut frame = Vec::with_capacity(chunk.len() + 24);
+        let _ = write!(frame, "\x1b]72;t=r:x={mime_index}:m={more};");
+        frame.extend_from_slice(chunk);
+        frame.extend_from_slice(b"\x1b\\");
+        frames.push(frame);
     }
-    out
+    frames
+}
+
+pub fn encode_dnd_data_chunks(mime_index: u32, data: &[u8]) -> Vec<u8> {
+    encode_dnd_data_chunk_frames(mime_index, data).concat()
 }
 
 pub fn encode_dnd_error(mime_index: u32, error_code: &str) -> Vec<u8> {
@@ -231,8 +237,12 @@ mod tests {
             b"\x1b]72;t=M:x=4:y=7:X=32:Y=112:o=1;text/uri-list image/png\x1b\\"
         );
 
-        let big = vec![b'A'; 4000];
-        let encoded = encode_dnd_data_chunks(2, &big);
+        let big = vec![b'A'; 16_384];
+        let frames = encode_dnd_data_chunk_frames(2, &big);
+        assert!(frames.len() > 2);
+        assert!(frames.iter().all(|f| f.len() <= MAX_DND_CHUNK_BYTES + 24));
+        assert_eq!(frames.concat(), encode_dnd_data_chunks(2, &big));
+        let encoded = encode_dnd_data_chunks(2, &vec![b'A'; 4000]);
         let text = String::from_utf8(encoded).unwrap();
         assert!(text.starts_with("\x1b]72;t=r:x=2:m=1;"));
         assert!(text.contains("\x1b\\\x1b]72;t=r:x=2:m=0;"));

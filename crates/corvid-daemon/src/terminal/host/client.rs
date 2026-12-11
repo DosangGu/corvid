@@ -339,8 +339,15 @@ impl Client {
                     if nix::libc::setsid() == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    scm_rights::clear_cloexec(std::os::fd::BorrowedFd::borrow_raw(host_fd))
-                        .map_err(std::io::Error::other)?;
+                    let flags = nix::libc::fcntl(host_fd, nix::libc::F_GETFD);
+                    if flags == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::fcntl(host_fd, nix::libc::F_SETFD, flags & !nix::libc::FD_CLOEXEC)
+                        == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     Ok(())
                 });
             }

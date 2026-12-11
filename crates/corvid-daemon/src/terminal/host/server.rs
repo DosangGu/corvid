@@ -115,13 +115,21 @@ fn numeric_arg<T: std::str::FromStr>(args: &mut impl Iterator<Item = OsString>) 
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::fd::FromRawFd as _;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{BorrowedFd, FromRawFd as _};
     use std::os::unix::net::UnixStream;
 
     let path = PathBuf::from(args.next().context("missing terminal host directory")?);
     let id: Uuid = numeric_arg(&mut args)?;
     let bootstrap_fd: i32 = numeric_arg(&mut args)?;
+    ensure!(bootstrap_fd > 2, "invalid bootstrap descriptor");
+    let stat = nix::sys::stat::fstat(unsafe { BorrowedFd::borrow_raw(bootstrap_fd) })
+        .context("inspecting bootstrap descriptor")?;
+    ensure!(
+        nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+            .contains(nix::sys::stat::SFlag::S_IFSOCK),
+        "bootstrap descriptor is not a socket"
+    );
     let mut bootstrap = unsafe { UnixStream::from_raw_fd(bootstrap_fd) };
     scm_rights::set_stream_timeout(&bootstrap, COMMAND_TIMEOUT)?;
     let (meta_bytes, mut fds) = scm_rights::recv_message_with_fds(&bootstrap)?;
@@ -135,7 +143,8 @@ pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     let (handoff, child_pid, child_birth, _has_pidfd, _snapshot_len) =
         wire_to_handoff(&meta_bytes)?;
     let snap_file = std::fs::File::from(snap_fd);
-    let screen = corvid_vt::TerminalScreen::from_handoff(snap_file, handoff)?;
+    let screen =
+        corvid_vt::TerminalScreen::from_handoff(snap_file.take(MAX_SNAPSHOT_BYTES), handoff)?;
     let pty = super::super::TerminalPty::adopt(
         pty_fd,
         child_pid,
@@ -231,6 +240,10 @@ struct Host {
     changed: bool,
     retain: bool,
     migrating: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    migrate_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    migrate_abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     commit_exit: bool,
     deadline: Instant,
 }
@@ -247,6 +260,10 @@ impl Host {
             changed: true,
             retain: false,
             migrating: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            migrate_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            migrate_abort: None,
             commit_exit: false,
             deadline: Instant::now() + COMMAND_TIMEOUT,
         })
@@ -264,6 +281,8 @@ impl Host {
             changed: true,
             retain: false,
             migrating: false,
+            migrate_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            migrate_abort: None,
             commit_exit: false,
             deadline: Instant::now() + COMMAND_TIMEOUT,
         }
@@ -404,8 +423,10 @@ impl Host {
         response.rejected = self.apply(request, &mut response).is_err();
         response.paste_pending = self.session.input.paste_pending();
         if response.encoded_len() > RENDER_LIMIT {
-            response.bytes.clear();
-            response.rejected = true;
+            let mut minimal = self.response();
+            minimal.rejected = true;
+            minimal.paste_pending = self.session.input.paste_pending();
+            response = minimal;
         }
         response
     }
@@ -573,6 +594,11 @@ impl Host {
             Operation::AbortMigrate => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
+                    if let Some(abort) = self.migrate_abort.take() {
+                        abort.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    self.migrate_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let _ = std::fs::remove_file(self.host_dir.join(MIGRATE_SOCKET));
                     self.migrating = false;
                 }
@@ -648,6 +674,17 @@ impl Host {
 
         let meta = handoff_to_wire(&handoff, child_pid, child_birth, has_pidfd, snapshot_len);
 
+        if let Some(prev_abort) = self.migrate_abort.take() {
+            prev_abort.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let my_gen = self
+            .migrate_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.migrate_abort = Some(std::sync::Arc::clone(&abort));
+        let gen_counter = std::sync::Arc::clone(&self.migrate_generation);
+
         let socket_path = self.host_dir.join(MIGRATE_SOCKET);
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
@@ -656,24 +693,34 @@ impl Host {
 
         std::thread::spawn(move || {
             use std::os::fd::AsFd as _;
+            use std::sync::atomic::Ordering;
+            let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
             let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-            let timeout = PollTimeout::try_from(COMMAND_TIMEOUT).unwrap_or(PollTimeout::MAX);
-            if poll(&mut fds, timeout).ok().is_some_and(|n| n > 0)
-                && let Ok((mut stream, _)) = listener.accept()
-            {
-                let _ = scm_rights::set_stream_timeout(&stream, COMMAND_TIMEOUT);
-                let mut got = vec![0u8; expected_token.len()];
-                if stream.read_exact(&mut got).is_ok() && got == expected_token {
-                    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-                    let mut raw_fds = vec![pty_fd.as_raw_fd(), snap_file.as_raw_fd()];
-                    #[cfg(target_os = "linux")]
-                    if let Some(pidfd) = &pidfd {
-                        raw_fds.push(pidfd.as_raw_fd());
+            while !abort.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(100));
+                let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
+                if poll(&mut fds, timeout).ok().is_some_and(|n| n > 0) {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = scm_rights::set_stream_timeout(&stream, COMMAND_TIMEOUT);
+                        let mut got = vec![0u8; expected_token.len()];
+                        if stream.read_exact(&mut got).is_ok() && got == expected_token {
+                            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                            let mut raw_fds = vec![pty_fd.as_raw_fd(), snap_file.as_raw_fd()];
+                            #[cfg(target_os = "linux")]
+                            if let Some(pidfd) = &pidfd {
+                                raw_fds.push(pidfd.as_raw_fd());
+                            }
+                            let _ = scm_rights::send_message_with_fds(&stream, b"OK", &raw_fds);
+                        }
                     }
-                    let _ = scm_rights::send_message_with_fds(&stream, b"OK", &raw_fds);
+                    break;
                 }
             }
-            let _ = std::fs::remove_file(&cleanup_path);
+            if gen_counter.load(Ordering::Acquire) == my_gen {
+                let _ = std::fs::remove_file(&cleanup_path);
+            }
         });
 
         Ok(meta)
