@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-agent-deck"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-agent-deck-core"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "corvid-companion",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-agent-deck-ui"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-ai-agents"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-async"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-client"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-companion"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-core"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-daemon"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-desktop"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-extension-host"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-hub"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1497,11 +1497,11 @@ dependencies = [
 
 [[package]]
 name = "corvid-package-desktop"
-version = "0.16.1"
+version = "0.17.0"
 
 [[package]]
 name = "corvid-plugin-sdk"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-presentation"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "compio",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-protocol"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-sandbox"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-tui"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-update"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "corvid-protocol",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-vt"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
