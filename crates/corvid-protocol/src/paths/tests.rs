@@ -389,7 +389,11 @@ fn macos_resolution_is_read_only_and_preparation_checks_the_boot_parent() {
 #[test]
 fn desktop_hub_and_extension_runtime_dirs_do_not_collide_with_daemon() {
     let inputs = Inputs {
-        env: &[("XDG_RUNTIME_DIR", "/run/user/1000"), ("HOME", "/home")],
+        env: &[
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("HOME", "/home"),
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+        ],
         boot: Some(FIRST_BOOT),
         ..Default::default()
     };

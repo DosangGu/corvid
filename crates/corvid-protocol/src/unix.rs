@@ -276,6 +276,7 @@ impl RuntimeDir {
 
     #[cfg(feature = "compio")]
     fn checked_socket_path(&self, role: SocketRole) -> Result<PathBuf> {
+        let path = self.socket_path(role)?;
         let stat = rustix::fs::statat(
             &self.directory,
             role.name(),
@@ -294,7 +295,7 @@ impl RuntimeDir {
                 "runtime directory changed on disk"
             );
         }
-        self.socket_path(role)
+        Ok(path)
     }
 
     #[cfg(feature = "compio")]
