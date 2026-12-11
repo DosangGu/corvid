@@ -56,6 +56,10 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+pub fn path_has_control_chars(path: &Path) -> bool {
+    path.to_string_lossy().chars().any(char::is_control)
+}
+
 pub fn shell_escape_paths(paths: &[PathBuf]) -> String {
     paths
         .iter()
@@ -65,20 +69,40 @@ pub fn shell_escape_paths(paths: &[PathBuf]) -> String {
 }
 
 fn shell_escape_one(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|ch| !ch.is_control()).collect();
     if cfg!(windows) {
-        let escaped = raw.replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else if raw.is_empty() {
+        let mut out = String::with_capacity(clean.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in clean.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.push_str(&"\\".repeat(backslashes));
+                    out.push(ch);
+                    backslashes = 0;
+                }
+            }
+        }
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        out
+    } else if clean.is_empty() {
         "''".to_owned()
-    } else if raw
+    } else if clean
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@'))
     {
-        raw.to_owned()
+        clean
     } else {
-        let mut out = String::with_capacity(raw.len() + 2);
+        let mut out = String::with_capacity(clean.len() + 2);
         out.push('\'');
-        for ch in raw.chars() {
+        for ch in clean.chars() {
             if ch == '\'' {
                 out.push_str("'\"'\"'");
             } else {
@@ -91,12 +115,22 @@ fn shell_escape_one(raw: &str) -> String {
 }
 
 pub fn encode_dnd_drop(col: u16, row: u16, x_px: u32, y_px: u32, mimes: &[String]) -> Vec<u8> {
-    let payload = mimes.join(" ");
+    let payload = mimes
+        .iter()
+        .filter(|m| valid_dnd_mime(m))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
     format!("\x1b]72;t=M:x={col}:y={row}:X={x_px}:Y={y_px}:o=1;{payload}\x1b\\").into_bytes()
 }
 
 pub fn encode_dnd_move(col: i32, row: i32, x_px: u32, y_px: u32, mimes: &[String]) -> Vec<u8> {
-    let payload = mimes.join(" ");
+    let payload = mimes
+        .iter()
+        .filter(|m| valid_dnd_mime(m))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
     format!("\x1b]72;t=m:x={col}:y={row}:X={x_px}:Y={y_px}:o=1;{payload}\x1b\\").into_bytes()
 }
 
@@ -179,7 +213,13 @@ mod tests {
                 shell_escape_paths(&paths),
                 "/tmp/plain.png '/tmp/my file'\"'\"'s.txt'"
             );
+            assert_eq!(
+                shell_escape_paths(&[PathBuf::from("/tmp/bad\x1b[201~\nfile")]),
+                "'/tmp/bad[201~file'"
+            );
         }
+        assert!(path_has_control_chars(Path::new("/tmp/bad\x1b[201~")));
+        assert!(!path_has_control_chars(Path::new("/tmp/plain.png")));
     }
 
     #[test]

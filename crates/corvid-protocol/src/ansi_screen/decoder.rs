@@ -487,6 +487,7 @@ fn parse_osc_color(raw: &[u8]) -> Option<(u8, u8, u8)> {
     let s = std::str::from_utf8(raw).ok()?.trim();
     if let Some(hex) = s.strip_prefix('#')
         && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -506,7 +507,7 @@ fn parse_osc_color(raw: &[u8]) -> Option<(u8, u8, u8)> {
 }
 
 fn parse_osc_component(part: &str) -> Option<u8> {
-    if !(1..=4).contains(&part.len()) {
+    if !(1..=4).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let val = u16::from_str_radix(part, 16).ok()?;
@@ -522,6 +523,14 @@ fn parse_osc_component(part: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_osc_color_rejects_multibyte_utf8_and_signed_hex() {
+        assert_eq!(parse_osc_color(b"#\xed\x95\x9c\xed\x95\x9c"), None);
+        assert_eq!(parse_osc_color(b"#+f+f+f"), None);
+        assert_eq!(parse_osc_color(b"rgb:+f/+f/+f"), None);
+        assert_eq!(parse_osc_color(b"#112233"), Some((0x11, 0x22, 0x33)));
+    }
 
     fn decoder(rows: u16, cols: u16) -> Decoder {
         Decoder::new(rows.try_into().unwrap(), cols.try_into().unwrap())

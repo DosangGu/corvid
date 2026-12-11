@@ -96,6 +96,10 @@ impl SandboxedChild {
     }
 
     pub fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = &self._job_handle {
+            let _ = job.terminate();
+        }
         #[cfg(unix)]
         if !self.reaped {
             match self.child.try_wait() {

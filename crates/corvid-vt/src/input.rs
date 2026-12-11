@@ -11,15 +11,32 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn format_paste(bytes: Vec<u8>, bracketed: bool) -> Vec<u8> {
     if bracketed {
+        let sanitized = strip_paste_markers(bytes);
         [
             PASTE_START.as_slice(),
-            bytes.as_slice(),
+            sanitized.as_slice(),
             PASTE_END.as_slice(),
         ]
         .concat()
     } else {
         bytes
     }
+}
+
+fn strip_paste_markers(bytes: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(PASTE_START) {
+            i += PASTE_START.len();
+        } else if bytes[i..].starts_with(PASTE_END) {
+            i += PASTE_END.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -179,5 +196,17 @@ impl Batch {
             kind: self.kind,
             partial: self.sent > 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_paste_strips_embedded_paste_markers() {
+        let payload = b"safe\x1b[201~;rm -rf /\x1b[200~more".to_vec();
+        let formatted = format_paste(payload, true);
+        assert_eq!(formatted, b"\x1b[200~safe;rm -rf /more\x1b[201~");
     }
 }

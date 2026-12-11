@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_process::Command;
 use corvid_async::time::timeout;
@@ -6,6 +7,19 @@ use corvid_async::time::timeout;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 240;
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
+const NOTIFY_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct NotifyDispatcher {
+    in_flight: bool,
+    last_sent: Option<Instant>,
+    pending: Option<(String, String)>,
+}
+
+fn dispatcher() -> &'static Mutex<NotifyDispatcher> {
+    static DISPATCHER: OnceLock<Mutex<NotifyDispatcher>> = OnceLock::new();
+    DISPATCHER.get_or_init(|| Mutex::new(NotifyDispatcher::default()))
+}
 
 fn normalize_notification(title: &str, body: &str) -> Option<(String, String)> {
     let clean_title = sanitize(title, MAX_TITLE_CHARS);
@@ -31,25 +45,97 @@ fn sanitize(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+pub(crate) fn sanitize_notice_text(title: &str, body: &str) -> Option<String> {
+    let clean_title = sanitize(title, MAX_TITLE_CHARS);
+    let clean_body = sanitize(body, MAX_BODY_CHARS);
+    match (clean_title.is_empty(), clean_body.is_empty()) {
+        (false, false) => Some(format!("{clean_title} — {clean_body}")),
+        (false, true) => Some(clean_title),
+        (true, false) => Some(clean_body),
+        (true, true) => None,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn escape_pango_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(crate) async fn send_os_notification(title: String, body: String) {
     let Some((title, body)) = normalize_notification(&title, &body) else {
         return;
     };
-    dispatch_os_notification(&title, &body).await;
+    {
+        let mut guard = dispatcher()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.in_flight {
+            guard.pending = Some((title, body));
+            return;
+        }
+        guard.in_flight = true;
+    }
+
+    let mut next = Some((title, body));
+    while let Some((t, b)) = next {
+        let wait = {
+            let guard = dispatcher()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .last_sent
+                .and_then(|last| NOTIFY_COOLDOWN.checked_sub(last.elapsed()))
+        };
+        if let Some(delay) = wait {
+            corvid_async::time::sleep(delay).await;
+        }
+        dispatch_os_notification(&t, &b).await;
+        let mut guard = dispatcher()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.last_sent = Some(Instant::now());
+        next = guard.pending.take();
+        if next.is_none() {
+            guard.in_flight = false;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 async fn dispatch_os_notification(title: &str, body: &str) {
+    use std::process::Stdio;
+
+    let escaped_body = escape_pango_markup(body);
     let mut command = Command::new("notify-send");
     command
-        .args(["--app-name=Corvid", "--icon=corvid", "--", title, body])
+        .args([
+            "--app-name=Corvid",
+            "--icon=corvid",
+            "--",
+            title,
+            &escaped_body,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     let _ = timeout(NOTIFY_TIMEOUT, command.status()).await;
 }
 
 #[cfg(target_os = "macos")]
 async fn dispatch_os_notification(title: &str, body: &str) {
-    let mut command = Command::new("osascript");
+    use std::process::Stdio;
+
+    let mut command = Command::new("/usr/bin/osascript");
     command
         .args([
             "-e",
@@ -62,6 +148,9 @@ async fn dispatch_os_notification(title: &str, body: &str) {
             title,
             body,
         ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     let _ = timeout(NOTIFY_TIMEOUT, command.status()).await;
 }
@@ -119,6 +208,14 @@ mod tests {
         assert_eq!(
             normalize_notification("Tests", "All ok"),
             Some(("Tests".into(), "All ok".into()))
+        );
+        assert_eq!(
+            escape_pango_markup("<b>&\"hi\"</b>"),
+            "&lt;b&gt;&amp;\"hi\"&lt;/b&gt;"
+        );
+        assert_eq!(
+            sanitize_notice_text("T\u{202e}itle", "Body\x1b[31m!"),
+            Some("Title — Body[31m!".into())
         );
         let long = "a".repeat(300);
         let (title, body) = normalize_notification(&long, &long).unwrap();

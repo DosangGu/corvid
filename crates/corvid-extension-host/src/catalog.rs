@@ -26,16 +26,36 @@ pub fn ensure_first_party_github_repo(parsed: &ParsedGitHubRepo) -> Result<()> {
 }
 
 pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://raw.githubusercontent.com/")
-        .context(
-            "only first-party (DosangGu/*) plugin registries are allowed; third-party registries are currently disabled",
-        )?;
-    let owner = rest.split('/').next().unwrap_or("");
+    const ERR: &str = "only first-party (DosangGu/*) plugin registries are allowed; third-party registries are currently disabled";
+    let trimmed = url.trim();
     ensure!(
-        is_first_party_github_owner(owner),
-        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin registries are allowed; third-party registries are currently disabled"
+        !trimmed.contains('\\')
+            && !trimmed.contains('?')
+            && !trimmed.contains('#')
+            && !trimmed.to_ascii_lowercase().contains("%2e")
+            && !trimmed.to_ascii_lowercase().contains("%2f")
+            && !trimmed.to_ascii_lowercase().contains("%5c"),
+        "{ERR}"
+    );
+    let parsed = url::Url::parse(trimmed).context(ERR)?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.host_str() == Some("raw.githubusercontent.com")
+            && parsed.port().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "{ERR}"
+    );
+    let segments: Vec<&str> = parsed.path_segments().context(ERR)?.collect();
+    ensure!(
+        segments.len() >= 3
+            && segments
+                .iter()
+                .all(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+            && is_first_party_github_owner(segments[0]),
+        "{ERR}"
     );
     Ok(())
 }
@@ -435,7 +455,7 @@ fn download_https_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(["--disable", "--globoff"]);
+    cmd.args(["--disable", "--globoff", "--path-as-is"]);
     if url.starts_with("https://api.github.com/") {
         cmd.args(["--header", "Accept: application/vnd.github+json"]);
     }
@@ -591,6 +611,24 @@ mod tests {
             .is_err()
         );
         assert!(ensure_first_party_registry_url("https://evil.com/registry.json").is_err());
+        assert!(
+            ensure_first_party_registry_url(
+                "https://raw.githubusercontent.com/DosangGu/../evil/repo/main/registry.json"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_first_party_registry_url(
+                "https://raw.githubusercontent.com/DosangGu/%2e%2e/evil/repo/main/registry.json"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_first_party_registry_url(
+                "https://user@raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json"
+            )
+            .is_err()
+        );
         assert!(
             ensure_first_party_registry_url(
                 "http://raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json"

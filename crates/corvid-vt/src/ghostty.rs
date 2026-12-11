@@ -68,7 +68,7 @@ pub(super) struct Ghostty {
     pending_bell: bool,
     last_bell: Option<Instant>,
     pending_notifications: Vec<(String, String)>,
-    kitty_graphics_policy: crate::KittyGraphicsPolicy,
+    pub(super) kitty_graphics_policy: crate::KittyGraphicsPolicy,
     current_dark_mode: Option<bool>,
     cell_width_px: u32,
     cell_height_px: u32,

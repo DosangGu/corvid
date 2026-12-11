@@ -219,6 +219,9 @@ fn parse_osc_rgb(spec: &str) -> Option<u32> {
         return Some((r << 16) | (g << 8) | b);
     }
     if let Some(hex) = spec.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u32::from_str_radix(&hex[0..1], 16).ok()? * 0x11;
@@ -240,7 +243,7 @@ fn parse_osc_rgb(spec: &str) -> Option<u32> {
 }
 
 fn scale_channel(hex: &str) -> Option<u32> {
-    if !(1..=4).contains(&hex.len()) {
+    if !(1..=4).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let value = u32::from_str_radix(hex, 16).ok()?;
@@ -251,4 +254,19 @@ fn scale_channel(hex: &str) -> Option<u32> {
         4 => value >> 8,
         _ => unreachable!(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_ascii_utf8_and_signed_osc_colors_without_panic() {
+        assert_eq!(parse_osc_rgb("#한"), None);
+        assert_eq!(parse_osc_rgb("#한한한한"), None);
+        assert_eq!(parse_osc_rgb("#+12345"), None);
+        assert_eq!(parse_osc_rgb("rgb:+f/+f/+f"), None);
+        assert_eq!(parse_osc_rgb("#1a2b3c"), Some(0x1a2b3c));
+        assert_eq!(parse_osc_rgb("#abc"), Some(0xaabbcc));
+    }
 }
