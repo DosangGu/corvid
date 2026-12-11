@@ -6,6 +6,8 @@ use anyhow::Result;
 use corvid_async::{Semaphore, SemaphoreGuard, mpsc, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use corvid_protocol::RESPONSE_NOTIFICATION_CAPABILITY;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
@@ -17,8 +19,8 @@ use corvid_protocol::{
     ADAPTIVE_VIEWPORT_CAPABILITY, CLAIM_WORKSPACE_CAPABILITY, CLIPBOARD_WRITE_CAPABILITY,
     CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY, LEGACY_DEFAULT_LAUNCH_CAPABILITY, MOVE_TAB_CAPABILITY,
-    PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault, RESPONSE_NOTIFICATION_CAPABILITY,
-    STATUS_BAR_CAPABILITY, Session, TERMINAL_HISTORY_CAPABILITY, WRITER_RESUME_CAPABILITY,
+    PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session,
+    TERMINAL_HISTORY_CAPABILITY, WRITER_RESUME_CAPABILITY,
 };
 use uuid::Uuid;
 
