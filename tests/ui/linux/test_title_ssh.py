@@ -47,8 +47,12 @@ def verify(binary, root, cargo_options):
     (root / "home").mkdir(mode=0o700)
     (root / "bin").mkdir(mode=0o700)
     remote = root / "remote.py"
-    script = Path(__file__).resolve().parents[3] / "crates/corvid-client/src/endpoint/bootstrap.sh"
-    quoted = script.read_bytes().decode().replace("'", "'\\''")
+    endpoint_dir = Path(__file__).resolve().parents[3] / "crates/corvid-client/src/endpoint"
+    script_text = (
+        (endpoint_dir / "bootstrap_linux.sh").read_bytes().decode()
+        + (endpoint_dir / "bootstrap_common.sh").read_bytes().decode()
+    )
+    quoted = script_text.replace("'", "'\\''")
     bootstrap = f"sh -c '{quoted}' corvid-ssh"
     probe = f"{bootstrap} probe"
     commands = {
