@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "corvid.ai-agents",
   "name": "AI Agents",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "publisher": "corvid",
   "trust": "bundled",
   "kind": ["background-service"],
