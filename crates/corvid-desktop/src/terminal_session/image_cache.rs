@@ -92,19 +92,16 @@ impl TerminalImageCache {
             .any(|((p, id, img_gen), _)| p == pane_id && *id == image_id && *img_gen == generation)
     }
 
-    pub(super) fn insert_png(
+    pub(super) fn insert_decoded(
         &mut self,
         pane_id: &str,
         image_id: u32,
         generation: u64,
-        png_bytes: &[u8],
+        image: Arc<gpui::RenderImage>,
     ) -> bool {
         if self.get(pane_id, image_id, generation).is_some() {
             return false;
         }
-        let Some(image) = decode_png_to_render_image(png_bytes) else {
-            return false;
-        };
         let key = (pane_id.to_owned(), image_id, generation);
         self.entries.retain(|(existing, img)| {
             if existing == &key {
@@ -123,24 +120,44 @@ impl TerminalImageCache {
         true
     }
 
-    pub(super) fn ingest_chunk(&mut self, chunk: corvid_protocol::wire::TerminalImage) -> bool {
+    #[cfg(test)]
+    pub(super) fn insert_png(
+        &mut self,
+        pane_id: &str,
+        image_id: u32,
+        generation: u64,
+        png_bytes: &[u8],
+    ) -> bool {
+        if self.get(pane_id, image_id, generation).is_some() {
+            return false;
+        }
+        let Some(image) = decode_png_to_render_image(png_bytes) else {
+            return false;
+        };
+        self.insert_decoded(pane_id, image_id, generation, image)
+    }
+
+    pub(super) fn assemble_chunk(
+        &mut self,
+        chunk: corvid_protocol::wire::TerminalImage,
+    ) -> Option<((String, u32, u64), Vec<u8>)> {
         let total = chunk.total_bytes as usize;
         let offset = chunk.offset as usize;
         if total == 0
             || total > corvid_protocol::TERMINAL_IMAGE_MAX_BYTES
             || offset.saturating_add(chunk.png_chunk.len()) > total
         {
-            return false;
-        }
-        if offset == 0 && chunk.png_chunk.len() == total {
-            return self.insert_png(
-                &chunk.pane_id,
-                chunk.image_id,
-                chunk.image_generation,
-                &chunk.png_chunk,
-            );
+            return None;
         }
         let key = (chunk.pane_id, chunk.image_id, chunk.image_generation);
+        if self.has(&key.0, key.1, key.2) {
+            self.pending.remove(&key);
+            return None;
+        }
+        if offset == 0 && chunk.png_chunk.len() == total {
+            self.pending.remove(&key);
+            return Some((key, chunk.png_chunk));
+        }
         if offset == 0 {
             self.pending.remove(&key);
         }
@@ -160,20 +177,42 @@ impl TerminalImageCache {
             });
         if entry.total_bytes != total {
             self.pending.remove(&key);
-            return false;
+            return None;
         }
         let end = offset + chunk.png_chunk.len();
         entry.data[offset..end].copy_from_slice(&chunk.png_chunk);
         entry.record_range(offset, end);
         if entry.is_complete() {
             let finished = self.pending.remove(&key).unwrap();
-            return self.insert_png(&key.0, key.1, key.2, &finished.data);
+            return Some((key, finished.data));
         }
-        false
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn ingest_chunk(&mut self, chunk: corvid_protocol::wire::TerminalImage) -> bool {
+        let Some(((pane_id, image_id, generation), png_bytes)) = self.assemble_chunk(chunk) else {
+            return false;
+        };
+        let Some(image) = decode_png_to_render_image(&png_bytes) else {
+            return false;
+        };
+        self.insert_decoded(&pane_id, image_id, generation, image)
     }
 }
 
-fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
+pub(super) fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
+    let (w, h) =
+        image::ImageReader::with_format(std::io::Cursor::new(png_bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .ok()?;
+    if w == 0
+        || h == 0
+        || w > corvid_protocol::TERMINAL_IMAGE_MAX_DIMENSION
+        || h > corvid_protocol::TERMINAL_IMAGE_MAX_DIMENSION
+    {
+        return None;
+    }
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
     let mut rgba = img.into_rgba8();
     if rgba.width() == 0
@@ -312,5 +351,33 @@ mod tests {
             png_chunk: png[split..].to_vec(),
         }));
         assert!(cache.has("p1", 9, 1));
+    }
+
+    #[test]
+    fn rejects_oversized_png_dimensions_before_decoding() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(corvid_protocol::TERMINAL_IMAGE_MAX_DIMENSION + 1).to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        let crc = crc32_ieee(&png[12..]);
+        png.extend_from_slice(&crc.to_be_bytes());
+        assert!(decode_png_to_render_image(&png).is_none());
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
     }
 }

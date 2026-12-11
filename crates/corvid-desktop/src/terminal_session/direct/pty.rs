@@ -21,7 +21,7 @@ pub(super) struct DirectPane {
     pub(super) title: String,
     pub(super) master: Box<dyn MasterPty + Send>,
     writer_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Option<Box<dyn Child + Send + Sync>>,
     pub(super) screen: TerminalScreen,
     pub(super) grid: Grid,
 }
@@ -39,7 +39,7 @@ impl DirectPane {
         let pair = pty.openpty(pty_size(grid))?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
-        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
         std::thread::Builder::new()
             .name("corvid-direct-pty-write".into())
             .spawn(move || {
@@ -106,7 +106,7 @@ impl DirectPane {
             title,
             master: pair.master,
             writer_tx,
-            child,
+            child: Some(child),
             screen,
             grid,
         })
@@ -135,8 +135,42 @@ impl DirectPane {
     }
 
     pub(super) fn kill(&mut self) {
-        let _ = self.child.kill();
+        if let Some(child) = self.child.take() {
+            reap_child(child, true);
+        }
     }
+
+    pub(super) fn reap_exited(&mut self) {
+        if let Some(child) = self.child.take() {
+            reap_child(child, false);
+        }
+    }
+}
+
+impl Drop for DirectPane {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn reap_child(mut child: Box<dyn Child + Send + Sync>, kill_first: bool) {
+    if kill_first {
+        let _ = child.kill();
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if !kill_first {
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("corvid-direct-pty-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 pub(super) fn pty_size(grid: Grid) -> PtySize {

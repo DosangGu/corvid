@@ -97,7 +97,13 @@ pub(crate) async fn serve_daemon(
             }
             peer = &mut incoming_control => {
                 incoming_control.set(control_pipe.accept());
-                let stream = peer?;
+                let stream = match peer {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        eprintln!("Corvid control pipe accept error: {error:#}");
+                        continue;
+                    }
+                };
                 if controls.len() < MAX_CONTROL_CONNECTIONS {
                     let identity = Arc::clone(&identity);
                     let metadata = metadata.clone();
@@ -109,7 +115,13 @@ pub(crate) async fn serve_daemon(
             }
             peer = &mut incoming_client => {
                 incoming_client.set(client_pipe.accept());
-                let stream = peer?;
+                let stream = match peer {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        eprintln!("Corvid client pipe accept error: {error:#}");
+                        continue;
+                    }
+                };
                 if clients.len() < MAX_TUI_CONNECTIONS {
                     let identity = Arc::clone(&identity);
                     let workspaces = Arc::clone(&workspaces);

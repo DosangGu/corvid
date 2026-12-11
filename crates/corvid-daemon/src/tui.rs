@@ -720,6 +720,7 @@ impl TuiConnection<'_> {
                             && self.active.location == location
                         {
                             self.active.route = route;
+                            self.view_changed(None, false).await?;
                         }
                     }
                     Err(fault) => self.fault(None, fault).await?,

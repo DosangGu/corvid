@@ -55,7 +55,8 @@ pub(super) enum KeyCommand {
     Detach,
     Tab(TabCommand),
     Close(CloseKind),
-    RestartPane,
+    RequestRestartPane,
+    ConfirmRestartPane,
     PickTab,
     Browse(super::navigation::Kind),
     PreviousCommand,
@@ -123,7 +124,7 @@ impl Keymap {
             b"\"" if self.panes => Some(KeyCommand::Tab(TabCommand::Split(Axis::Vertical))),
             b"o" if self.panes => Some(KeyCommand::Tab(TabCommand::NextPane)),
             b"X" if self.close => Some(KeyCommand::Close(CloseKind::Pane)),
-            b"R" if self.close => Some(KeyCommand::RestartPane),
+            b"R" if self.close => Some(KeyCommand::RequestRestartPane),
             b"T" if self.close => Some(KeyCommand::Close(CloseKind::Tab)),
             b"S" if self.close => Some(KeyCommand::Close(CloseKind::Workspace)),
             [digit @ b'1'..=b'9'] if self.tabs => Some(KeyCommand::Tab(TabCommand::Index(
@@ -155,12 +156,12 @@ mod tests {
         keymap.close = true;
         assert!(matches!(
             keymap.command(b"R"),
-            Some(KeyCommand::RestartPane)
+            Some(KeyCommand::RequestRestartPane)
         ));
         keymap.workspace_ui = true;
         assert!(matches!(
             keymap.command(b"R"),
-            Some(KeyCommand::RestartPane)
+            Some(KeyCommand::RequestRestartPane)
         ));
     }
 }

@@ -222,7 +222,7 @@ enum Operation {
     ClaimClose(CloseView),
     View,
     Close,
-    RestartTerminal,
+    RestartTerminal(ViewSelection),
     Resize { requested_cell_size: bool },
     DisconnectOthers,
 }
@@ -717,9 +717,9 @@ impl Client<'_> {
                 self.request(
                     Body::RestartTerminal(corvid_protocol::wire::RestartTerminal {
                         expected_view_revision: Some(self.route.view_revision),
-                        location: Some(location),
+                        location: Some(location.clone()),
                     }),
-                    Operation::RestartTerminal,
+                    Operation::RestartTerminal(location),
                 )
                 .await?;
             }
@@ -1221,40 +1221,43 @@ impl Client<'_> {
                     .pending
                     .take()
                     .context("unexpected terminal restart result")?;
+                let Operation::RestartTerminal(location) = pending.kind else {
+                    bail!("terminal restart result targets another request");
+                };
                 ensure!(
-                    id.as_deref() == Some(&pending.id)
-                        && matches!(pending.kind, Operation::RestartTerminal),
+                    id.as_deref() == Some(&pending.id),
                     "terminal restart result targets another request"
                 );
-                if let Some(route) = reply.route_token
-                    && route.terminal_id == reply.terminal_id
-                {
-                    self.route = route;
-                }
+                let is_active = location == self.selected;
+                let pane_id = location.pane_id.clone();
+                self.shared.evict_panes(std::slice::from_ref(&pane_id));
                 let terminal_id = reply.terminal_id;
-                let selected_pane = self
-                    .shared
-                    .snapshot()
-                    .ui
-                    .selected
-                    .as_ref()
-                    .map(|s| s.pane_id.clone());
-                if let Some(pane_id) = selected_pane {
-                    self.shared.evict_panes(&[pane_id]);
+                if is_active {
+                    if let Some(route) = reply.route_token
+                        && route.terminal_id == terminal_id
+                    {
+                        self.route = route;
+                    }
+                    self.applied = None;
+                    self.parser = Decoder::new(self.grid.rows, self.grid.cols);
                 }
                 self.shared.publish_view(move |state| {
                     let ui = Arc::make_mut(&mut state.ui);
                     ui.changing = false;
-                    ui.terminal_id = Some(terminal_id);
+                    if is_active {
+                        ui.terminal_id = Some(terminal_id);
+                    }
                     ui.message.clear();
-                    Arc::make_mut(&mut state.pane_images).clear();
+                    Arc::make_mut(&mut state.pane_images).remove(&pane_id);
                 });
-                let _ = self
-                    .link
-                    .send(Body::RedrawView(corvid_protocol::wire::RedrawView {
-                        view_revision: Some(self.route.view_revision),
-                    }))
-                    .await;
+                if is_active {
+                    let _ = self
+                        .link
+                        .send(Body::RedrawView(corvid_protocol::wire::RedrawView {
+                            view_revision: Some(self.route.view_revision),
+                        }))
+                        .await;
+                }
             }
             Body::Detach(_) => {
                 if self.pending.as_ref().is_some_and(|pending| {

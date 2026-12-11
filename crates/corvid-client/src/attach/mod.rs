@@ -217,7 +217,13 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         initial.pane = Some(view.pane_id.clone());
         preferred = Some(view);
     }
-    let probe = crate::tty_colors::probe_tty().await;
+    let shutdown = attach_shutdown()?;
+    corvid_async::pin!(shutdown);
+    let probe = corvid_async::select! {
+        biased;
+        result = &mut shutdown => return result.map(|()| 0),
+        probe = crate::tty_colors::probe_tty() => probe,
+    };
     if (cell_width_px == 0 || cell_height_px == 0)
         && let Some((w, h)) = probe.cell_size_px
     {
@@ -287,8 +293,15 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                     );
                 }
             }
-            if expected_terminal.is_none() && !confirm_recovery_shell(&offer).await? {
-                return Ok(0);
+            if expected_terminal.is_none() {
+                let confirmed = corvid_async::select! {
+                    biased;
+                    result = &mut shutdown => return result.map(|()| 0),
+                    confirmed = confirm_recovery_shell(&offer) => confirmed?,
+                };
+                if !confirmed {
+                    return Ok(0);
+                }
             }
             let view = offer.view;
             options.workspace = Some(view.workspace_id.clone());
@@ -346,12 +359,11 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             .capabilities
             .iter()
             .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY);
-    let shutdown = attach_shutdown()?;
     corvid_async::select! {
         // Register signals before entering raw mode. A signal can interrupt a
         // partial write, so drop the connection to fence the route on EOF.
         biased;
-        result = shutdown => result.map(|()| 0),
+        result = &mut shutdown => result.map(|()| 0),
         result = async {
             let mouse = workspace_ui(&connection, pane_writer);
             let tty = Tty::enter(mouse)?;

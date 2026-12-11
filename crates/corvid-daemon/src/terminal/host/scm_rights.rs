@@ -1,5 +1,5 @@
 use std::io::{IoSlice, IoSliceMut, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -89,10 +89,4 @@ pub(super) fn recv_message_with_fds(mut stream: &UnixStream) -> Result<(Vec<u8>,
         .read_exact(&mut payload)
         .context("reading handoff payload")?;
     Ok((payload, fds))
-}
-
-pub(super) fn clear_cloexec(fd: BorrowedFd<'_>) -> Result<()> {
-    let flags = FdFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFD)?);
-    fcntl(fd, FcntlArg::F_SETFD(flags & !FdFlag::FD_CLOEXEC))?;
-    Ok(())
 }

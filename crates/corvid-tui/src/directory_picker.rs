@@ -5,7 +5,8 @@ use anyhow::Result;
 use corvid_client::{ControlEndpoint, InteractiveConnection};
 use corvid_protocol::wire::{BrowseDirectories, DirectoryListing};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::{cursor, execute, terminal};
 
@@ -16,6 +17,8 @@ pub(super) async fn pick(runtime: &Path) -> Result<Option<String>> {
     let endpoint = ControlEndpoint::Local(runtime.to_owned());
     let mut link = connect(&endpoint).await?;
     let initial = query(&mut link, "~", false, false).await?;
+    let shutdown = picker_shutdown();
+    corvid_async::pin!(shutdown);
     terminal::enable_raw_mode()?;
     let _screen = PickerScreen;
     execute!(
@@ -32,19 +35,33 @@ pub(super) async fn pick(runtime: &Path) -> Result<Option<String>> {
     let mut error = None;
     loop {
         draw(&path, listing.as_ref(), index, error.as_deref())?;
-        let key = match event::read()? {
-            Event::Key(key) => key,
-            Event::Paste(text) => {
-                if path.len().saturating_add(text.len()) <= 4096
-                    && !text.chars().any(char::is_control)
-                {
-                    path.push_str(&text);
-                    listing = None;
+        let key = loop {
+            if event::poll(std::time::Duration::ZERO)? {
+                match event::read()? {
+                    Event::Key(key) => break key,
+                    Event::Paste(text) => {
+                        if path.len().saturating_add(text.len()) <= 4096
+                            && !text.chars().any(char::is_control)
+                        {
+                            path.push_str(&text);
+                            listing = None;
+                        }
+                        break KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+                    }
+                    _ => continue,
                 }
-                continue;
             }
-            _ => continue,
+            if corvid_async::select! {
+                biased;
+                res = &mut shutdown => { res?; true }
+                () = corvid_async::time::sleep(std::time::Duration::from_millis(25)) => false,
+            } {
+                return Ok(None);
+            }
         };
+        if key.code == KeyCode::Null {
+            continue;
+        }
         if key.kind == KeyEventKind::Release {
             continue;
         }
@@ -201,6 +218,21 @@ fn draw(
 }
 
 struct PickerScreen;
+
+async fn picker_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use compio::signal::unix::signal;
+        corvid_async::select! {
+            res = signal(15) => res?,
+            res = signal(1) => res?,
+            res = compio::signal::ctrl_c() => res?,
+        }
+    }
+    #[cfg(windows)]
+    compio::signal::windows::ctrl_break().await?;
+    Ok(())
+}
 
 impl Drop for PickerScreen {
     fn drop(&mut self) {

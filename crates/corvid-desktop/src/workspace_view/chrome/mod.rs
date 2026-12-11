@@ -7,6 +7,12 @@ use super::*;
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(cx.global::<Appearance>().rem_size());
+        if let Some(session) = &self.session {
+            session.drop_evicted_images(window);
+        }
+        for live in self.direct_sessions.values() {
+            live.session.drop_evicted_images(window);
+        }
         let ui = self.session.as_ref().map(Session::ui);
         let selected = ui.as_ref().and_then(|ui| ui.selected.as_ref());
         let highlighted = selected.and_then(|selected| {

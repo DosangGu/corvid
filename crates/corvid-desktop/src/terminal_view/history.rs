@@ -187,7 +187,9 @@ impl History {
                         .map_or(String::new(), |msg| format!(" · {msg}"));
                     let mark_name = label
                         .as_deref()
-                        .map_or_else(|| format!("Mark line {}", row + 1), str::to_owned);
+                        .map(|s| corvid_core::layout::sanitize_for_terminal_display(s, Some(128)))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Mark line {}", row + 1));
                     format!("{mark_name}{notice}{coverage}    [/] Prev/Next · Esc to live")
                 } else {
                     let notice = self

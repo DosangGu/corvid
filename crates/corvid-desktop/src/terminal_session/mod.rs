@@ -579,6 +579,33 @@ impl Session {
         self.queue_input(&self.shared.snapshot(), pane, bytes, paste)
     }
 
+    pub async fn send_async(&self, pane: &str, bytes: Vec<u8>, paste: bool) -> bool {
+        let snapshot = self.shared.snapshot();
+        let limit = if paste {
+            corvid_core::MAX_PASTE_BYTES
+        } else {
+            MAX_INPUT
+        };
+        if !snapshot.ui.can_write()
+            || self.changing(&snapshot)
+            || !snapshot.active_screen_ready
+            || !in_pane(&snapshot.ui, pane)
+            || bytes.is_empty()
+            || bytes.len() > limit
+        {
+            return false;
+        }
+        self.actions
+            .send(Action::Input {
+                view_epoch: snapshot.view_epoch,
+                revision: snapshot.revision,
+                bytes,
+                paste,
+            })
+            .await
+            .is_ok()
+    }
+
     fn queue_input(&self, snapshot: &Snapshot, pane: &str, bytes: Vec<u8>, paste: bool) -> bool {
         let limit = if paste {
             corvid_core::MAX_PASTE_BYTES

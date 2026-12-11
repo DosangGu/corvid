@@ -392,6 +392,14 @@ impl Worker {
         {
             return Err(input_busy());
         }
+        if let Some(dir) = &cwd
+            && !dir.is_dir()
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "workspace directory is unavailable",
+            ));
+        }
         let viewport = if let Some(lease) = &self.lease {
             self.scope
                 .content(lease.viewport, lease.location, lease.keymap)
@@ -409,6 +417,7 @@ impl Worker {
         };
         let spawned = Running::spawn(launch, viewport, &self.scope).map_err(|error| {
             self.live.store(false, Ordering::Release);
+            self.revoke();
             ProtocolFault::new("TerminalUnavailable", &error.to_string())
         })?;
         let new_id = spawned.id;
@@ -416,6 +425,7 @@ impl Worker {
         self.live.store(true, Ordering::Release);
         let route = if let Some(lease) = &mut self.lease {
             lease.route.terminal_id = new_id;
+            lease.render_generation = lease.render_generation.checked_add(1).unwrap_or(1);
             lease.previous = None;
             lease.in_flight = None;
             lease.status = None;
@@ -749,22 +759,21 @@ impl Worker {
                             self.revoke();
                         }
                     }
-                    Some(KeyCommand::RestartPane) => {
-                        if lease.confirm_restart {
-                            lease.confirm_restart = false;
-                            lease.notice = None;
-                            if lease
-                                .events
-                                .try_send(Event::Restart(lease.location))
-                                .is_err()
-                            {
-                                self.revoke();
-                            }
-                        } else {
-                            lease.confirm_restart = true;
-                            lease.set_notice(
-                                "Restart this pane with updated terminal host? Running jobs will stop. [y/N]",
-                            );
+                    Some(KeyCommand::RequestRestartPane) => {
+                        lease.confirm_restart = true;
+                        lease.set_notice(
+                            "Restart this pane with updated terminal host? Running jobs will stop. [y/N]",
+                        );
+                    }
+                    Some(KeyCommand::ConfirmRestartPane) => {
+                        lease.confirm_restart = false;
+                        lease.notice = None;
+                        if lease
+                            .events
+                            .try_send(Event::Restart(lease.location))
+                            .is_err()
+                        {
+                            self.revoke();
                         }
                     }
                     Some(KeyCommand::Browse(kind)) => {

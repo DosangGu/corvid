@@ -109,11 +109,20 @@ pub(super) fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Opt
                 .strip_prefix("//")
                 .and_then(|rest| rest.split_once('/'))
                 .is_some_and(|(_, after_first_slash)| after_first_slash.starts_with('/'));
+            let target_lower = target.to_ascii_lowercase();
+            let uri_path_lower = uri.path().to_ascii_lowercase();
+            let has_encoded_unc = target_lower.starts_with("///%5c")
+                || target_lower.starts_with("//%5c")
+                || uri_path_lower.starts_with("/%5c");
             if target.starts_with("////")
                 || has_double_slash_path
+                || has_encoded_unc
                 || uri.path().starts_with("//")
                 || path.starts_with("//")
                 || path.starts_with("\\\\")
+                || path.starts_with("/\\")
+                || path.starts_with("\\/")
+                || path.trim_start_matches('/').starts_with('\\')
             {
                 let trimmed = path.trim_start_matches('/').trim_start_matches('\\');
                 let unc_host = trimmed
@@ -168,9 +177,12 @@ fn is_local_file_host(host: Option<&str>) -> bool {
                 .map(|s| s.trim().trim_end_matches('.').to_owned())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    let output = std::process::Command::new("hostname").output().ok()?;
-                    output.status.success().then_some(())?;
-                    std::str::from_utf8(&output.stdout)
+                    let mut buf = [0 as libc::c_char; 256];
+                    if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } != 0 {
+                        return None;
+                    }
+                    let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+                    cstr.to_str()
                         .ok()
                         .map(|s| s.trim().trim_end_matches('.').to_owned())
                         .filter(|s| !s.is_empty())
@@ -413,5 +425,27 @@ mod tests {
         ] {
             assert_eq!(parse(text, 1), None, "{text}");
         }
+    }
+
+    #[test]
+    fn classifies_encoded_and_mixed_slash_unc_file_uris_as_remote() {
+        for uri in [
+            "file:///%5C%5Cevil/share/a.txt",
+            "file://localhost/%5c%5cevil/share/a.txt",
+            "file:///%5c/evil/share",
+            "file:///%2f/evil/share",
+        ] {
+            assert!(
+                matches!(
+                    classify_explicit_uri(uri, None),
+                    Some(LinkTarget::RemoteFile { .. })
+                ),
+                "{uri}"
+            );
+        }
+        assert!(matches!(
+            classify_explicit_uri("file:///tmp/readme.md", None),
+            Some(LinkTarget::LocalFile { .. })
+        ));
     }
 }

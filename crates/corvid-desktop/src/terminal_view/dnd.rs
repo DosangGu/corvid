@@ -22,7 +22,7 @@ pub(super) struct ActiveDrop {
 }
 
 enum PlannedDndOp {
-    Immediate(Option<Vec<u8>>),
+    Immediate(Vec<Vec<u8>>),
     ReadDir {
         handle: u32,
         dirs: Vec<std::path::PathBuf>,
@@ -44,40 +44,40 @@ impl ActiveDrop {
         if let Some(handle) = request.dir_handle {
             if request.mime_index == 0 {
                 self.dir_handles.remove(&handle);
-                return Ok(PlannedDndOp::Immediate(None));
+                return Ok(PlannedDndOp::Immediate(Vec::new()));
             }
             match self.dir_handles.get(&handle) {
                 None => {
                     if self.dir_handles.len() >= MAX_DND_DIR_HANDLES
                         || self.in_flight_io >= MAX_DND_INFLIGHT_IO
                     {
-                        return Ok(PlannedDndOp::Immediate(Some(
+                        return Ok(PlannedDndOp::Immediate(vec![
                             corvid_protocol::dnd::encode_dnd_dir_error(
                                 handle,
                                 request.mime_index,
                                 "EACCES",
                             ),
-                        )));
+                        ]));
                     }
                     let dirs = if request.uri_index > 0 {
                         let Some(path) = self.paths.get((request.uri_index - 1) as usize) else {
-                            return Ok(PlannedDndOp::Immediate(Some(
+                            return Ok(PlannedDndOp::Immediate(vec![
                                 corvid_protocol::dnd::encode_dnd_dir_error(
                                     handle,
                                     request.mime_index,
                                     "ENOENT",
                                 ),
-                            )));
+                            ]));
                         };
                         vec![path.clone()]
                     } else if self.paths.is_empty() {
-                        return Ok(PlannedDndOp::Immediate(Some(
+                        return Ok(PlannedDndOp::Immediate(vec![
                             corvid_protocol::dnd::encode_dnd_dir_error(
                                 handle,
                                 request.mime_index,
                                 "ENOENT",
                             ),
-                        )));
+                        ]));
                     } else {
                         self.paths.clone()
                     };
@@ -86,13 +86,13 @@ impl ActiveDrop {
                     return Ok(PlannedDndOp::ReadDir { handle, dirs });
                 }
                 Some(DirHandleState::Pending) => {
-                    return Ok(PlannedDndOp::Immediate(Some(
+                    return Ok(PlannedDndOp::Immediate(vec![
                         corvid_protocol::dnd::encode_dnd_dir_error(
                             handle,
                             request.mime_index,
                             "EACCES",
                         ),
-                    )));
+                    ]));
                 }
                 Some(DirHandleState::Ready(entries)) => {
                     let Some((is_dir, name)) = request
@@ -100,22 +100,22 @@ impl ActiveDrop {
                         .checked_sub(1)
                         .and_then(|idx| entries.get(idx as usize))
                     else {
-                        return Ok(PlannedDndOp::Immediate(Some(
+                        return Ok(PlannedDndOp::Immediate(vec![
                             corvid_protocol::dnd::encode_dnd_dir_error(
                                 handle,
                                 request.mime_index,
                                 "ENOENT",
                             ),
-                        )));
+                        ]));
                     };
-                    return Ok(PlannedDndOp::Immediate(Some(
+                    return Ok(PlannedDndOp::Immediate(vec![
                         corvid_protocol::dnd::encode_dnd_dir_entry(
                             handle,
                             request.mime_index,
                             *is_dir,
                             name,
                         ),
-                    )));
+                    ]));
                 }
             }
         }
@@ -129,9 +129,9 @@ impl ActiveDrop {
         };
         if mime == "text/uri-list" {
             let payload = corvid_protocol::dnd::encode_uri_list(&self.paths).into_bytes();
-            return Ok(PlannedDndOp::Immediate(Some(
-                corvid_protocol::dnd::encode_dnd_data_chunks(request.mime_index, &payload),
-            )));
+            return Ok(PlannedDndOp::Immediate(
+                corvid_protocol::dnd::encode_dnd_data_chunk_frames(request.mime_index, &payload),
+            ));
         }
         let path = if request.uri_index > 0 {
             self.paths
@@ -158,7 +158,7 @@ impl ActiveDrop {
         request: &corvid_protocol::wire::TerminalDndRequest,
     ) -> Result<Option<Vec<u8>>, &'static str> {
         match self.plan_request(request)? {
-            PlannedDndOp::Immediate(bytes) => Ok(bytes),
+            PlannedDndOp::Immediate(frames) => Ok((!frames.is_empty()).then(|| frames.concat())),
             PlannedDndOp::ReadDir { handle, dirs } => {
                 self.in_flight_io = self.in_flight_io.saturating_sub(1);
                 let entries = read_dnd_dir_first(&dirs);
@@ -399,10 +399,10 @@ impl TerminalView {
         let drop_id = drop.id;
         let drop_epoch = drop.view_epoch;
         match drop.plan_request(&request) {
-            Ok(PlannedDndOp::Immediate(Some(bytes))) => {
-                self.session.send(&self.pane, bytes, false);
+            Ok(PlannedDndOp::Immediate(frames)) if !frames.is_empty() => {
+                self.send_dnd_frames(frames, drop_id, drop_epoch, cx);
             }
-            Ok(PlannedDndOp::Immediate(None)) => {}
+            Ok(PlannedDndOp::Immediate(_)) => {}
             Ok(PlannedDndOp::ReadDir { handle, dirs }) => {
                 let mime_index = request.mime_index;
                 cx.spawn(async move |view, cx| {
@@ -452,7 +452,7 @@ impl TerminalView {
                         .background_executor()
                         .spawn(async move { read_dnd_file(&path) })
                         .await;
-                    let _ = view.update(cx, |view, _| {
+                    let _ = view.update(cx, |view, cx| {
                         let current_epoch = view.session.view_epoch();
                         let Some(drop) = view.active_drop.as_mut().filter(|d| {
                             d.id == drop_id
@@ -462,13 +462,15 @@ impl TerminalView {
                             return;
                         };
                         drop.in_flight_io = drop.in_flight_io.saturating_sub(1);
-                        let reply = match result {
-                            Ok(bytes) => {
-                                corvid_protocol::dnd::encode_dnd_data_chunks(mime_index, &bytes)
+                        let frames = match result {
+                            Ok(bytes) => corvid_protocol::dnd::encode_dnd_data_chunk_frames(
+                                mime_index, &bytes,
+                            ),
+                            Err(code) => {
+                                vec![corvid_protocol::dnd::encode_dnd_error(mime_index, code)]
                             }
-                            Err(code) => corvid_protocol::dnd::encode_dnd_error(mime_index, code),
                         };
-                        view.session.send(&view.pane, reply, false);
+                        view.send_dnd_frames(frames, drop_id, drop_epoch, cx);
                     });
                 })
                 .detach();
@@ -478,6 +480,43 @@ impl TerminalView {
                 self.session.send(&self.pane, err, false);
             }
         }
+    }
+
+    fn send_dnd_frames(
+        &self,
+        mut frames: Vec<Vec<u8>>,
+        drop_id: u64,
+        drop_epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        if frames.len() == 1 {
+            let frame = frames.pop().unwrap();
+            self.session.send(&self.pane, frame, false);
+            return;
+        }
+        let session = self.session.clone();
+        let pane = self.pane.clone();
+        cx.spawn(async move |view, cx| {
+            for frame in frames {
+                let active = view
+                    .update(cx, |view, _| {
+                        let current_epoch = view.session.view_epoch();
+                        view.active_drop.as_ref().is_some_and(|d| {
+                            d.id == drop_id
+                                && d.view_epoch == drop_epoch
+                                && !d.is_expired(current_epoch)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !active || !session.send_async(&pane, frame, false).await {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -686,7 +725,7 @@ mod tests {
                 finish_op: None,
                 dir_handle: Some(99),
             }),
-            Ok(PlannedDndOp::Immediate(Some(_)))
+            Ok(PlannedDndOp::Immediate(frames)) if !frames.is_empty()
         ));
 
         let _ = std::fs::remove_dir_all(&root);

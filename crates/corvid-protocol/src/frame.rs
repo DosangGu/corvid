@@ -264,6 +264,7 @@ fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), Fra
             .dnd_accept_mimes
             .iter()
             .any(|mime| !crate::dnd::valid_dnd_mime(mime))
+        || header.image_placements.len() > crate::TERMINAL_IMAGE_MAX_PLACEMENTS
     {
         return Err(FrameError::RenderHeader);
     }
@@ -344,4 +345,29 @@ fn frame_prefix(role: FrameRole, length: usize, kind: u8) -> Result<[u8; 5], Fra
     let mut prefix = [kind; 5];
     prefix[..4].copy_from_slice(&length.to_be_bytes());
     Ok(prefix)
+}
+
+#[cfg(all(test, any(feature = "borrowed-io", feature = "compio")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_render_header_rejects_excess_image_placements() {
+        let mut header = RenderHeader {
+            host_id: "h".into(),
+            server_epoch: "e".into(),
+            client_id: "c".into(),
+            render_generation: 1,
+            frame_id: 1,
+            ansi_bytes: 0,
+            image_placements: vec![Default::default(); crate::TERMINAL_IMAGE_MAX_PLACEMENTS + 1],
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_render_header(&header, 0),
+            Err(FrameError::RenderHeader)
+        ));
+        header.image_placements.pop();
+        assert!(check_render_header(&header, 0).is_ok());
+    }
 }

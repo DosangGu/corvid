@@ -44,7 +44,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
             || !style
                 .sgr
                 .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b';')
+                .all(|byte| byte.is_ascii_digit() || byte == b';' || byte == b':')
         {
             return Err("invalid terminal history style");
         }
@@ -132,7 +132,33 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
         previous_link = Some((link.row, link.end_offset));
     }
 
+    if history.marks.len() > TERMINAL_HISTORY_MAX_COMMANDS {
+        return Err("invalid terminal history marks");
+    }
+    for mark in &history.marks {
+        let label_len = mark.label.as_deref().map_or(0, str::len);
+        size += 24 + label_len;
+        if size > TERMINAL_HISTORY_MAX_BYTES
+            || (mark.row as usize) >= history.lines.len()
+            || label_len > 256
+            || mark
+                .label
+                .as_deref()
+                .is_some_and(|s| s.chars().any(is_unsafe_history_char))
+        {
+            return Err("invalid terminal history mark");
+        }
+    }
+
     Ok(())
+}
+
+fn is_unsafe_history_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 pub fn jumpable_commands(history: &TerminalHistory) -> Vec<usize> {
@@ -707,5 +733,31 @@ mod tests {
         assert_eq!(nav.scroll_down(&snapshot, 10, 2), ScrollOutcome::Keep);
         assert_eq!(nav.top, 3);
         assert_eq!(nav.scroll_down(&snapshot, 1, 2), ScrollOutcome::ExitToLive);
+    }
+
+    #[test]
+    fn validate_history_allows_styled_underlines_and_validates_marks() {
+        let mut history = TerminalHistory {
+            columns: 80,
+            lines: vec!["hello".into()],
+            styles: vec![crate::wire::HistoryStyle {
+                row: 0,
+                offset: 0,
+                sgr: "4:3".into(),
+            }],
+            marks: vec![crate::wire::HistoryMark {
+                row: 0,
+                label: Some("prompt".into()),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_history(&history).is_ok());
+
+        history.marks[0].label = Some("bad\u{202e}label".into());
+        assert!(validate_history(&history).is_err());
+
+        history.marks[0].label = Some("ok".into());
+        history.marks[0].row = 5;
+        assert!(validate_history(&history).is_err());
     }
 }

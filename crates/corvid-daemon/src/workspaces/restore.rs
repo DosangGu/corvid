@@ -100,10 +100,10 @@ impl Workspaces {
                                 },
                             );
                             let workspaces = workspaces.clone();
-                            spawn(async move {
+                            let task = spawn(async move {
                                 workspaces.run_restore(location, terminal, launch).await;
-                            })
-                            .detach();
+                            });
+                            registry.retired.push(task);
                         }
                         Err(error) => {
                             result = failed(location, error);
