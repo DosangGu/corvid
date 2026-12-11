@@ -78,6 +78,8 @@ pub enum VtEvent {
 pub struct TerminalScreen {
     engine: ghostty::Ghostty,
     sgr: sgr::Normalizer,
+    base_kitty_graphics_policy: KittyGraphicsPolicy,
+    local_hostname: Option<String>,
 }
 
 impl TerminalScreen {
@@ -85,6 +87,8 @@ impl TerminalScreen {
         Ok(Self {
             engine: ghostty::Ghostty::new(viewport)?,
             sgr: sgr::Normalizer::default(),
+            base_kitty_graphics_policy: KittyGraphicsPolicy::disabled(),
+            local_hostname: None,
         })
     }
 
@@ -92,7 +96,8 @@ impl TerminalScreen {
         &self,
         snapshot_writer: &mut dyn std::io::Write,
     ) -> Result<TerminalHandoff> {
-        let engine = self.engine.export_snapshot(snapshot_writer)?;
+        let mut engine = self.engine.export_snapshot(snapshot_writer)?;
+        engine.kitty_graphics_policy = self.base_kitty_graphics_policy;
         let sidecar = self.sgr.export_handoff();
         Ok(TerminalHandoff { engine, sidecar })
     }
@@ -101,9 +106,17 @@ impl TerminalScreen {
         snapshot_reader: impl std::io::Read,
         handoff: TerminalHandoff,
     ) -> Result<Self> {
+        let base_kitty_graphics_policy = handoff.engine.kitty_graphics_policy;
         let engine = ghostty::Ghostty::from_snapshot(snapshot_reader, handoff.engine)?;
         let sgr = sgr::Normalizer::from_handoff(handoff.sidecar);
-        Ok(Self { engine, sgr })
+        let mut screen = Self {
+            engine,
+            sgr,
+            base_kitty_graphics_policy,
+            local_hostname: None,
+        };
+        screen.sync_effective_kitty_policy(screen.sgr.execution_context().as_ref())?;
+        Ok(screen)
     }
 
     pub fn title(&self) -> &str {
@@ -137,6 +150,14 @@ impl TerminalScreen {
                 }
                 sgr::Output::ShellMarker(marker) => {
                     self.engine.record_marker(marker);
+                }
+                sgr::Output::ExecutionContextChanged(ctx) => {
+                    let effective = effective_kitty_graphics_policy(
+                        self.base_kitty_graphics_policy,
+                        ctx.as_ref(),
+                        self.local_hostname.as_deref(),
+                    );
+                    result = self.engine.set_kitty_graphics_policy(effective);
                 }
             }
         });
@@ -240,6 +261,12 @@ impl TerminalScreen {
             .resize_with_cell_size(viewport, cell_width_px, cell_height_px)
     }
 
+    pub fn set_local_hostname(&mut self, hostname: Option<String>) -> Result<()> {
+        self.local_hostname = hostname;
+        let ctx = self.sgr.execution_context();
+        self.sync_effective_kitty_policy(ctx.as_ref())
+    }
+
     pub fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
         self.set_kitty_graphics_policy(if enabled {
             KittyGraphicsPolicy::remote()
@@ -249,7 +276,21 @@ impl TerminalScreen {
     }
 
     pub fn set_kitty_graphics_policy(&mut self, policy: KittyGraphicsPolicy) -> Result<()> {
-        self.engine.set_kitty_graphics_policy(policy)
+        self.base_kitty_graphics_policy = policy;
+        let ctx = self.sgr.execution_context();
+        self.sync_effective_kitty_policy(ctx.as_ref())
+    }
+
+    fn sync_effective_kitty_policy(
+        &mut self,
+        ctx: Option<&corvid_protocol::wire::ExecutionContext>,
+    ) -> Result<()> {
+        let effective = effective_kitty_graphics_policy(
+            self.base_kitty_graphics_policy,
+            ctx,
+            self.local_hostname.as_deref(),
+        );
+        self.engine.set_kitty_graphics_policy(effective)
     }
 
     pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>> {
@@ -366,6 +407,11 @@ impl TerminalScreen {
         self.engine.history()
     }
 
+    #[cfg(test)]
+    pub(crate) fn effective_kitty_graphics_policy_for_test(&self) -> KittyGraphicsPolicy {
+        self.engine.kitty_graphics_policy
+    }
+
     pub fn render(
         &self,
         previous: Option<&ScreenSnapshot>,
@@ -373,6 +419,21 @@ impl TerminalScreen {
         footer: Option<(u16, &str)>,
     ) -> Result<String> {
         self.snapshot()?.encode(previous, true, outer, footer)
+    }
+}
+
+fn effective_kitty_graphics_policy(
+    base: KittyGraphicsPolicy,
+    ctx: Option<&corvid_protocol::wire::ExecutionContext>,
+    local_host: Option<&str>,
+) -> KittyGraphicsPolicy {
+    if base.enabled
+        && base.allow_file_transfer
+        && corvid_protocol::execution_context::is_nested_remote(ctx, local_host)
+    {
+        KittyGraphicsPolicy::remote()
+    } else {
+        base
     }
 }
 

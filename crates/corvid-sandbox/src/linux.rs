@@ -34,9 +34,14 @@ const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
 const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
 const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
@@ -105,19 +110,49 @@ fn open_path_fd(path: &Path) -> Option<(OwnedFd, bool)> {
     }
 }
 
-fn build_seccomp_filter() -> Option<Vec<SockFilter>> {
-    #[cfg(target_arch = "x86_64")]
-    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = Some((0xC000_003E, 41, 101, 310, 311)); // AUDIT_ARCH_X86_64, socket, ptrace, process_vm_readv, process_vm_writev
-    #[cfg(target_arch = "aarch64")]
-    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = Some((0xC000_00B7, 198, 117, 270, 271)); // AUDIT_ARCH_AARCH64, socket, ptrace, process_vm_readv, process_vm_writev
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const ARCH_NR: Option<(u32, u32, u32, u32, u32)> = None;
+fn build_seccomp_filter(block_cross_process_signals: bool) -> Option<Vec<SockFilter>> {
+    struct ArchSyscalls {
+        audit_arch: u32,
+        socket: u32,
+        ptrace: u32,
+        vm_readv: u32,
+        vm_writev: u32,
+        kill: u32,
+        rt_sigqueueinfo: u32,
+        rt_tgsigqueueinfo: u32,
+    }
 
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_NR: Option<ArchSyscalls> = Some(ArchSyscalls {
+        audit_arch: 0xC000_003E,
+        socket: 41,
+        ptrace: 101,
+        vm_readv: 310,
+        vm_writev: 311,
+        kill: 62,
+        rt_sigqueueinfo: 127,
+        rt_tgsigqueueinfo: 297,
+    });
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_NR: Option<ArchSyscalls> = Some(ArchSyscalls {
+        audit_arch: 0xC000_00B7,
+        socket: 198,
+        ptrace: 117,
+        vm_readv: 270,
+        vm_writev: 271,
+        kill: 129,
+        rt_sigqueueinfo: 128,
+        rt_tgsigqueueinfo: 240,
+    });
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const ARCH_NR: Option<ArchSyscalls> = None;
+
+    const SYS_PIDFD_SEND_SIGNAL: u32 = 424;
     const SYS_IO_URING_SETUP: u32 = 425;
     const SYS_IO_URING_ENTER: u32 = 426;
     const SYS_PIDFD_GETFD: u32 = 438;
 
-    let (audit_arch, sys_socket, sys_ptrace, sys_vm_readv, sys_vm_writev) = ARCH_NR?;
+    let nr = ARCH_NR?;
     let errno_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0xFFFF);
     let errno_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xFFFF);
 
@@ -125,7 +160,7 @@ fn build_seccomp_filter() -> Option<Vec<SockFilter>> {
         // Load arch (seccomp_data.arch at offset 4)
         bpf_stmt(BPF_LD_W_ABS, 4),
         // Verify arch, else kill
-        bpf_jump(BPF_JMP_JEQ_K, audit_arch, 1, 0),
+        bpf_jump(BPF_JMP_JEQ_K, nr.audit_arch, 1, 0),
         bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_THREAD),
         // Load syscall nr (seccomp_data.nr at offset 0)
         bpf_stmt(BPF_LD_W_ABS, 0),
@@ -138,40 +173,63 @@ fn build_seccomp_filter() -> Option<Vec<SockFilter>> {
         filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_THREAD));
     }
 
-    for blocked in [
-        sys_ptrace,
-        sys_vm_readv,
-        sys_vm_writev,
+    let mut blocked_syscalls = vec![
+        nr.ptrace,
+        nr.vm_readv,
+        nr.vm_writev,
         SYS_IO_URING_SETUP,
         SYS_IO_URING_ENTER,
         SYS_PIDFD_GETFD,
-    ] {
+    ];
+    if block_cross_process_signals {
+        blocked_syscalls.extend([
+            nr.kill,
+            SYS_PIDFD_SEND_SIGNAL,
+            nr.rt_sigqueueinfo,
+            nr.rt_tgsigqueueinfo,
+        ]);
+    }
+    for blocked in blocked_syscalls {
         filter.push(bpf_jump(BPF_JMP_JEQ_K, blocked, 0, 1));
         filter.push(bpf_stmt(BPF_RET_K, errno_eperm));
     }
 
     filter.extend([
-        // If socket -> check domain, else allow
-        bpf_jump(BPF_JMP_JEQ_K, sys_socket, 0, 6),
+        // Allow only AF_UNIX for socket(); deny all other socket families with EACCES.
+        bpf_jump(BPF_JMP_JEQ_K, nr.socket, 0, 3),
         // Load args[0] (socket domain at offset 16)
         bpf_stmt(BPF_LD_W_ABS, 16),
-        // Block AF_INET (2)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET as u32, 5, 0),
-        // Block AF_INET6 (10)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_INET6 as u32, 4, 0),
-        // Block AF_PACKET (17)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_PACKET as u32, 3, 0),
-        // Block AF_NETLINK (16)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_NETLINK as u32, 2, 0),
-        // Block AF_VSOCK (40)
-        bpf_jump(BPF_JMP_JEQ_K, libc::AF_VSOCK as u32, 1, 0),
-        // Allow other syscalls / socket domains (e.g. AF_UNIX)
-        bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
-        // Deny blocked socket domain with EACCES
+        // If AF_UNIX -> skip EACCES to ALLOW
+        bpf_jump(BPF_JMP_JEQ_K, libc::AF_UNIX as u32, 1, 0),
         bpf_stmt(BPF_RET_K, errno_eacces),
+        bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
     ]);
 
     Some(filter)
+}
+
+fn add_landlock_rule(
+    ruleset_fd: RawFd,
+    parent_fd: RawFd,
+    allowed_access: u64,
+) -> std::io::Result<()> {
+    let rule = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd,
+    };
+    if unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &rule as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
@@ -186,7 +244,6 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("/etc/ld.so.conf.d"),
         PathBuf::from("/etc/localtime"),
         PathBuf::from("/etc/ssl"),
-        PathBuf::from("/proc/self"),
         policy.install_dir.clone(),
     ];
     if let Some(exe_parent) = policy.executable_path.parent() {
@@ -246,7 +303,8 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
 
 pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     let landlock_abi = probe_landlock_abi();
-    let seccomp_filter = build_seccomp_filter();
+    let block_signals_via_seccomp = !landlock_abi.is_some_and(|abi| abi >= 6);
+    let seccomp_filter = build_seccomp_filter(block_signals_via_seccomp);
 
     let (status, use_landlock, use_seccomp) = match (landlock_abi, seccomp_filter.as_ref()) {
         (Some(abi), Some(_)) => (
@@ -320,11 +378,20 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     let mut ro_file_access = 0u64;
     let mut rw_dir_access = 0u64;
     let mut rw_file_access = 0u64;
-    let sock_access =
-        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let sock_file_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    let sock_dir_access = sock_file_access | LANDLOCK_ACCESS_FS_READ_DIR;
+    let mut scoped = 0u64;
+    let mut attr_size = std::mem::size_of::<u64>();
 
     if use_landlock {
         let abi = landlock_abi.unwrap_or(1);
+        if abi >= 6 {
+            scoped = LANDLOCK_SCOPE_SIGNAL;
+            if policy.profile == SandboxProfile::Strict {
+                scoped |= LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+            }
+            attr_size = std::mem::size_of::<LandlockRulesetAttr>();
+        }
         handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
             | LANDLOCK_ACCESS_FS_WRITE_FILE
             | LANDLOCK_ACCESS_FS_READ_FILE
@@ -368,7 +435,8 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
 
     let raw_ro_fds: Vec<(RawFd, bool)> = ro_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
     let raw_rw_fds: Vec<(RawFd, bool)> = rw_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
-    let raw_sock_fds: Vec<RawFd> = sock_fds.iter().map(|(f, _)| f.as_raw_fd()).collect();
+    let raw_sock_fds: Vec<(RawFd, bool)> =
+        sock_fds.iter().map(|(f, d)| (f.as_raw_fd(), *d)).collect();
     let seccomp_vec = if use_seccomp { seccomp_filter } else { None };
 
     let mut cmd = Command::new(&policy.executable_path);
@@ -392,11 +460,13 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             if use_landlock {
                 let attr = LandlockRulesetAttr {
                     handled_access_fs: handled_fs,
+                    handled_access_net: 0,
+                    scoped,
                 };
                 let ruleset_fd = libc::syscall(
                     SYS_LANDLOCK_CREATE_RULESET,
                     &attr as *const LandlockRulesetAttr,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
+                    attr_size,
                     0u32,
                 );
                 if ruleset_fd < 0 {
@@ -404,66 +474,49 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 }
                 let ruleset_fd = ruleset_fd as RawFd;
 
-                for &(fd, is_dir) in &raw_ro_fds {
-                    let rule = LandlockPathBeneathAttr {
-                        allowed_access: if is_dir {
-                            ro_dir_access
-                        } else {
-                            ro_file_access
-                        },
-                        parent_fd: fd,
-                    };
-                    if libc::syscall(
-                        SYS_LANDLOCK_ADD_RULE,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &rule as *const LandlockPathBeneathAttr,
-                        0u32,
-                    ) != 0
-                    {
-                        let err = std::io::Error::last_os_error();
+                // Open the child's own /proc/self after fork so the plugin cannot access the host's /proc/<pid>.
+                let proc_self_fd =
+                    libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                if proc_self_fd >= 0 {
+                    let res = add_landlock_rule(ruleset_fd, proc_self_fd, ro_dir_access);
+                    libc::close(proc_self_fd);
+                    if let Err(err) = res {
                         libc::close(ruleset_fd);
                         return Err(err);
                     }
                 }
 
-                for &fd in &raw_sock_fds {
-                    let rule = LandlockPathBeneathAttr {
-                        allowed_access: sock_access,
-                        parent_fd: fd,
+                for &(fd, is_dir) in &raw_ro_fds {
+                    let allowed = if is_dir {
+                        ro_dir_access
+                    } else {
+                        ro_file_access
                     };
-                    if libc::syscall(
-                        SYS_LANDLOCK_ADD_RULE,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &rule as *const LandlockPathBeneathAttr,
-                        0u32,
-                    ) != 0
-                    {
-                        let err = std::io::Error::last_os_error();
+                    if let Err(err) = add_landlock_rule(ruleset_fd, fd, allowed) {
+                        libc::close(ruleset_fd);
+                        return Err(err);
+                    }
+                }
+
+                for &(fd, is_dir) in &raw_sock_fds {
+                    let allowed = if is_dir {
+                        sock_dir_access
+                    } else {
+                        sock_file_access
+                    };
+                    if let Err(err) = add_landlock_rule(ruleset_fd, fd, allowed) {
                         libc::close(ruleset_fd);
                         return Err(err);
                     }
                 }
 
                 for &(fd, is_dir) in &raw_rw_fds {
-                    let rule = LandlockPathBeneathAttr {
-                        allowed_access: if is_dir {
-                            rw_dir_access
-                        } else {
-                            rw_file_access
-                        },
-                        parent_fd: fd,
+                    let allowed = if is_dir {
+                        rw_dir_access
+                    } else {
+                        rw_file_access
                     };
-                    if libc::syscall(
-                        SYS_LANDLOCK_ADD_RULE,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &rule as *const LandlockPathBeneathAttr,
-                        0u32,
-                    ) != 0
-                    {
-                        let err = std::io::Error::last_os_error();
+                    if let Err(err) = add_landlock_rule(ruleset_fd, fd, allowed) {
                         libc::close(ruleset_fd);
                         return Err(err);
                     }
@@ -512,4 +565,38 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         status,
         reaped: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_landlock_paths_omits_parent_proc_self() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.linux-test".into(),
+            executable_path: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/install"),
+            plugin_data_dir: PathBuf::from("/tmp/data"),
+            runtime_dir: PathBuf::from("/tmp/runtime"),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: Vec::new(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+        };
+        let (ro, _, _) = collect_landlock_paths(&policy);
+        assert!(!ro.contains(&PathBuf::from("/proc/self")));
+    }
+
+    #[test]
+    fn seccomp_filter_builds_for_both_signal_modes() {
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            let f1 = build_seccomp_filter(true).expect("seccomp filter");
+            let f2 = build_seccomp_filter(false).expect("seccomp filter");
+            assert!(f1.len() > f2.len());
+        }
+    }
 }

@@ -22,7 +22,8 @@ pub(super) struct TerminalSession {
 
 impl TerminalSession {
     pub(super) fn start(command: CommandBuilder, viewport: Viewport) -> Result<Self> {
-        let screen = TerminalScreen::new(viewport)?;
+        let mut screen = TerminalScreen::new(viewport)?;
+        let _ = screen.set_local_hostname(super::launch::local_hostname().map(str::to_owned));
         Ok(Self {
             pty: TerminalPty::spawn(command, viewport)?,
             screen,
@@ -31,7 +32,8 @@ impl TerminalSession {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn from_adopted(pty: TerminalPty, screen: TerminalScreen) -> Self {
+    pub(super) fn from_adopted(pty: TerminalPty, mut screen: TerminalScreen) -> Self {
+        let _ = screen.set_local_hostname(super::launch::local_hostname().map(str::to_owned));
         Self {
             pty,
             screen,

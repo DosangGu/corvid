@@ -378,12 +378,13 @@ async fn run_blocking_mediation(
             ProtocolFault::new("ResourceExhausted", "workspace mediation is busy").into_wire(),
         );
     };
-    let _permit = MediationPermit(tx_pool);
+    let permit = MediationPermit(tx_pool);
 
     let (tx, rx) = async_channel::bounded(1);
     if std::thread::Builder::new()
         .name("corvid-workspace-io".into())
         .spawn(move || {
+            let _permit = permit;
             let _ = tx.try_send(op());
         })
         .is_err()

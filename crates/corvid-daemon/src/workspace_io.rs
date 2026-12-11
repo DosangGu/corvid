@@ -21,6 +21,52 @@ const DEFAULT_READ_BYTES: usize = 128 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GIT_ARGS: usize = 32;
 const MAX_GIT_ARG_LEN: usize = 256;
+const MAX_WORKSPACE_DIR_SCAN: usize = 8192;
+
+const SENSITIVE_GIT_EXCLUDES: &[&str] = &[
+    ":(exclude).env",
+    ":(exclude)**/.env",
+    ":(exclude).env.*",
+    ":(exclude)**/.env.*",
+    ":(exclude).envrc",
+    ":(exclude)**/.envrc",
+    ":(exclude).npmrc",
+    ":(exclude)**/.npmrc",
+    ":(exclude).netrc",
+    ":(exclude)**/.netrc",
+    ":(exclude).pypirc",
+    ":(exclude)**/.pypirc",
+    ":(exclude).dockercfg",
+    ":(exclude)**/.dockercfg",
+    ":(exclude).git-credentials",
+    ":(exclude)**/.git-credentials",
+    ":(exclude)credentials.json",
+    ":(exclude)**/credentials.json",
+    ":(exclude)id_rsa",
+    ":(exclude)**/id_rsa",
+    ":(exclude)id_dsa",
+    ":(exclude)**/id_dsa",
+    ":(exclude)id_ed25519*",
+    ":(exclude)**/id_ed25519*",
+    ":(exclude)id_ecdsa*",
+    ":(exclude)**/id_ecdsa*",
+    ":(exclude)*.pem",
+    ":(exclude)**/*.pem",
+    ":(exclude)*.key",
+    ":(exclude)**/*.key",
+    ":(exclude)*.p12",
+    ":(exclude)**/*.p12",
+    ":(exclude)*.pfx",
+    ":(exclude)**/*.pfx",
+    ":(exclude)*.ppk",
+    ":(exclude)**/*.ppk",
+    ":(exclude).aws/credentials",
+    ":(exclude)**/.aws/credentials",
+    ":(exclude).kube/config",
+    ":(exclude)**/.kube/config",
+    ":(exclude).docker/config.json",
+    ":(exclude)**/.docker/config.json",
+];
 
 pub(crate) fn resolve_workspace_root(
     metadata: &MetadataView,
@@ -175,17 +221,29 @@ pub(crate) fn read_workspace_file(
                 .read(true)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
                 .open(&target)
-                .map_err(|err| ProtocolFault::new("NotFound", &format!("open failed: {err}")))?
+                .map_err(|err| {
+                    ProtocolFault::new(
+                        "NotFound",
+                        &sanitize_fault_message(&format!("open failed: {err}")),
+                    )
+                })?
         }
         #[cfg(not(unix))]
         {
-            fs::File::open(&target)
-                .map_err(|err| ProtocolFault::new("NotFound", &format!("open failed: {err}")))?
+            fs::File::open(&target).map_err(|err| {
+                ProtocolFault::new(
+                    "NotFound",
+                    &sanitize_fault_message(&format!("open failed: {err}")),
+                )
+            })?
         }
     };
-    let meta = file
-        .metadata()
-        .map_err(|err| ProtocolFault::new("NotFound", &format!("stat failed: {err}")))?;
+    let meta = file.metadata().map_err(|err| {
+        ProtocolFault::new(
+            "NotFound",
+            &sanitize_fault_message(&format!("stat failed: {err}")),
+        )
+    })?;
     if !meta.is_file() {
         return Err(ProtocolFault::new(
             "InvalidArgument",
@@ -194,14 +252,23 @@ pub(crate) fn read_workspace_file(
     }
     let total_bytes = meta.len();
     if offset > 0 {
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|err| ProtocolFault::new("InvalidArgument", &format!("seek failed: {err}")))?;
+        file.seek(SeekFrom::Start(offset)).map_err(|err| {
+            ProtocolFault::new(
+                "InvalidArgument",
+                &sanitize_fault_message(&format!("seek failed: {err}")),
+            )
+        })?;
     }
 
     let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|err| ProtocolFault::new("Internal", &format!("read failed: {err}")))?;
+        .map_err(|err| {
+            ProtocolFault::new(
+                "Internal",
+                &sanitize_fault_message(&format!("read failed: {err}")),
+            )
+        })?;
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
@@ -220,8 +287,12 @@ pub(crate) fn list_workspace_dir(
     req: &WorkspaceListDirRequest,
 ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
     let target = confine_workspace_path(root, &req.relative_path, true)?;
-    let meta = fs::metadata(&target)
-        .map_err(|err| ProtocolFault::new("NotFound", &format!("stat failed: {err}")))?;
+    let meta = fs::metadata(&target).map_err(|err| {
+        ProtocolFault::new(
+            "NotFound",
+            &sanitize_fault_message(&format!("stat failed: {err}")),
+        )
+    })?;
     if !meta.is_dir() {
         return Err(ProtocolFault::new(
             "InvalidArgument",
@@ -229,11 +300,19 @@ pub(crate) fn list_workspace_dir(
         ));
     }
 
-    let read_dir = fs::read_dir(&target)
-        .map_err(|err| ProtocolFault::new("NotFound", &format!("read_dir failed: {err}")))?;
+    let read_dir = fs::read_dir(&target).map_err(|err| {
+        ProtocolFault::new(
+            "NotFound",
+            &sanitize_fault_message(&format!("read_dir failed: {err}")),
+        )
+    })?;
     let mut entries = Vec::new();
     let mut truncated = false;
-    for item in read_dir {
+    for (scanned, item) in read_dir.enumerate() {
+        if scanned >= MAX_WORKSPACE_DIR_SCAN {
+            truncated = true;
+            break;
+        }
         let Ok(entry) = item else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = if req.relative_path.is_empty() {
@@ -272,7 +351,57 @@ pub(crate) fn list_workspace_dir(
     Ok(WorkspaceListDirResponse { entries, truncated })
 }
 
-fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<(), ProtocolFault> {
+struct ValidatedGitArgs {
+    has_explicit_paths: bool,
+    show_revs: Vec<String>,
+}
+
+fn is_safe_git_revision(s: &str) -> bool {
+    if s.is_empty()
+        || s.len() > MAX_GIT_ARG_LEN
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.starts_with('.')
+        || s.contains("../")
+        || s.contains("..\\")
+        || is_sensitive_relative_path(s)
+    {
+        return false;
+    }
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'{' | b'}' | b'-'
+            )
+    })
+}
+
+fn is_safe_git_pathspec(s: &str) -> bool {
+    valid_workspace_relative_path(s, false)
+        && !is_sensitive_relative_path(s)
+        && !s.contains(':')
+        && !s.contains('*')
+        && !s.contains('?')
+        && !s.contains('[')
+        && !s.contains(']')
+}
+
+fn is_safe_git_format(val: &str) -> bool {
+    !val.is_empty()
+        && !val.contains("%G")
+        && !val.contains('\0')
+        && !val.chars().any(char::is_control)
+}
+
+fn is_safe_filter_text(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && !val.contains('\0')
+        && !val.chars().any(char::is_control)
+}
+
+fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<ValidatedGitArgs, ProtocolFault> {
     if !matches!(op, "status" | "diff" | "log" | "show" | "branch") {
         return Err(ProtocolFault::new(
             "InvalidArgument",
@@ -289,66 +418,397 @@ fn validate_git_op_and_args(op: &str, args: &[String]) -> Result<(), ProtocolFau
                 "invalid git argument",
             ));
         }
-        let flag = arg.split('=').next().unwrap_or(arg.as_str());
-        if matches!(
-            flag,
-            "-c" | "--config-env"
-                | "--git-dir"
-                | "--work-tree"
-                | "--exec-path"
-                | "--ext-diff"
-                | "--textconv"
-                | "--output"
-                | "-o"
-                | "--orderfile"
-                | "-O"
-                | "--upload-pack"
-                | "--receive-pack"
-                | "--no-index"
-                | "--paginate"
-                | "--filter"
-                | "--show-signature"
-        ) || (arg.starts_with("-c") && arg.len() > 2)
-            || (arg.starts_with("-o") && arg.len() > 2)
-            || (arg.starts_with("-O") && arg.len() > 2)
-        {
+    }
+
+    let mut after_dash_dash = false;
+    let mut has_explicit_paths = false;
+    let mut expect_log_count = false;
+    let mut expect_branch_ref = false;
+    let mut pre_dash_positional = 0usize;
+    let mut show_revs = Vec::new();
+
+    for arg in args {
+        if expect_log_count {
+            expect_log_count = false;
+            if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
             return Err(ProtocolFault::new(
-                "PermissionDenied",
-                &sanitize_fault_message(&format!("git flag '{flag}' is not permitted")),
+                "InvalidArgument",
+                "expected numeric count after -n",
             ));
         }
-        if matches!(op, "show" | "diff") && !arg.starts_with('-') {
-            let path_part = arg.split_once(':').map_or(arg.as_str(), |(_, p)| p);
-            if is_sensitive_relative_path(arg) || is_sensitive_relative_path(path_part) {
+        if expect_branch_ref {
+            expect_branch_ref = false;
+            if is_safe_git_revision(arg) {
+                continue;
+            }
+            return Err(ProtocolFault::new(
+                "PermissionDenied",
+                "invalid git branch ref argument",
+            ));
+        }
+
+        if after_dash_dash {
+            if !is_safe_git_pathspec(arg) {
                 return Err(ProtocolFault::new(
                     "PermissionDenied",
-                    "access to sensitive credential or environment files via git is denied",
+                    "access to sensitive or invalid workspace path via git is denied",
                 ));
             }
+            has_explicit_paths = true;
+            continue;
         }
-        if op == "branch" {
-            let is_mutating_long = matches!(
-                flag,
-                "--delete"
-                    | "--move"
-                    | "--copy"
-                    | "--force"
-                    | "--create-reflog"
-                    | "--edit-description"
-                    | "--set-upstream-to"
-                    | "--unset-upstream"
-                    | "--track"
-                    | "--no-track"
-            );
-            let is_mutating_short = flag.starts_with('-')
-                && !flag.starts_with("--")
-                && flag[1..]
-                    .chars()
-                    .any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'f' | 'c' | 'C' | 'u'));
-            if is_mutating_long || is_mutating_short {
+
+        if arg == "--" {
+            after_dash_dash = true;
+            continue;
+        }
+
+        match op {
+            "status" => {
+                if arg.starts_with('-') {
+                    let allowed = matches!(
+                        arg.as_str(),
+                        "--short"
+                            | "-s"
+                            | "--porcelain"
+                            | "--porcelain=v1"
+                            | "--porcelain=v2"
+                            | "--branch"
+                            | "-b"
+                            | "--untracked-files=no"
+                            | "--untracked-files=normal"
+                            | "--untracked-files=all"
+                            | "-uno"
+                            | "-unormal"
+                            | "-uall"
+                            | "--ignored=no"
+                            | "--renames"
+                            | "--no-renames"
+                            | "--show-stash"
+                            | "--ahead-behind"
+                            | "--no-ahead-behind"
+                    );
+                    if !allowed {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &sanitize_fault_message(&format!(
+                                "git status flag '{arg}' is not permitted"
+                            )),
+                        ));
+                    }
+                } else if is_safe_git_pathspec(arg) {
+                    has_explicit_paths = true;
+                } else {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        "invalid path argument for git status",
+                    ));
+                }
+            }
+            "branch" => {
+                if matches!(arg.as_str(), "--contains" | "--no-contains" | "--points-at") {
+                    expect_branch_ref = true;
+                    continue;
+                }
+                let allowed = matches!(
+                    arg.as_str(),
+                    "--all"
+                        | "-a"
+                        | "--remotes"
+                        | "-r"
+                        | "--verbose"
+                        | "-v"
+                        | "-vv"
+                        | "--show-current"
+                        | "--merged"
+                        | "--no-merged"
+                        | "--no-abbrev"
+                ) || arg
+                    .strip_prefix("--abbrev=")
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    || arg.strip_prefix("--sort=").is_some_and(is_safe_filter_text)
+                    || arg
+                        .strip_prefix("--format=")
+                        .is_some_and(is_safe_git_format);
+                if !allowed {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        &sanitize_fault_message(&format!(
+                            "git branch argument '{arg}' is not permitted"
+                        )),
+                    ));
+                }
+            }
+            "diff" => {
+                if arg.starts_with('-') {
+                    let allowed = matches!(
+                        arg.as_str(),
+                        "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--summary"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--cached"
+                            | "--staged"
+                            | "--patch"
+                            | "-p"
+                            | "--no-patch"
+                            | "-s"
+                            | "--ignore-space-change"
+                            | "-b"
+                            | "--ignore-all-space"
+                            | "-w"
+                            | "--ignore-blank-lines"
+                            | "--no-color"
+                            | "--word-diff=plain"
+                            | "--word-diff=porcelain"
+                            | "--find-renames"
+                            | "-M"
+                            | "--find-copies"
+                            | "-C"
+                            | "--check"
+                            | "--dirstat"
+                            | "--raw"
+                            | "--merge-base"
+                    ) || arg
+                        .strip_prefix("--unified=")
+                        .or_else(|| arg.strip_prefix("-U"))
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+                    if !allowed {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &sanitize_fault_message(&format!(
+                                "git diff flag '{arg}' is not permitted"
+                            )),
+                        ));
+                    }
+                } else {
+                    pre_dash_positional += 1;
+                    if pre_dash_positional > 2 || !is_safe_git_revision(arg) {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            "invalid git diff revision argument",
+                        ));
+                    }
+                }
+            }
+            "log" => {
+                if arg == "-n" {
+                    expect_log_count = true;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    let allowed = matches!(
+                        arg.as_str(),
+                        "--oneline"
+                            | "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--graph"
+                            | "--decorate"
+                            | "--decorate=short"
+                            | "--decorate=full"
+                            | "--decorate=no"
+                            | "--no-decorate"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                            | "--remotes"
+                            | "--first-parent"
+                            | "--merges"
+                            | "--no-merges"
+                            | "--reverse"
+                            | "--abbrev-commit"
+                            | "--no-abbrev-commit"
+                            | "--patch"
+                            | "-p"
+                            | "--no-patch"
+                            | "-s"
+                            | "--date=short"
+                            | "--date=iso"
+                            | "--date=iso-strict"
+                            | "--date=relative"
+                            | "--date=unix"
+                            | "--no-color"
+                    ) || arg
+                        .strip_prefix("-n")
+                        .or_else(|| arg.strip_prefix("--max-count="))
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                        || arg
+                            .strip_prefix("--author=")
+                            .is_some_and(is_safe_filter_text)
+                        || arg
+                            .strip_prefix("--since=")
+                            .is_some_and(is_safe_filter_text)
+                        || arg
+                            .strip_prefix("--until=")
+                            .is_some_and(is_safe_filter_text)
+                        || arg
+                            .strip_prefix("--after=")
+                            .is_some_and(is_safe_filter_text)
+                        || arg
+                            .strip_prefix("--before=")
+                            .is_some_and(is_safe_filter_text)
+                        || arg
+                            .strip_prefix("--format=")
+                            .is_some_and(is_safe_git_format)
+                        || arg
+                            .strip_prefix("--pretty=")
+                            .is_some_and(is_safe_git_format);
+                    if !allowed {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &sanitize_fault_message(&format!(
+                                "git log flag '{arg}' is not permitted"
+                            )),
+                        ));
+                    }
+                } else if !is_safe_git_revision(arg) {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        "invalid git log revision argument",
+                    ));
+                }
+            }
+            "show" => {
+                if arg.starts_with('-') {
+                    let allowed = matches!(
+                        arg.as_str(),
+                        "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--summary"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--patch"
+                            | "-p"
+                            | "--no-patch"
+                            | "-s"
+                            | "--oneline"
+                            | "--no-color"
+                    ) || arg
+                        .strip_prefix("--format=")
+                        .is_some_and(is_safe_git_format)
+                        || arg
+                            .strip_prefix("--pretty=")
+                            .is_some_and(is_safe_git_format);
+                    if !allowed {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &sanitize_fault_message(&format!(
+                                "git show flag '{arg}' is not permitted"
+                            )),
+                        ));
+                    }
+                } else if let Some((rev, path)) = arg.split_once(':') {
+                    if !is_safe_git_revision(rev) || !is_safe_git_pathspec(path) {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            "access to sensitive or invalid path via git show is denied",
+                        ));
+                    }
+                    has_explicit_paths = true;
+                } else if is_safe_git_revision(arg) {
+                    show_revs.push(arg.clone());
+                } else {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        "invalid git show argument",
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if expect_log_count || expect_branch_ref {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "incomplete git flag argument",
+        ));
+    }
+
+    Ok(ValidatedGitArgs {
+        has_explicit_paths,
+        show_revs,
+    })
+}
+
+fn new_git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.current_dir(root)
+        .env("GIT_CEILING_DIRECTORIES", root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.editor=false",
+            "-c",
+            "gpg.program=false",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "diff.external=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    cmd
+}
+
+fn ensure_inside_git_work_tree(root: &Path) -> Result<(), ProtocolFault> {
+    let out = new_git_command(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|err| {
+            ProtocolFault::new(
+                "Internal",
+                &sanitize_fault_message(&format!("spawning git failed: {err}")),
+            )
+        })?;
+    if !out.status.success() || out.stdout.trim_ascii() != b"true" {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "workspace is not a git working tree",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_non_blob_show_revs(root: &Path, revs: &[String]) -> Result<(), ProtocolFault> {
+    for rev in revs {
+        let out = new_git_command(root)
+            .args(["cat-file", "-t", rev])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|err| {
+                ProtocolFault::new(
+                    "Internal",
+                    &sanitize_fault_message(&format!("spawning git failed: {err}")),
+                )
+            })?;
+        if out.status.success() {
+            let kind = out.stdout.trim_ascii();
+            if kind == b"blob" || kind == b"tree" {
                 return Err(ProtocolFault::new(
                     "PermissionDenied",
-                    &sanitize_fault_message(&format!("git branch flag '{flag}' is not permitted")),
+                    "direct git show on raw blob or tree objects is not permitted",
                 ));
             }
         }
@@ -360,30 +820,34 @@ pub(crate) fn query_workspace_git(
     root: &Path,
     req: &WorkspaceGitQueryRequest,
 ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
-    validate_git_op_and_args(&req.op, &req.args)?;
+    let validated = validate_git_op_and_args(&req.op, &req.args)?;
+    if req.op == "diff" {
+        ensure_inside_git_work_tree(root)?;
+    }
+    if req.op == "show" && !validated.show_revs.is_empty() {
+        ensure_non_blob_show_revs(root, &validated.show_revs)?;
+    }
+
     let max_bytes = req
         .max_bytes
         .map_or(MAX_GIT_OUTPUT_BYTES, |n| n as usize)
         .clamp(1, MAX_GIT_OUTPUT_BYTES);
 
-    let mut cmd = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.current_dir(root)
-        .env("GIT_CEILING_DIRECTORIES", root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["--no-pager", "-c", "core.fsmonitor=false"])
-        .arg(&req.op);
+    let mut cmd = new_git_command(root);
+    cmd.arg(&req.op);
     if matches!(req.op.as_str(), "diff" | "show" | "log") {
         cmd.args(["--no-ext-diff", "--no-textconv"]);
     } else if req.op == "branch" {
         cmd.arg("--list");
     }
-    cmd.args(&req.args)
-        .stdin(Stdio::null())
+    cmd.args(&req.args);
+    if matches!(req.op.as_str(), "diff" | "show" | "log") && !validated.has_explicit_paths {
+        if !req.args.iter().any(|a| a == "--") {
+            cmd.arg("--");
+        }
+        cmd.arg(".").args(SENSITIVE_GIT_EXCLUDES);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
@@ -422,7 +886,7 @@ pub(crate) fn query_workspace_git(
                 let _ = reader_handle.join();
                 return Err(ProtocolFault::new(
                     "Internal",
-                    &format!("waiting for git failed: {err}"),
+                    &sanitize_fault_message(&format!("waiting for git failed: {err}")),
                 ));
             }
         }
@@ -540,6 +1004,101 @@ mod tests {
         assert!(validate_git_op_and_args("branch", &["-D".into(), "main".into()]).is_err());
         assert!(
             validate_git_op_and_args("branch", &["-m".into(), "a".into(), "b".into()]).is_err()
+        );
+        // Wave 2 bypass regressions:
+        assert!(
+            validate_git_op_and_args("diff", &["/dev/null".into(), "/etc/hostname".into()])
+                .is_err()
+        );
+        assert!(
+            validate_git_op_and_args("log", &["-p".into(), "--".into(), ".env".into()]).is_err()
+        );
+        assert!(validate_git_op_and_args("show", &[":0:.env".into()]).is_err());
+        assert!(validate_git_op_and_args("diff", &["--".into(), ":(glob).en*".into()]).is_err());
+        assert!(validate_git_op_and_args("branch", &["--no-list".into()]).is_err());
+        assert!(
+            validate_git_op_and_args("branch", &["--mov".into(), "a".into(), "b".into()]).is_err()
+        );
+        assert!(validate_git_op_and_args("branch", &["--edit-desc".into()]).is_err());
+        assert!(validate_git_op_and_args("branch", &["--delete-merged".into()]).is_err());
+        assert!(validate_git_op_and_args("log", &["--format=%GG".into()]).is_err());
+        assert!(
+            validate_git_op_and_args("log", &["--oneline".into(), "-n".into(), "10".into()])
+                .is_ok()
+        );
+        assert!(
+            validate_git_op_and_args(
+                "diff",
+                &["HEAD~1..HEAD".into(), "--".into(), "src/lib.rs".into()]
+            )
+            .is_ok()
+        );
+        assert!(validate_git_op_and_args("show", &["HEAD:Cargo.toml".into()]).is_ok());
+    }
+
+    #[test]
+    fn query_workspace_git_excludes_sensitive_files_and_blocks_no_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let run_git = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .status()
+                .unwrap();
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(ws.join("main.rs"), b"fn main() {}\n").unwrap();
+        fs::write(ws.join(".env"), b"TOP_SECRET_VALUE=12345\n").unwrap();
+        run_git(&["add", "main.rs", ".env"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let root = dunce::canonicalize(&ws).unwrap();
+        let log_resp = query_workspace_git(
+            &root,
+            &WorkspaceGitQueryRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                op: "log".into(),
+                args: vec!["-p".into()],
+                max_bytes: None,
+            },
+        )
+        .unwrap();
+        let log_text = String::from_utf8_lossy(&log_resp.stdout);
+        assert!(log_text.contains("fn main()"));
+        assert!(!log_text.contains("TOP_SECRET_VALUE"));
+
+        let show_resp = query_workspace_git(
+            &root,
+            &WorkspaceGitQueryRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                op: "show".into(),
+                args: vec!["HEAD".into()],
+                max_bytes: None,
+            },
+        )
+        .unwrap();
+        let show_text = String::from_utf8_lossy(&show_resp.stdout);
+        assert!(show_text.contains("fn main()"));
+        assert!(!show_text.contains("TOP_SECRET_VALUE"));
+
+        // Diff outside a git repo must be rejected (no implicit --no-index).
+        let non_git = dir.path().join("plain");
+        fs::create_dir_all(&non_git).unwrap();
+        assert!(
+            query_workspace_git(
+                &dunce::canonicalize(&non_git).unwrap(),
+                &WorkspaceGitQueryRequest {
+                    workspace_id: Uuid::new_v4().to_string(),
+                    op: "diff".into(),
+                    args: vec!["--stat".into()],
+                    max_bytes: None,
+                },
+            )
+            .is_err()
         );
     }
 }

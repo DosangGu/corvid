@@ -175,6 +175,8 @@ impl DesktopWindows {
                 .map(|services| std::sync::Arc::clone(&services.host_endpoints))
         };
         if let Some(ack_endpoints) = ack_endpoints {
+            const MAX_INFLIGHT_ACKS: usize = 4;
+            let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bg = cx.background_executor().clone();
             bg.spawn(async move {
                 while let Some(key) = ack_rx.recv().await {
@@ -183,25 +185,49 @@ impl DesktopWindows {
                     };
                     let endpoint = ack_endpoints
                         .lock()
-                        .expect("desktop host_endpoints lock")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&key.host_id)
                         .cloned();
                     let Some(endpoint) = endpoint else {
                         continue;
                     };
+                    if inflight
+                        .try_update(
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                            |n| (n < MAX_INFLIGHT_ACKS).then_some(n + 1),
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    struct InflightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let inflight_guard = InflightGuard(std::sync::Arc::clone(&inflight));
                     let run = key.agent_run_id;
                     let scope = ControllerScope {
                         controller_id: Uuid::new_v4().to_string(),
                         host_id: key.host_id.to_string(),
                         server_epoch: key.epoch.to_string(),
                     };
-                    let _ = corvid_async::task::worker("corvid-hub-ack", move |runtime| {
-                        let _ = runtime.block_on(endpoint.controller(
-                            &scope,
-                            Uuid::new_v4().to_string(),
-                            ControllerRequest::Acknowledge { run, attention },
-                        ));
-                    });
+                    if let Ok(runtime) = crate::terminal_session::session_runtime() {
+                        runtime.spawn_local(move || async move {
+                            let _guard = inflight_guard;
+                            let _ = corvid_async::time::timeout(
+                                corvid_protocol::COMMAND_TIMEOUT,
+                                endpoint.controller(
+                                    &scope,
+                                    Uuid::new_v4().to_string(),
+                                    ControllerRequest::Acknowledge { run, attention },
+                                ),
+                            )
+                            .await;
+                        });
+                    }
                 }
             })
             .detach();

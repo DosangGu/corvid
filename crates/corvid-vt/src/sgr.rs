@@ -51,6 +51,7 @@ pub(super) enum Output<'a> {
     Reply(&'a [u8]),
     Directory(corvid_protocol::wire::ReportedDirectory),
     ShellMarker(ShellMarker),
+    ExecutionContextChanged(Option<corvid_protocol::wire::ExecutionContext>),
 }
 
 impl Normalizer {
@@ -126,7 +127,9 @@ impl Normalizer {
         if let Some(reply) = notif_prefix_reply {
             emit(Output::Reply(&reply));
         }
-        self.context.advance(chunk, sgr.context_event.take());
+        if self.context.advance(chunk, sgr.context_event.take()) {
+            emit(Output::ExecutionContextChanged(self.context.snapshot()));
+        }
         self.colors.advance(chunk, sgr.color_event.take());
         self.pointer.advance(chunk, sgr.pointer_event.take());
         self.user_vars.advance(chunk, sgr.user_var_event.take());

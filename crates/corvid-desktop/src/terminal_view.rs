@@ -140,13 +140,11 @@ impl TerminalView {
                             };
                             match notification.action() {
                                 corvid_protocol::wire::TerminalNotificationAction::Show => {
-                                    let title = notification.title.trim().to_string();
-                                    let body = notification.body.trim().replace('\n', " ");
-                                    let text = match (title.is_empty(), body.is_empty()) {
-                                        (false, false) => format!("{title} — {body}"),
-                                        (false, true) => title.clone(),
-                                        (true, false) => body.clone(),
-                                        (true, true) => return,
+                                    let Some(text) = crate::os_notifications::sanitize_notice_text(
+                                        &notification.title,
+                                        &notification.body,
+                                    ) else {
+                                        return;
                                     };
                                     view.notice_id =
                                         (!notification.id.is_empty()).then_some(notification.id);
@@ -154,7 +152,8 @@ impl TerminalView {
                                     if !window_active {
                                         cx.background_spawn(
                                             crate::os_notifications::send_os_notification(
-                                                title, body,
+                                                notification.title,
+                                                notification.body,
                                             ),
                                         )
                                         .detach();

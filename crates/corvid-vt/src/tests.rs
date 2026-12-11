@@ -2004,3 +2004,40 @@ fn esc_c_interrupting_unclosed_st_osc133_emits_reset_marker() {
     assert_eq!(screen.shell_prompt(), None);
     assert_eq!(screen.reported_directory(), None);
 }
+
+#[test]
+fn osc3008_nested_remote_synchronously_downgrades_kitty_file_transfer_in_same_burst() {
+    let viewport = Viewport::new(40, 10).unwrap();
+    let mut screen = TerminalScreen::new(viewport).unwrap();
+    screen
+        .set_kitty_graphics_policy(crate::KittyGraphicsPolicy::local())
+        .unwrap();
+    assert!(
+        screen
+            .effective_kitty_graphics_policy_for_test()
+            .allow_file_transfer
+    );
+
+    // Same process() burst: OSC 3008 remote start followed immediately by Kitty t=f query.
+    let replies = screen
+        .process(b"\x1b]3008;start=1;type=ssh;hostname=prod\x07\x1b_Gi=1,a=q,t=f;/etc/passwd\x1b\\")
+        .unwrap();
+    assert!(
+        !screen
+            .effective_kitty_graphics_policy_for_test()
+            .allow_file_transfer
+    );
+    // Remote policy must have blocked t=f before ghostty processed the Kitty query.
+    assert!(
+        !String::from_utf8_lossy(&replies).contains("OK"),
+        "t=f must be blocked synchronously in same burst: {replies:?}"
+    );
+
+    // Ending the remote context restores local() allow_file_transfer.
+    screen.process(b"\x1b]3008;end=1\x07").unwrap();
+    assert!(
+        screen
+            .effective_kitty_graphics_policy_for_test()
+            .allow_file_transfer
+    );
+}

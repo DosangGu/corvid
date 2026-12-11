@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -119,6 +119,17 @@ pub(crate) struct JobHandle(HANDLE);
 unsafe impl Send for JobHandle {}
 unsafe impl Sync for JobHandle {}
 
+impl JobHandle {
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        let ok = unsafe { TerminateJobObject(self.0, 1) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Drop for JobHandle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -192,14 +203,13 @@ fn build_win_command_line(policy: &SandboxPolicy) -> Vec<u16> {
 }
 
 fn build_win_env_block(policy: &SandboxPolicy) -> Vec<u16> {
-    let mut vars = build_scrubbed_env(policy);
-    vars.sort_by(|a, b| {
-        a.0.to_string_lossy()
-            .to_uppercase()
-            .cmp(&b.0.to_string_lossy().to_uppercase())
-    });
+    let mut deduped: std::collections::BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in build_scrubbed_env(policy) {
+        deduped.insert(k.to_string_lossy().to_uppercase(), (k, v));
+    }
     let mut block = Vec::new();
-    for (k, v) in vars {
+    for (k, v) in deduped.into_values() {
         block.extend(k.encode_wide());
         block.push('=' as u16);
         block.extend(v.encode_wide());
@@ -324,19 +334,27 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 .spawn()
                 .with_context(|| format!("spawning plugin '{}'", policy.plugin_id))?;
             let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as _) };
-            let detail = if assigned != 0 {
-                format!("Job object active; restricted token unavailable ({err})")
+            let (mode, backend, detail) = if assigned != 0 {
+                (
+                    SandboxEnforceMode::Degraded,
+                    "windows-job-only".to_owned(),
+                    format!("Job object active; restricted token unavailable ({err})"),
+                )
             } else {
-                format!("Env scrub active; restricted token unavailable ({err})")
+                (
+                    SandboxEnforceMode::Unsupported,
+                    "env-scrub-only".to_owned(),
+                    format!("Env scrub active; restricted token and job unavailable ({err})"),
+                )
             };
             Ok(SandboxedChild {
                 child: WinChild::Std(child),
                 status: SandboxStatus {
-                    mode: SandboxEnforceMode::Degraded,
-                    backend: "windows-job-only".to_owned(),
+                    mode,
+                    backend,
                     detail: Some(detail),
                 },
-                _job_handle: Some(job),
+                _job_handle: (assigned != 0).then_some(job),
             })
         }
     }

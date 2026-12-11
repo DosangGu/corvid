@@ -1255,6 +1255,13 @@ impl Registry {
             .cloned()
             .unwrap_or_default();
 
+        if let Some(ctx) = obs.execution_context {
+            self.metadata
+                .publish_execution_context(location.pane, ctx.clone());
+            context = ctx;
+            emit_terminal = true;
+        }
+
         if !obs.program_status_transitions.is_empty() {
             for item in &obs.program_status_transitions {
                 self.agents
@@ -1300,13 +1307,6 @@ impl Registry {
             self.metadata
                 .publish_reported_directory(location.pane, dir.clone());
             directory = dir;
-            emit_terminal = true;
-        }
-
-        if let Some(ctx) = obs.execution_context {
-            self.metadata
-                .publish_execution_context(location.pane, ctx.clone());
-            context = ctx;
             emit_terminal = true;
         }
 
