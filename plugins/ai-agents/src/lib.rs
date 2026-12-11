@@ -65,8 +65,6 @@ pub fn run_with_client_and_hub(
     providers_dir: Option<PathBuf>,
     hub_runtime_dir: Option<PathBuf>,
 ) -> Result<()> {
-    client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
-
     let engine = Arc::new(Mutex::new(AgentStateEngine::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let mut _hub_thread = None;
@@ -84,6 +82,7 @@ pub fn run_with_client_and_hub(
             let mut guard = engine.lock().expect("agent state engine lock");
             guard.apply_hub_events(sub.initial_events());
         }
+        client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
         let engine_bg = Arc::clone(&engine);
         let client_bg = client.clone();
         let providers_bg = providers_dir.clone();
@@ -185,6 +184,7 @@ pub fn run_with_client_and_hub(
                 })?,
         );
     } else {
+        client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
         let mut initial = None;
         for attempt in 0..3 {
             match client.subscribe_hub_events(
