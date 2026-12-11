@@ -26,6 +26,7 @@ impl Picker {
                     consume_horizontal_arrows: false,
                     ..Default::default()
                 },
+                window,
                 cx,
             );
             input.focus(window, cx);
@@ -118,13 +119,17 @@ struct Row {
 }
 
 impl WorkspaceView {
-    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_overlays(&mut self, cx: &mut Context<Self>) {
         self.navigation = None;
         self.set_leader(false, cx);
         self.creation = None;
         self.naming = None;
         self.switcher_open = false;
         self.menu_open = false;
+    }
+
+    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_overlays(cx);
         self.focus_terminal(window, cx);
         cx.notify();
     }
@@ -139,9 +144,7 @@ impl WorkspaceView {
 
     pub(super) fn show_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_direct_sessions(cx);
-        self.navigation = None;
-        self.set_leader(false, cx);
-        self.menu_open = false;
+        self.clear_overlays(cx);
         self.switcher_open = true;
         self.switcher = Picker::default();
         self.switcher.attach_input(window, cx);
@@ -425,6 +428,7 @@ impl WorkspaceView {
             return;
         }
         let key = &event.keystroke;
+        let no_cmd_mods = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
         let rows = self.picker_rows();
         let index = self.switcher.selected_index(&rows);
         let row = index.and_then(|index| rows.get(index));
@@ -442,18 +446,18 @@ impl WorkspaceView {
                     self.new_workspace(row.key.destination().clone(), window, cx);
                 }
             }
-            "escape" => self.dismiss_overlay(window, cx),
-            "up" => self.select_row(&rows, index.unwrap_or(0).saturating_sub(1)),
-            "down" => {
+            "escape" if no_cmd_mods => self.dismiss_overlay(window, cx),
+            "up" if no_cmd_mods => self.select_row(&rows, index.unwrap_or(0).saturating_sub(1)),
+            "down" if no_cmd_mods => {
                 let next = index.map_or(0, |index| index + 1);
                 self.select_row(&rows, next.min(rows.len().saturating_sub(1)));
             }
-            "enter" => {
+            "enter" if no_cmd_mods => {
                 if let Some(row) = row {
                     self.activate_row(row.key.clone(), row.expanded, window, cx);
                 }
             }
-            "left" | "right" => {
+            "left" | "right" if no_cmd_mods => {
                 if let Some(row) = row {
                     let destination = row.key.destination();
                     if key.key == "left" && !matches!(row.key, RowKey::Machine(_)) {
@@ -601,12 +605,14 @@ impl WorkspaceView {
                 let direct_live = self.has_live_direct_session(&direct_destination);
                 let direct_active =
                     self.destination.as_ref() == Some(&direct_destination) && direct_live;
+                let theme = cx.global::<crate::appearance::Appearance>().palette();
                 let connect = button(
                     "connect-direct",
                     if direct_live { "Connected" } else { "Connect" },
                     direct_active,
+                    theme,
                 );
-                let add = button("add-workspace", "+", false);
+                let add = button("add-workspace", "+", false, theme);
                 row_element
                     .pr(ui_px(4.))
                     .gap(ui_px(4.))
@@ -671,12 +677,13 @@ impl WorkspaceView {
             && self.has_live_direct_session(destination)
         {
             let destination = destination.clone();
+            let theme = cx.global::<crate::appearance::Appearance>().palette();
             actions = actions.child(
-                button("picker-disconnect-direct", "Disconnect", false).on_click(cx.listener(
-                    move |view, _, window, cx| {
+                button("picker-disconnect-direct", "Disconnect", false, theme).on_click(
+                    cx.listener(move |view, _, window, cx| {
                         view.confirm_disconnect_direct(destination.clone(), window, cx);
-                    },
-                )),
+                    }),
+                ),
             );
         }
         if let Some(RowKey::Workspace {
@@ -691,34 +698,38 @@ impl WorkspaceView {
         {
             let (destination, host_id, workspace_id) =
                 (destination.clone(), host_id.clone(), workspace_id.clone());
-            actions = actions.child(button("picker-new-tab", "Open in new tab", false).on_click(
-                cx.listener(move |view, _, window, cx| {
-                    let Some(workspace) = view
-                        .known_sessions
-                        .get(&destination)
-                        .filter(|known| known.live && known.host_id == host_id)
-                        .and_then(|known| known.inventory.as_ref())
-                        .and_then(|inventory| {
-                            inventory
-                                .workspaces
-                                .iter()
-                                .find(|workspace| workspace.workspace_id == workspace_id)
-                        })
-                    else {
-                        return;
-                    };
-                    let target = AttachTarget::Workspace {
-                        id: workspace_id.clone(),
-                        host_id: host_id.clone(),
-                        new_tab: Some(format!("Shell {}", workspace.tabs.len() + 1)),
-                    };
-                    view.dismiss_overlay(window, cx);
-                    view.switch_to(destination.clone(), target, window, cx);
-                }),
-            ));
+            let theme = cx.global::<crate::appearance::Appearance>().palette();
+            actions = actions.child(
+                button("picker-new-tab", "Open in new tab", false, theme).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        let Some(workspace) = view
+                            .known_sessions
+                            .get(&destination)
+                            .filter(|known| known.live && known.host_id == host_id)
+                            .and_then(|known| known.inventory.as_ref())
+                            .and_then(|inventory| {
+                                inventory
+                                    .workspaces
+                                    .iter()
+                                    .find(|workspace| workspace.workspace_id == workspace_id)
+                            })
+                        else {
+                            return;
+                        };
+                        let target = AttachTarget::Workspace {
+                            id: workspace_id.clone(),
+                            host_id: host_id.clone(),
+                            new_tab: Some(format!("Shell {}", workspace.tabs.len() + 1)),
+                        };
+                        view.dismiss_overlay(window, cx);
+                        view.switch_to(destination.clone(), target, window, cx);
+                    },
+                )),
+            );
         }
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         actions.child(
-            button("picker-settings", "Connections…", false).on_click(cx.listener(
+            button("picker-settings", "Connections…", false, theme).on_click(cx.listener(
                 |view, _, window, cx| {
                     view.open_settings(
                         crate::settings_window::SettingsPage::Connections,

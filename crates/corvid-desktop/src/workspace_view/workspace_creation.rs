@@ -125,6 +125,7 @@ impl Draft {
                     height: Some(ui_px(32.)),
                     ..Default::default()
                 },
+                window,
                 cx,
             );
             input.set_text(self.folder.value.clone(), cx);
@@ -139,6 +140,7 @@ impl Draft {
                     height: Some(ui_px(32.)),
                     ..Default::default()
                 },
+                window,
                 cx,
             );
             input.set_text(self.name.value.clone(), cx);
@@ -284,10 +286,13 @@ impl Draft {
         self.status = None;
     }
 
-    fn browse_folder(&mut self, path: String, reselect: Option<String>) {
+    fn browse_folder(&mut self, path: String, reselect: Option<String>) -> bool {
         if self.creating.is_none() && self.pending.is_none() && !self.text().composing {
             self.field = Field::Folders;
             self.query(path, FolderQuery::Browse { reselect });
+            true
+        } else {
+            false
         }
     }
 
@@ -410,8 +415,7 @@ impl WorkspaceView {
             })
             .map_or(0, |inventory| inventory.workspaces.len());
         let return_to_picker = std::mem::take(&mut self.switcher_open);
-        self.menu_open = false;
-        self.naming = None;
+        self.clear_overlays(cx);
         let mut draft = Draft::new(
             destination,
             return_to_picker,
@@ -424,7 +428,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn cancel_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.creation.as_ref().expect("workspace editor");
+        let Some(draft) = self.creation.as_ref() else {
+            return;
+        };
         if draft.creating.is_some() {
             return;
         }
@@ -441,7 +447,9 @@ impl WorkspaceView {
     }
 
     fn prepare_folder_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.creation.as_mut().expect("workspace editor");
+        let Some(draft) = self.creation.as_mut() else {
+            return;
+        };
         let destination = draft.destination.clone();
         let current = self
             .session
@@ -520,13 +528,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
+        let no_cmd_mods = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
         let setup_focus = self.setup_focus.clone();
-        let composing = self
-            .creation
-            .as_ref()
-            .expect("workspace editor")
-            .is_composing(cx);
-        let draft = self.creation.as_ref().expect("workspace editor");
+        let Some(draft) = self.creation.as_ref() else {
+            return;
+        };
+        let composing = draft.is_composing(cx);
         if draft.creating.is_some() {
             cx.stop_propagation();
             return;
@@ -535,11 +542,13 @@ impl WorkspaceView {
             return;
         }
         match key.key.as_str() {
-            "enter" if !event.is_held => self.submit_workspace(window, cx),
-            "enter" => {}
-            "escape" => self.cancel_creation(window, cx),
+            "enter" if no_cmd_mods && !event.is_held => self.submit_workspace(window, cx),
+            "enter" if no_cmd_mods => {}
+            "escape" if no_cmd_mods => self.cancel_creation(window, cx),
             _ => {
-                let draft = self.creation.as_mut().expect("workspace editor");
+                let Some(draft) = self.creation.as_mut() else {
+                    return;
+                };
                 if !draft.folder_key(key) {
                     return;
                 }
@@ -556,7 +565,9 @@ impl WorkspaceView {
         if self.connecting(ui.as_ref()) {
             return;
         }
-        let draft = self.creation.as_mut().expect("workspace editor");
+        let Some(draft) = self.creation.as_mut() else {
+            return;
+        };
         if !draft.can_submit() {
             return;
         }
@@ -573,7 +584,9 @@ impl WorkspaceView {
     fn finish_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = self.session.as_ref().map(Session::ui);
         let busy = self.connecting(ui.as_ref());
-        let draft = self.creation.as_mut().expect("workspace editor");
+        let Some(draft) = self.creation.as_mut() else {
+            return;
+        };
         let Some(prepared) = &draft.prepared else {
             return;
         };
@@ -660,7 +673,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn creation_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let draft = self.creation.as_mut().expect("workspace editor");
+        let Some(draft) = self.creation.as_mut() else {
+            return div();
+        };
         if std::mem::take(&mut draft.reveal_folder) {
             let revision = draft.revision;
             let choice = draft.choice;
@@ -682,7 +697,9 @@ impl WorkspaceView {
                 });
             });
         }
-        let draft = self.creation.as_ref().expect("workspace editor");
+        let Some(draft) = self.creation.as_ref() else {
+            return div();
+        };
         let offset = 54.;
         let status = draft.status.as_deref().or(match draft.pending {
             Some(FolderQuery::Browse { .. } | FolderQuery::Complete) => Some("Loading folders…"),
@@ -737,27 +754,35 @@ impl WorkspaceView {
                     .flex()
                     .flex_none()
                     .justify_between()
-                    .child(
-                        button("cancel-workspace", "Cancel", false).on_click(cx.listener(
+                    .child({
+                        let theme = cx.global::<crate::appearance::Appearance>().palette();
+                        button("cancel-workspace", "Cancel", false, theme).on_click(cx.listener(
                             |view, _, window, cx| view.cancel_creation(window, cx),
-                        )),
-                    )
-                    .child(if draft.can_submit() {
-                        button("create-workspace", "Create", true).on_click(cx.listener(
-                            |view, _, window, cx| view.submit_workspace(window, cx),
                         ))
-                    } else if draft.prepared.is_none() && !draft.connecting {
-                        button("retry-workspace-host", "Retry", true).on_click(cx.listener(
-                            |view, _, window, cx| view.prepare_folder_host(window, cx),
-                        ))
-                    } else {
-                        button("create-workspace-disabled", "Create", false).opacity(0.5)
+                    })
+                    .child({
+                        let theme = cx.global::<crate::appearance::Appearance>().palette();
+                        if draft.can_submit() {
+                            button("create-workspace", "Create", true, theme).on_click(
+                                cx.listener(|view, _, window, cx| view.submit_workspace(window, cx)),
+                            )
+                        } else if draft.prepared.is_none() && !draft.connecting {
+                            button("retry-workspace-host", "Retry", true, theme).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.prepare_folder_host(window, cx)
+                                }),
+                            )
+                        } else {
+                            button("create-workspace-disabled", "Create", false, theme)
+                                .opacity(0.5)
+                        }
                     }),
             );
         self.overlay(panel, false, cx)
     }
 
     fn creation_folders(&self, draft: &Draft, prepared: &Prepared, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         let parent = draft
             .listing
             .as_ref()
@@ -780,19 +805,28 @@ impl WorkspaceView {
                         "Home",
                         "~".into(),
                         false,
+                        theme,
                         cx,
                     ))
                     .when_some(parent, |row, (parent, child)| {
-                        row.child(
-                            button("workspace-parent", "Up", false).on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    let draft = view.creation.as_mut().expect("workspace editor");
-                                    draft.browse_folder(parent.clone(), Some(child.clone()));
+                        row.child(button("workspace-parent", "Up", false, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                if view
+                                    .creation
+                                    .as_ref()
+                                    .is_some_and(|draft| draft.is_composing(cx))
+                                {
+                                    return;
+                                }
+                                let Some(draft) = view.creation.as_mut() else {
+                                    return;
+                                };
+                                if draft.browse_folder(parent.clone(), Some(child.clone())) {
                                     window.focus(&view.setup_focus, cx);
                                     cx.notify();
-                                },
-                            )),
-                        )
+                                }
+                            }),
+                        ))
                     })
                     .child(
                         button(
@@ -803,9 +837,19 @@ impl WorkspaceView {
                                 "Show hidden"
                             },
                             false,
+                            theme,
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
-                            let draft = view.creation.as_mut().expect("workspace editor");
+                            if view
+                                .creation
+                                .as_ref()
+                                .is_some_and(|draft| draft.is_composing(cx))
+                            {
+                                return;
+                            }
+                            let Some(draft) = view.creation.as_mut() else {
+                                return;
+                            };
                             if draft.pending.is_none()
                                 && draft.creating.is_none()
                                 && !draft.text().composing
@@ -816,24 +860,28 @@ impl WorkspaceView {
                             }
                         })),
                     )
-                    .child(button("workspace-default", "Use default", false).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            let setup_focus = view.setup_focus.clone();
-                            let draft = view.creation.as_mut().expect("workspace editor");
-                            if draft.creating.is_none() {
-                                draft.field = Field::Name;
-                                draft.folder.set(String::new());
-                                draft.revision += 1;
-                                draft.pending = None;
-                                draft.listing = None;
-                                draft.status = None;
-                                draft.propose_name(None);
-                                draft.sync_inputs(cx);
-                                draft.focus_active_field(window, cx, &setup_focus);
-                                cx.notify();
-                            }
-                        }),
-                    )),
+                    .child(
+                        button("workspace-default", "Use default", false, theme).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                let setup_focus = view.setup_focus.clone();
+                                let Some(draft) = view.creation.as_mut() else {
+                                    return;
+                                };
+                                if draft.creating.is_none() {
+                                    draft.field = Field::Name;
+                                    draft.folder.set(String::new());
+                                    draft.revision += 1;
+                                    draft.pending = None;
+                                    draft.listing = None;
+                                    draft.status = None;
+                                    draft.propose_name(None);
+                                    draft.sync_inputs(cx);
+                                    draft.focus_active_field(window, cx, &setup_focus);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
             )
             .when_some(draft.listing.as_ref(), |panel, list| {
                 panel
@@ -867,6 +915,7 @@ impl WorkspaceView {
                                     entry.name.clone(),
                                     entry.path.clone(),
                                     index == draft.choice,
+                                    theme,
                                     cx,
                                 )
                             }))
@@ -905,6 +954,7 @@ impl WorkspaceView {
                                 path.clone(),
                                 path.clone(),
                                 false,
+                                theme,
                                 cx,
                             )
                             .flex_1()
@@ -921,7 +971,9 @@ impl WorkspaceView {
         _text: &Text,
         _cx: &mut Context<Self>,
     ) -> Div {
-        let draft = self.creation.as_ref().expect("workspace editor");
+        let Some(draft) = self.creation.as_ref() else {
+            return div();
+        };
         let input = match field {
             Field::Folder | Field::Folders => draft.folder_input.as_ref(),
             Field::Name => draft.name_input.as_ref(),
@@ -947,15 +999,26 @@ fn folder_button(
     label: impl Into<SharedString>,
     path: String,
     active: bool,
+    theme: crate::appearance::ThemePalette,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
-    button(id, label, active)
+    button(id, label, active, theme)
         .truncate()
         .on_click(cx.listener(move |view, _, window, cx| {
-            let draft = view.creation.as_mut().expect("workspace editor");
-            draft.browse_folder(path.clone(), None);
-            window.focus(&view.setup_focus, cx);
-            cx.notify();
+            if view
+                .creation
+                .as_ref()
+                .is_some_and(|draft| draft.is_composing(cx))
+            {
+                return;
+            }
+            let Some(draft) = view.creation.as_mut() else {
+                return;
+            };
+            if draft.browse_folder(path.clone(), None) {
+                window.focus(&view.setup_focus, cx);
+                cx.notify();
+            }
         }))
 }
 

@@ -1,10 +1,10 @@
 use gpui::{Div, ParentElement, Styled, div};
 
 use super::{SettingsView, settings_page};
-use crate::appearance::ui_px;
+use crate::appearance::{ThemePalette, ui_px};
 
 impl SettingsView {
-    pub(super) fn about_settings(&self) -> Div {
+    pub(super) fn about_settings(&self, _theme: ThemePalette) -> Div {
         settings_page("About").child(
             div()
                 .flex()

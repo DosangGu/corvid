@@ -4,11 +4,12 @@ use gpui::{
 
 use super::{SettingsView, description, settings_page};
 use crate::appearance::{self, Appearance, Change, Scope, TERMINAL_SHORTCUTS, UiTheme, ui_px};
-use crate::ui::widgets::{MUTED, button};
+use crate::ui::widgets::button;
 
 impl SettingsView {
     pub(super) fn appearance_settings(&self, cx: &mut Context<Self>) -> Div {
         let appearance = cx.global::<Appearance>();
+        let theme = appearance.palette();
         let app = appearance.value(Scope::App);
         let terminal = appearance.value(Scope::Terminal);
         settings_page("Appearance")
@@ -27,11 +28,13 @@ impl SettingsView {
                 Scope::Terminal,
                 cx,
             ))
-            .child(description(TERMINAL_SHORTCUTS))
+            .child(description(TERMINAL_SHORTCUTS, theme))
     }
 
     fn theme_settings(&self, cx: &mut Context<Self>) -> Div {
-        let selected = cx.global::<Appearance>().theme();
+        let appearance = cx.global::<Appearance>();
+        let selected = appearance.theme();
+        let palette = appearance.palette();
         div()
             .flex()
             .flex_col()
@@ -39,6 +42,7 @@ impl SettingsView {
             .child(div().text_size(ui_px(14.)).child("Color theme"))
             .child(description(
                 "Applies to the workspace, Agent Deck, and terminal colors.",
+                palette,
             ))
             .child(
                 div()
@@ -50,6 +54,7 @@ impl SettingsView {
                             format!("ui-theme-{}", theme.label()),
                             theme.label(),
                             selected == theme,
+                            palette,
                         )
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
@@ -69,6 +74,7 @@ fn size_setting(
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let appearance = cx.global::<Appearance>();
+    let theme = appearance.palette();
     let controls = [
         ("Decrease", Change::Decrease),
         ("Reset", Change::Reset),
@@ -82,12 +88,12 @@ fn size_setting(
                 .px(ui_px(10.))
                 .py(ui_px(5.))
                 .text_size(ui_px(13.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme.muted))
                 .opacity(0.5)
                 .child(text)
                 .into_any_element()
         } else {
-            button(id, text, false)
+            button(id, text, false, theme)
                 .on_click(move |_, window, cx| appearance::adjust(scope, change, window, cx))
                 .into_any_element()
         }
@@ -97,7 +103,7 @@ fn size_setting(
         .flex_col()
         .gap(ui_px(6.))
         .child(div().text_size(ui_px(14.)).child(label))
-        .child(description(help))
+        .child(description(help, theme))
         .child(
             div()
                 .flex()

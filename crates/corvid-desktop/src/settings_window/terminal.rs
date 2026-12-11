@@ -1,16 +1,17 @@
 use gpui::{Context, Div, ParentElement, StatefulInteractiveElement, Styled, div, rgb};
 
 use super::{SettingsView, description, settings_page};
-use crate::appearance::ui_px;
+use crate::appearance::{Appearance, ThemePalette, ui_px};
 use crate::terminal_fonts::TerminalFonts;
-use crate::ui::widgets::{BORDER, MUTED, PANEL, TEXT, button};
+use crate::ui::widgets::button;
 
 impl SettingsView {
     pub(super) fn terminal_settings(&self, cx: &mut Context<Self>) -> Div {
-        let zoomed = self
-            .origin
-            .view
-            .upgrade()
+        let theme = cx.global::<Appearance>().palette();
+        let origin = self.live_origin();
+        let zoomed = origin
+            .as_ref()
+            .and_then(|o| o.view.upgrade())
             .is_some_and(|ws| ws.read(cx).zoom_pane);
         let zoom_label = if zoomed {
             "Show all split panes"
@@ -19,9 +20,12 @@ impl SettingsView {
         };
         settings_page("Terminal")
             .child(
-                button("toggle-zoom-pane", zoom_label, zoomed).on_click(cx.listener(
+                button("toggle-zoom-pane", zoom_label, zoomed, theme).on_click(cx.listener(
                     |view, _, _, cx| {
-                        let terminal = view.origin.window;
+                        let Some(origin) = view.live_origin() else {
+                            return;
+                        };
+                        let terminal = origin.window;
                         cx.defer(move |cx| {
                             let _ = terminal.update(cx, |ws, window, cx| {
                                 ws.toggle_zoom(window, cx);
@@ -30,15 +34,16 @@ impl SettingsView {
                     },
                 )),
             )
-            .child(terminal_clipboard_settings(cx))
-            .child(terminal_font_settings(cx))
+            .child(terminal_clipboard_settings(theme, cx))
+            .child(terminal_font_settings(theme, cx))
             .child(description(
                 "Terminal preferences apply across Corvid windows and persist locally.",
+                theme,
             ))
     }
 }
 
-fn terminal_clipboard_settings(cx: &mut Context<SettingsView>) -> Div {
+fn terminal_clipboard_settings(theme: ThemePalette, cx: &mut Context<SettingsView>) -> Div {
     let enabled = cx.global::<TerminalFonts>().allows_clipboard_write_cached();
     let label = if enabled {
         "Allow OSC 52 clipboard writes: On"
@@ -52,11 +57,11 @@ fn terminal_clipboard_settings(cx: &mut Context<SettingsView>) -> Div {
         .p(ui_px(12.))
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(PANEL))
-        .child(div().text_color(rgb(TEXT)).child("Clipboard"))
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.panel))
+        .child(div().text_color(rgb(theme.text)).child("Clipboard"))
         .child(
-            button("terminal-clipboard-write", label, enabled).on_click(cx.listener(
+            button("terminal-clipboard-write", label, enabled, theme).on_click(cx.listener(
                 move |_, _, window, cx| {
                     TerminalFonts::set_clipboard_write_async(!enabled, window, cx);
                 },
@@ -64,10 +69,11 @@ fn terminal_clipboard_settings(cx: &mut Context<SettingsView>) -> Div {
         )
         .child(description(
             "Programs in the focused terminal pane, including SSH sessions, can copy text to this computer.",
+            theme,
         ))
 }
 
-fn terminal_font_settings(cx: &mut Context<SettingsView>) -> Div {
+fn terminal_font_settings(theme: ThemePalette, cx: &mut Context<SettingsView>) -> Div {
     let fonts = cx.global::<TerminalFonts>();
     let selected = fonts.selected().cloned();
     let default_family = fonts.default_family().clone();
@@ -80,9 +86,9 @@ fn terminal_font_settings(cx: &mut Context<SettingsView>) -> Div {
         .p(ui_px(12.))
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(PANEL))
-        .child(div().text_color(rgb(TEXT)).child("Monospace font"))
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.panel))
+        .child(div().text_color(rgb(theme.text)).child("Monospace font"))
         .child(
             div()
                 .flex()
@@ -93,6 +99,7 @@ fn terminal_font_settings(cx: &mut Context<SettingsView>) -> Div {
                         "font-default",
                         format!("Default ({default_family})"),
                         selected.is_none(),
+                        theme,
                     )
                     .on_click(cx.listener(|_, _, window, cx| {
                         TerminalFonts::set_font_async(None, window, cx);
@@ -101,7 +108,7 @@ fn terminal_font_settings(cx: &mut Context<SettingsView>) -> Div {
                 .children(available.into_iter().map(|family| {
                     let active = selected.as_ref() == Some(&family);
                     let next = family.clone();
-                    button(format!("font-{family}"), family, active).on_click(cx.listener(
+                    button(format!("font-{family}"), family, active, theme).on_click(cx.listener(
                         move |_, _, window, cx| {
                             TerminalFonts::set_font_async(Some(next.clone()), window, cx);
                         },
@@ -111,7 +118,7 @@ fn terminal_font_settings(cx: &mut Context<SettingsView>) -> Div {
         .child(
             div()
                 .text_size(ui_px(12.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme.muted))
                 .child("Only installed monospace fonts are listed."),
         )
 }

@@ -43,19 +43,21 @@ impl WorkspaceView {
             if input.read(cx).is_composing() {
                 return;
             }
+            let no_cmd_mods =
+                !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
             match shortcuts::key(key) {
-                "escape" => {
+                "escape" if no_cmd_mods => {
                     cx.stop_propagation();
                     self.dismiss_overlay(window, cx);
                 }
-                "up" => {
+                "up" if no_cmd_mods => {
                     cx.stop_propagation();
                     if let Some(Overlay::Commands { index, .. }) = &mut self.navigation {
                         *index = index.saturating_sub(1);
                     }
                     cx.notify();
                 }
-                "down" => {
+                "down" if no_cmd_mods => {
                     cx.stop_propagation();
                     let len = if let Some(Overlay::Commands { query, .. }) = &self.navigation {
                         self.commands(query).len()
@@ -67,7 +69,7 @@ impl WorkspaceView {
                     }
                     cx.notify();
                 }
-                "enter" => {
+                "enter" if no_cmd_mods => {
                     cx.stop_propagation();
                     if !event.is_held {
                         self.run_selected_command(window, cx);
@@ -637,6 +639,9 @@ impl EntityInputHandler for WorkspaceView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn paste(&mut self, _item: gpui::ClipboardItem, _window: &mut Window, _cx: &mut Context<Self>) {
+    }
 
     fn replace_text_in_range(
         &mut self,

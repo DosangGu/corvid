@@ -5,7 +5,7 @@ use crate::appearance::ui_px;
 
 impl SettingsView {
     pub(super) fn connections_section(&self, cx: &mut Context<Self>) -> Div {
-        let Some(ws) = self.origin.view.upgrade() else {
+        let Some(ws) = self.live_origin().and_then(|o| o.view.upgrade()) else {
             return settings_page("Connections")
                 .child(div().text_size(ui_px(13.)).child("No workspace window."));
         };

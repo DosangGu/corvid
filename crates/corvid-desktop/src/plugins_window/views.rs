@@ -10,7 +10,7 @@ use gpui::{
     Window, div, px, rgb,
 };
 
-use super::actions::format_scope;
+use super::actions::{format_scope, sanitize_display};
 use super::{PluginPage, PluginTargetHost, PluginsView};
 use crate::appearance::{Appearance, ui_px};
 use crate::ui::widgets::{button, notice_banner, pill_badge};
@@ -59,18 +59,17 @@ impl PluginsView {
                             .flex_col()
                             .gap(ui_px(4.))
                             .children(pages.into_iter().map(|(page, label)| {
-                                button(
-                                    format!("plugin-tab-{label}"),
-                                    label,
-                                    self.state.page == page,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
+                                let tab_id = match page {
+                                    PluginPage::Installed => "plugin-tab-installed",
+                                    PluginPage::Browse => "plugin-tab-browse",
+                                };
+                                button(tab_id, label, self.state.page == page, theme).on_click(
+                                    cx.listener(move |view, _, window, cx| {
                                         view.state.page = page;
                                         window.focus(&view.focus, cx);
                                         cx.notify();
-                                    },
-                                ))
+                                    }),
+                                )
                             })),
                     )
                     .child(div().h(px(1.)).bg(rgb(theme.border)))
@@ -86,7 +85,7 @@ impl PluginsView {
                                     .text_color(rgb(theme.muted))
                                     .child("TARGET HOST"),
                             )
-                            .child(button("refresh-plugin-hosts", "↻", false).on_click(
+                            .child(button("refresh-plugin-hosts", "↻", false, theme).on_click(
                                 cx.listener(|view, _, _, cx| {
                                     view.refresh_hosts(cx);
                                     #[cfg(windows)]
@@ -161,8 +160,7 @@ impl PluginsView {
     fn plugins_installed_panel(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Appearance>().palette();
         let ui = self
-            .origin
-            .as_ref()
+            .live_origin()
             .and_then(|o| o.view.upgrade())
             .and_then(|v| v.read(cx).session_ui());
         let local_connected = self.state.target == PluginTargetHost::Local
@@ -245,7 +243,9 @@ impl PluginsView {
 
         panel.children(self.state.installed.iter().map(|record| {
             let plugin_id = record.id.clone();
-            let plugin_name = record.name.clone();
+            let plugin_name = sanitize_display(&record.name);
+            let plugin_version = sanitize_display(&record.version);
+            let plugin_publisher = sanitize_display(&record.publisher);
             let enabled = record.enabled;
             let open_entry = open_actions.get(&record.id).cloned();
             let has_open = local_connected && enabled && open_entry.is_some();
@@ -265,7 +265,7 @@ impl PluginsView {
                     corvid_extension_host::SandboxEnforceMode::Degraded
                     | corvid_extension_host::SandboxEnforceMode::Unsupported => theme.attention,
                 };
-                (status.badge_label(), text_color)
+                (sanitize_display(&status.badge_label()), text_color)
             });
 
             let scope_label = format_scope(&record.scope);
@@ -301,12 +301,12 @@ impl PluginsView {
                                 .items_baseline()
                                 .gap(ui_px(8.))
                                 .min_w_0()
-                                .child(div().text_size(ui_px(14.)).child(record.name.clone()))
+                                .child(div().text_size(ui_px(14.)).child(plugin_name.clone()))
                                 .child(
                                     div()
                                         .text_size(ui_px(12.))
                                         .text_color(rgb(theme.muted))
-                                        .child(format!("v{}", record.version)),
+                                        .child(format!("v{plugin_version}")),
                                 )
                                 .when_some(badge_text, |row, label| {
                                     row.child(pill_badge(
@@ -336,8 +336,9 @@ impl PluginsView {
                                             actions.child(
                                                 button(
                                                     format!("open-plugin-{open_id}"),
-                                                    open_label,
+                                                    sanitize_display(&open_label),
                                                     true,
+                                                    theme,
                                                 )
                                                 .on_click(cx.listener(move |view, _, window, cx| {
                                                     view.invoke_plugin_action(
@@ -363,6 +364,7 @@ impl PluginsView {
                                                     format!("toggle-plugin-{toggle_id}"),
                                                     if enabled { "Disable" } else { "Enable" },
                                                     false,
+                                                    theme,
                                                 )
                                                 .on_click(cx.listener(move |view, _, window, cx| {
                                                     view.toggle_plugin_enabled(
@@ -378,6 +380,7 @@ impl PluginsView {
                                                     format!("remove-plugin-{remove_id}"),
                                                     "Remove",
                                                     false,
+                                                    theme,
                                                 )
                                                 .on_click(cx.listener(move |view, _, window, cx| {
                                                     view.confirm_remove_plugin(
@@ -398,7 +401,7 @@ impl PluginsView {
                     div()
                         .text_size(ui_px(13.))
                         .text_color(rgb(theme.muted))
-                        .child(desc.clone()),
+                        .child(sanitize_display(desc)),
                 );
             }
 
@@ -435,15 +438,17 @@ impl PluginsView {
                     .text_color(rgb(theme.muted))
                     .child(format!(
                         "ID: {} · Publisher: {} · Scope: {}",
-                        record.id, record.publisher, scope_label
+                        record.id, plugin_publisher, scope_label
                     ))
                     .child(format!("Permissions: {perms}"));
                 if !record.provides.is_empty() {
-                    let provides: Vec<&str> = record.provides.iter().map(String::as_str).collect();
+                    let provides: Vec<String> =
+                        record.provides.iter().map(|s| sanitize_display(s)).collect();
                     detail_col = detail_col.child(format!("Provides: {}", provides.join(", ")));
                 }
                 if !record.requires.is_empty() {
-                    let requires: Vec<&str> = record.requires.iter().map(String::as_str).collect();
+                    let requires: Vec<String> =
+                        record.requires.iter().map(|s| sanitize_display(s)).collect();
                     detail_col = detail_col.child(format!("Requires: {}", requires.join(", ")));
                 }
                 card = card.child(detail_col);
@@ -480,35 +485,36 @@ impl PluginsView {
             "Search"
         };
 
-        let mut panel =
-            div()
-                .flex()
-                .flex_col()
-                .gap(ui_px(14.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(ui_px(20.)).child("Browse"))
-                        .child(button("refresh-plugin-catalog", "Refresh", false).on_click(
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(ui_px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(ui_px(20.)).child("Browse"))
+                    .child(
+                        button("refresh-plugin-catalog", "Refresh", false, theme).on_click(
                             cx.listener(|view, _, _, cx| view.refresh_plugin_catalog(cx)),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_px(8.))
-                        .child(div().flex_1().min_w_0().child(self.search_input.clone()))
-                        .child(
-                            button("browse-submit", primary_label, true).on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.submit_browse_input(window, cx);
-                                },
-                            )),
                         ),
-                );
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui_px(8.))
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(
+                        button("browse-submit", primary_label, true, theme).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.submit_browse_input(window, cx);
+                            },
+                        )),
+                    ),
+            );
 
         if let Some(error) = self
             .state
@@ -559,15 +565,15 @@ impl PluginsView {
                                 ),
                         )
                         .child(
-                            button("install-parsed-repo", "Install", true).on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            button("install-parsed-repo", "Install", true, theme).on_click(
+                                cx.listener(move |view, _, window, cx| {
                                     view.install_plugin_from_repo(
                                         install_target.clone(),
                                         window,
                                         cx,
                                     );
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 );
             } else {
@@ -637,11 +643,16 @@ impl PluginsView {
 
         panel.children(filtered.into_iter().map(|entry| {
             let repo = entry.repo.clone();
+            let entry_name = sanitize_display(&entry.name);
+            let entry_repo = sanitize_display(&entry.repo);
+            let entry_desc = sanitize_display(&entry.description);
             let scope_label = format_scope(&entry.scope);
             let installed_ver = installed_versions.get(entry.id.as_str()).copied();
             let action_label = match (installed_ver, entry.latest_version.as_deref()) {
-                (Some(cur), Some(latest)) if cur != latest => format!("Update ({latest})"),
-                (Some(cur), _) => format!("Reinstall ({cur})"),
+                (Some(cur), Some(latest)) if cur != latest => {
+                    format!("Update ({})", sanitize_display(latest))
+                }
+                (Some(cur), _) => format!("Reinstall ({})", sanitize_display(cur)),
                 (None, _) => "Install".to_owned(),
             };
 
@@ -666,26 +677,33 @@ impl PluginsView {
                                 .items_baseline()
                                 .gap(ui_px(8.))
                                 .min_w_0()
-                                .child(div().text_size(ui_px(14.)).child(entry.name.clone()))
+                                .child(div().text_size(ui_px(14.)).child(entry_name))
                                 .child(
                                     div()
                                         .text_size(ui_px(12.))
                                         .text_color(rgb(theme.muted))
-                                        .child(format!("{} · {scope_label}", entry.repo)),
+                                        .child(format!("{entry_repo} · {scope_label}")),
                                 ),
                         )
                         .child(
-                            button(format!("install-catalog-{}", entry.id), action_label, true)
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                            button(
+                                format!("install-catalog-{}", entry.id),
+                                action_label,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
                                     view.install_plugin_from_repo(repo.clone(), window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .child(
                     div()
                         .text_size(ui_px(13.))
                         .text_color(rgb(theme.muted))
-                        .child(entry.description.clone()),
+                        .child(entry_desc),
                 )
         }))
     }
@@ -745,5 +763,37 @@ mod tests {
         assert!(text.contains("read.agents, ui.toolbar"));
         assert!(text.contains(&"a".repeat(64)));
         let _ = PluginPermission::ReadAgents;
+    }
+
+    #[test]
+    fn format_install_confirmation_strips_bidi_and_control_chars() {
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "id": "community.sample",
+                "name": "Sample\u202e\nPlugin",
+                "version": "1.0.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["remote"],
+                "min_corvid_version": "0.14.0",
+                "entrypoint": { "unix": "sample" },
+                "permissions": ["read.agents"]
+            }"#,
+        )
+        .unwrap();
+        let pkg = PreparedPluginPackage {
+            repo: "DosangGu/sam\u{202e}ple".into(),
+            tag_name: "v1.0.0\x1b[31m".into(),
+            asset_name: "sample.tar.gz".into(),
+            sha256: "b".repeat(64),
+            archive_bytes: Vec::new(),
+            manifest,
+        };
+        let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
+        assert!(!text.contains('\u{202e}'));
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("DosangGu/sample"));
     }
 }

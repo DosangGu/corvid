@@ -61,8 +61,9 @@ fn main() -> Result<()> {
         .filter(|token| !token.trim().is_empty());
     let root = corvid_protocol::paths::state_directory(
         corvid_protocol::paths::StateRole::AgentDeck,
-        options.state_dir,
+        options.state_dir.clone(),
     )?;
+    let state_dir = root.clone();
     let mut scope = monitor::discover(&root)?
         .into_iter()
         .next()
@@ -191,6 +192,7 @@ fn main() -> Result<()> {
     )?;
     app::run(
         app::Session {
+            state_dir,
             background,
             signal,
             catalog,

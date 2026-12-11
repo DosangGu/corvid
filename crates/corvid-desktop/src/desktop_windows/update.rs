@@ -204,6 +204,8 @@ impl DesktopWindows {
         }
         if self.0.entries.borrow().is_empty() {
             self.quit(cx);
+        } else if let Err(error) = self.start_plugin_services(cx) {
+            eprintln!("Could not restart Desktop plugin services: {error:#}");
         }
     }
 }

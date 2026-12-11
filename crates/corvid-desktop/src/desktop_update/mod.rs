@@ -110,6 +110,8 @@ impl DesktopUpdate {
             );
             cx.notify();
         } else if let Some(installed) = &self.state.installed {
+            self.state.error = None;
+            cx.notify();
             self.windows
                 .restart(Rc::clone(installed), restart_failed, cx);
         }

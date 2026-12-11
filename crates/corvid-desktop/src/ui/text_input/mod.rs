@@ -5,8 +5,8 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rems, Render,
-    ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas, div, fill, point, px, rgb, size,
+    ShapedLine, SharedString, StatefulInteractiveElement, Styled, Subscription, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgb, size,
 };
 
 use crate::appearance::{Appearance, ui_px};
@@ -59,22 +59,35 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     options: TextInputOptions,
     last_layout: Option<ShapedLine>,
+    is_placeholder_layout: bool,
     last_bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     is_selecting: bool,
+    _blur_sub: Subscription,
 }
 
 impl TextInput {
-    pub fn new(options: TextInputOptions, cx: &mut Context<Self>) -> Self {
+    pub fn new(options: TextInputOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let buffer = TextBuffer::new(options.max_bytes, options.filter, options.trim_on_paste);
+        let focus_handle = cx.focus_handle();
+        let _blur_sub = cx.on_blur(&focus_handle, window, |input, window, cx| {
+            input.is_selecting = false;
+            if input.buffer.unmark_text() {
+                input.emit_change(window, cx, false);
+            } else {
+                cx.notify();
+            }
+        });
         Self {
             buffer,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             options,
             last_layout: None,
+            is_placeholder_layout: false,
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            _blur_sub,
         }
     }
 
@@ -88,12 +101,13 @@ impl TextInput {
         cx.notify();
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.buffer.text().is_empty() && !self.buffer.is_composing() {
             return;
         }
         self.buffer.set_text("");
         self.scroll_x = px(0.);
+        window.invalidate_character_coordinates();
         cx.emit(TextInputEvent::Cleared);
         cx.emit(TextInputEvent::Changed { composing: false });
         cx.notify();
@@ -132,7 +146,7 @@ impl TextInput {
         let Some(layout) = &self.last_layout else {
             return 0;
         };
-        if self.buffer.text().is_empty() {
+        if self.is_placeholder_layout || self.buffer.text().is_empty() {
             return 0;
         }
         let x = position.x - bounds.origin.x + self.scroll_x;
@@ -152,11 +166,16 @@ impl TextInput {
         cx.emit(TextInputEvent::Focus);
         if !self.options.read_only {
             self.is_selecting = true;
+            let unmarked = self.buffer.unmark_text();
             let offset = self.index_for_mouse_position(event.position);
             if event.click_count >= 2 {
                 self.buffer.select_all();
             } else {
                 self.buffer.move_to(offset, event.modifiers.shift);
+            }
+            window.invalidate_character_coordinates();
+            if unmarked {
+                cx.emit(TextInputEvent::Changed { composing: false });
             }
             cx.notify();
         }
@@ -169,6 +188,13 @@ impl TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            if self.is_selecting {
+                self.is_selecting = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.is_selecting && !self.options.read_only {
             let offset = self.index_for_mouse_position(event.position);
             self.buffer.move_to(offset, true);
@@ -229,44 +255,45 @@ impl TextInput {
             }
         }
 
+        let no_cmd_mods = !mods.control && !mods.alt && !mods.platform;
         match key {
-            "enter" => {
+            "enter" if no_cmd_mods && !mods.shift => {
                 if !event.is_held {
                     cx.emit(TextInputEvent::Submit);
                 }
                 cx.stop_propagation();
             }
-            "backspace" => {
+            "backspace" if no_cmd_mods => {
                 if self.buffer.backspace() {
                     self.emit_change(window, cx, false);
                 }
                 cx.stop_propagation();
             }
-            "delete" => {
+            "delete" if no_cmd_mods => {
                 if self.buffer.delete() {
                     self.emit_change(window, cx, false);
                 }
                 cx.stop_propagation();
             }
-            "home" => {
+            "home" if no_cmd_mods => {
                 self.buffer.move_home(mods.shift);
                 window.invalidate_character_coordinates();
                 cx.notify();
                 cx.stop_propagation();
             }
-            "end" => {
+            "end" if no_cmd_mods => {
                 self.buffer.move_end(mods.shift);
                 window.invalidate_character_coordinates();
                 cx.notify();
                 cx.stop_propagation();
             }
-            "left" if self.options.consume_horizontal_arrows => {
+            "left" if no_cmd_mods && self.options.consume_horizontal_arrows => {
                 self.buffer.move_left(mods.shift);
                 window.invalidate_character_coordinates();
                 cx.notify();
                 cx.stop_propagation();
             }
-            "right" if self.options.consume_horizontal_arrows => {
+            "right" if no_cmd_mods && self.options.consume_horizontal_arrows => {
                 self.buffer.move_right(mods.shift);
                 window.invalidate_character_coordinates();
                 cx.notify();
@@ -337,6 +364,17 @@ impl EntityInputHandler for TextInput {
         }
     }
 
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.options.read_only {
+            return;
+        }
+        if let Some(text) = item.text()
+            && self.buffer.paste(&text)
+        {
+            self.emit_change(window, cx, false);
+        }
+    }
+
     fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -348,10 +386,14 @@ impl EntityInputHandler for TextInput {
         if self.options.read_only {
             return;
         }
-        self.buffer
-            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range_utf16);
-        let composing = self.buffer.is_composing();
-        self.emit_change(window, cx, composing);
+        if self.buffer.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range_utf16,
+        ) {
+            let composing = self.buffer.is_composing();
+            self.emit_change(window, cx, composing);
+        }
     }
 
     fn bounds_for_range(
@@ -361,6 +403,12 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.is_placeholder_layout || self.buffer.text().is_empty() {
+            return Some(Bounds::new(
+                point(bounds.origin.x, bounds.origin.y),
+                size(px(2.), bounds.size.height),
+            ));
+        }
         let layout = self.last_layout.as_ref()?;
         let range = self.buffer.range_from_utf16(&range_utf16);
         let start_x = layout.x_for_index(range.start);
@@ -380,7 +428,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let bounds = self.last_bounds?;
-        if self.buffer.text().is_empty() {
+        if self.is_placeholder_layout || self.buffer.text().is_empty() {
             return Some(0);
         }
         let layout = self.last_layout.as_ref()?;
@@ -430,6 +478,7 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div().flex_1().min_w_0().h_full().child(
                     canvas(
@@ -535,6 +584,7 @@ impl Render for TextInput {
                                     }
 
                                     input.last_layout = Some(shaped.clone());
+                                    input.is_placeholder_layout = is_empty;
                                     input.last_bounds = Some(bounds);
 
                                     let selection =
@@ -630,7 +680,7 @@ impl Render for TextInput {
                             cx.stop_propagation();
                         })
                         .on_click(cx.listener(|input, _, window, cx| {
-                            input.clear(cx);
+                            input.clear(window, cx);
                             input.focus(window, cx);
                         }))
                         .child("×"),

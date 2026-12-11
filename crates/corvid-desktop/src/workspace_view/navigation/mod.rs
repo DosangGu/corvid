@@ -155,6 +155,7 @@ impl WorkspaceView {
                     filter: InputFilter::NoControl,
                     ..Default::default()
                 },
+                window,
                 cx,
             );
             input.focus(window, cx);

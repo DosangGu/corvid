@@ -38,6 +38,7 @@ pub(crate) struct Entry {
     pub(crate) state: Option<WindowState>,
     pub(crate) lifetime: Lifetime,
     pub(crate) handle: WindowHandle<WorkspaceView>,
+    pub(crate) view: WeakEntity<WorkspaceView>,
 }
 
 #[derive(Clone)]
@@ -404,15 +405,29 @@ impl DesktopWindows {
             window.on_window_should_close(cx, move |_, cx| closing.close(id, cx));
             cx.new(|cx| WorkspaceView::new(launch, manager, window, cx))
         })?;
+        let view = handle.update(cx, |_, _, cx| cx.entity().downgrade())?;
         self.0.entries.borrow_mut().insert(
             id,
             Entry {
                 state: Some(state),
                 lifetime,
                 handle,
+                view,
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn fallback_workspace_origin(&self) -> Option<WorkspaceOrigin> {
+        self.0
+            .entries
+            .borrow()
+            .values()
+            .find(|entry| entry.view.upgrade().is_some())
+            .map(|entry| WorkspaceOrigin {
+                view: entry.view.clone(),
+                window: entry.handle,
+            })
     }
 
     fn close(&self, id: Uuid, cx: &mut App) -> bool {
@@ -510,17 +525,30 @@ impl DesktopWindows {
 
     pub fn start_shutdown(&self) -> Vec<watch::Receiver<()>> {
         self.0.quitting.set(true);
+        let mut pending = Vec::new();
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();
             services.hub_stop.take();
             services.extension_stop.take();
-            retire_and_shutdown(
-                &services.extension_handle,
-                &services.supervisor,
-                DEFAULT_GRACEFUL_STOP_TIMEOUT,
-            );
+            let (done_tx, done_rx) = watch::channel(());
+            let extension_handle = services.extension_handle;
+            let supervisor = services.supervisor;
+            if std::thread::Builder::new()
+                .name("corvid-plugin-shutdown".into())
+                .spawn(move || {
+                    retire_and_shutdown(
+                        &extension_handle,
+                        &supervisor,
+                        DEFAULT_GRACEFUL_STOP_TIMEOUT,
+                    );
+                    let _ = done_tx.send(());
+                })
+                .is_ok()
+            {
+                pending.push(done_rx);
+            }
         }
-        let mut pending = self.0.closing.borrow().clone();
+        pending.extend(self.0.closing.borrow().clone());
         pending.extend(
             self.0
                 .entries

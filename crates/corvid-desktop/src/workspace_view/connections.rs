@@ -50,6 +50,7 @@ impl WorkspaceView {
         alias_input: gpui::Entity<crate::ui::text_input::TextInput>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         let changing = self.connecting(ui);
         div()
             .flex()
@@ -59,10 +60,10 @@ impl WorkspaceView {
             .min_h_0()
             .gap(ui_px(12.))
             .p(ui_px(14.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .child(
                 div()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(theme.text))
                     .text_size(ui_px(19.))
                     .child("Connections"),
             )
@@ -87,7 +88,7 @@ impl WorkspaceView {
                 panel.child(
                     div()
                         .text_size(ui_px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(error),
                 )
             })
@@ -103,6 +104,7 @@ impl WorkspaceView {
                             "connect",
                             if changing { "Connecting…" } else { "Connect" },
                             true,
+                            theme,
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
                             let alias = alias_input.read(cx).text().to_owned();
@@ -118,6 +120,7 @@ impl WorkspaceView {
     }
 
     fn host_list(&self, ui: Option<&Ui>, changing: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         let hosts = self.ssh_destinations();
         let note = if self.host_scan.is_some() {
             Some("Reading SSH configuration…")
@@ -142,11 +145,11 @@ impl WorkspaceView {
                     .child(
                         div()
                             .text_size(ui_px(14.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(theme.text))
                             .child("SSH Hosts"),
                     )
                     .child(
-                        button("refresh-ssh-hosts", "Refresh", false)
+                        button("refresh-ssh-hosts", "Refresh", false, theme)
                             .on_click(cx.listener(|view, _, _, cx| view.refresh_hosts(cx))),
                     ),
             )
@@ -155,9 +158,9 @@ impl WorkspaceView {
                     div()
                         .p(ui_px(10.))
                         .rounded_md()
-                        .bg(rgb(PANEL))
+                        .bg(rgb(theme.panel))
                         .text_size(ui_px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(message),
                 )
             })
@@ -170,6 +173,7 @@ impl WorkspaceView {
 
     #[cfg(windows)]
     fn wsl_list(&self, ui: Option<&Ui>, changing: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         let distributions = self.wsl_destinations();
         let note = if self.wsl_scan.is_some() {
             Some("Reading WSL distributions…".to_owned())
@@ -196,11 +200,11 @@ impl WorkspaceView {
                     .child(
                         div()
                             .text_size(ui_px(14.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(theme.text))
                             .child("WSL"),
                     )
                     .child(
-                        button("refresh-wsl", "Refresh", false)
+                        button("refresh-wsl", "Refresh", false, theme)
                             .on_click(cx.listener(|view, _, _, cx| view.refresh_wsl(cx))),
                     ),
             )
@@ -209,7 +213,7 @@ impl WorkspaceView {
                     div()
                         .p(ui_px(10.))
                         .text_size(ui_px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(message),
                 )
             })
@@ -227,6 +231,7 @@ impl WorkspaceView {
         changing: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let theme = cx.global::<crate::appearance::Appearance>().palette();
         let (id, label) = match destination {
             Destination::Local => ("local-terminal".to_owned(), "Local Terminal".to_owned()),
             Destination::DirectLocal => (
@@ -282,8 +287,12 @@ impl WorkspaceView {
                     .px(ui_px(10.))
                     .py(ui_px(8.))
                     .rounded_md()
-                    .bg(rgb(if connected { ACTIVE_FILL } else { BACKGROUND }))
-                    .text_color(rgb(TEXT))
+                    .bg(rgb(if connected {
+                        theme.active_surface
+                    } else {
+                        theme.background
+                    }))
+                    .text_color(rgb(theme.text))
                     .text_size(ui_px(13.))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when_some(
@@ -297,12 +306,16 @@ impl WorkspaceView {
                                 .filter(|agent| agent.terminal_available)
                                 .count();
                             row.when(agents > 0, |row| {
-                                row.child(div().flex_none().text_xs().text_color(rgb(MUTED)).child(
-                                    format!(
-                                        "{agents} {}",
-                                        if agents == 1 { "agent" } else { "agents" }
-                                    ),
-                                ))
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!(
+                                            "{agents} {}",
+                                            if agents == 1 { "agent" } else { "agents" }
+                                        )),
+                                )
                             })
                         },
                     )
@@ -316,14 +329,20 @@ impl WorkspaceView {
                                     "upgrade-daemon",
                                     format!("Upgrade v{running} → v{target}"),
                                     false,
+                                    theme,
                                 )
                                 .on_click(cx.listener(
-                                    |view, _, window, cx| {
+                                    |view, _, _, cx| {
                                         cx.stop_propagation();
-                                        view.dismiss_overlay(window, cx);
-                                        if let Some(session) = &view.session {
-                                            session.upgrade_daemon();
-                                        }
+                                        let terminal = view.terminal_window;
+                                        cx.defer(move |cx| {
+                                            let _ = terminal.update(cx, |ws, window, cx| {
+                                                ws.dismiss_overlay(window, cx);
+                                                if let Some(session) = &ws.session {
+                                                    session.upgrade_daemon();
+                                                }
+                                            });
+                                        });
                                     },
                                 )),
                             )
@@ -333,19 +352,20 @@ impl WorkspaceView {
                         div()
                             .flex_none()
                             .text_size(ui_px(12.))
-                            .text_color(rgb(if connected { ACTIVE } else { MUTED }))
+                            .text_color(rgb(if connected { theme.text } else { theme.muted }))
                             .child(status),
                     )
                     .when(!changing, |row| {
                         row.cursor_pointer()
-                            .hover(|style| style.bg(rgb(ACTIVE_FILL)))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.switch_to(
-                                    connection.clone(),
-                                    AttachTarget::Default,
-                                    window,
-                                    cx,
-                                )
+                            .hover(move |style| style.bg(rgb(theme.active_surface)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let terminal = view.terminal_window;
+                                let connection = connection.clone();
+                                cx.defer(move |cx| {
+                                    let _ = terminal.update(cx, |ws, window, cx| {
+                                        ws.switch_to(connection, AttachTarget::Default, window, cx);
+                                    });
+                                });
                             }))
                     }),
             )

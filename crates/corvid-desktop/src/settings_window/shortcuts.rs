@@ -1,10 +1,9 @@
 use gpui::{Div, ParentElement, Styled, div, rgb};
 
 use super::settings_page;
-use crate::appearance::{TERMINAL_SHORTCUTS, ui_px};
-use crate::ui::widgets::MUTED;
+use crate::appearance::{TERMINAL_SHORTCUTS, ThemePalette, ui_px};
 
-pub(super) fn shortcuts() -> Div {
+pub(super) fn shortcuts(theme: ThemePalette) -> Div {
     use corvid_core::navigation::WorkspaceCommand;
     let keys = WorkspaceCommand::ALL
         .into_iter()
@@ -25,6 +24,6 @@ pub(super) fn shortcuts() -> Div {
             .gap(ui_px(12.))
             .text_size(ui_px(13.))
             .child(label)
-            .child(div().text_color(rgb(MUTED)).child(key))
+            .child(div().text_color(rgb(theme.muted)).child(key))
     }))
 }

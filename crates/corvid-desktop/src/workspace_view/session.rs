@@ -1,7 +1,7 @@
 use super::*;
 
 impl WorkspaceView {
-    pub(super) fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         if self.host_scan.is_some() {
             return;
         }
@@ -18,7 +18,7 @@ impl WorkspaceView {
     }
 
     #[cfg(windows)]
-    pub(super) fn refresh_wsl(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_wsl(&mut self, cx: &mut Context<Self>) {
         if self.wsl_scan.is_some() {
             return;
         }

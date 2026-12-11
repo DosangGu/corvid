@@ -179,11 +179,15 @@ impl DeckView {
                 } else {
                     format!("{overflow} queued · {pending} waiting")
                 });
+                let tooltip_colors = self.colors;
                 button
                     .when(pending > 0, |button| {
                         button.text_color(self.colors.attention)
                     })
-                    .tooltip(move |_, cx| cx.new(|_| HeaderTooltip(tooltip.clone())).into())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| HeaderTooltip(tooltip.clone(), tooltip_colors))
+                            .into()
+                    })
             })
             .on_click(cx.listener(|view, _, window, cx| view.expand(Section::Overflow, window, cx)))
     }
@@ -214,7 +218,7 @@ fn icon_button(
                 colors.hover
             })
         })
-        .tooltip(move |_, cx| cx.new(|_| HeaderTooltip(tip.into())).into())
+        .tooltip(move |_, cx| cx.new(|_| HeaderTooltip(tip.into(), colors)).into())
         .child(
             svg()
                 .path(icon)
@@ -224,11 +228,11 @@ fn icon_button(
         )
 }
 
-struct HeaderTooltip(SharedString);
+struct HeaderTooltip(SharedString, Colors);
 
 impl Render for HeaderTooltip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let colors = Colors::for_window(window);
+    fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.1;
         div()
             .px(px(8.))
             .py(px(4.))
