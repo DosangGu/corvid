@@ -963,12 +963,6 @@ async fn storage_and_http_enforce_permissions_and_isolation() {
     let runtime = dir.path().join("runtime");
     let plugins_dir = dir.path().join("plugins");
     let storage_dir = dir.path().join("storage");
-    std::fs::create_dir_all(&runtime).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     std::fs::create_dir_all(&plugins_dir).unwrap();
 
     let p1_dir = plugins_dir.join("corvid.storage-a");
@@ -1235,12 +1229,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
     let runtime = dir.path().join("runtime");
     let plugins_dir = dir.path().join("plugins");
     let storage_dir = dir.path().join("storage");
-    std::fs::create_dir_all(&runtime).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     std::fs::create_dir_all(&plugins_dir).unwrap();
 
     let p1_dir = plugins_dir.join("corvid.reviewer");
@@ -1415,12 +1403,6 @@ async fn token_auth_rejects_spoofed_or_missing_token_without_evicting_active_pee
     let runtime = dir.path().join("runtime");
     let plugins_dir = dir.path().join("plugins");
     let storage_dir = dir.path().join("storage");
-    std::fs::create_dir_all(&runtime).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     let p_dir = plugins_dir.join("corvid.target");
     std::fs::create_dir_all(&p_dir).unwrap();
     std::fs::write(
