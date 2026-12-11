@@ -316,34 +316,54 @@ impl AiAgentsSession {
         })
     }
 
+    fn handle_event(&mut self, event: HostEvent) -> Result<Option<bool>> {
+        match event {
+            HostEvent::ServiceEvent(ev)
+                if ev.service_id == AI_AGENTS_SERVICE_ID && ev.topic == TOPIC_AGENTS_UPDATED =>
+            {
+                self.snapshot = serde_json::from_slice(&ev.payload_json)?;
+                Ok(Some(true))
+            }
+            HostEvent::ServiceProviderChanged {
+                service_id,
+                available: true,
+                ..
+            } if service_id == AI_AGENTS_SERVICE_ID => {
+                let snapshot =
+                    self.client
+                        .call_service_json(AI_AGENTS_SERVICE_ID, "get_snapshot", &())?;
+                self.snapshot = snapshot;
+                Ok(Some(true))
+            }
+            HostEvent::Retire { .. } => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn next_event(&mut self) -> Result<bool> {
         while let Some(event) = self.events.next() {
-            match event {
-                HostEvent::ServiceEvent(ev)
-                    if ev.service_id == AI_AGENTS_SERVICE_ID
-                        && ev.topic == TOPIC_AGENTS_UPDATED =>
-                {
-                    self.snapshot = serde_json::from_slice(&ev.payload_json)?;
-                    return Ok(true);
-                }
-                HostEvent::ServiceProviderChanged {
-                    service_id,
-                    available: true,
-                    ..
-                } if service_id == AI_AGENTS_SERVICE_ID => {
-                    if let Ok(snapshot) =
-                        self.client
-                            .call_service_json(AI_AGENTS_SERVICE_ID, "get_snapshot", &())
-                    {
-                        self.snapshot = snapshot;
-                        return Ok(true);
-                    }
-                }
-                HostEvent::Retire { .. } => return Ok(false),
-                _ => {}
+            if let Some(res) = self.handle_event(event)? {
+                return Ok(res);
             }
         }
         Ok(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_event_within(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.events.try_next() {
+                if let Some(res) = self.handle_event(event)? {
+                    return Ok(res);
+                }
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out after {timeout:?} waiting for ai.agents.v1 event");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(test)]
@@ -628,7 +648,16 @@ mod tests {
             }
         }
 
-        let mut session = AiAgentsSession::connect(&ext_dir).unwrap();
+        let connect_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut session = loop {
+            match AiAgentsSession::connect(&ext_dir) {
+                Ok(session) => break session,
+                Err(_) if std::time::Instant::now() < connect_deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("AiAgentsSession::connect failed: {err:#}"),
+            }
+        };
         assert_eq!(session.snapshot().agents.len(), 1);
         assert_eq!(session.snapshot().agents[0].provider_display_name, "Aider");
         assert_eq!(session.snapshot().agents[0].unseen_attention, 1);
@@ -674,15 +703,30 @@ mod tests {
             },
         );
         while session.snapshot().hosts.len() < 2 || session.snapshot().agents.len() < 2 {
-            assert!(session.next_event().unwrap());
+            assert!(
+                session
+                    .next_event_within(Duration::from_secs(15))
+                    .expect("host B agents.updated event")
+            );
         }
 
         // Pinning agent B moves it to index 0; unpinning succeeds cleanly.
         assert!(session.pin_agent(key_b.into()).unwrap());
         while session.snapshot().agents[0].key != key_b.into() {
-            assert!(session.next_event().unwrap());
+            assert!(
+                session
+                    .next_event_within(Duration::from_secs(15))
+                    .expect("pin agents.updated event")
+            );
         }
         assert!(session.unpin_agent(key_b.into()).unwrap());
+        while session.snapshot().agents[0].key != key_a.into() {
+            assert!(
+                session
+                    .next_event_within(Duration::from_secs(15))
+                    .expect("unpin agents.updated event")
+            );
+        }
 
         // Claiming notifications deduplicates across calls.
         let nkey = NotificationKey {
@@ -723,7 +767,11 @@ mod tests {
                 Some(hub_dir),
             );
         });
-        assert!(session.next_event().unwrap());
+        assert!(
+            session
+                .next_event_within(Duration::from_secs(15))
+                .expect("reload ServiceProviderChanged resync")
+        );
         assert_eq!(session.snapshot().agents.len(), 2);
 
         // Cleanup.
