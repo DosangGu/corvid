@@ -9,12 +9,12 @@ use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use portable_pty::ExitStatus;
 use uuid::Uuid;
 
-use super::keys::{Keymap, TabCommand};
 use super::launch::{Launch, LaunchScope, RetainedTerminal};
-use super::navigation::Mouse;
 use super::screen::ScreenSnapshot;
-use super::status::TuiViewport;
-use crate::executor::Task;
+use super::ui::keys::{Keymap, TabCommand};
+use super::ui::navigation::Mouse;
+use super::ui::status::TuiViewport;
+use crate::runtime::executor::Task;
 
 pub(super) const COMMAND_CAPACITY: usize = 32;
 
@@ -210,7 +210,7 @@ impl TerminalHandle {
     fn start_worker(
         scope: LaunchScope,
         recovery: Option<(RetainedTerminal, oneshot::Sender<Result<()>>)>,
-    ) -> (Self, crate::executor::Task) {
+    ) -> (Self, crate::runtime::executor::Task) {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let live = Arc::new(AtomicBool::new(false));
         let viewing = Arc::new(AtomicBool::new(false));
@@ -219,7 +219,7 @@ impl TerminalHandle {
         let worker_live = Arc::clone(&live);
         let worker_viewing = Arc::clone(&viewing);
         let worker_version = screen_version.clone();
-        let worker = crate::executor::spawn_worker(move || {
+        let worker = crate::runtime::executor::spawn_worker(move || {
             super::worker::run_worker(
                 scope,
                 recovery,
@@ -369,10 +369,13 @@ impl TerminalHandle {
     }
 
     pub(crate) async fn resume(&self, route: InputRoute) -> Reply<()> {
-        crate::executor::time::timeout(COMMAND_TIMEOUT, self.commands.send(Command::Resume(route)))
-            .await
-            .map_err(|_| overloaded())?
-            .map_err(|_| terminal_fault())
+        crate::runtime::executor::time::timeout(
+            COMMAND_TIMEOUT,
+            self.commands.send(Command::Resume(route)),
+        )
+        .await
+        .map_err(|_| overloaded())?
+        .map_err(|_| terminal_fault())
     }
 
     pub(crate) async fn action(
@@ -381,7 +384,7 @@ impl TerminalHandle {
         request_id: Option<String>,
         action: Action,
     ) -> Reply<()> {
-        crate::executor::time::timeout(
+        crate::runtime::executor::time::timeout(
             COMMAND_TIMEOUT,
             self.commands.send(Command::Action {
                 client,
@@ -400,7 +403,7 @@ pub(super) fn overloaded() -> ProtocolFault {
 }
 
 pub(super) async fn timeout_reply<T>(reply: oneshot::Receiver<Reply<T>>) -> Reply<T> {
-    crate::executor::time::timeout(COMMAND_TIMEOUT, reply)
+    crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, reply)
         .await
         .map_err(|_| ProtocolFault::new("Timeout", "terminal transition timed out"))?
         .map_err(|_| terminal_fault())?

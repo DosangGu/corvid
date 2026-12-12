@@ -2,11 +2,11 @@ fn main() {
     println!("cargo:rerun-if-changed=../../assets/icons");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os == "macos" {
-        println!("cargo:rerun-if-changed=src/macos/window.m");
-        println!("cargo:rerun-if-changed=src/workspace_view/deck_focus.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/window.m");
+        println!("cargo:rerun-if-changed=src/workspace/deck_focus.m");
         cc::Build::new()
-            .file("src/macos/window.m")
-            .file("src/workspace_view/deck_focus.m")
+            .file("src/platform/macos/window.m")
+            .file("src/workspace/deck_focus.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("corvid_desktop_macos");

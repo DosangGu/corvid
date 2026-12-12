@@ -1,7 +1,7 @@
 use corvid_async::{mpsc, oneshot};
 
 use super::Registry;
-use crate::executor;
+use crate::runtime::executor;
 
 // Allow terminal workers, interactive clients and control clients to queue a
 // transaction concurrently. The reducer never waits for a terminal or disk.

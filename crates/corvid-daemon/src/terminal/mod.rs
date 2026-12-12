@@ -1,34 +1,23 @@
 mod backend;
-mod commands;
-mod composition;
 mod handle;
-mod history_view;
 mod host;
-mod keys;
 mod kitty_stream;
 mod launch;
 mod lease;
-mod navigation;
-mod paste;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pty;
-#[cfg(windows)]
-#[path = "pty/windows.rs"]
-mod pty;
-mod rename;
-mod screen;
+pub(crate) mod screen {
+    pub use corvid_vt::{CellWidth, ScreenSnapshot, TerminalScreen, is_bidi_control};
+}
 mod session;
-mod status;
-mod tabs;
-mod title_motion;
+mod ui;
 mod worker;
 
 pub(crate) use handle::{Action, AttachSpec, Event, Render, TerminalHandle};
-pub(crate) use keys::{InputMode, Keymap, TabCommand};
 pub(crate) use launch::{Launch, LaunchScope, RetainedTerminal};
 pub use pty::TerminalPty;
 pub use screen::TerminalScreen;
-pub(crate) use status::TuiViewport;
+pub(crate) use ui::keys::{InputMode, Keymap, TabCommand};
+pub(crate) use ui::status::TuiViewport;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use host::ADOPT_COMMAND as HOST_ADOPT_COMMAND;

@@ -9,20 +9,20 @@ use corvid_protocol::ProtocolFault;
 use uuid::Uuid;
 
 use super::backend::Backend;
-use super::commands;
-use super::composition::CompositionCache;
 use super::handle::{Event, Render, Reply, input_busy, overloaded, stale_route, terminal_fault};
-use super::history_view::{HistoryAction, HistoryView};
-use super::keys::{InputMode, KeyCommand, Keymap, TabCommand};
 use super::kitty_stream::{PendingImageUpload, SentImageCache, translate_and_clip_placements};
 use super::launch::LaunchScope;
-use super::navigation::{self, Mouse, Overlay};
-use super::paste::Paste;
 use super::screen::ScreenSnapshot;
-use super::status::{self, TuiViewport};
-use super::tabs::{PickerAction, TabPicker};
+use super::ui::commands;
+use super::ui::composition::CompositionCache;
+use super::ui::history_view::{HistoryAction, HistoryView};
+use super::ui::keys::{InputMode, KeyCommand, Keymap, TabCommand};
+use super::ui::navigation::{self, Mouse, Overlay};
+use super::ui::paste::Paste;
+use super::ui::status::{self, TuiViewport};
+use super::ui::tabs::{PickerAction, TabPicker};
 use super::worker::{MAX_ANSI, Running};
-use crate::metadata::MetadataUpdates;
+use crate::sync::metadata::MetadataUpdates;
 
 pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(34);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,7 +34,7 @@ pub(super) struct Flight {
 }
 
 pub(super) struct Lease {
-    pub(super) naming: Option<super::rename::NameEditor>,
+    pub(super) naming: Option<super::ui::rename::NameEditor>,
     pub(super) route: InputRoute,
     pub(super) input_sequence: u64,
     pub(super) events: mpsc::Sender<Event>,
@@ -342,12 +342,12 @@ impl Lease {
         if let Some(editor) = &mut self.naming {
             self.input_sequence = sequence;
             return Ok(match editor.key(&bytes) {
-                super::rename::Edit::Keep => None,
-                super::rename::Edit::Cancel => {
+                super::ui::rename::Edit::Keep => None,
+                super::ui::rename::Edit::Cancel => {
                     self.naming = None;
                     None
                 }
-                super::rename::Edit::Save(name) => {
+                super::ui::rename::Edit::Save(name) => {
                     self.naming = None;
                     Some(KeyCommand::RenameTab(name))
                 }
@@ -506,7 +506,7 @@ impl Lease {
         }
         let display = metadata.display();
         let layout = Arc::clone(&display.layout);
-        let program = super::composition::pane_status(&display, self.location.pane);
+        let program = super::ui::composition::pane_status(&display, self.location.pane);
         let cols = self.viewport.outer.cols.get();
         let mode = self.input_mode();
         if self.status.as_ref().is_some_and(|previous| {

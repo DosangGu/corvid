@@ -1,54 +1,20 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod app_icon;
+mod config;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod appearance;
+mod connection;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod daemon_prompt;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod desktop_font;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod desktop_update;
-mod desktop_windows;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod inventory_runtime;
-#[cfg(target_os = "linux")]
-mod linux_prompt;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod local_bootstrap;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod os_notifications;
+mod platform;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod plugin_host;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod plugins_window;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod preferences;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod remote_bootstrap;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod settings_window;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod shortcuts;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod snapshot_hub;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod ssh_hosts;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod terminal_fonts;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod terminal_paint;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod terminal_session;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod terminal_view;
+mod terminal;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod ui;
+mod windows;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod workspace_view;
+mod workspace;
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() {
@@ -68,7 +34,15 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     use std::path::PathBuf;
 
     use clap::Parser;
-    use desktop_windows::DesktopWindows;
+    use config::{appearance, desktop_font, terminal_fonts};
+    #[cfg(windows)]
+    use platform::app_icon;
+    #[cfg(target_os = "linux")]
+    use platform::linux_prompt;
+    #[cfg(target_os = "macos")]
+    use platform::macos;
+    use terminal::session as terminal_session;
+    use windows::{self as desktop_windows, DesktopWindows};
 
     #[derive(Parser)]
     #[command(about = "Attach to a Corvid multiplexer daemon")]

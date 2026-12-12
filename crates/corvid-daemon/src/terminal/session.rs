@@ -159,7 +159,7 @@ impl TerminalSession {
     }
 
     #[cfg(windows)]
-    pub(super) fn process_key(&self) -> Option<crate::native_process::ProcessKey> {
+    pub(super) fn process_key(&self) -> Option<crate::process::ProcessKey> {
         self.pty.process_key()
     }
 

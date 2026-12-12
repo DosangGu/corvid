@@ -8,7 +8,7 @@ use super::{
     Active, Registry, Reply, Switched, Workspaces, input_busy, open_pane, target_gone,
     writer_required,
 };
-use crate::publication::Group;
+use crate::sync::publication::Group;
 
 pub(crate) enum Closed {
     Unchanged,

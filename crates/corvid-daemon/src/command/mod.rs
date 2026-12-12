@@ -1,5 +1,8 @@
 //! Process entry points shared by corvidd and the legacy Corvid CLI.
 
+#[doc(hidden)]
+pub mod plugin_cli;
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;

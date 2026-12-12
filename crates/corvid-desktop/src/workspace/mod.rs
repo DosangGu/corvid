@@ -1,0 +1,330 @@
+mod actions;
+mod chrome;
+mod deck_focus;
+mod host_watch;
+mod layout;
+mod lifetime;
+mod overlays;
+mod plugins;
+mod session;
+
+use chrome::tab_bar;
+use overlays::{naming, navigation, switcher, workspace_creation};
+
+pub use lifetime::Lifetime;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use corvid_client::WslDistribution;
+use corvid_client::view_state::{SavedView, ViewStore};
+use corvid_client::{ControlEndpoint, SshAlias};
+use corvid_protocol::wire::create_view::Target;
+use corvid_protocol::wire::layout_node_state::Body as Node;
+use corvid_protocol::wire::{CloseView, SplitAxis, TabState, ViewSelection, WorkspaceState};
+use gpui::{
+    App, AppContext, AsyncWindowContext, Context, Div, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, Task, Window,
+    WindowHandle, div, prelude::*, rgb,
+};
+
+use crate::config::appearance::{self, Appearance, ui_px};
+use crate::config::shortcuts;
+use crate::connection::ssh_hosts;
+use crate::terminal::session::{AttachTarget, Connection, Destination, Inventory, Session, Ui};
+use crate::terminal::view::{PendingPanePointer, TerminalView, preview};
+use crate::ui::widgets::{
+    ACTIVE, ACTIVE_BORDER, ACTIVE_FILL, BACKGROUND, BORDER, HOVER_FILL, MUTED,
+    NAVIGATION_HIGHLIGHT, PANEL, TEXT, button, button_frame,
+};
+use crate::windows::{DesktopWindows, WindowLaunch};
+use corvid_async::{oneshot, watch};
+
+const MAX_BACKGROUND_HOSTS: usize = 8;
+
+async fn watch_on_frames<T: Clone + 'static>(
+    mut changes: watch::Receiver<T>,
+    cx: &mut AsyncWindowContext,
+    update: impl Fn(T, &mut Window, &mut App) -> bool + Clone + 'static,
+) {
+    while changes.changed().await.is_ok() {
+        let (complete, frame) = oneshot::channel();
+        let update = update.clone();
+        cx.on_next_frame(move |window, cx| {
+            if complete.is_closed() {
+                return;
+            }
+            let latest = changes.borrow_and_update().clone();
+            if update(latest, window, cx) {
+                let _ = complete.send(changes);
+            }
+        });
+        let Ok(receiver) = frame.await else {
+            break;
+        };
+        changes = receiver;
+    }
+}
+
+pub struct WorkspaceView {
+    windows: DesktopWindows,
+    store: ViewStore,
+    restore_picker_shown: bool,
+    naming: Option<naming::NameDraft>,
+    creation: Option<workspace_creation::Draft>,
+    recent_folders: HashMap<String, Vec<String>>,
+    lifetime: Lifetime,
+    setup_focus: FocusHandle,
+    hosts: std::io::Result<Vec<SshAlias>>,
+    host_scan: Option<Task<()>>,
+    #[cfg(windows)]
+    distributions: anyhow::Result<Vec<WslDistribution>>,
+    #[cfg(windows)]
+    wsl_scan: Option<Task<()>>,
+    host_switch: Option<Task<()>>,
+    session: Option<Session>,
+    destination: Option<Destination>,
+    direct_sessions: HashMap<Destination, LiveDirectSession>,
+    known_sessions: HashMap<Destination, KnownSessions>,
+    host_lookups: HashMap<Destination, Task<()>>,
+    lookup_errors: HashMap<Destination, &'static str>,
+    terminal: Option<Entity<TerminalView>>,
+    selected: Option<ViewSelection>,
+    pending_pane_pointer: Option<(ViewSelection, PendingPanePointer)>,
+    tab_bar: tab_bar::TabBar,
+    preferred_tabs: HashMap<String, String>,
+    preferred_panes: HashMap<String, String>,
+    updates: Option<Task<()>>,
+    events: Option<Task<()>>,
+    error: Option<String>,
+    extension_host: corvid_extension_host::ExtensionHostSettings,
+    extensions: corvid_extension_host::ExtensionRegistry,
+    switcher_open: bool,
+    switcher: switcher::Picker,
+    dismissed_legacy_hosts: std::collections::HashSet<String>,
+    terminal_window: WindowHandle<Self>,
+    pub(crate) zoom_pane: bool,
+    navigation: Option<navigation::Overlay>,
+    leader: bool,
+    menu_open: bool,
+    menu_create: bool,
+    menu_index: usize,
+}
+
+struct KnownSessions {
+    host_id: String,
+    endpoint: ControlEndpoint,
+    inventory: Option<Arc<Inventory>>,
+    live: bool,
+    watch: Option<(Instant, Task<()>)>,
+}
+
+#[derive(Clone)]
+struct LiveDirectSession {
+    destination: Destination,
+    session: Session,
+}
+
+impl WorkspaceView {
+    pub fn new(
+        launch: WindowLaunch,
+        windows: DesktopWindows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let WindowLaunch {
+            lifetime,
+            store,
+            destination,
+            picker,
+        } = launch;
+        let destination = destination.or_else(|| {
+            store
+                .last()
+                .and_then(|saved| Destination::from_saved(saved.target).ok())
+        });
+        let extension_host = windows.settings();
+        let extensions = windows.current_extensions();
+        let setup_focus = cx.focus_handle();
+        window.focus(&setup_focus, cx);
+        let mut view = Self {
+            windows,
+            store,
+            restore_picker_shown: false,
+            naming: None,
+            creation: None,
+            recent_folders: HashMap::new(),
+            lifetime,
+            setup_focus,
+            hosts: Ok(Vec::new()),
+            host_scan: None,
+            #[cfg(windows)]
+            distributions: Ok(Vec::new()),
+            #[cfg(windows)]
+            wsl_scan: None,
+            host_switch: None,
+            session: None,
+            destination: None,
+            direct_sessions: HashMap::new(),
+            known_sessions: HashMap::new(),
+            host_lookups: HashMap::new(),
+            lookup_errors: HashMap::new(),
+            terminal: None,
+            selected: None,
+            pending_pane_pointer: None,
+            tab_bar: tab_bar::TabBar::default(),
+            preferred_tabs: HashMap::new(),
+            preferred_panes: HashMap::new(),
+            updates: None,
+            events: None,
+            error: None,
+            extension_host,
+            extensions,
+            switcher_open: false,
+            switcher: switcher::Picker::default(),
+            dismissed_legacy_hosts: std::collections::HashSet::new(),
+            terminal_window: window.window_handle().downcast().expect("workspace window"),
+            zoom_pane: false,
+            navigation: None,
+            leader: false,
+            menu_open: false,
+            menu_create: false,
+            menu_index: 0,
+        };
+        cx.on_release(|view, cx| {
+            if let Some(session) = &view.session {
+                session.drop_all_images(None, cx);
+            }
+            for live in view.direct_sessions.values() {
+                live.session.drop_all_images(None, cx);
+            }
+            view.lifetime.stop();
+        })
+        .detach();
+        if picker {
+            view.show_switcher(window, cx);
+        } else {
+            let default_destination = if std::env::var_os("CORVID_RUNTIME_DIR").is_some() {
+                Destination::Local
+            } else {
+                Destination::DirectLocal
+            };
+            view.switch_to(
+                destination.unwrap_or(default_destination),
+                AttachTarget::Default,
+                window,
+                cx,
+            );
+        }
+        view
+    }
+
+    pub(crate) fn apply_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {
+        if let Some(session) = &self.session {
+            session.update_terminal_colors(colors.clone());
+        }
+        for live in self.direct_sessions.values() {
+            live.session.update_terminal_colors(colors.clone());
+        }
+    }
+
+    pub(crate) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_switch = None;
+        for live in self.direct_sessions.values() {
+            live.session.drop_all_images(Some(window), cx);
+        }
+        self.direct_sessions.clear();
+        self.lifetime.resume();
+        if let Some(destination) = self.destination.clone() {
+            if destination.is_direct() {
+                self.start_direct_session(destination, AttachTarget::Default, false, window, cx);
+            } else {
+                self.connect(destination, AttachTarget::Default, false, window, cx);
+            }
+        }
+    }
+
+    fn new_window(&mut self, cx: &mut Context<Self>) {
+        let windows = self.windows.clone();
+        let owner = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            windows.new_window(cx, move |error, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    view.error = Some(format!("{error:#}"));
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    pub(crate) fn session_ui(&self) -> Option<Ui> {
+        self.session.as_ref().map(Session::ui)
+    }
+
+    pub(crate) fn current_ssh_alias(&self) -> Option<String> {
+        match &self.destination {
+            Some(Destination::Ssh(alias) | Destination::DirectSsh(alias)) => {
+                Some(alias.as_str().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn toggle_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_pane = !self.zoom_pane;
+        cx.notify();
+    }
+
+    pub(super) fn open_settings(
+        &mut self,
+        page: crate::windows::settings::SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        let windows = self.windows.clone();
+        let origin = crate::windows::WorkspaceOrigin {
+            view: cx.entity().downgrade(),
+            window: self.terminal_window,
+        };
+        let owner = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            if let Err(error) = windows.open_settings(page, origin, cx) {
+                let _ = owner.update(cx, |view, cx| {
+                    view.error = Some(format!("Could not open settings window: {error}"));
+                    cx.notify();
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlay(window, cx);
+        let windows = self.windows.clone();
+        let origin = crate::windows::WorkspaceOrigin {
+            view: cx.entity().downgrade(),
+            window: self.terminal_window,
+        };
+        let owner = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            if let Err(error) = windows.open_plugins(Some(origin), cx) {
+                let _ = owner.update(cx, |view, cx| {
+                    view.error = Some(format!("Could not open plugins window: {error}"));
+                    cx.notify();
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            let focus = terminal.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+    }
+}

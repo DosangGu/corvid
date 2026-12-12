@@ -1,10 +1,10 @@
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
-#[path = "../src/preferences.rs"]
+#[path = "../src/config/preferences.rs"]
 mod preferences;
 
 #[cfg(target_os = "macos")]
-#[path = "../src/terminal_fonts.rs"]
+#[path = "../src/config/terminal_fonts.rs"]
 mod terminal_fonts;
 
 // AppKit must initialize on the process main thread, not a Rust test worker.
