@@ -17,7 +17,7 @@ use super::super::*;
 #[test]
 fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {
     isolated_fixture(
-        "terminal_session::restore_test::desktop_relaunch_restores_the_same_terminal",
+        "terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal",
         run_fixture,
     )
 }
@@ -25,7 +25,7 @@ fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {
 #[test]
 fn desktop_attaches_without_agent_restore_support() -> Result<()> {
     isolated_fixture(
-        "terminal_session::restore_test::desktop_attaches_without_agent_restore_support",
+        "terminal::session::tests::restore::desktop_attaches_without_agent_restore_support",
         async |root| {
             verify_attach_without_agent_restore(&root.join("runtime"), &root.join("desktop")).await
         },

@@ -9,7 +9,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TEST = "benchmark::measure_engine"
+TEST = "tests::benchmark::measure_engine"
 
 
 def build():
