@@ -95,9 +95,12 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(manifest["target"], remote)
                     remote_name = "corvid.exe" if remote in package.WINDOWS_TARGETS else "corvid"
                     self.assertEqual(contents[f"daemon/{remote}/{remote_name}"], f"daemon:{remote}".encode())
-                    ai_manifest = json.loads(contents[f"daemon/{remote}/ai-agents-manifest.json"])
-                    self.assertEqual(ai_manifest["target"], remote)
-                    ai_bytes = contents[f"daemon/{remote}/ai-agents.tar.gz"]
+                    plugins_manifest = json.loads(contents[f"daemon/{remote}/plugins/manifest.json"])
+                    self.assertEqual(plugins_manifest["target"], remote)
+                    entries = plugins_manifest["plugins"]
+                    self.assertEqual(len(entries), 1)
+                    self.assertEqual(entries[0]["id"], "corvid.ai-agents")
+                    ai_bytes = contents[f"daemon/{remote}/plugins/{entries[0]['archive']}"]
                     with tarfile.open(fileobj=BytesIO(ai_bytes), mode="r:gz") as ai_tar:
                         ai_members = {m.name: ai_tar.extractfile(m).read() for m in ai_tar.getmembers()}
                     ai_bin = "corvid-ai-agents.exe" if remote in package.WINDOWS_TARGETS else "corvid-ai-agents"

@@ -241,7 +241,7 @@ impl WorkspaceView {
                             .map(|info| corvid_core::layout::clean_title(&info.program))
                             .filter(|program| !program.is_empty())
                             .map_or_else(
-                                || SharedString::from("Restore / retry agent session"),
+                                || SharedString::from("Restore / retry session"),
                                 |program| {
                                     if restore_error.is_some() {
                                         SharedString::from(format!("Retry {program}"))

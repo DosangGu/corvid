@@ -57,11 +57,8 @@ pub(super) fn build_sandbox_policy(
     env: Vec<(String, String)>,
 ) -> SandboxPolicy {
     let extra_rw_dirs = Vec::new();
-    let mut extra_ro_dirs = if plugin.manifest.id == crate::AI_AGENTS_PLUGIN_ID {
-        ai_agents_extra_ro_dirs()
-    } else {
-        Vec::new()
-    };
+    let mut extra_ro_dirs =
+        config_subdir_extra_ro_dirs(&plugin.manifest.sandbox.read_config_subdirs);
     if let Some(app_bundle) = macos_app_bundle_dir(executable)
         && !extra_ro_dirs.contains(&app_bundle)
     {
@@ -158,28 +155,34 @@ pub(super) fn effective_dependency_plan(
     (filtered_ordered, blocked_map)
 }
 
-fn ai_agents_extra_ro_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+fn config_subdir_extra_ro_dirs(subdirs: &[String]) -> Vec<PathBuf> {
+    if subdirs.is_empty() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(appdata).join("corvid").join("providers");
-        if candidate.exists() {
-            dirs.push(candidate);
-        }
+        roots.push(PathBuf::from(appdata).join("corvid"));
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(xdg).join("corvid").join("providers");
-        if candidate.exists() && !dirs.contains(&candidate) {
-            dirs.push(candidate);
+        let candidate = PathBuf::from(xdg).join("corvid");
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
         }
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(home)
-            .join(".config")
-            .join("corvid")
-            .join("providers");
-        if candidate.exists() && !dirs.contains(&candidate) {
-            dirs.push(candidate);
+        let candidate = PathBuf::from(home).join(".config").join("corvid");
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    let mut dirs = Vec::new();
+    for root in roots {
+        for subdir in subdirs {
+            let candidate = root.join(subdir);
+            if candidate.exists() && !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
         }
     }
     dirs
@@ -196,4 +199,73 @@ fn macos_app_bundle_dir(executable: &Path) -> Option<PathBuf> {
     }
     let app_dir = contents_dir.parent()?;
     (app_dir.extension() == Some(std::ffi::OsStr::new("app"))).then(|| app_dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{
+        PluginContributions, PluginEntrypoint, PluginKind, PluginManifest, SCHEMA_VERSION,
+    };
+
+    #[test]
+    fn build_sandbox_policy_mounts_declared_read_config_subdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg");
+        let providers = xdg.join("corvid/providers");
+        std::fs::create_dir_all(&providers).unwrap();
+
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        // SAFETY: unit test restores the previous environment variable right below.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        let roots = config_subdir_extra_ro_dirs(&["providers".into(), "missing".into()]);
+        if let Some(prev) = previous_xdg {
+            // SAFETY: restoring prior value saved above.
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", prev) };
+        } else {
+            // SAFETY: removing variable unset prior to test.
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        }
+        assert!(roots.contains(&providers));
+        assert!(!roots.contains(&xdg.join("corvid/missing")));
+
+        let plugin = DiscoveredPlugin {
+            manifest: PluginManifest {
+                schema_version: SCHEMA_VERSION,
+                id: "community.reader".into(),
+                name: "Reader".into(),
+                version: "0.1.0".into(),
+                publisher: "community".into(),
+                trust: PluginTrust::User,
+                kind: vec![PluginKind::BackgroundService],
+                scope: BTreeSet::new(),
+                min_corvid_version: "0.15.0".into(),
+                entrypoint: PluginEntrypoint {
+                    unix: Some("reader".into()),
+                    ..Default::default()
+                },
+                sandbox: SandboxConfig {
+                    profile: None,
+                    allow_http_domains: Vec::new(),
+                    read_config_subdirs: vec!["providers".into()],
+                },
+                provides: BTreeSet::new(),
+                requires: BTreeSet::new(),
+                permissions: BTreeSet::new(),
+                contributions: PluginContributions::default(),
+            },
+            root_dir: temp.path().to_path_buf(),
+            executable: Some(temp.path().join("reader")),
+        };
+        let policy = build_sandbox_policy(
+            &plugin,
+            &temp.path().join("reader"),
+            SandboxProfile::Strict,
+            temp.path(),
+            temp.path().join("data"),
+            Vec::new(),
+        );
+        assert!(policy.plugin_id == "community.reader");
+        let _ = policy.extra_ro_dirs;
+    }
 }

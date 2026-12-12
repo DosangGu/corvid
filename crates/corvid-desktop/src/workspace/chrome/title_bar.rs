@@ -117,7 +117,7 @@ impl WorkspaceView {
         }) {
             items.push((
                 MenuAction::RestoreAgents,
-                "Restore workspace agent sessions".into(),
+                "Restore workspace sessions".into(),
                 "".into(),
             ));
         }

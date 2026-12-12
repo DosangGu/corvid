@@ -81,9 +81,16 @@ pub fn run(options: Options) -> Result<()> {
                 "plugin archive exceeds {} bytes",
                 MAX_PLUGIN_ARCHIVE_BYTES
             );
+            let exe = std::env::current_exe().ok();
+            let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
-            let record =
-                install_verified_archive(&archive_bytes, &sha256, &user_dir, id.as_deref())?;
+            let record = install_verified_archive(
+                &archive_bytes,
+                &sha256,
+                &bundled,
+                &user_dir,
+                id.as_deref(),
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&record)?);
             } else {
@@ -92,8 +99,10 @@ pub fn run(options: Options) -> Result<()> {
             Ok(())
         }
         Command::Remove { plugin_id, json } => {
+            let exe = std::env::current_exe().ok();
+            let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
-            let removed = uninstall_plugin(&user_dir, &plugin_id)?;
+            let removed = uninstall_plugin(&bundled, &user_dir, &plugin_id)?;
             if json {
                 println!(
                     "{}",

@@ -226,7 +226,7 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
 }
 
 #[test]
-fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
+fn reads_verifies_and_installs_remote_plugin_bundles() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (target, bin_name) = if cfg!(windows) {
         ("x86_64-pc-windows-msvc", "corvid-ai-agents.exe")
@@ -234,12 +234,12 @@ fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
         ("x86_64-unknown-linux-musl", "corvid-ai-agents")
     };
     let dir = temp.path().join("daemon").join(target);
-    std::fs::create_dir_all(&dir)?;
+    let plugins_dir_bundle = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir_bundle)?;
 
-    // Absent bundle returns Ok(None) cleanly for unpackaged dev builds.
-    assert!(read_ai_agents_bundle_for_target(&dir, target)?.is_none());
+    // Absent plugins/manifest.json returns Ok(empty) cleanly for unpackaged dev builds.
+    assert!(read_remote_plugin_bundles_for_target(&dir, target)?.is_empty());
 
-    // Build a synthetic ai-agents.tar.gz matching deploy/package.py's build_ai_agents_archive.
     let mut tar_buf = Vec::new();
     {
         let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
@@ -260,38 +260,45 @@ fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
         tar.into_inner()?.finish()?;
     }
 
-    let archive_path = dir.join("ai-agents.tar.gz");
-    std::fs::write(&archive_path, &tar_buf)?;
+    let archive_name = "corvid.ai-agents.tar.gz";
+    std::fs::write(plugins_dir_bundle.join(archive_name), &tar_buf)?;
     let sha256 = hex::encode(Sha256::digest(&tar_buf));
     std::fs::write(
-        dir.join("ai-agents-manifest.json"),
+        plugins_dir_bundle.join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schema_version": 1,
             "target": target,
             "version": env!("CARGO_PKG_VERSION"),
             "source_revision": "0".repeat(40),
-            "size": tar_buf.len(),
-            "sha256": sha256,
+            "plugins": [{
+                "id": "corvid.ai-agents",
+                "archive": archive_name,
+                "size": tar_buf.len(),
+                "sha256": sha256,
+            }]
         }))?,
     )?;
 
-    let (loaded, loaded_sha) = read_ai_agents_bundle_for_target(&dir, target)?.expect("bundle");
-    assert_eq!(loaded, tar_buf);
-    assert_eq!(loaded_sha, sha256);
+    let bundles = read_remote_plugin_bundles_for_target(&dir, target)?;
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].id, "corvid.ai-agents");
+    assert_eq!(bundles[0].archive, tar_buf);
+    assert_eq!(bundles[0].sha256, sha256);
 
-    // Installing via install_verified_archive makes corvid.ai-agents discoverable for PluginScope::Remote.
-    let plugins_dir = temp.path().join("remote-plugins");
+    // Installing via install_verified_archive makes the plugin discoverable for PluginScope::Remote.
+    let remote_plugins_dir = temp.path().join("remote-plugins");
     let record = corvid_extension_host::install_verified_archive(
-        &loaded,
-        &loaded_sha,
-        &plugins_dir,
+        &bundles[0].archive,
+        &bundles[0].sha256,
+        &[],
+        &remote_plugins_dir,
         Some("corvid.ai-agents"),
     )?;
     assert_eq!(record.id, "corvid.ai-agents");
     let registry = corvid_extension_host::ExtensionRegistry::discover_in_dirs_for_scope(
         &[],
-        std::slice::from_ref(&plugins_dir),
-        Some(&plugins_dir),
+        std::slice::from_ref(&remote_plugins_dir),
+        Some(&remote_plugins_dir),
         corvid_extension_host::PluginScope::Remote,
     );
     assert!(
@@ -301,19 +308,41 @@ fn reads_verifies_and_installs_ai_agents_remote_bundle() -> Result<()> {
             .any(|plugin| plugin.manifest.id == "corvid.ai-agents")
     );
 
-    // Tampered sha256 must fail verification.
+    // Path traversal archive name is rejected.
     std::fs::write(
-        dir.join("ai-agents-manifest.json"),
+        plugins_dir_bundle.join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schema_version": 1,
             "target": target,
             "version": env!("CARGO_PKG_VERSION"),
             "source_revision": "0".repeat(40),
-            "size": tar_buf.len(),
-            "sha256": "f".repeat(64),
+            "plugins": [{
+                "id": "corvid.ai-agents",
+                "archive": "../escape.tar.gz",
+                "size": tar_buf.len(),
+                "sha256": sha256,
+            }]
         }))?,
     )?;
-    assert!(read_ai_agents_bundle_for_target(&dir, target).is_err());
+    assert!(read_remote_plugin_bundles_for_target(&dir, target).is_err());
+
+    // Tampered sha256 must fail verification.
+    std::fs::write(
+        plugins_dir_bundle.join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "target": target,
+            "version": env!("CARGO_PKG_VERSION"),
+            "source_revision": "0".repeat(40),
+            "plugins": [{
+                "id": "corvid.ai-agents",
+                "archive": archive_name,
+                "size": tar_buf.len(),
+                "sha256": "f".repeat(64),
+            }]
+        }))?,
+    )?;
+    assert!(read_remote_plugin_bundles_for_target(&dir, target).is_err());
 
     Ok(())
 }
