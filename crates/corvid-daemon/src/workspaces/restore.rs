@@ -536,6 +536,7 @@ fn failed_with_info(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
     use std::time::Duration;
