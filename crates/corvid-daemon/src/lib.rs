@@ -33,7 +33,7 @@ use corvid_protocol::unix::{RuntimeDir, SocketRole};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::runtime::identity::Identity;
 #[cfg(windows)]
-use crate::runtime::windows::{run, run_with_options, serve_daemon};
+use crate::runtime::windows::serve_daemon;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::runtime::{handoff, platform, upgrade};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
