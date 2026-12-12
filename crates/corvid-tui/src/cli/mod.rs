@@ -19,35 +19,14 @@ use uuid::Uuid;
 
 use crate::runtime_path;
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum ManagedAgent {
-    Claude,
-    Codex,
-    #[value(alias = "agy")]
-    Antigravity,
-}
-
-impl ManagedAgent {
-    pub(crate) fn program(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity => "agy",
-        }
-    }
-}
-
 #[derive(Args)]
 pub(crate) struct CommonAttachArgs {
     /// Start a new terminal with the user's shell.
     #[arg(long)]
     pub(crate) new: bool,
     /// Take the writer lease on an existing pane and disconnect its current writer.
-    #[arg(long = "takeover", conflicts_with_all = ["new", "agent", "new_workspace", "new_tab", "argv"])]
+    #[arg(long = "takeover", conflicts_with_all = ["new", "new_workspace", "new_tab", "argv"])]
     pub(crate) take_over: bool,
-    /// Start the named provider; arguments after -- go to its CLI.
-    #[arg(long, value_enum)]
-    pub(crate) agent: Option<ManagedAgent>,
     /// Attach to a workspace by ID.
     #[arg(long, conflicts_with = "new_workspace")]
     pub(crate) workspace: Option<String>,
@@ -88,18 +67,10 @@ impl CommonAttachArgs {
         workspace_directory: Option<String>,
     ) -> AttachOptions {
         let launch = (self.new
-            || self.agent.is_some()
             || !self.argv.is_empty()
             || self.new_workspace.is_some()
             || self.new_tab.is_some())
-        .then(|| {
-            let mut argv = Vec::new();
-            if let Some(agent) = self.agent {
-                argv.push(OsString::from(agent.program()));
-            }
-            argv.extend(self.argv);
-            argv
-        });
+        .then_some(self.argv);
         AttachOptions {
             remember_view: true,
             launch,
@@ -162,7 +133,7 @@ pub(crate) enum PlatformCommand {
             long,
             value_name = "TAB_ID",
             requires_all = ["to_workspace", "claim_workspace"],
-            conflicts_with_all = ["new", "take_over", "agent", "new_workspace", "new_tab", "argv"]
+            conflicts_with_all = ["new", "take_over", "new_workspace", "new_tab", "argv"]
         )]
         move_tab: Option<Uuid>,
         /// Destination for --move-tab. Claim it with --claim-workspace.
@@ -478,29 +449,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_alias_and_argv_into_attach_options() {
-        let parsed = TestAttachCli::try_parse_from([
-            "corvid",
-            "--new-tab",
-            "work",
-            "--agent",
-            "agy",
-            "--",
-            "echo",
-            "hi",
-        ])
-        .expect("valid attach args");
+    fn parses_new_tab_and_argv_into_attach_options_and_rejects_removed_agent_flag() {
+        let parsed =
+            TestAttachCli::try_parse_from(["corvid", "--new-tab", "work", "--", "echo", "hi"])
+                .expect("valid attach args");
         let options = parsed.attach.into_attach_options(None, None);
         assert_eq!(options.new_tab.as_deref(), Some("work"));
-        assert_eq!(options.agent, None);
         assert_eq!(
             options.launch,
-            Some(vec![
-                OsString::from("agy"),
-                OsString::from("echo"),
-                OsString::from("hi")
-            ])
+            Some(vec![OsString::from("echo"), OsString::from("hi")])
         );
+
+        assert!(TestAttachCli::try_parse_from(["corvid", "--agent", "claude"]).is_err());
     }
 
     #[test]

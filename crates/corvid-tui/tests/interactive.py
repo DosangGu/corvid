@@ -652,7 +652,7 @@ def verify_shell_with_agents(binary, directory, providers):
             terminal.wait(0)
 
         for provider in providers:
-            start = [*command, "attach", "--new-tab", provider, "--agent", provider]
+            start = [*command, "attach", "--new-tab", provider, "--", provider]
             with OuterTerminal(start, env=client_env) as terminal:
                 terminal.expect(rf"AGENT-{provider}=\d+".encode())
                 terminal.send(b"\x1dd")

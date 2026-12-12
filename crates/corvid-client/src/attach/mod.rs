@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use compio::time::timeout;
-use corvid_protocol::wire::{AgentProvider, PaneRestoreStatus};
+use corvid_protocol::wire::PaneRestoreStatus;
 use corvid_protocol::{
     CLAIM_WORKSPACE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, MOVE_TAB_CAPABILITY,
     PANE_WRITERS_CAPABILITY, ProtocolFault,
@@ -46,7 +46,6 @@ pub struct AttachOptions {
     pub take_over: bool,
     /// Open a shell only when there is no live terminal to join.
     pub launch_if_empty: bool,
-    pub agent: Option<AgentProvider>,
     pub escape_delay: Duration,
     pub restore_cwd: bool,
     pub workspace: Option<String>,
@@ -67,7 +66,6 @@ impl Default for AttachOptions {
             launch: None,
             take_over: false,
             launch_if_empty: false,
-            agent: None,
             escape_delay: Duration::from_millis(100),
             restore_cwd: false,
             workspace: None,
@@ -140,12 +138,6 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         );
         required.push(corvid_protocol::SESSION_CLIENTS_CAPABILITY.into());
         required.push(PANE_WRITERS_CAPABILITY.into());
-    }
-    if options.agent.is_some() {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        required.push("agent_launch.v1".into());
-        #[cfg(windows)]
-        required.push(corvid_protocol::PROCESS_AGENT_LAUNCH_CAPABILITY.into());
     }
     let store = options.remember_view.then(view_state::tui_store).flatten();
     let saved_target = view_state::tui_target(runtime)?;

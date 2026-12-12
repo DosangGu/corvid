@@ -161,7 +161,7 @@ pub(super) async fn request_attach(
         .map(|argv| -> Result<LaunchCommand> {
             Ok(LaunchCommand {
                 argv: argv.into_iter().map(OsString::into_encoded_bytes).collect(),
-                agent_provider: options.agent.map(|provider| provider as i32),
+                agent_provider: None,
                 agent_provider_id: None,
                 cwd: if options.restore_cwd || workspace_directory_supported {
                     None

@@ -129,33 +129,15 @@ pub(crate) fn forward_cli(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> 
     forward(command)
 }
 
-pub(crate) fn legacy_helper() -> Option<ExitCode> {
-    let mut args = std::env::args_os();
-    let invoked_as = args.next()?;
-    #[cfg(unix)]
-    let provider = Path::new(&invoked_as)
-        .file_name()
-        .is_some_and(|name| name == "claude" || name == "codex" || name == "agy");
-    #[cfg(windows)]
-    let provider = {
-        let _ = invoked_as;
-        false
-    };
-    let args = args;
-    if !provider
-        && crate::leading_subcommand(std::env::args_os()).as_deref() != Some("terminal-host")
-    {
+pub(crate) fn terminal_host_helper() -> Option<ExitCode> {
+    if crate::leading_subcommand(std::env::args_os()).as_deref() != Some("terminal-host") {
         return None;
     }
 
+    let args = std::env::args_os().skip(1);
     let result = crate::local_daemon_executable().and_then(|path| {
         let mut command = Command::new(path);
         command.args(args);
-        #[cfg(unix)]
-        if provider {
-            use std::os::unix::process::CommandExt;
-            command.arg0(invoked_as);
-        }
         forward(command)
     });
     Some(match result {

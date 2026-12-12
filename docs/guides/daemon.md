@@ -239,7 +239,7 @@ The move retains the pane, terminal, and run IDs and keeps the visible tab
 selected. It publishes the layout and new location together. A companion slot
 that already points to the run can focus it in the claimed workspace.
 
-Run `corvid attach --agent claude -- [CLI arguments]` to start the Claude Code
+Run `corvid attach -- claude [CLI arguments]` to start the Claude Code
 executable from the daemon's PATH in a dedicated PTY. The arguments after `--`
 go directly to the provider. `corvid control agents` lists the resulting run and
 terminal IDs with their observed process state. The Protobuf inventory includes
@@ -257,8 +257,8 @@ Claude Code and Codex can run in separate tabs of the same workspace. Detach
 between the following commands, then use Ctrl-] followed by n or p to switch tabs.
 
 ```sh
-corvid attach --new-tab Claude --agent claude
-corvid attach --new-tab Codex --agent codex
+corvid attach --new-tab Claude -- claude
+corvid attach --new-tab Codex -- codex
 ```
 
 See [provider qualification](../qualification/providers.md) for coverage and
@@ -456,8 +456,8 @@ shell after updating the daemon so the shell receives the command wrappers.
 Bash and Zsh keep the two command names connected when a login profile
 prepends another directory to PATH. Other shells use the private PATH
 directory directly. An absolute path or an alias that runs the executable
-directly bypasses the wrappers. The explicit `corvid attach --agent claude`
-and `corvid attach --agent codex` commands also load the observers for
+directly bypasses the wrappers. The explicit `corvid attach -- claude`
+and `corvid attach -- codex` commands also load the observers for
 qualified releases.
 
 A provider `Stop` observation means a response was observed. Other hooks or

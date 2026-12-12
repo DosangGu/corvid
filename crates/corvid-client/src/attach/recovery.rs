@@ -16,7 +16,6 @@ pub(super) fn can_use_saved_focus(options: &AttachOptions) -> bool {
         && options.tab.is_none()
         && options.pane.is_none()
         && options.launch.is_none()
-        && options.agent.is_none()
         && !options.restore_cwd
         && options.new_workspace.is_none()
         && options.workspace_directory.is_none()

@@ -217,10 +217,10 @@ pub(crate) fn leading_subcommand(
     None
 }
 
-/// Dispatch daemon subprocesses and Linux agent helpers before opening a GUI.
+/// Dispatch daemon subprocesses before opening a GUI.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn run_daemon_helper() -> Option<ExitCode> {
-    if let Some(code) = daemon_bootstrap::legacy_helper() {
+    if let Some(code) = daemon_bootstrap::terminal_host_helper() {
         return Some(code);
     }
 
@@ -232,7 +232,7 @@ pub fn run_daemon_helper() -> Option<ExitCode> {
 
 pub fn run() -> ExitCode {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    if let Some(code) = daemon_bootstrap::legacy_helper() {
+    if let Some(code) = daemon_bootstrap::terminal_host_helper() {
         return code;
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
