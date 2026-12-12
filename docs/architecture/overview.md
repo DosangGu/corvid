@@ -210,7 +210,7 @@ with an SDK. Names such as `corvid agent launch` are provisional. Interactive TU
 Desktop clients also provide an **Agent Launcher** (`Ctrl+] a`) that starts a supported
 provider directly as a managed PTY in a new tab, split pane, or empty pane, while
 preserving the ordinary shell/CLI launch path (`claude`, `codex`, `agy`,
-`corvid attach --agent`) as a separate workflow.
+`corvid attach -- <program>`) as a separate workflow.
 
 An inherited launch token associates events with a terminal/process family, **not with
 whichever run currently occupies the pane**. The adapter resolves provider session,

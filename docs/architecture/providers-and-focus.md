@@ -50,9 +50,9 @@ per-CLI hook configuration.
 - Exact focus (`FocusAgent`) targets a live `terminal_id` / `agent_run_id`
   resolved by the daemon coordinator and verified against the client's
   `binding_revision`.
-- Direct launchers (`corvid attach --agent <claude|codex|agy>` and the TUI/GUI
-  agent launcher) resolve the provider executable on `PATH` and spawn it in a
-  new pane/tab without injecting hook settings or wrapper scripts.
+- Direct launchers (`corvid attach -- <program>` and the plugin-provided TUI/GUI
+  launcher) resolve the program on `PATH` and spawn it in a new pane/tab without
+  injecting hook settings or wrapper scripts.
 
 
 ## 10. Exact focus and local terminal registration

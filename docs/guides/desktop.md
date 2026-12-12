@@ -383,8 +383,8 @@ in Desktop. See the
 For native Windows process observation, launch the agent in a new Corvid tab:
 
 ```powershell
-corvid attach --new-tab Codex --agent codex
-corvid attach --new-tab Claude --agent claude
+corvid attach --new-tab Codex -- codex
+corvid attach --new-tab Claude -- claude
 ```
 
 The daemon resolves `codex.exe` or `claude.exe` on its PATH. The Deck can

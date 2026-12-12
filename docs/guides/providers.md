@@ -10,8 +10,8 @@ Corvid observes AI coding agents and interactive terminal tools directly through
 standard **terminal OSC escape sequences** on every live PTY — no provider
 hooks, shell wrappers, or separate collector sockets are required.
 
-Any program running inside a Corvid PTY (launched via `corvid attach --agent`,
-the TUI/Desktop agent launcher, or typed directly in a shell) automatically
+Any program running inside a Corvid PTY (launched via `corvid attach -- <program>`,
+a plugin-provided TUI/Desktop launcher, or typed directly in a shell) automatically
 surfaces in `Snapshot`, `corvid-companion`, **Agent Deck**, **Corvid Desktop**,
 and the **TUI** as soon as it emits supported OSC status or notification
 sequences.
@@ -90,14 +90,13 @@ ESC ] 7577 ; pid=<pid>:time=<unix>:argv=<b64_arg0>,<b64_arg1>:cwd=<b64_cwd>:mac=
   [Native OSC Policy & OSC 7577](../architecture/osc-policy.md) for the full
   contract.
 
-## Direct Agent Launchers
+## Direct Launchers
 
-`corvid attach --agent <claude|codex|agy>` and the TUI/Desktop agent launcher
-remain available as convenient direct launchers:
+`corvid attach -- <program>` and the `corvid.ai-agents` TUI/Desktop launcher
+(`Ctrl+] a`) start the requested binary in a new tab or pane:
 
-- Resolves `claude`, `codex`, or `agy` from the daemon's `PATH`.
-- Opens a new tab/pane running that binary directly with its provider label —
-  without injecting `--settings`, `hooks.json`, shell wrappers, or environment
-  overrides.
+- Resolves the program from the daemon's `PATH`.
+- Opens a new tab/pane running that binary directly — without injecting
+  `--settings`, `hooks.json`, shell wrappers, or environment overrides.
 - When the launched process exits, the run retires cleanly while the pane/tab
   lifecycle follows normal terminal rules.
