@@ -137,6 +137,11 @@ impl MonitorSettings {
         self
     }
 
+    #[cfg(windows)]
+    pub fn pipe_instance(&self) -> &str {
+        &self.pipe_instance
+    }
+
     pub fn state_dir(&self) -> &std::path::Path {
         &self.state
     }
