@@ -6,7 +6,7 @@ use super::{
     EntityKey, HISTORY_CAPABILITY, MAX_CHUNK_ENTITIES, MAX_HISTORICAL_RUNS, MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_CHUNKS, validate,
 };
-use crate::session::valid_id;
+use crate::framing::session::valid_id;
 use crate::wire::envelope::Body;
 use crate::wire::{
     EntityKind, Envelope, HistoricalRun, SnapshotChunk, SnapshotDelta, SnapshotEntity,

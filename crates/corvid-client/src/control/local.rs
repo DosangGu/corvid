@@ -44,7 +44,7 @@ pub async fn agents(runtime: &Path) -> Result<AgentList> {
         Err(error) => return Err(error),
     }
 
-    let snapshot = crate::snapshot(runtime).await?;
+    let snapshot = super::snapshot::snapshot(runtime).await?;
     let agents = snapshot
         .snapshot()
         .entities()

@@ -4,15 +4,9 @@ use corvid_protocol::wire::{TerminalHistory, WheelEncoding};
 #[cfg(test)]
 use corvid_protocol::{TERMINAL_HISTORY_MAX_BYTES, TERMINAL_HISTORY_MAX_ROWS};
 
-#[cfg(test)]
-mod benchmark;
 mod ghostty;
-#[cfg(test)]
-mod ghostty_qualification;
-mod history;
 pub mod input;
 pub mod mouse;
-mod reply_filter;
 mod sgr;
 pub mod shell;
 mod snapshot;
