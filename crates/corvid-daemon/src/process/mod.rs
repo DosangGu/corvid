@@ -11,9 +11,11 @@ mod inspection;
 mod native;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::*;
+use unix::Stat;
+#[cfg(target_os = "linux")]
+use unix::environment_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use unix::{Stat, environment_path};
+pub(crate) use unix::*;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
