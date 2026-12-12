@@ -86,7 +86,8 @@ def competing_desktop(ui, cli, desktop, root, env, log):
             [cli, "control", "ping"], env=env, capture_output=True, timeout=5
         ).returncode == 0, daemon)
         processes.callback(monitor_fixture.stop, cli, state, env)
-        other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log, children=True))
+        other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log,
+                                                children=(os.name != "nt")))
         wait_for("competing Desktop window", lambda: ui.window(other.pid), other)
         yield other
 
@@ -142,7 +143,8 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                 command = [desktop, "--state-dir", state]
                 if os.name == "nt":
                     command += ["--pipe-instance", uuid4().hex]
-                app = processes.enter_context(running(command, env, root, log, children=True))
+                app = processes.enter_context(running(command, env, root, log,
+                                                      children=(os.name != "nt")))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 reader, epoch = monitor_fixture.ready(cli, state, env)
                 if case == "desktop-paste":

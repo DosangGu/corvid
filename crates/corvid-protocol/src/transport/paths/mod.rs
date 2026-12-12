@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+#[cfg(any(test, not(target_os = "macos")))]
+use anyhow::Context;
+use anyhow::Result;
 use uuid::Uuid;
 
 #[cfg(test)]

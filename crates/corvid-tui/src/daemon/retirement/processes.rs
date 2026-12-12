@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use async_process::windows::CommandExt;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 

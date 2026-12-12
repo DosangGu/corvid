@@ -58,7 +58,7 @@ guard CGPreflightPostEventAccess() else {
 if command == "click-status" {
     guard let window = visibleWindows().first(where: {
         ($0[kCGWindowOwnerPID as String] as? Int) == pid
-            && ($0[kCGWindowLayer as String] as? Int) == NSWindow.Level.status.rawValue
+            && ($0[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.statusWindow))
     }), let bounds = window[kCGWindowBounds as String] as? [String: Any],
        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
         fail("Fixture Agent Deck status item is not visible")
@@ -70,7 +70,7 @@ if command == "click-status" {
             fail("Could not create macOS mouse event")
         }
         event.setIntegerValueField(.mouseEventClickState, value: 1)
-        event.post(tap: .cghidEventTap)
+        event.post(tap: CGEventTapLocation.cghidEventTap)
     }
     exit(0)
 }

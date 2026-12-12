@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::signal::UiSignal;
+use uuid::Uuid;
 
 #[test]
 fn each_toast_callback_keeps_its_original_notice() -> Result<()> {
