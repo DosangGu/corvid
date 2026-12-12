@@ -394,7 +394,16 @@ corvid restore --workspace WORKSPACE_ID
 corvid restore --workspace WORKSPACE_ID --pane PANE_ID --retry
 ```
 
-Ordinary TUI startup and Desktop workspace or window recovery resume a verified
+On daemon startup after an unplanned crash or OS reboot, `corvidd` automatically
+attempts to restore eligible empty panes in the background (4 at a time),
+applying a persisted crash-loop circuit breaker: if a pane is auto-restored
+more than twice within 60 seconds, further automatic launches pause with
+`AutoRestorePaused` until fresh session metadata is observed or you run an
+explicit retry (`corvid restore --retry` or Desktop **Retry**). Configure
+startup behavior with `CORVID_AUTO_RESTORE=all|osc7577|off` (default `all`) or
+disable it with `--no-auto-restore`.
+
+Ordinary TUI startup and Desktop workspace or window recovery also resume a verified
 saved conversation in the selected empty pane. The daemon returns the exact pane
 and its status through `attach.recovery.v1` before allocating a terminal. The
 client requests resume for that pane. If recovery fails or is unavailable, the

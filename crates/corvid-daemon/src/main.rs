@@ -27,6 +27,9 @@ mod cli {
         state_dir: Option<PathBuf>,
         #[arg(long, global = true, hide = true)]
         autostarted: bool,
+        /// Disable automatic restoration of saved sessions on daemon startup.
+        #[arg(long, global = true)]
+        no_auto_restore: bool,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, global = true, hide = true)]
         inherit_terminfo: bool,
@@ -98,7 +101,12 @@ mod cli {
                 let _ = options.inherit_terminfo;
                 let runtime = corvid_client::runtime_path(runtime)?;
                 let state = daemon_control::state_path(options.state_dir)?;
-                command::run_foreground(&runtime, &state, options.autostarted)
+                let policy = if options.no_auto_restore {
+                    corvid_daemon::AutoRestorePolicy::Off
+                } else {
+                    corvid_daemon::AutoRestorePolicy::from_env()
+                };
+                command::run_foreground_with_policy(&runtime, &state, options.autostarted, policy)
             }
             Some(Command::EnsureDaemon {
                 #[cfg(windows)]

@@ -94,7 +94,12 @@ fn confirm_install() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn foreground(runtime: &Path, state: &Path, autostarted: bool) -> Result<u32> {
+pub(super) fn foreground(
+    runtime: &Path,
+    state: &Path,
+    autostarted: bool,
+    no_auto_restore: bool,
+) -> Result<u32> {
     let mut args = vec![
         OsString::from("daemon"),
         OsString::from("--runtime-dir"),
@@ -104,6 +109,9 @@ pub(super) fn foreground(runtime: &Path, state: &Path, autostarted: bool) -> Res
     ];
     if autostarted {
         args.push("--autostarted".into());
+    }
+    if no_auto_restore {
+        args.push("--no-auto-restore".into());
     }
     forward_cli(args)
 }

@@ -38,10 +38,25 @@ pub fn run_helper() -> Option<ExitCode> {
 
 /// Serve a runtime until it stops or receives an OS shutdown signal.
 pub fn run_foreground(runtime: &Path, state: &Path, autostarted: bool) -> Result<()> {
+    run_foreground_with_policy(
+        runtime,
+        state,
+        autostarted,
+        crate::AutoRestorePolicy::from_env(),
+    )
+}
+
+/// Serve a runtime with an explicit startup [`crate::AutoRestorePolicy`].
+pub fn run_foreground_with_policy(
+    runtime: &Path,
+    state: &Path,
+    autostarted: bool,
+    auto_restore: crate::AutoRestorePolicy,
+) -> Result<()> {
     let executor = compio::runtime::Runtime::new()?;
     executor.block_on(async {
         let (stop, stopped) = corvid_async::oneshot::channel::<()>();
-        let daemon = crate::serve_daemon(runtime, state, autostarted, async move {
+        let daemon = crate::serve_daemon(runtime, state, autostarted, auto_restore, async move {
             let _ = stopped.await;
         });
         let mut daemon = std::pin::pin!(daemon);

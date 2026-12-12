@@ -84,8 +84,11 @@ Corvid implements the Program Resume Protocol (`OSC 7577`, rev 0.6) natively acr
 
 ### 5.4 Persistence & Shell-Free Restoration
 
-- Persisted in `state.json` under the backward-compatible schema v5 `program_resumes` map (`argv`, `cwd`, `cwd_required`, `owner_uid`, `reported_unix_secs`, `provider_id`).
-- Restored via the existing interactive restore protocol (`workspace.restore_agents.v1` / `attach.recovery.v1`), `corvid restore`, Desktop empty-pane restore buttons, or plugin `action.restore_session`:
+- Persisted in `state.json` under the backward-compatible schema v5 `program_resumes` map (`argv`, `cwd`, `cwd_required`, `owner_uid`, `reported_unix_secs`, `provider_id`), alongside `auto_restore_guards` for crash-loop protection.
+- **Daemon startup auto-restore**: On unplanned daemon restart or OS reboot (whenever panes are empty after `handoff::recover`), `corvidd` automatically attempts to restore eligible empty panes in bounded concurrent batches (4 at a time), prioritizing authenticated `OSC 7577` over verified `SavedSession`:
+  - **Policy control**: `CORVID_AUTO_RESTORE` accepts `all` (default), `osc7577` (restore only `OSC 7577` panes), or `off`; `corvid daemon --no-auto-restore` / `corvidd --no-auto-restore` disables startup auto-restore while keeping client on-demand recovery active.
+  - **Crash-loop circuit breaker**: Before spawning any child process, the daemon flushes `auto_restore_guards` (`last_attempt_unix_secs`, `consecutive_attempts`) to `state.json`. If a pane is auto-restored more than 2 times within 60 seconds, automatic launch pauses with `AutoRestorePaused` until fresh session metadata arrives or the user triggers an explicit Retry (`corvid restore --retry` or Desktop **Retry**).
+- Restored via startup auto-restore or the existing interactive restore protocol (`workspace.restore_agents.v1` / `attach.recovery.v1`), `corvid restore`, Desktop empty-pane restore buttons, or plugin `action.restore_session`:
   - Rejects mismatched `owner_uid` or root execution.
   - Enforces `cwd_required` (`need=cwd`): if the saved directory no longer exists, restoration fails cleanly with `ResumeDirectoryUnavailable` instead of falling back to another directory.
   - Executes `argv[0]` directly with `argv[1..]` **without invoking a shell** (`/bin/sh -c` is never used). Bare command names resolve via the user's probed shell `PATH` (`Launch.use_shell_env`) so arguments containing shell metacharacters are always passed literally.

@@ -51,6 +51,23 @@ mod native {
         autostarted: bool,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
+        run_with_policy(
+            runtime_path,
+            state_path,
+            autostarted,
+            crate::AutoRestorePolicy::from_env(),
+            shutdown,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_policy(
+        runtime_path: &Path,
+        state_path: &Path,
+        autostarted: bool,
+        auto_restore: crate::AutoRestorePolicy,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
         let runtime_path = runtime_path.to_owned();
         let state_path = state_path.to_owned();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -62,10 +79,11 @@ mod native {
                 let result = Runtime::new()
                     .map_err(anyhow::Error::from)
                     .and_then(|executor| {
-                        executor.block_on(crate::run_native(
+                        executor.block_on(crate::run_native_with_policy(
                             &runtime_path,
                             &state_path,
                             autostarted,
+                            auto_restore,
                             async move {
                                 let _ = stopped.await;
                             },
@@ -107,6 +125,10 @@ impl Task {
 
     pub(crate) async fn finish(self) -> Result<()> {
         join_result(self.0).await
+    }
+
+    pub(crate) async fn cancel(self) {
+        let _ = self.0.cancel().await;
     }
 }
 

@@ -28,13 +28,21 @@ pub async fn run_with_options(
     autostarted: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    return crate::executor::run(runtime_path, state_path, autostarted, shutdown).await;
+    return crate::executor::run_with_policy(
+        runtime_path,
+        state_path,
+        autostarted,
+        crate::AutoRestorePolicy::from_env(),
+        shutdown,
+    )
+    .await;
 }
 
 pub(crate) async fn serve_daemon(
     runtime_path: &Path,
     state_path: &Path,
     autostarted: bool,
+    auto_restore: crate::AutoRestorePolicy,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let runtime = StateDirectory::create_all(runtime_path)?;
@@ -64,6 +72,15 @@ pub(crate) async fn serve_daemon(
         Arc::clone(&workspaces),
     )
     .await;
+    let mut auto_restore_task = (auto_restore != crate::AutoRestorePolicy::Off).then(|| {
+        let workspaces = Arc::clone(&workspaces);
+        let metadata = metadata.clone();
+        crate::executor::spawn(async move {
+            workspaces
+                .auto_restore_on_startup(auto_restore, metadata)
+                .await;
+        })
+    });
     let upgrade_pipe = if autostarted {
         Some(Listener::bind(&runtime, DaemonPipe::Upgrade)?)
     } else {
@@ -85,6 +102,9 @@ pub(crate) async fn serve_daemon(
             _ = controls.join_next() if !controls.is_empty() => {}
             _ = clients.join_next() if !clients.is_empty() => {}
             request = &mut incoming_upgrade => {
+                if let Some(task) = auto_restore_task.take() {
+                    task.cancel().await;
+                }
                 let preserve = request.preserve_terminals;
                 let prepare = async {
                     handoff::prepare(runtime_path, &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
@@ -131,6 +151,9 @@ pub(crate) async fn serve_daemon(
                 }
             }
         }
+    }
+    if let Some(task) = auto_restore_task.take() {
+        task.cancel().await;
     }
     if let Some(plugins) = plugins {
         plugins.shutdown().await;

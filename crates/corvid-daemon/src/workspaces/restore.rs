@@ -1,19 +1,27 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{
     AgentRestoreMode, PaneRestoreResult, PaneRestoreStatus, ProgramResumeInfo, RestoreWorkspace,
     WorkspaceRestored,
 };
+use futures_util::future::join_all;
 use uuid::Uuid;
 
 use super::{Launch, ProtocolFault, Registry, Reply, Workspaces};
+use crate::AutoRestorePolicy;
 use crate::executor::{blocking, spawn};
-use crate::metadata::{SavedProgramResume, SavedSession};
+use crate::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume, SavedSession};
 use crate::projection;
 use crate::provider_registry::ProviderRegistry;
 use crate::terminal::TerminalHandle;
+
+const AUTO_RESTORE_MAX_CONCURRENT: usize = 4;
+const AUTO_RESTORE_CRASH_WINDOW_SECS: u64 = 60;
+const AUTO_RESTORE_MAX_RAPID_ATTEMPTS: u32 = 2;
+const AUTO_RESTORE_REQUEST_ID: &str = "daemon-startup-auto-restore";
 
 pub(super) struct Attempt {
     request: String,
@@ -78,6 +86,9 @@ impl Workspaces {
                         _ => false,
                     };
                 if start {
+                    if mode == AgentRestoreMode::Retry {
+                        registry.metadata.clear_auto_restore_guard(location.pane);
+                    }
                     let resume_info = result.resume_info.clone();
                     let prepared = registry
                         .check_not_closing(location)
@@ -188,6 +199,209 @@ impl Workspaces {
                 }
             })
             .await;
+    }
+
+    /// Automatically restores eligible empty panes at daemon startup when
+    /// permitted by `policy`, using a persisted crash-loop circuit breaker so
+    /// repeated rapid daemon crashes pause automatic launching.
+    pub(crate) async fn auto_restore_on_startup(
+        &self,
+        policy: AutoRestorePolicy,
+        metadata_view: MetadataView,
+    ) {
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        self.auto_restore_on_startup_at(policy, metadata_view, now_unix_secs)
+            .await;
+    }
+
+    async fn auto_restore_on_startup_at(
+        &self,
+        policy: AutoRestorePolicy,
+        mut metadata_view: MetadataView,
+        now_unix_secs: u64,
+    ) {
+        if policy == AutoRestorePolicy::Off {
+            return;
+        }
+
+        // Phase 1: collect eligible empty panes and evaluate crash-loop guards.
+        let candidates: Vec<(Location, AutoRestoreGuard, Option<ProgramResumeInfo>)> = self
+            .transaction(move |registry, _| {
+                registry.sweep();
+                let layout = registry.metadata.layout();
+                let mut candidates = Vec::new();
+                for location in layout.locations() {
+                    if registry.has_live_at(location)
+                        || registry.restores.contains_key(&location.pane)
+                    {
+                        continue;
+                    }
+                    let saved_program = registry
+                        .metadata
+                        .saved_program_resume(location.pane)
+                        .filter(SavedProgramResume::matches_current_user);
+                    let saved_session = (policy == AutoRestorePolicy::All)
+                        .then(|| registry.metadata.saved_session(location.pane))
+                        .flatten()
+                        .filter(|saved| saved.summary(registry.agents.providers()).is_some());
+                    if saved_program.is_none() && saved_session.is_none() {
+                        continue;
+                    }
+                    let resume_info = saved_program
+                        .as_ref()
+                        .map(SavedProgramResume::summary)
+                        .or_else(|| {
+                            saved_session
+                                .as_ref()
+                                .and_then(|saved| saved.summary(registry.agents.providers()))
+                        });
+                    let guard = registry
+                        .metadata
+                        .auto_restore_guard(location.pane)
+                        .unwrap_or_default();
+                    let within_window = guard.last_attempt_unix_secs > 0
+                        && now_unix_secs.saturating_sub(guard.last_attempt_unix_secs)
+                            <= AUTO_RESTORE_CRASH_WINDOW_SECS;
+                    if within_window && guard.consecutive_attempts >= AUTO_RESTORE_MAX_RAPID_ATTEMPTS
+                    {
+                        registry.restores.insert(
+                            location.pane,
+                            Attempt {
+                                request: AUTO_RESTORE_REQUEST_ID.to_owned(),
+                                result: failed_with_info(
+                                    location,
+                                    ProtocolFault::new(
+                                        "AutoRestorePaused",
+                                        "automatic restore paused after repeated rapid restarts; use Restore / retry to launch manually",
+                                    ),
+                                    resume_info,
+                                ),
+                            },
+                        );
+                        continue;
+                    }
+                    let next_guard = AutoRestoreGuard {
+                        last_attempt_unix_secs: now_unix_secs,
+                        consecutive_attempts: if within_window {
+                            guard.consecutive_attempts.saturating_add(1)
+                        } else {
+                            1
+                        },
+                    };
+                    candidates.push((location, next_guard, resume_info));
+                }
+                candidates
+            })
+            .await;
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Phase 2: persist crash-loop guards to disk BEFORE spawning any child process.
+        let guard_pairs: Vec<(Uuid, AutoRestoreGuard)> = candidates
+            .iter()
+            .map(|(location, guard, _)| (location.pane, guard.clone()))
+            .collect();
+        self.metadata.record_auto_restore_attempts(&guard_pairs);
+        match crate::executor::time::timeout(
+            corvid_protocol::COMMAND_TIMEOUT,
+            metadata_view.wait_saved(),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "corvid daemon: skipping startup auto-restore because metadata failed to save"
+                );
+                return;
+            }
+            Err(_) => {
+                eprintln!(
+                    "corvid daemon: skipping startup auto-restore because metadata save timed out"
+                );
+                return;
+            }
+        }
+
+        // Phase 3: restore eligible panes in bounded concurrent batches.
+        for chunk in candidates.chunks(AUTO_RESTORE_MAX_CONCURRENT) {
+            let chunk_locations: Vec<(Location, Option<ProgramResumeInfo>)> = chunk
+                .iter()
+                .map(|(location, _, resume_info)| (*location, resume_info.clone()))
+                .collect();
+            let batch: Vec<(
+                Location,
+                TerminalHandle,
+                Launch,
+                bool,
+                Option<ProgramResumeInfo>,
+            )> = self
+                .transaction(move |registry, workspaces| {
+                    let mut batch = Vec::new();
+                    for (location, resume_info) in chunk_locations {
+                        if registry.has_live_at(location)
+                            || registry.restores.contains_key(&location.pane)
+                        {
+                            continue;
+                        }
+                        let saved_session = (policy == AutoRestorePolicy::All)
+                            .then(|| registry.metadata.saved_session(location.pane))
+                            .flatten();
+                        let prepared = registry
+                            .check_not_closing(location)
+                            .and_then(|()| {
+                                prepare_pane_launch(
+                                    registry.metadata.saved_program_resume(location.pane),
+                                    saved_session,
+                                    registry.agents.providers(),
+                                )
+                            })
+                            .and_then(|(launch, cwd_required)| {
+                                workspaces
+                                    .reserve_slot(registry, location, true)
+                                    .map(|terminal| (launch, cwd_required, terminal))
+                            });
+                        match prepared {
+                            Ok((launch, cwd_required, terminal)) => {
+                                registry.restores.insert(
+                                    location.pane,
+                                    Attempt {
+                                        request: AUTO_RESTORE_REQUEST_ID.to_owned(),
+                                        result: pane_result_with_info(
+                                            location,
+                                            PaneRestoreStatus::Starting,
+                                            resume_info.clone(),
+                                        ),
+                                    },
+                                );
+                                batch.push((location, terminal, launch, cwd_required, resume_info));
+                            }
+                            Err(error) => {
+                                registry.restores.insert(
+                                    location.pane,
+                                    Attempt {
+                                        request: AUTO_RESTORE_REQUEST_ID.to_owned(),
+                                        result: failed_with_info(location, error, resume_info),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    batch
+                })
+                .await;
+
+            join_all(batch.into_iter().map(
+                |(location, terminal, launch, cwd_required, resume_info)| {
+                    self.run_restore(location, terminal, launch, cwd_required, resume_info)
+                },
+            ))
+            .await;
+        }
     }
 }
 
@@ -1401,6 +1615,304 @@ mod tests {
         let expected_pwd = std::fs::canonicalize(&work_dir)?;
         let expected_lines = format!("{}\n--session\nlive-pty-ok\n", expected_pwd.display());
         assert_eq!(recorded, expected_lines);
+
+        workspaces.shutdown().await?;
+        drop(store_task);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_restore_policy_parses_env_values() {
+        assert_eq!(AutoRestorePolicy::parse("0"), Some(AutoRestorePolicy::Off));
+        assert_eq!(
+            AutoRestorePolicy::parse("false"),
+            Some(AutoRestorePolicy::Off)
+        );
+        assert_eq!(
+            AutoRestorePolicy::parse(" OFF "),
+            Some(AutoRestorePolicy::Off)
+        );
+        assert_eq!(
+            AutoRestorePolicy::parse("osc7577"),
+            Some(AutoRestorePolicy::Osc7577Only)
+        );
+        assert_eq!(
+            AutoRestorePolicy::parse("OSC7577"),
+            Some(AutoRestorePolicy::Osc7577Only)
+        );
+        assert_eq!(AutoRestorePolicy::parse("1"), Some(AutoRestorePolicy::All));
+        assert_eq!(
+            AutoRestorePolicy::parse("true"),
+            Some(AutoRestorePolicy::All)
+        );
+        assert_eq!(
+            AutoRestorePolicy::parse("all"),
+            Some(AutoRestorePolicy::All)
+        );
+        assert_eq!(AutoRestorePolicy::parse("unknown"), None);
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn daemon_startup_auto_restores_osc_7577_and_trips_crash_loop_circuit_breaker()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir_in(
+            std::env::home_dir().ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?,
+        )?;
+        let runtime_dir = root.path().join("runtime");
+        let state_dir = root.path().join("state");
+        let work_dir = root.path().join("work");
+        let counter_file = root.path().join("runs.log");
+        let script = root.path().join("auto-agent");
+        std::fs::create_dir_all(&work_dir)?;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'run\\n' >> '{}'\nsleep 10\n",
+                counter_file.display()
+            ),
+        )?;
+        let mut perms = std::fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms)?;
+
+        // Boot 1: persist an OSC 7577 pane in state.json.
+        let (ws_id, pane_id) = {
+            let directory = StateDirectory::create_all(&state_dir)?;
+            let lock = directory.lock_storage()?;
+            let (mut view, metadata, store_task) = metadata::start(directory, lock)?;
+            let layout = Layout::empty_terminal();
+            let loc = layout.primary().unwrap();
+            metadata.update(Some(Arc::new(layout)), std::iter::empty());
+            metadata.observe_program_resume(
+                loc,
+                Some(SavedProgramResume {
+                    argv: vec![script.to_str().unwrap().to_owned()],
+                    cwd: Some(work_dir.to_str().unwrap().to_owned()),
+                    cwd_required: true,
+                    owner_uid: Some(nix::unistd::geteuid().as_raw()),
+                    reported_unix_secs: 1_795_543_200,
+                    provider_id: None,
+                }),
+            );
+            assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
+            drop(metadata);
+            drop(view);
+            timeout(Duration::from_secs(5), store_task.finish()).await??;
+            (loc.workspace, loc.pane)
+        };
+
+        let run_daemon_boot = async |expected_runs: usize| -> anyhow::Result<()> {
+            let (stop_tx, stop_rx) = corvid_async::oneshot::channel::<()>();
+            let rt = runtime_dir.clone();
+            let st = state_dir.clone();
+            let daemon = corvid_async::task::spawn(async move {
+                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::All, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let count = std::fs::read_to_string(&counter_file)
+                    .map(|text| text.lines().count())
+                    .unwrap_or(0);
+                if count >= expected_runs && corvid_client::ping(&runtime_dir).await.is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for auto-restore run #{expected_runs} (got {count})"
+                );
+                sleep(Duration::from_millis(25)).await;
+            }
+            drop(stop_tx);
+            timeout(Duration::from_secs(10), daemon).await???;
+            Ok(())
+        };
+
+        // Boot 2 (attempt 1) & Boot 3 (attempt 2): both auto-restore cleanly.
+        run_daemon_boot(1).await?;
+        run_daemon_boot(2).await?;
+
+        // Boot 4 (3rd rapid boot within 60s): circuit breaker trips -> AutoRestorePaused.
+        {
+            let (stop_tx, stop_rx) = corvid_async::oneshot::channel::<()>();
+            let rt = runtime_dir.clone();
+            let st = state_dir.clone();
+            let daemon = corvid_async::task::spawn(async move {
+                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::All, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while corvid_client::ping(&runtime_dir).await.is_err() {
+                assert!(std::time::Instant::now() < deadline, "daemon did not start");
+                sleep(Duration::from_millis(25)).await;
+            }
+
+            let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir.clone());
+            let mut client = endpoint
+                .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
+                .await?;
+            let inspected = loop {
+                let reply = client
+                    .restore_workspace(RestoreWorkspace {
+                        workspace_id: ws_id.to_string(),
+                        pane_id: Some(pane_id.to_string()),
+                        mode: AgentRestoreMode::Inspect as i32,
+                    })
+                    .await?;
+                if reply.panes[0].status() == PaneRestoreStatus::Failed {
+                    break reply;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected AutoRestorePaused status, got {:?}",
+                    reply.panes[0]
+                );
+                sleep(Duration::from_millis(25)).await;
+            };
+            assert_eq!(
+                inspected.panes[0].error.as_ref().unwrap().code,
+                "AutoRestorePaused"
+            );
+            assert_eq!(std::fs::read_to_string(&counter_file)?.lines().count(), 2);
+
+            // Explicit Retry clears the circuit breaker and launches run #3.
+            let _ = client
+                .restore_workspace(RestoreWorkspace {
+                    workspace_id: ws_id.to_string(),
+                    pane_id: Some(pane_id.to_string()),
+                    mode: AgentRestoreMode::Retry as i32,
+                })
+                .await?;
+            while std::fs::read_to_string(&counter_file)?.lines().count() < 3 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "manual Retry did not launch after AutoRestorePaused"
+                );
+                sleep(Duration::from_millis(25)).await;
+            }
+
+            drop(client);
+            drop(stop_tx);
+            timeout(Duration::from_secs(10), daemon).await???;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn daemon_startup_auto_restore_respects_off_and_osc7577_only_policies()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir_in(
+            std::env::home_dir().ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?,
+        )?;
+        let state_dir = root.path().join("state");
+        let work_dir = root.path().join("work");
+        let osc_script = root.path().join("osc-agent");
+        std::fs::create_dir_all(&work_dir)?;
+        std::fs::write(&osc_script, "#!/bin/sh\nsleep 10\n")?;
+        let mut perms = std::fs::metadata(&osc_script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&osc_script, perms)?;
+
+        let providers = ProviderRegistry::with_extra_descriptors(vec![ProviderDescriptor {
+            id: ProviderId::parse("mock-sleep").unwrap(),
+            display_name: "Mock Sleep".to_owned(),
+            osc_app_names: vec!["mock-sleep".to_owned()],
+            command_names: vec!["sleep".to_owned()],
+            launchable: true,
+            icon_hint: None,
+            accent_color: None,
+            launch_args: Vec::new(),
+            resume_args: vec!["{session_id}".to_owned()],
+        }]);
+
+        let directory = StateDirectory::create_all(&state_dir)?;
+        let lock = directory.lock_storage()?;
+        let (view, metadata, store_task) = metadata::start(directory, lock)?;
+        let mut layout = Layout::empty_terminal();
+        let osc_pane = layout.primary().unwrap();
+        let session_pane = layout.add_tab(osc_pane.workspace, "Saved".into())?;
+        layout.record_cwd(
+            session_pane,
+            CwdObservation {
+                path: work_dir.as_os_str().as_encoded_bytes().to_vec(),
+                source: CwdSource::LaunchDirectory,
+                observed_unix_ms: 1,
+            },
+        )?;
+        metadata.update(Some(Arc::new(layout)), std::iter::empty());
+        metadata.observe_program_resume(
+            osc_pane,
+            Some(SavedProgramResume {
+                argv: vec![osc_script.to_str().unwrap().to_owned()],
+                cwd: Some(work_dir.to_str().unwrap().to_owned()),
+                cwd_required: true,
+                owner_uid: Some(nix::unistd::geteuid().as_raw()),
+                reported_unix_secs: 1_795_543_200,
+                provider_id: None,
+            }),
+        );
+        metadata.observe_provider_session(
+            session_pane,
+            Some((ProviderId::parse("mock-sleep").unwrap(), "10".into())),
+        );
+
+        let workspaces = Workspaces::with_providers(metadata, providers);
+
+        // Policy::Off leaves both panes empty.
+        workspaces
+            .auto_restore_on_startup(AutoRestorePolicy::Off, view.clone())
+            .await;
+        let after_off = workspaces
+            .restore_workspace(
+                &RestoreWorkspace {
+                    workspace_id: osc_pane.workspace.to_string(),
+                    pane_id: None,
+                    mode: AgentRestoreMode::Inspect as i32,
+                },
+                "inspect-off",
+            )
+            .await?;
+        assert!(
+            after_off
+                .panes
+                .iter()
+                .all(|pane| pane.status() == PaneRestoreStatus::Available)
+        );
+
+        // Policy::Osc7577Only restores only the OSC 7577 pane and leaves SavedSession Available.
+        workspaces
+            .auto_restore_on_startup(AutoRestorePolicy::Osc7577Only, view)
+            .await;
+        let after_osc = workspaces
+            .restore_workspace(
+                &RestoreWorkspace {
+                    workspace_id: osc_pane.workspace.to_string(),
+                    pane_id: None,
+                    mode: AgentRestoreMode::Inspect as i32,
+                },
+                "inspect-osc-only",
+            )
+            .await?;
+        let status_for = |pane_id: Uuid| {
+            after_osc
+                .panes
+                .iter()
+                .find(|p| p.location.as_ref().unwrap().pane_id == pane_id.to_string())
+                .unwrap()
+                .status()
+        };
+        assert_eq!(status_for(osc_pane.pane), PaneRestoreStatus::Resumed);
+        assert_eq!(status_for(session_pane.pane), PaneRestoreStatus::Available);
 
         workspaces.shutdown().await?;
         drop(store_task);

@@ -47,10 +47,22 @@ struct Stored {
     resumes: Arc<BTreeMap<Uuid, SavedSession>>,
     #[serde(default, skip_serializing_if = "is_empty_program_resumes")]
     program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
+    #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
+    auto_restore_guards: Arc<BTreeMap<Uuid, AutoRestoreGuard>>,
 }
 
 fn is_empty_program_resumes(map: &Arc<BTreeMap<Uuid, SavedProgramResume>>) -> bool {
     map.is_empty()
+}
+
+fn is_empty_auto_restore_guards(map: &Arc<BTreeMap<Uuid, AutoRestoreGuard>>) -> bool {
+    map.is_empty()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct AutoRestoreGuard {
+    pub(crate) last_attempt_unix_secs: u64,
+    pub(crate) consecutive_attempts: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -184,6 +196,7 @@ impl Stored {
             history: Arc::new(History::default()),
             resumes: Arc::default(),
             program_resumes: Arc::default(),
+            auto_restore_guards: Arc::default(),
         }
     }
 
@@ -192,6 +205,7 @@ impl Stored {
             && Arc::ptr_eq(&self.history, &other.history)
             && Arc::ptr_eq(&self.resumes, &other.resumes)
             && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
+            && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
     }
 }
 
@@ -275,6 +289,7 @@ pub(crate) struct MetadataUpdates(
     watch::Sender<Stored>,
     watch::Sender<DisplayLayout>,
     watch::Sender<Arc<Vec<HistoricalRun>>>,
+    async_channel::Sender<()>,
 );
 
 impl MetadataUpdates {
@@ -284,6 +299,33 @@ impl MetadataUpdates {
 
     pub(crate) fn saved_program_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
         self.0.borrow().program_resumes.get(&pane).cloned()
+    }
+
+    pub(crate) fn auto_restore_guard(&self, pane: Uuid) -> Option<AutoRestoreGuard> {
+        self.0.borrow().auto_restore_guards.get(&pane).cloned()
+    }
+
+    pub(crate) fn record_auto_restore_attempts(&self, attempts: &[(Uuid, AutoRestoreGuard)]) {
+        if attempts.is_empty() {
+            return;
+        }
+        self.0.send_modify(|stored| {
+            let guards = Arc::make_mut(&mut stored.auto_restore_guards);
+            for (pane, guard) in attempts {
+                guards.insert(*pane, guard.clone());
+            }
+        });
+        let _ = self.3.try_send(());
+    }
+
+    pub(crate) fn clear_auto_restore_guard(&self, pane: Uuid) {
+        self.0.send_if_modified(|stored| {
+            if !stored.auto_restore_guards.contains_key(&pane) {
+                return false;
+            }
+            Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
+            true
+        });
     }
 
     pub(crate) fn observe_program_resume(
@@ -303,6 +345,9 @@ impl MetadataUpdates {
                         return false;
                     }
                     Arc::make_mut(&mut stored.program_resumes).insert(location.pane, next);
+                    if stored.auto_restore_guards.contains_key(&location.pane) {
+                        Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+                    }
                     changed = true;
                     true
                 }
@@ -311,6 +356,9 @@ impl MetadataUpdates {
                         return false;
                     }
                     Arc::make_mut(&mut stored.program_resumes).remove(&location.pane);
+                    if stored.auto_restore_guards.contains_key(&location.pane) {
+                        Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+                    }
                     changed = true;
                     true
                 }
@@ -347,6 +395,9 @@ impl MetadataUpdates {
             }
             if had_session {
                 Arc::make_mut(&mut stored.resumes).remove(&pane);
+            }
+            if stored.auto_restore_guards.contains_key(&pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
             }
             changed = true;
             true
@@ -418,7 +469,11 @@ impl MetadataUpdates {
             if previous == Some(&next) {
                 return false;
             }
+            let is_verified = next.verified;
             Arc::make_mut(&mut stored.resumes).insert(location.pane, next);
+            if is_verified && stored.auto_restore_guards.contains_key(&location.pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+            }
             true
         });
     }
@@ -438,7 +493,7 @@ impl MetadataUpdates {
         });
     }
 
-    fn new(updates: watch::Sender<Stored>) -> Self {
+    fn new(updates: watch::Sender<Stored>, flush: async_channel::Sender<()>) -> Self {
         let titles = Arc::new(HashMap::new());
         let (layout, history) = {
             let stored = updates.borrow();
@@ -461,6 +516,7 @@ impl MetadataUpdates {
             updates,
             watch::channel(display).0,
             watch::channel(history).0,
+            flush,
         )
     }
 
@@ -552,7 +608,8 @@ impl MetadataUpdates {
     #[cfg(test)]
     pub(crate) fn in_memory(layout: Layout) -> Self {
         let (updates, _) = watch::channel(Stored::from_layout(layout));
-        Self::new(updates)
+        let (flush, _) = async_channel::bounded(1);
+        Self::new(updates, flush)
     }
 
     pub(crate) fn layout(&self) -> Arc<Layout> {
@@ -584,6 +641,14 @@ impl MetadataUpdates {
                     .any(|pane| !panes.contains(pane))
                 {
                     Arc::make_mut(&mut stored.program_resumes)
+                        .retain(|pane, _| panes.contains(pane));
+                }
+                if stored
+                    .auto_restore_guards
+                    .keys()
+                    .any(|pane| !panes.contains(pane))
+                {
+                    Arc::make_mut(&mut stored.auto_restore_guards)
                         .retain(|pane, _| panes.contains(pane));
                 }
                 stored.layout = layout;
@@ -632,13 +697,14 @@ pub(crate) fn start(
         store.save(&stored)?;
     }
     let (updates, snapshots) = watch::channel(stored.clone());
-    let updates = MetadataUpdates::new(updates);
+    let (flush_tx, flush_rx) = async_channel::bounded(1);
+    let updates = MetadataUpdates::new(updates, flush_tx);
     let history = updates.2.subscribe();
     let (results, saved) = watch::channel(Saved {
         stored,
         succeeded: true,
     });
-    let task = executor::spawn(write_loop(store, snapshots.clone(), results));
+    let task = executor::spawn(write_loop(store, snapshots.clone(), results, flush_rx));
     Ok((
         MetadataView {
             updates: snapshots,
@@ -656,6 +722,7 @@ async fn write_loop(
     mut store: Store,
     mut updates: watch::Receiver<Stored>,
     saved: watch::Sender<Saved>,
+    flush_rx: async_channel::Receiver<()>,
 ) {
     const RETRY_BACKOFFS: [Duration; 3] = [
         Duration::from_millis(250),
@@ -678,7 +745,11 @@ async fn write_loop(
         } else if updates.changed().await.is_err() {
             return;
         }
-        crate::executor::time::sleep(DEBOUNCE).await;
+        corvid_async::select! {
+            _ = crate::executor::time::sleep(DEBOUNCE) => {}
+            _ = flush_rx.recv() => {}
+        }
+        while flush_rx.try_recv().is_ok() {}
         let stored = updates.borrow_and_update().clone();
 
         let mut retry_idx = 0usize;

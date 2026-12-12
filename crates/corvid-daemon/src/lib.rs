@@ -67,6 +67,39 @@ pub use windows::run_with_options;
 #[cfg(windows)]
 use windows::serve_daemon;
 
+/// Startup policy controlling automatic restoration of saved empty panes when
+/// the daemon starts without retaining live terminals (e.g. after a crash or OS reboot).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRestorePolicy {
+    /// Auto-restore all eligible empty panes (authenticated OSC 7577 first, then verified SavedSession).
+    #[default]
+    All,
+    /// Auto-restore only authenticated OSC 7577 panes at daemon startup.
+    Osc7577Only,
+    /// Do not auto-restore panes on daemon startup (clients still offer on-demand attach recovery).
+    Off,
+}
+
+impl AutoRestorePolicy {
+    /// Parses a `CORVID_AUTO_RESTORE` value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => Some(Self::Off),
+            "osc7577" => Some(Self::Osc7577Only),
+            "1" | "true" | "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Reads the startup auto-restore policy from `CORVID_AUTO_RESTORE`, defaulting to [`Self::All`].
+    pub fn from_env() -> Self {
+        std::env::var("CORVID_AUTO_RESTORE")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+}
+
 /// Run the daemon on the current Compio runtime. The caller owns shutdown signals.
 pub async fn run_native(
     runtime_path: &std::path::Path,
@@ -74,7 +107,32 @@ pub async fn run_native(
     autostarted: bool,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    serve_daemon(runtime_path, state_path, autostarted, shutdown).await
+    run_native_with_policy(
+        runtime_path,
+        state_path,
+        autostarted,
+        AutoRestorePolicy::from_env(),
+        shutdown,
+    )
+    .await
+}
+
+/// Run the daemon on the current Compio runtime with an explicit [`AutoRestorePolicy`].
+pub async fn run_native_with_policy(
+    runtime_path: &std::path::Path,
+    state_path: &std::path::Path,
+    autostarted: bool,
+    auto_restore: AutoRestorePolicy,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()> {
+    serve_daemon(
+        runtime_path,
+        state_path,
+        autostarted,
+        auto_restore,
+        shutdown,
+    )
+    .await
 }
 
 /// Read an existing daemon identity without creating state.
@@ -102,6 +160,7 @@ async fn serve_daemon(
     runtime_path: &Path,
     state_path: &Path,
     autostarted: bool,
+    auto_restore: AutoRestorePolicy,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let runtime = RuntimeDir::create(runtime_path)?;
@@ -136,6 +195,15 @@ async fn serve_daemon(
         Arc::clone(&workspaces),
     )
     .await;
+    let mut auto_restore_task = (auto_restore != AutoRestorePolicy::Off).then(|| {
+        let workspaces = Arc::clone(&workspaces);
+        let metadata = metadata.clone();
+        crate::executor::spawn(async move {
+            workspaces
+                .auto_restore_on_startup(auto_restore, metadata)
+                .await;
+        })
+    });
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
     let incoming_upgrade = upgrade::listen(upgrade_socket.as_ref(), &identity);
@@ -153,6 +221,9 @@ async fn serve_daemon(
             _ = controls.join_next() if !controls.is_empty() => {}
             _ = clients.join_next() if !clients.is_empty() => {}
             request = &mut incoming_upgrade => {
+                if let Some(task) = auto_restore_task.take() {
+                    task.cancel().await;
+                }
                 let preserve = request.preserve_terminals;
                 let prepare = async {
                     handoff::prepare(runtime.path(), &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
@@ -189,6 +260,9 @@ async fn serve_daemon(
                 }
             }
         }
+    }
+    if let Some(task) = auto_restore_task.take() {
+        task.cancel().await;
     }
     if let Some(plugins) = plugins {
         plugins.shutdown().await;
