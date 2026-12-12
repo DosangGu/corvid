@@ -307,6 +307,19 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         .map(|item| item.provider_id.as_str())
         .collect();
     assert_eq!(ids, vec!["claude", "codex", "antigravity"]);
+    let argvs: Vec<&[String]> = launcher
+        .items
+        .iter()
+        .map(|item| item.argv.as_slice())
+        .collect();
+    assert_eq!(
+        argvs,
+        vec![
+            ["claude".to_owned()].as_slice(),
+            ["codex".to_owned()].as_slice(),
+            ["agy".to_owned()].as_slice(),
+        ]
+    );
 
     // 3. Verify live Hub update streams a Deck card snapshot over agents.updated.
     let host_b = Uuid::new_v4();

@@ -4,6 +4,28 @@ pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
 pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_LAUNCHER_ITEMS: usize = 32;
+pub const MAX_LAUNCHER_ARGV_ITEMS: usize = 32;
+pub const MAX_LAUNCHER_ARGV_BYTES: usize = 4096;
+
+const SHELL_WRAPPERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "busybox",
+    "env",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
 pub const MAX_HTTP_DOMAINS_PER_PLUGIN: usize = 8;
 pub const MAX_WORKSPACE_READ_BYTES: usize = 192 * 1024;
 pub const MAX_WORKSPACE_DIR_ENTRIES: usize = 512;
@@ -142,6 +164,29 @@ pub fn valid_workspace_relative_path(path: &str, allow_empty: bool) -> bool {
     !path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
+pub fn is_shell_wrapper(cmd: &str) -> bool {
+    SHELL_WRAPPERS.contains(&cmd.to_ascii_lowercase().as_str())
+}
+
+pub fn valid_launcher_argv(argv: &[String]) -> bool {
+    if argv.is_empty() || argv.len() > MAX_LAUNCHER_ARGV_ITEMS {
+        return false;
+    }
+    let total_bytes: usize = argv.iter().map(String::len).sum();
+    if total_bytes > MAX_LAUNCHER_ARGV_BYTES {
+        return false;
+    }
+    if argv.iter().any(|arg| arg.chars().any(char::is_control)) {
+        return false;
+    }
+    let program = &argv[0];
+    !program.is_empty()
+        && !program.starts_with('-')
+        && !program.contains(['/', '\\', ':'])
+        && !program.chars().any(char::is_whitespace)
+        && !is_shell_wrapper(program)
+}
+
 pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
     let valid_text = |s: &str, max_len: usize| {
         !s.is_empty() && s.len() <= max_len && !s.chars().any(char::is_control)
@@ -155,13 +200,19 @@ pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
         && launcher.leader_key.as_deref().is_none_or(valid_leader_key)
         && launcher.items.len() <= MAX_LAUNCHER_ITEMS
         && launcher.items.iter().all(|item| {
+            let valid_target = if !item.argv.is_empty() {
+                valid_launcher_argv(&item.argv)
+                    && (item.provider_id.is_empty() || crate::valid_provider_id(&item.provider_id))
+            } else {
+                crate::valid_provider_id(&item.provider_id)
+            };
             valid_item_id(&item.id)
                 && valid_text(&item.label, 64)
                 && item
                     .detail
                     .as_deref()
                     .is_none_or(|detail| valid_text(detail, 128))
-                && crate::valid_provider_id(&item.provider_id)
+                && valid_target
         })
 }
 
@@ -238,13 +289,57 @@ mod tests {
                 label: "Claude Code".into(),
                 detail: Some("claude".into()),
                 provider_id: "claude".into(),
+                argv: vec!["claude".into()],
             }],
         };
         assert!(valid_plugin_launcher(&valid_launcher));
 
+        let argv_only = PresentPluginLauncher {
+            plugin_id: "corvid.tools".into(),
+            title: "Tools".into(),
+            subtitle: None,
+            leader_key: Some("o".into()),
+            items: vec![crate::wire::PluginLauncherItem {
+                id: "lazygit".into(),
+                label: "Lazygit".into(),
+                detail: Some("lazygit".into()),
+                provider_id: String::new(),
+                argv: vec!["lazygit".into(), "--filter".into(), "status".into()],
+            }],
+        };
+        assert!(valid_plugin_launcher(&argv_only));
+
+        let mut shell_argv = argv_only;
+        shell_argv.items[0].argv = vec!["bash".into(), "-c".into(), "id".into()];
+        assert!(!valid_plugin_launcher(&shell_argv));
+
         let mut bad_provider = valid_launcher;
         bad_provider.items[0].provider_id = "Bad/Id".into();
         assert!(!valid_plugin_launcher(&bad_provider));
+
+        assert!(valid_launcher_argv(&[
+            "claude".into(),
+            "--model".into(),
+            "opus".into()
+        ]));
+        assert!(!valid_launcher_argv(&[]));
+        for bad in [
+            vec!["sh".into()],
+            vec!["BASH".into(), "-lc".into(), "id".into()],
+            vec!["pwsh.exe".into()],
+            vec!["/bin/sh".into()],
+            vec!["../claude".into()],
+            vec![r"C:\claude.exe".into()],
+            vec!["-flag".into()],
+            vec!["claude".into(), "bad\0arg".into()],
+        ] {
+            assert!(!valid_launcher_argv(&bad), "should reject {bad:?}");
+        }
+        assert!(!valid_launcher_argv(&vec!["claude".into(); 33]));
+        assert!(!valid_launcher_argv(&[
+            "claude".into(),
+            "x".repeat(MAX_LAUNCHER_ARGV_BYTES),
+        ]));
     }
 
     #[test]

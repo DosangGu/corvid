@@ -1636,8 +1636,7 @@ async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane(
             .send(Body::CreateView(CreateView {
                 expected_view_revision: Some(first.route.view_revision),
                 target: Some(Target::TabLabel("Other".into())),
-                agent_provider: None,
-                agent_provider_id: None,
+                ..Default::default()
             }))
             .await;
         let Body::ViewChanged(other_view) = first.next_body(&mut first_output).await else {
@@ -3480,7 +3479,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: None,
+            ..Default::default()
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -3546,7 +3545,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: None,
+            ..Default::default()
         }))
         .await;
         let Body::Error(fault) = tui.next_body(&mut output).await else {
@@ -3720,6 +3719,7 @@ async fn desktop_agent_provider_id_tab_syncs_osc_title() {
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
             agent_provider_id: Some("claude".into()),
+            launch: None,
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -3790,6 +3790,131 @@ async fn desktop_agent_provider_id_tab_syncs_osc_title() {
                     .find(|agent| agent.terminal_id.to_string() == route.terminal_id)
                     .expect("projected agent");
                 assert_eq!(agent.session_title.as_deref(), Some("Dynamic Claude Title"));
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn create_view_launch_runs_with_shell_env_and_syncs_osc_title() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let local_bin = fixture.path().join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+
+    let tool = local_bin.join("custom-tool");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\n\
+         printf 'ENV=%s ARG=%s\\n' \"$TEST_SHELL_ENV\" \"$1\"\n\
+         printf '\\033]0;Generic Launch Title\\007READY-custom-tool\\n'\n\
+         IFS= read -r _\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock_shell = fixture.path().join("mock-shell.sh");
+    std::fs::write(
+        &mock_shell,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-lc\" ]; then\n\
+           printf '\\n__CORVID_ENV_START__\\n'\n\
+           printf 'PATH=/custom/shell/bin:/usr/bin\\n'\n\
+           printf 'TEST_SHELL_ENV=from-shell\\n'\n\
+           printf '__CORVID_ENV_END__\\n'\n\
+           exit 0\n\
+         fi\n\
+         exec /bin/sh \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut daemon_command = command(&runtime);
+    daemon_command
+        .env("HOME", fixture.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHELL", &mock_shell);
+    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand::default()),
+                terminal_capabilities: [
+                    PANE_WRITERS_CAPABILITY,
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut output = Vec::new();
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand {
+                argv: vec![b"custom-tool".to_vec(), b"--flag".to_vec()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await;
+        let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for CreateView.launch");
+        };
+        let selection = view.selection.unwrap();
+        let route = view.route_token.unwrap();
+        tui.selection = selection.clone();
+        tui.route = route.clone();
+        wait_for_text(&mut tui, &mut output, "ENV=from-shell ARG=--flag").await;
+        wait_for_text(&mut tui, &mut output, "READY-custom-tool").await;
+
+        let mut control = ControlWire::connect(&runtime, SNAPSHOT_CAPABILITY).await;
+        let mut step = 0_u64;
+        loop {
+            step += 1;
+            control
+                .request(
+                    &format!("snapshot-{step}"),
+                    Body::GetSnapshot(GetSnapshot::default()),
+                )
+                .await;
+            let Some(Body::SnapshotBegin(begin)) = control.next().await.body else {
+                panic!("missing snapshot begin");
+            };
+            let mut entities = Vec::new();
+            for _ in 0..begin.chunks {
+                let Some(Body::SnapshotChunk(chunk)) = control.next().await.body else {
+                    panic!("missing snapshot chunk");
+                };
+                entities.extend(chunk.entities);
+            }
+            let Some(Body::SnapshotEnd(_)) = control.next().await.body else {
+                panic!("missing snapshot end");
+            };
+            let tab = entities
+                .iter()
+                .filter_map(|entity| match &entity.body {
+                    Some(EntityBody::Workspace(workspace)) => workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.tab_id == selection.tab_id),
+                    _ => None,
+                })
+                .next()
+                .expect("created tab in snapshot");
+            if tab.label == "Generic Launch Title" {
+                assert_eq!(tab.manual_name, None);
                 break;
             }
             sleep(Duration::from_millis(25)).await;

@@ -13,6 +13,7 @@ pub(super) struct DriverCapabilities {
     pub(super) naming_supported: bool,
     pub(super) split_target_supported: bool,
     pub(super) create_view_agent_supported: bool,
+    pub(super) create_view_launch_supported: bool,
     pub(super) command_history_supported: bool,
     pub(super) close_supported: bool,
     pub(super) restart_supported: bool,
@@ -30,6 +31,7 @@ impl DriverCapabilities {
             naming_supported: has(corvid_protocol::VIEW_TITLES_CAPABILITY),
             split_target_supported: has(corvid_protocol::WORKSPACE_UI_CAPABILITY),
             create_view_agent_supported: has(corvid_protocol::CREATE_VIEW_AGENT_CAPABILITY),
+            create_view_launch_supported: has(corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY),
             command_history_supported: has(corvid_protocol::COMMAND_HISTORY_CAPABILITY),
             close_supported: has(corvid_protocol::CLOSE_VIEW_CAPABILITY),
             restart_supported: has(corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY),
@@ -45,6 +47,7 @@ impl DriverCapabilities {
         ui.naming_supported = self.naming_supported;
         ui.split_target_supported = self.split_target_supported;
         ui.create_view_agent_supported = self.create_view_agent_supported;
+        ui.create_view_launch_supported = self.create_view_launch_supported;
         ui.command_history_supported = self.command_history_supported;
         ui.close_supported = self.close_supported;
         ui.restart_supported = self.restart_supported;

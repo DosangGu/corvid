@@ -46,6 +46,7 @@ pub struct PluginLauncherItemState {
     pub id: String,
     pub label: String,
     pub detail: Option<String>,
+    pub argv: Vec<String>,
     pub provider_id: String,
 }
 

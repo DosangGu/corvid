@@ -48,10 +48,10 @@ pub(crate) use controllers::ControllerCommand;
 use controllers::Controllers;
 pub(crate) use focus::{FocusDispatch, FocusRecovery};
 use leases::{Claim, Slot, SlotReservation};
+pub(crate) use resolver::Destination;
 use resolver::{
     CheckedCwd, CwdPaths, Reservation, ReservationError, resolve, resolve_switch, saved_directory,
 };
-pub(crate) use resolver::{Destination, LaunchTarget};
 
 pub(crate) const MAX_PTY_WORKERS: usize = 32;
 const EVENT_CAPACITY: usize = 32;

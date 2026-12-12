@@ -80,6 +80,7 @@ pub(super) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
         naming_supported: true,
         split_target_supported: true,
         create_view_agent_supported: false,
+        create_view_launch_supported: false,
         command_history_supported: false,
         host_id: None,
         epoch: None,

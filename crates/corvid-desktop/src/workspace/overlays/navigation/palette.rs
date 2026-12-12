@@ -15,7 +15,8 @@ impl WorkspaceView {
             if self.session.as_ref().is_some_and(|session| {
                 !session.ui().direct_mode
                     && session.ui().connected
-                    && session.ui().create_view_agent_supported
+                    && (session.ui().create_view_launch_supported
+                        || session.ui().create_view_agent_supported)
             }) {
                 for entry in self.extensions.leader_commands() {
                     if let Some(key) = &entry.leader_key {
