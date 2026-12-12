@@ -249,7 +249,7 @@ pub(crate) async fn legacy_desktop(
     if metadata["update_protocol"].as_u64().is_some() {
         return Ok(());
     }
-    corvid_agent_deck::lifecycle::close_legacy_desktop(process.pid, &process.image).await?;
+    super::legacy_desktop::close_legacy_desktop(process.pid, &process.image).await?;
     let installed = corvid_update::Installed {
         executable: executable.to_owned(),
         message: String::new(),

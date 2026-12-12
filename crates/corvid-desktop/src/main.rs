@@ -127,13 +127,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         options.state_dir,
     )?;
     let preferences_state = state.clone();
-    let extension_host = corvid_extension_host::ExtensionHostSettings::new(state);
+    let monitor_settings = terminal_session::MonitorSettings::new(state);
     #[cfg(windows)]
-    let extension_host = extension_host.with_pipe_instance(options.pipe_instance);
-    if let Err(error) = extension_host.refresh_in_background() {
-        eprintln!("Could not refresh bundled plugins: {error:#}");
-    }
-    let windows = DesktopWindows::new(extension_host)?;
+    let monitor_settings = monitor_settings.with_pipe_instance(options.pipe_instance);
+    let windows = DesktopWindows::new(monitor_settings)?;
     let app_windows = windows.clone();
 
     #[cfg(target_os = "linux")]

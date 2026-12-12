@@ -13,7 +13,7 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
-use crate::connection::{self, Client};
+use crate::standalone::connection::{self, Client};
 
 pub use corvid_presentation::desktop_focus::FocusRequest;
 
@@ -84,12 +84,12 @@ async fn open(
     shown: mpsc::Receiver<()>,
     focus: mpsc::Sender<FocusRequest>,
 ) -> Result<()> {
-    let scope = crate::scope::shared_scope(settings.scope(&endpoint, host)?).await?;
+    let scope = crate::standalone::scope::shared_scope(settings.scope(&endpoint, host)?).await?;
     let register = scope.config.host_id == host;
     let config = &scope.config;
     #[cfg(windows)]
     let client = {
-        let mut client = crate::lifecycle::ensure_current(
+        let mut client = crate::standalone::lifecycle::ensure_current(
             &executable()?,
             &scope.state,
             &scope.address,
@@ -105,7 +105,7 @@ async fn open(
     };
     #[cfg(not(windows))]
     let client = {
-        let mut client = crate::unix_lifecycle::ensure_current(
+        let mut client = crate::standalone::unix_lifecycle::ensure_current(
             &executable()?,
             &scope.state,
             &scope.address,
@@ -205,7 +205,7 @@ impl Settings {
                     return Ok(());
                 }
                 let address = address.unwrap_or_else(|| config.controller_id.simple().to_string());
-                crate::lifecycle::ensure_current(
+                crate::standalone::lifecycle::ensure_current(
                     executable,
                     &state,
                     &address,
@@ -232,7 +232,7 @@ impl Settings {
 
     #[cfg(not(windows))]
     pub async fn refresh_running(&self, executable: &Path) -> Result<()> {
-        crate::unix_lifecycle::refresh_profile(
+        crate::standalone::unix_lifecycle::refresh_profile(
             executable,
             &self.state,
             None,

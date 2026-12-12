@@ -13,23 +13,10 @@ use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::windows::StateDirectory;
 use semver::Version;
 
-use crate::connection::Client;
+use crate::standalone::connection::Client;
 
 mod process;
 use process::Process;
-
-/// Older Desktop packages use the same GPUI message loop as Deck.
-pub async fn close_legacy_desktop(pid: u32, image: &Path) -> Result<()> {
-    let process = Process::open(pid)?;
-    ensure!(
-        image
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("corvid-desktop.exe"))
-            && std::fs::canonicalize(process.image_path()?)? == std::fs::canonicalize(image)?,
-        "the running Desktop image changed"
-    );
-    process.quit().await
-}
 
 /// Reuse a current/newer Deck or replace an older one from this controller's
 /// private endpoint. A startup sweep never starts a previously stopped Deck.
@@ -197,5 +184,5 @@ async fn version(executable: &Path) -> Result<Version> {
         "cannot check running Agent Deck version"
     );
     let text = std::str::from_utf8(&output.stdout)?;
-    crate::parse_version_response(text)
+    crate::standalone::parse_version_response(text)
 }

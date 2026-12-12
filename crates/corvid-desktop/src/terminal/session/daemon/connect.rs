@@ -8,7 +8,6 @@ use corvid_async::{oneshot, watch};
 use corvid_client::view_state::{ViewStore, workspace_preference_missed};
 use corvid_client::{AttachRecovery, ControlEndpoint, InteractiveConnection, RemoteHost, SshRetry};
 use corvid_companion::{Config, HostEndpoint};
-use corvid_extension_host::PluginSurfaceJob;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attach, AttachRole, Attached, LaunchCommand, RouteToken, ViewSelection,
@@ -55,7 +54,6 @@ pub(super) async fn run_reconnecting(
     mut explicit: bool,
     mut requests: Requests,
     shared: &Arc<Shared>,
-    plugin_surfaces: &mut PluginSurfaceJob,
 ) -> Result<String> {
     let ssh = matches!(destination, Destination::Ssh(_));
     let mut reconnecting = matches!(target, AttachTarget::Reconnect { .. });
@@ -75,7 +73,6 @@ pub(super) async fn run_reconnecting(
                 explicit,
                 &mut requests,
                 shared,
-                plugin_surfaces,
             );
             corvid_async::pin!(attempt);
             if let Some(retry) = &retry {

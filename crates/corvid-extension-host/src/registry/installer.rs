@@ -9,6 +9,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::builtin::AGENT_DECK_PLUGIN_ID;
 use crate::discovery::{discover_in_dirs, resolve_entrypoint};
 use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
@@ -17,7 +18,6 @@ use crate::state::PluginStoreState;
 pub const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE_FILES: usize = 512;
 pub const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
-const BUNDLED_AGENT_DECK_ID: &str = "corvid.agent-deck";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -146,7 +146,7 @@ pub fn install_verified_archive(
         PluginManifest::load_from_file(&extracted_root.join("plugin.json"), PluginTrust::User)?;
 
     ensure!(
-        manifest.id != BUNDLED_AGENT_DECK_ID,
+        manifest.id != AGENT_DECK_PLUGIN_ID,
         "cannot overwrite bundled plugin '{}'",
         manifest.id
     );
@@ -238,7 +238,7 @@ pub fn uninstall_plugin(user_plugins_dir: &Path, plugin_id: &str) -> Result<bool
         "invalid plugin id '{plugin_id}'"
     );
     ensure!(
-        plugin_id != BUNDLED_AGENT_DECK_ID,
+        plugin_id != AGENT_DECK_PLUGIN_ID,
         "cannot uninstall bundled plugin '{plugin_id}'"
     );
     let target = user_plugins_dir.join(plugin_id);

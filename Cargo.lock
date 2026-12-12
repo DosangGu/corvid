@@ -1204,45 +1204,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvid-agent-deck"
-version = "0.17.0"
-dependencies = [
- "anyhow",
- "async-process",
- "cc",
- "compio",
- "corvid-async",
- "corvid-client",
- "corvid-companion",
- "corvid-presentation",
- "corvid-protocol",
- "corvid-update",
- "libc",
- "nix 0.32.0",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "corvid-agent-deck-core"
-version = "0.17.0"
-dependencies = [
- "anyhow",
- "corvid-companion",
- "corvid-core",
- "corvid-hub",
- "corvid-presentation",
- "corvid-protocol",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
 name = "corvid-agent-deck-ui"
 version = "0.17.0"
 dependencies = [
@@ -1252,12 +1213,11 @@ dependencies = [
  "cc",
  "clap",
  "compio",
- "corvid-agent-deck",
- "corvid-agent-deck-core",
  "corvid-ai-agents",
  "corvid-async",
  "corvid-client",
  "corvid-companion",
+ "corvid-core",
  "corvid-extension-host",
  "corvid-hub",
  "corvid-plugin-sdk",
@@ -1268,8 +1228,11 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "libc",
+ "nix 0.32.0",
  "raw-window-handle",
  "resvg 0.50.0",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -1459,12 +1422,8 @@ dependencies = [
  "anyhow",
  "async-channel",
  "compio",
- "corvid-agent-deck",
  "corvid-async",
- "corvid-client",
- "corvid-companion",
  "corvid-hub",
- "corvid-presentation",
  "corvid-protocol",
  "corvid-sandbox",
  "flate2",
@@ -1573,7 +1532,6 @@ dependencies = [
  "async-process",
  "clap",
  "compio",
- "corvid-agent-deck",
  "corvid-async",
  "corvid-client",
  "corvid-companion",

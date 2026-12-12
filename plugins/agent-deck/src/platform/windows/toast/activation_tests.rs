@@ -36,7 +36,7 @@ fn each_toast_callback_keeps_its_original_notice() -> Result<()> {
 fn notice(host: Uuid, summary: bool) -> Notice {
     Notice {
         summary,
-        key: corvid_agent_deck_core::notifications::Key {
+        key: corvid_agent_deck_ui::deck_core::notifications::Key {
             host,
             epoch: Uuid::new_v4(),
             run: Uuid::new_v4(),

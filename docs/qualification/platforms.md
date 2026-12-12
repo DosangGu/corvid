@@ -32,7 +32,7 @@ The A29 version-skew fixture sent an unknown focus activation result and
 then an unknown run availability. The desktop kept the last valid snapshot
 as a cache and disabled actions. A compatible snapshot restored the link,
 and the user had to select the terminal again before focusing.
-`cargo test --locked -p corvid-agent-deck -p corvid-agent-deck-ui -p corvid-presentation` checks capture, connection fencing,
+`cargo test --locked -p corvid-agent-deck-ui -p corvid-presentation` checks capture, connection fencing,
 and input-frame behavior without a display. The Windows desktop binary
 cross-linked for `x86_64-pc-windows-gnu`. Wine 11.21 ran its four tests and
 rendered the offline window.

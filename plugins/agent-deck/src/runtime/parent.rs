@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::app::signal::UiSignal;
 use anyhow::{Context, Result, ensure};
-use corvid_agent_deck::connection::{self, CAPABILITY, LIFECYCLE_CAPABILITY, Peer};
+use corvid_agent_deck_ui::standalone::connection::{self, CAPABILITY, LIFECYCLE_CAPABILITY, Peer};
 use corvid_async::mpsc;
 use corvid_async::time::{Instant, timeout};
 use corvid_presentation::ipc::Completion;
@@ -251,7 +251,7 @@ pub(crate) fn show(ctx: &UiSignal) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_agent_deck::connection::{Reader, Writer};
+    use corvid_agent_deck_ui::standalone::connection::{Reader, Writer};
     use corvid_protocol::wire::{DesktopAgentFocused, OpenAgentDeck};
     use corvid_protocol::{Session, check_hello_result, hello};
 

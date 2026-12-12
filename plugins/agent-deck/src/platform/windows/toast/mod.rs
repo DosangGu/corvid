@@ -26,8 +26,8 @@ use windows::Win32::UI::Shell::{
 use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR};
 
 use crate::platform::Callbacks;
-use corvid_agent_deck_core::native::Event;
-use corvid_agent_deck_core::notifications::Notice;
+use corvid_agent_deck_ui::deck_core::native::Event;
+use corvid_agent_deck_ui::deck_core::notifications::Notice;
 
 pub struct Apartment;
 impl Apartment {
@@ -292,7 +292,7 @@ mod tests {
     #[compio::test]
     #[ignore = "creates a temporary tray icon, notification and shortcuts"]
     async fn native_notification_reaches_windows_history() -> Result<()> {
-        use corvid_agent_deck_core::native::{NativeServices, Status};
+        use corvid_agent_deck_ui::deck_core::native::{NativeServices, Status};
         let _apartment = Apartment::new()?;
         let directory = tempfile::tempdir()?;
         let controller = Uuid::new_v4();
@@ -325,7 +325,7 @@ mod tests {
             assert!(!startup.exists());
             let notice = Notice {
                 summary: true,
-                key: corvid_agent_deck_core::notifications::Key {
+                key: corvid_agent_deck_ui::deck_core::notifications::Key {
                     host: Uuid::new_v4(),
                     epoch: Uuid::new_v4(),
                     run: Uuid::new_v4(),
@@ -334,7 +334,7 @@ mod tests {
                 title: "Corvid Agent Deck delivery check".into(),
                 body: "Temporary test notification; automatically removed after verification."
                     .into(),
-                created_ms: corvid_agent_deck_core::notifications::now_ms(),
+                created_ms: corvid_agent_deck_ui::deck_core::notifications::now_ms(),
                 focus_error: None,
             };
             adapter.notify(notice, false).await?;

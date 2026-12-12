@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_client::view_state::ViewStore;
-use corvid_extension_host::{ExtensionHostSettings, FocusRequest};
+use corvid_presentation::desktop_focus::FocusRequest;
 use corvid_protocol::ansi_screen::Screen;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::reorder_tab::Placement;
@@ -114,10 +114,61 @@ impl Job {
     }
 }
 
+/// Companion monitor state and pipe configuration owned by Desktop sessions.
+#[derive(Clone)]
+pub struct MonitorSettings {
+    state: std::path::PathBuf,
+    #[cfg(windows)]
+    pipe_instance: String,
+}
+
+impl MonitorSettings {
+    pub fn new(state: std::path::PathBuf) -> Self {
+        Self {
+            state,
+            #[cfg(windows)]
+            pipe_instance: "main".into(),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn with_pipe_instance(mut self, pipe_instance: String) -> Self {
+        self.pipe_instance = pipe_instance;
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn pipe_instance(&self) -> &str {
+        &self.pipe_instance
+    }
+
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.state
+    }
+
+    pub fn scope(
+        &self,
+        endpoint: &corvid_client::ControlEndpoint,
+        host: uuid::Uuid,
+    ) -> Result<corvid_companion::monitor::Scope> {
+        #[cfg(windows)]
+        let instance = self.pipe_instance.as_str();
+        #[cfg(not(windows))]
+        let instance = "main";
+        corvid_companion::monitor::Scope::prepare(&self.state, endpoint, host, instance)
+    }
+}
+
+impl From<std::path::PathBuf> for MonitorSettings {
+    fn from(state: std::path::PathBuf) -> Self {
+        Self::new(state)
+    }
+}
+
 impl Session {
     pub fn start(
         destination: Destination,
-        settings: impl Into<ExtensionHostSettings>,
+        settings: impl Into<MonitorSettings>,
         store: ViewStore,
         target: AttachTarget,
         explicit: bool,
@@ -724,15 +775,6 @@ impl Session {
             let _ = request
                 .result
                 .send(Err("Desktop is busy. Try again.".into()));
-        }
-    }
-
-    pub fn open_plugin_surface(&self, plugin_id: String, settings: ExtensionHostSettings) {
-        if self.shared.snapshot().ui.connected {
-            let _ = self.actions.try_send(Action::OpenPluginSurface {
-                plugin_id,
-                settings,
-            });
         }
     }
 

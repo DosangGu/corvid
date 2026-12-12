@@ -56,7 +56,8 @@ impl Peer {
             output.status.success(),
             "cannot check the running Agent Deck version"
         );
-        let found = crate::parse_version_response(std::str::from_utf8(&output.stdout)?)?;
+        let found =
+            crate::standalone::parse_version_response(std::str::from_utf8(&output.stdout)?)?;
         if found.cmp_precedence(current).is_ge() {
             return Ok(None);
         }

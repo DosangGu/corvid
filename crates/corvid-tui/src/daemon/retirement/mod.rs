@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use corvid_update::Installation;
 
+#[cfg(windows)]
+mod legacy_desktop;
 mod packages;
 mod processes;
 #[cfg(windows)]

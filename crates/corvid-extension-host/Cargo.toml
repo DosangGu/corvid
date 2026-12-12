@@ -13,7 +13,7 @@ description = "Plugin manifest loader, permission registry, and ExtensionHost co
 publish = ["crates-io"]
 
 [features]
-default = ["host-runtime"]
+default = ["plugin-runtime"]
 installer = [
     "dep:flate2",
     "dep:hex",
@@ -31,24 +31,13 @@ plugin-runtime = [
     "dep:corvid-sandbox",
     "corvid-protocol/compio",
 ]
-host-runtime = [
-    "plugin-runtime",
-    "dep:corvid-agent-deck",
-    "dep:corvid-client",
-    "dep:corvid-companion",
-    "dep:corvid-presentation",
-]
 
 [dependencies]
 anyhow.workspace = true
 async-channel = { workspace = true, optional = true }
 compio = { workspace = true, optional = true }
-corvid-agent-deck = { workspace = true, optional = true }
 corvid-async = { workspace = true, optional = true }
-corvid-client = { workspace = true, optional = true }
-corvid-companion = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
-corvid-presentation = { workspace = true, optional = true }
 corvid-protocol.workspace = true
 corvid-sandbox = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }

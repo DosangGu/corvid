@@ -3,9 +3,7 @@ use std::collections::HashSet;
 #[cfg(windows)]
 use corvid_client::WslDistribution;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost, SshAlias};
-use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, CatalogPluginEntry, PluginInventoryRecord, RegistryIndex,
-};
+use corvid_extension_host::{CatalogPluginEntry, PluginInventoryRecord, PluginKind, RegistryIndex};
 use gpui::{
     App, AppContext, Context, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Task,
     Window,
@@ -295,32 +293,12 @@ impl PluginsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if plugin_id == AGENT_DECK_PLUGIN_ID {
-            if let Some(workspace_origin) = self.live_origin() {
-                let plugin_id = plugin_id.to_owned();
-                let action_id = action_id.to_owned();
-                cx.defer(move |cx| {
-                    let _ = workspace_origin.window.update(cx, |view, window, cx| {
-                        view.invoke_plugin_action(&plugin_id, &action_id, origin, window, cx);
-                    });
-                });
-            }
-            return;
-        }
         let target_window_id = self
             .live_origin()
             .map(|o| o.window.window_id())
             .unwrap_or_else(|| window.window_handle().window_id());
-        if let Some(plugin) = self
-            .windows
-            .current_extensions()
-            .plugins()
-            .iter()
-            .find(|plugin| plugin.manifest.id == plugin_id)
-            && let Err(error) =
-                self.windows
-                    .invoke_external_plugin_action(target_window_id, plugin, action_id)
-        {
+        let extensions = self.windows.current_extensions();
+        if let Err(error) = extensions.authorize_action(plugin_id, origin) {
             drop(window.prompt(
                 gpui::PromptLevel::Warning,
                 "Could not run plugin action",
@@ -328,6 +306,30 @@ impl PluginsView {
                 &["OK"],
                 cx,
             ));
+            return;
+        }
+        if let Some(plugin) = extensions
+            .plugins()
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+        {
+            let auth = if plugin.manifest.kind.contains(&PluginKind::UiSurface) {
+                extensions.authorize_surface(plugin_id)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = auth.and_then(|()| {
+                self.windows
+                    .invoke_external_plugin_action(target_window_id, plugin, action_id)
+            }) {
+                drop(window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "Could not run plugin action",
+                    Some(&format!("{error:#}")),
+                    &["OK"],
+                    cx,
+                ));
+            }
         }
     }
 

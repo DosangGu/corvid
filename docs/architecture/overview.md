@@ -155,7 +155,7 @@ Blocking PTY reads/writes and disk I/O stay off the coordinator.
 
 - **Single-pass VT/OSC events (`corvid-vt`)**: Terminal parsing runs in a single `vte::Parser` pass and emits bounded `VtEvent` queues (`ProgramStatusChanged`, `Notification`, `ProgramResume`) so fast `OSC 7501` status transitions and token-authenticated `OSC 7577` resume updates are not lost between poll ticks. See [Native OSC Policy & OSC 7577](osc-policy.md).
 - **Extensible provider identity (`corvid-core`, `corvid-protocol`, `corvid-daemon`)**: Built-in providers (`claude`, `codex`, `antigravity`) and declarative JSON manifests under `~/.config/corvid/providers/*.json` resolve through `ProviderRegistry` (`provider_registry.v1`). Unknown `OSC 7501 app=<name>` identifiers are preserved via `ProviderId` alongside `AgentProvider::Terminal`.
-- **Multi-host Hub boundary (`corvid-hub`, `corvid-agent-deck-core`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction (including `HubTopic::Terminals` for normalized native OSC state and empty rebooted resumable panes), state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `corvid-agent-deck-core` and `plugins/agent-deck`.
+- **Multi-host Hub boundary (`corvid-hub`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction (including `HubTopic::Terminals` for normalized native OSC state and empty rebooted resumable panes), state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `plugins/agent-deck`.
 
 ## 4. Identity and execution location
 

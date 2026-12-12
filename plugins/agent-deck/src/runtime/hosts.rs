@@ -18,7 +18,7 @@ pub struct Profile {
     pub label: String,
 }
 
-pub use corvid_agent_deck::scope::profile_root as root;
+pub use corvid_agent_deck_ui::standalone::scope::profile_root as root;
 
 pub fn discover(state: &Path, current: Uuid) -> Result<BTreeMap<Uuid, Profile>> {
     discover_with_limit(state, current, MAX_HOSTS)

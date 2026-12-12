@@ -217,7 +217,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use corvid_extension_host::ExtensionHostSettings;
+    use crate::terminal::session::MonitorSettings;
     use gpui::AppContext;
 
     #[test]
@@ -228,8 +228,7 @@ mod tests {
         std::fs::write(&desktop, "#!/bin/sh\n: > \"${0%/*}/restarted\"\n")?;
         std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o700))?;
         let cli = package.path().join("corvid");
-        let windows =
-            DesktopWindows::new(ExtensionHostSettings::from(package.path().join("state")))?;
+        let windows = DesktopWindows::new(MonitorSettings::from(package.path().join("state")))?;
         let timed_out = Rc::new(Cell::new(false));
         let expired = timed_out.clone();
 

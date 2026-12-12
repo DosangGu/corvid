@@ -17,7 +17,7 @@ use nix::fcntl::Flock;
 use semver::Version;
 use uuid::Uuid;
 
-use crate::connection::{Client, LIFECYCLE_CAPABILITY};
+use crate::standalone::connection::{Client, LIFECYCLE_CAPABILITY};
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -67,7 +67,8 @@ pub async fn refresh_profile(
             .iter()
             .map(|(scope, visible)| (scope.config.host_id, scope.config.controller_id, *visible))
             .collect();
-        let mut owner = crate::scope::shared_scope(running.swap_remove(preferred).0).await?;
+        let mut owner =
+            crate::standalone::scope::shared_scope(running.swap_remove(preferred).0).await?;
         let controller = owner.config.controller_id;
         if let Some((requested, address)) = address_override
             && requested == controller

@@ -20,8 +20,7 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-async/`: shared async runtime helpers.
 - `crates/corvid-update/`: self-update and release verification.
 - `crates/corvid-desktop/`: Corvid Desktop GUI.
-- `crates/corvid-agent-deck/` & `crates/corvid-agent-deck-core/`: Agent Deck UI and core state.
-- `plugins/agent-deck/`: separately launched Corvid Agent Deck binary.
+- `plugins/agent-deck/`: Agent Deck plugin UI, shared policy (`deck_core`), and standalone/companion runtime.
 - `plugins/ai-agents/`: bundled AI agents plugin.
 - `deploy/cargo-desktop/`: Desktop/installer packaging helper.
 - `spikes/terminal/`: VT engine benchmark helper.

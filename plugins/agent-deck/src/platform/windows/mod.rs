@@ -19,10 +19,10 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::Callbacks;
-use corvid_agent_deck_core::native::{
+use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, Event, NativeError, NativeServices, Status,
 };
-use corvid_agent_deck_core::notifications::Notice;
+use corvid_agent_deck_ui::deck_core::notifications::Notice;
 
 const TRAY: u32 = WM_APP + 1;
 const COMMAND: u32 = WM_APP + 2;

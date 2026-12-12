@@ -94,18 +94,23 @@ fn main() -> Result<()> {
     }
     #[cfg(not(windows))]
     if options.refresh_running {
-        let profile =
-            corvid_agent_deck::scope::profile_root(&scope.state, scope.config.host_id).to_owned();
-        return runtime.block_on(corvid_agent_deck::unix_lifecycle::refresh_profile(
-            &std::env::current_exe()?,
-            &profile,
-            Some(scope),
-            extension_runtime_dir.as_deref(),
-            extension_auth_token.as_deref(),
-        ));
+        let profile = corvid_agent_deck_ui::standalone::scope::profile_root(
+            &scope.state,
+            scope.config.host_id,
+        )
+        .to_owned();
+        return runtime.block_on(
+            corvid_agent_deck_ui::standalone::unix_lifecycle::refresh_profile(
+                &std::env::current_exe()?,
+                &profile,
+                Some(scope),
+                extension_runtime_dir.as_deref(),
+                extension_auth_token.as_deref(),
+            ),
+        );
     }
     if !options.managed_start {
-        scope = runtime.block_on(corvid_agent_deck::scope::shared_scope(scope))?;
+        scope = runtime.block_on(corvid_agent_deck_ui::standalone::scope::shared_scope(scope))?;
     }
     let Scope {
         state,
@@ -114,7 +119,7 @@ fn main() -> Result<()> {
     } = scope;
     #[cfg(windows)]
     if options.refresh_running {
-        use corvid_agent_deck::lifecycle::ensure_current;
+        use corvid_agent_deck_ui::standalone::lifecycle::ensure_current;
         runtime.block_on(ensure_current(
             &std::env::current_exe()?,
             &state,
@@ -128,25 +133,8 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     if !options.managed_start
-        && let Some(mut client) = runtime.block_on(corvid_agent_deck::lifecycle::ensure_current(
-            &std::env::current_exe()?,
-            &state,
-            &address,
-            &config,
-            false,
-            extension_runtime_dir.as_deref(),
-            extension_auth_token.as_deref(),
-        ))?
-    {
-        if !options.background {
-            runtime.block_on(client.activate(false))?;
-        }
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    if !options.managed_start
         && let Some(mut client) =
-            runtime.block_on(corvid_agent_deck::unix_lifecycle::ensure_current(
+            runtime.block_on(corvid_agent_deck_ui::standalone::lifecycle::ensure_current(
                 &std::env::current_exe()?,
                 &state,
                 &address,
@@ -155,6 +143,25 @@ fn main() -> Result<()> {
                 extension_runtime_dir.as_deref(),
                 extension_auth_token.as_deref(),
             ))?
+    {
+        if !options.background {
+            runtime.block_on(client.activate(false))?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    if !options.managed_start
+        && let Some(mut client) = runtime.block_on(
+            corvid_agent_deck_ui::standalone::unix_lifecycle::ensure_current(
+                &std::env::current_exe()?,
+                &state,
+                &address,
+                &config,
+                false,
+                extension_runtime_dir.as_deref(),
+                extension_auth_token.as_deref(),
+            ),
+        )?
     {
         if !options.background {
             runtime.block_on(client.activate(false))?;
@@ -299,7 +306,7 @@ mod tests {
             rendered.trim(),
             format!("corvid-agent-deck {}", env!("CARGO_PKG_VERSION"))
         );
-        let parsed = corvid_agent_deck::parse_version_response(&rendered).unwrap();
+        let parsed = corvid_agent_deck_ui::standalone::parse_version_response(&rendered).unwrap();
         assert_eq!(parsed.to_string(), env!("CARGO_PKG_VERSION"));
     }
 

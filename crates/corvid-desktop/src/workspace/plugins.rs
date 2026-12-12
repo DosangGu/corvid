@@ -17,7 +17,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.extensions = registry;
-        self.sync_agent_deck_badge_from_session();
         cx.notify();
     }
 
@@ -50,24 +49,23 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if plugin_id == corvid_extension_host::AGENT_DECK_PLUGIN_ID
-            && action_id == corvid_extension_host::AGENT_DECK_OPEN_ACTION
-        {
-            if let Err(err) = self.extensions.authorize_surface(plugin_id) {
-                self.error = Some(err.to_string());
-                cx.notify();
-                return;
-            }
-            if let Some(session) = &self.session {
-                session.open_plugin_surface(plugin_id.to_owned(), self.windows.settings());
-            }
-        } else if let Some(plugin) = self
+        if let Some(plugin) = self
             .extensions
             .plugins()
             .iter()
             .find(|p| p.manifest.id == plugin_id)
             .cloned()
         {
+            if plugin
+                .manifest
+                .kind
+                .contains(&corvid_extension_host::PluginKind::UiSurface)
+                && let Err(err) = self.extensions.authorize_surface(plugin_id)
+            {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
             if let Err(err) = self.windows.invoke_external_plugin_action(
                 window.window_handle().window_id(),
                 &plugin,
@@ -82,28 +80,5 @@ impl WorkspaceView {
             ));
             cx.notify();
         }
-    }
-
-    pub(super) fn sync_agent_deck_badge_from_session(&mut self) {
-        let Some(ui) = self.session.as_ref().map(Session::ui) else {
-            self.extensions.sync_agent_deck_badge(0);
-            return;
-        };
-        let needs_input = ui
-            .connected
-            .then_some(())
-            .filter(|_| ui.inventory_ready)
-            .and(ui.inventory.as_ref())
-            .map_or(0, |inventory| {
-                inventory
-                    .agents
-                    .iter()
-                    .filter(|agent| {
-                        agent.terminal_available
-                            && agent.badge == corvid_protocol::wire::AgentBadge::NeedsInput as i32
-                    })
-                    .count()
-            });
-        self.extensions.sync_agent_deck_badge(needs_input as u32);
     }
 }
