@@ -3669,3 +3669,132 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
     .await
     .unwrap();
 }
+
+#[compio::test]
+async fn desktop_agent_provider_id_tab_syncs_osc_title() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let bin = fixture.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let provider = bin.join("claude");
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\n\
+         printf '\\033]0;Dynamic Claude Title\\007\\033]7501;state=working:app=claude\\007READY-claude\\n'\n\
+         IFS= read -r _\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut daemon_command = command(&runtime);
+    daemon_command
+        .env("HOME", fixture.path())
+        .env(
+            "PATH",
+            std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+        )
+        .env("SHELL", "/bin/sh")
+        .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
+    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand::default()),
+                terminal_capabilities: [
+                    PANE_WRITERS_CAPABILITY,
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut output = Vec::new();
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel(String::new())),
+            agent_provider: Some(AgentProvider::Claude as i32),
+            agent_provider_id: Some("claude".into()),
+        }))
+        .await;
+        let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for CreateView agent_provider_id");
+        };
+        let selection = view.selection.unwrap();
+        let route = view.route_token.unwrap();
+        tui.selection = selection.clone();
+        tui.route = route.clone();
+        wait_for_text(&mut tui, &mut output, "READY-claude").await;
+        wait_for_agent(&runtime, &route.terminal_id, |agent| {
+            agent.terminal_available
+        })
+        .await;
+
+        let mut control = ControlWire::connect(&runtime, SNAPSHOT_CAPABILITY).await;
+        let host_id = Uuid::parse_str(&control.session.host_id).unwrap();
+        let epoch = Uuid::parse_str(&control.session.server_epoch).unwrap();
+        let mut step = 0_u64;
+        loop {
+            step += 1;
+            control
+                .request(
+                    &format!("snapshot-{step}"),
+                    Body::GetSnapshot(GetSnapshot::default()),
+                )
+                .await;
+            let begin_envelope = control.next().await;
+            let sequence = begin_envelope.sequence.unwrap_or(0);
+            let Some(Body::SnapshotBegin(begin)) = begin_envelope.body else {
+                panic!("missing snapshot begin");
+            };
+            let mut entities = Vec::new();
+            for _ in 0..begin.chunks {
+                let Some(Body::SnapshotChunk(chunk)) = control.next().await.body else {
+                    panic!("missing snapshot chunk");
+                };
+                entities.extend(chunk.entities);
+            }
+            let Some(Body::SnapshotEnd(_)) = control.next().await.body else {
+                panic!("missing snapshot end");
+            };
+            let tab = entities
+                .iter()
+                .filter_map(|entity| match &entity.body {
+                    Some(EntityBody::Workspace(workspace)) => workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.tab_id == selection.tab_id),
+                    _ => None,
+                })
+                .next()
+                .expect("created tab in snapshot");
+            if tab.label == "Dynamic Claude Title" {
+                assert_eq!(tab.manual_name, None);
+                let projection = corvid_protocol::snapshot::project::project_entities(
+                    host_id, epoch, sequence, &entities,
+                )
+                .unwrap();
+                let pane_id = Uuid::parse_str(&selection.pane_id).unwrap();
+                assert_eq!(
+                    projection.pane_titles.get(&pane_id).map(String::as_str),
+                    Some("Dynamic Claude Title")
+                );
+                let agent = projection
+                    .agents
+                    .values()
+                    .find(|agent| agent.terminal_id.to_string() == route.terminal_id)
+                    .expect("projected agent");
+                assert_eq!(agent.session_title.as_deref(), Some("Dynamic Claude Title"));
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
