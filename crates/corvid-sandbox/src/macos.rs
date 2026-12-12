@@ -80,7 +80,8 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
                (global-name \"com.apple.distributed_notifications@Uv3\")\n\
                (global-name \"com.apple.iconservices\")\n\
                (global-name \"com.apple.tsm.uiserver\")\n\
-               (global-name \"com.apple.usernoted.client\"))\n\
+               (global-name \"com.apple.usernoted.client\")\n\
+               (global-name \"com.apple.hiservices-xpcservice\"))\n\
              (allow iokit-open)\n\
              (allow user-preference-read)\n",
         );

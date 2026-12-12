@@ -93,11 +93,13 @@ def competing_desktop(ui, cli, desktop, root, env, log):
 
 
 def open_deck_from_desktop(ui, app, window):
-    for _ in range(25):
+    if deck := ui.deck_window():
+        return deck
+    for _ in range(8):
         if app.poll() is not None:
             raise AssertionError(f"Desktop exited with status {app.returncode}")
         ui.run_command(window, "Agents")
-        for _ in range(10):
+        for _ in range(40):
             if app.poll() is not None:
                 raise AssertionError(f"Desktop exited with status {app.returncode}")
             if deck := ui.deck_window():
@@ -105,7 +107,8 @@ def open_deck_from_desktop(ui, app, window):
             time.sleep(0.1)
         ui.keys(window, "escape")
         time.sleep(0.1)
-    raise AssertionError("Agent Deck did not open from Desktop")
+    details = f"\nVisible windows:\n{ui.dump_windows()}" if hasattr(ui, "dump_windows") else ""
+    raise AssertionError(f"Agent Deck did not open from Desktop{details}")
 
 
 def run_case(case, root, artifacts, paths, ui, verify_paste):

@@ -18,17 +18,41 @@ if command == "frontmost" {
     exit(0)
 }
 
+func isDeckWindow(_ window: [String: Any], pid: Int) -> Bool {
+    if let ownerName = window[kCGWindowOwnerName as String] as? String,
+       ownerName == "Corvid Agent Deck" || ownerName == "corvid-agent-deck" {
+        return true
+    }
+    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+        return false
+    }
+    return app.executableURL?.lastPathComponent == "corvid-agent-deck"
+        || app.localizedName == "Corvid Agent Deck"
+        || app.bundleIdentifier?.hasPrefix("org.corvid.agent-deck") == true
+}
+
 if command == "deck-window" {
     for window in visibleWindows() {
         guard let pid = window[kCGWindowOwnerPID as String] as? Int,
-              let app = NSRunningApplication(processIdentifier: pid_t(pid)),
-              app.executableURL?.lastPathComponent == "corvid-agent-deck",
+              isDeckWindow(window, pid: pid),
               let layer = window[kCGWindowLayer as String] as? Int,
               layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue else {
             continue
         }
         print("\(pid) \(window[kCGWindowNumber as String] as! Int)")
         break
+    }
+    exit(0)
+}
+
+if command == "dump-windows" {
+    for window in visibleWindows() {
+        let pid = window[kCGWindowOwnerPID as String] as? Int ?? -1
+        let owner = window[kCGWindowOwnerName as String] as? String ?? "-"
+        let layer = window[kCGWindowLayer as String] as? Int ?? -1
+        let number = window[kCGWindowNumber as String] as? Int ?? -1
+        let bounds = window[kCGWindowBounds as String] ?? "-"
+        print("pid=\(pid) owner=\(owner) layer=\(layer) num=\(number) bounds=\(bounds)")
     }
     exit(0)
 }

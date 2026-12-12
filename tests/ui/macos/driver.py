@@ -56,6 +56,9 @@ class Desktop:
             pid, _, number = output.partition(" ")
             return pid, number
 
+    def dump_windows(self):
+        return subprocess.check_output([self.helper, "dump-windows"], text=True, timeout=5).strip()
+
     def click_status(self, pid):
         subprocess.run([self.helper, "click-status", str(pid)], check=True, timeout=5)
 
