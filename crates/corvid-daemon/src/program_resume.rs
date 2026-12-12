@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Duration;
+use std::time::Instant;
 
 use corvid_core::agent::ProviderId;
 use corvid_vt::{ProgramResumeEvent, ProgramResumeRecord};
@@ -12,6 +14,7 @@ use crate::provider_registry::ProviderRegistry;
 /// Grace period before clearing an OSC 7577 record after its owning PID exits
 /// while the PTY remains alive (per OSC 7577 rev 0.6, 1-2 seconds protects
 /// against logout/shutdown exit ordering races).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const OWNER_EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_RECORDS_PER_TERMINAL: usize = 16;
 
@@ -23,12 +26,14 @@ struct LiveOwnerRecord {
     birth: Option<u64>,
     os_cwd: Option<PathBuf>,
     provider_id: Option<ProviderId>,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     exited_at: Option<Instant>,
     order: u64,
 }
 
 #[derive(Default)]
 struct TerminalResumeState {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pty_root_pid: Option<u32>,
     records: HashMap<u32, LiveOwnerRecord>,
 }
@@ -103,7 +108,10 @@ impl ProgramResumeTracker {
                         Err(crate::process::OwnerLookupError::Unavailable) => (None, None, None),
                     };
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let (birth, os_cwd, exited_at) = (None, None, None);
+                let (birth, os_cwd, exited_at) = {
+                    let _ = now;
+                    (None, None, None)
+                };
 
                 let resolved_os_cwd = os_cwd.or_else(|| fallback_cwd.cloned());
                 let provider_id = infer_provider_id(&record.argv, terminal_provider_id, providers);

@@ -33,6 +33,7 @@ pub(crate) struct Launch {
     pub(crate) provider_program: Option<String>,
     pub(crate) provider_label: Option<String>,
     pub(crate) if_empty: bool,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) use_shell_env: bool,
 }
 

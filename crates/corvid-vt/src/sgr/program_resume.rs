@@ -70,6 +70,8 @@ pub(super) struct ProgramResumes {
     events: VecDeque<ProgramResumeEvent>,
     #[cfg(test)]
     now_override: Option<u64>,
+    #[cfg(test)]
+    windows_override: Option<bool>,
 }
 
 impl Default for ProgramResumes {
@@ -82,6 +84,8 @@ impl Default for ProgramResumes {
             events: VecDeque::new(),
             #[cfg(test)]
             now_override: None,
+            #[cfg(test)]
+            windows_override: None,
         }
     }
 }
@@ -94,6 +98,19 @@ impl ProgramResumes {
     #[cfg(test)]
     pub(super) fn set_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
         self.now_override = now_unix_secs;
+    }
+
+    #[cfg(test)]
+    fn set_windows_for_test(&mut self, windows: Option<bool>) {
+        self.windows_override = windows;
+    }
+
+    fn is_windows(&self) -> bool {
+        #[cfg(test)]
+        if let Some(windows) = self.windows_override {
+            return windows;
+        }
+        cfg!(windows)
     }
 
     pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
@@ -163,7 +180,7 @@ impl ProgramResumes {
         let Some(now) = self.current_unix_secs() else {
             return;
         };
-        let Some(parsed) = parse_body(raw, token, now, &self.last_times, cfg!(windows)) else {
+        let Some(parsed) = parse_body(raw, token, now, &self.last_times, self.is_windows()) else {
             return;
         };
         match parsed {
@@ -552,6 +569,7 @@ mod tests {
     #[test]
     fn validates_all_published_rev_0_6_spec_vectors() {
         let mut resumes = make_resumes(SPEC_TOKEN, SPEC_TIME);
+        resumes.set_windows_for_test(Some(false));
 
         // Spec Example 1: Neovim report
         let nvim = b"\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\";

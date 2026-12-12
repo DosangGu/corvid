@@ -890,6 +890,11 @@ mod tests {
         let term = Uuid::new_v4();
         let dir = tempfile::tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap().to_owned();
+        let program = if cfg!(windows) {
+            r"C:\Tools\claude.exe"
+        } else {
+            "/usr/local/bin/claude"
+        };
 
         // Seed both a verified SavedSession (OSC 7501) and an OSC 7577 report.
         workspaces
@@ -914,7 +919,7 @@ mod tests {
                                 pid: std::process::id(),
                                 reported_unix_secs: 1_795_543_200,
                                 argv: vec![
-                                    "/usr/local/bin/claude".into(),
+                                    program.into(),
                                     "--resume".into(),
                                     "ses_new_7577".into(),
                                 ],
@@ -942,7 +947,7 @@ mod tests {
         assert_eq!(
             launch.argv,
             vec![
-                OsStr::new("/usr/local/bin/claude"),
+                OsStr::new(program),
                 OsStr::new("--resume"),
                 OsStr::new("ses_new_7577"),
             ]
