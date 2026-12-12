@@ -215,7 +215,7 @@ impl SavedSessionStore {
 
         if let Some(status) = &term.program_status
             && !status.app.trim().is_empty()
-            && let (_, Some(pid)) = catalog.resolve_osc_app(&status.app)
+            && let Some(pid) = catalog.resolve_osc_app(&status.app)
             && pid.as_str() != ProviderId::TERMINAL
         {
             self.live_pane_providers.insert(pane_key, pid);
@@ -240,7 +240,7 @@ impl SavedSessionStore {
                 Some(session_id) if valid_session_id(session_id) => {
                     let provider_id = explicit_provider
                         .filter(|raw| !raw.trim().is_empty())
-                        .and_then(|raw| catalog.resolve_osc_app(raw).1)
+                        .and_then(|raw| catalog.resolve_osc_app(raw))
                         .filter(|pid| pid.as_str() != ProviderId::TERMINAL)
                         .or_else(|| self.live_pane_providers.get(&pane_key).cloned());
                     if let Some(pid) = provider_id
@@ -270,7 +270,7 @@ impl SavedSessionStore {
                 .filter(|sid| valid_session_id(sid))
         {
             let provider_id = (!status.app.trim().is_empty())
-                .then(|| catalog.resolve_osc_app(&status.app).1)
+                .then(|| catalog.resolve_osc_app(&status.app))
                 .flatten()
                 .filter(|pid| pid.as_str() != ProviderId::TERMINAL)
                 .or_else(|| self.live_pane_providers.get(&pane_key).cloned());

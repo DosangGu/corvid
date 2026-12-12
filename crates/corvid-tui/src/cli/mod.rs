@@ -14,7 +14,7 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use corvid_client::{AttachOptions, check_tty, daemon_control::state_path, host, ping};
-use corvid_protocol::wire::{AgentProvider, HostInfo};
+use corvid_protocol::wire::HostInfo;
 use uuid::Uuid;
 
 use crate::runtime_path;
@@ -28,11 +28,11 @@ pub(crate) enum ManagedAgent {
 }
 
 impl ManagedAgent {
-    pub(crate) fn into_provider(self) -> AgentProvider {
+    pub(crate) fn program(self) -> &'static str {
         match self {
-            Self::Claude => AgentProvider::Claude,
-            Self::Codex => AgentProvider::Codex,
-            Self::Antigravity => AgentProvider::Antigravity,
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "agy",
         }
     }
 }
@@ -92,13 +92,19 @@ impl CommonAttachArgs {
             || !self.argv.is_empty()
             || self.new_workspace.is_some()
             || self.new_tab.is_some())
-        .then_some(self.argv);
+        .then(|| {
+            let mut argv = Vec::new();
+            if let Some(agent) = self.agent {
+                argv.push(OsString::from(agent.program()));
+            }
+            argv.extend(self.argv);
+            argv
+        });
         AttachOptions {
             remember_view: true,
             launch,
             take_over: self.take_over,
             launch_if_empty: false,
-            agent: self.agent.map(ManagedAgent::into_provider),
             workspace,
             tab: self.tab,
             pane: self.pane,
@@ -434,7 +440,7 @@ mod tests {
     use std::ffi::OsString;
 
     use clap::Parser;
-    use corvid_protocol::wire::{AgentProvider, HostInfo};
+    use corvid_protocol::wire::HostInfo;
 
     use super::{CommonAttachArgs, ControlRequest, PlatformCommand, format_host};
 
@@ -486,10 +492,14 @@ mod tests {
         .expect("valid attach args");
         let options = parsed.attach.into_attach_options(None, None);
         assert_eq!(options.new_tab.as_deref(), Some("work"));
-        assert_eq!(options.agent, Some(AgentProvider::Antigravity));
+        assert_eq!(options.agent, None);
         assert_eq!(
             options.launch,
-            Some(vec![OsString::from("echo"), OsString::from("hi")])
+            Some(vec![
+                OsString::from("agy"),
+                OsString::from("echo"),
+                OsString::from("hi")
+            ])
         );
     }
 

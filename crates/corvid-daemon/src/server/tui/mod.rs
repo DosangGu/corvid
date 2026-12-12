@@ -395,13 +395,7 @@ impl TuiConnection<'_> {
                 }
             }
             Body::CreateView(view) => {
-                match create_destination(
-                    view,
-                    self.active.route.view_revision,
-                    self.workspaces.providers(),
-                )
-                .await
-                {
+                match create_destination(view, self.active.route.view_revision).await {
                     Ok(destination) => self.switch(destination, request.request_id, false).await?,
                     Err(fault) => self.fault(request.request_id, fault).await?,
                 }

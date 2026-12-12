@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use super::{Launch, ProtocolFault, Registry, Reply, Workspaces};
 use crate::AutoRestorePolicy;
-use crate::agents::provider_registry::ProviderRegistry;
 use crate::runtime::executor::{blocking, spawn};
 use crate::sync::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume};
 use crate::sync::projection;
@@ -95,7 +94,6 @@ impl Workspaces {
                         .and_then(|()| {
                             prepare_pane_launch(
                                 registry.metadata.saved_program_resume(location.pane),
-                                registry.agents.providers(),
                             )
                         })
                         .and_then(|(launch, cwd_required)| {
@@ -341,7 +339,6 @@ impl Workspaces {
                             .and_then(|()| {
                                 prepare_pane_launch(
                                     registry.metadata.saved_program_resume(location.pane),
-                                    registry.agents.providers(),
                                 )
                             })
                             .and_then(|(launch, cwd_required)| {
@@ -432,7 +429,7 @@ impl Registry {
             return attempt.result.clone();
         }
         if let Some(program_resume) = saved_program {
-            return match prepare_program_resume_launch(&program_resume, self.agents.providers()) {
+            return match prepare_program_resume_launch(&program_resume) {
                 Ok(_) => pane_result_with_info(location, PaneRestoreStatus::Available, resume_info),
                 Err(error) => failed_with_info(location, error, resume_info),
             };
@@ -441,23 +438,17 @@ impl Registry {
     }
 }
 
-fn prepare_pane_launch(
-    program_resume: Option<SavedProgramResume>,
-    providers: &ProviderRegistry,
-) -> Reply<(Launch, bool)> {
+fn prepare_pane_launch(program_resume: Option<SavedProgramResume>) -> Reply<(Launch, bool)> {
     let Some(resume) = program_resume.filter(SavedProgramResume::matches_current_user) else {
         return Err(ProtocolFault::new(
             "InvalidResumeRecord",
             "no saved OSC 7577 resume command is available for this pane",
         ));
     };
-    prepare_program_resume_launch(&resume, providers)
+    prepare_program_resume_launch(&resume)
 }
 
-fn prepare_program_resume_launch(
-    resume: &SavedProgramResume,
-    providers: &ProviderRegistry,
-) -> Reply<(Launch, bool)> {
+fn prepare_program_resume_launch(resume: &SavedProgramResume) -> Reply<(Launch, bool)> {
     if resume.argv.is_empty()
         || resume.argv.len() > corvid_vt::MAX_PROGRAM_RESUME_ARGV
         || resume
@@ -479,18 +470,12 @@ fn prepare_program_resume_launch(
         None if resume.cwd_required => return Err(resume_directory_unavailable()),
         _ => None,
     };
-    let provider_label = resume
-        .provider_id
-        .as_ref()
-        .and_then(|id| providers.display_name(id).map(str::to_owned))
-        .or_else(|| Some(resume.summary().program));
+    let display_label = Some(resume.summary().program);
     Ok((
         Launch {
             argv: resume.argv.iter().map(OsString::from).collect(),
             cwd,
-            provider: None,
-            provider_program: None,
-            provider_label,
+            display_label,
             if_empty: true,
             use_shell_env: true,
         },
@@ -558,11 +543,15 @@ mod tests {
     fn prepare_program_resume_launch_validates_argv_and_cwd_requirements() {
         let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
         let abs_dir = dir.path().to_str().unwrap().to_owned();
-        let providers = ProviderRegistry::builtin();
         let program = if cfg!(windows) {
             r"C:\Tools\claude.exe"
         } else {
             "/usr/local/bin/claude"
+        };
+        let expected_label = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
         };
 
         let valid = SavedProgramResume {
@@ -573,9 +562,9 @@ mod tests {
             reported_unix_secs: 1_795_543_200,
             provider_id: Some(ProviderId::parse("claude").unwrap()),
         };
-        let (launch, cwd_required) = prepare_program_resume_launch(&valid, &providers).unwrap();
+        let (launch, cwd_required) = prepare_program_resume_launch(&valid).unwrap();
         assert!(cwd_required);
-        assert_eq!(launch.provider_label.as_deref(), Some("Claude Code"));
+        assert_eq!(launch.display_label.as_deref(), Some(expected_label));
         assert_eq!(launch.cwd.as_deref(), Some(dir.path()));
         assert_eq!(
             launch.argv,
@@ -591,8 +580,7 @@ mod tests {
             cwd_required: false,
             ..valid.clone()
         };
-        let (launch, cwd_required) =
-            prepare_program_resume_launch(&optional_missing_cwd, &providers).unwrap();
+        let (launch, cwd_required) = prepare_program_resume_launch(&optional_missing_cwd).unwrap();
         assert!(!cwd_required);
         assert!(launch.cwd.is_none());
 
@@ -602,7 +590,7 @@ mod tests {
             ..valid.clone()
         };
         assert_eq!(
-            prepare_program_resume_launch(&required_missing_cwd, &providers)
+            prepare_program_resume_launch(&required_missing_cwd)
                 .unwrap_err()
                 .code,
             "ResumeDirectoryUnavailable"
@@ -613,9 +601,7 @@ mod tests {
             ..valid
         };
         assert_eq!(
-            prepare_program_resume_launch(&flag_argv0, &providers)
-                .unwrap_err()
-                .code,
+            prepare_program_resume_launch(&flag_argv0).unwrap_err().code,
             "InvalidResumeRecord"
         );
     }

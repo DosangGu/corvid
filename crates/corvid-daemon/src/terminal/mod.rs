@@ -9,6 +9,8 @@ pub(crate) mod screen {
     pub use corvid_vt::{CellWidth, ScreenSnapshot, TerminalScreen, is_bidi_control};
 }
 mod session;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod shell_env;
 mod ui;
 mod worker;
 

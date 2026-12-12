@@ -344,7 +344,7 @@ fn launcher_keys(
         Some(KeyCommand::Tab(TabCommand::Launch {
             launch: crate::terminal::Launch {
                 argv: selected.argv.iter().map(std::ffi::OsString::from).collect(),
-                provider_label: Some(selected.label.clone()),
+                display_label: Some(selected.label.clone()),
                 use_shell_env: true,
                 ..Default::default()
             },
