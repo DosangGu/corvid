@@ -80,7 +80,7 @@ jobs:
             exit 1
           fi
       - name: Build the standalone daemon and CLI
-        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid
+        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid -p corvid-ai-agents --bin corvid-ai-agents
       - name: TUI integration tests for IPC, PTY routing, and reconnect
         env:
           CORVID_TEST_ROUTING_DIAGNOSTICS: '1'

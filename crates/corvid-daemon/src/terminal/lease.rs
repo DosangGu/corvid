@@ -247,11 +247,13 @@ impl Lease {
                 let route = self.route;
                 let workspace = self.location.workspace;
                 let mut result = Ok(());
+                let plugin_commands = scope.leader_commands();
                 let (next, command) = overlay.key(
                     &bytes,
                     layout,
                     self.location,
                     self.keymap,
+                    &plugin_commands,
                     |tab, placement| {
                         result = scope
                             .registry
@@ -400,7 +402,8 @@ impl Lease {
         }
         if self.command_help {
             self.input_sequence = sequence;
-            if let Some(command) = self.keymap.command(&bytes) {
+            let plugin_commands = scope.leader_commands();
+            if let Some(command) = self.keymap.command_with_plugins(&bytes, &plugin_commands) {
                 if queue.paste_pending() {
                     return Err(input_busy());
                 }
@@ -416,7 +419,8 @@ impl Lease {
             return Ok(None);
         }
         if self.leader.take().is_some() {
-            if let Some(command) = self.keymap.command(&bytes) {
+            let plugin_commands = scope.leader_commands();
+            if let Some(command) = self.keymap.command_with_plugins(&bytes, &plugin_commands) {
                 if queue.paste_pending() {
                     return Err(input_busy());
                 }

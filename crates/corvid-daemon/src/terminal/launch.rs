@@ -46,6 +46,7 @@ pub(crate) struct LaunchScope {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) probes: Arc<ProbeBudget>,
     pub(crate) host: Option<HostConfig>,
+    pub(crate) plugins: crate::plugins::PluginBridge,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -93,14 +94,17 @@ impl LaunchScope {
             .flatten()
     }
 
-    pub(super) fn launchable_providers(
+    pub(super) fn leader_commands(&self) -> Vec<crate::plugins::LeaderCommand> {
+        self.plugins.leader_commands()
+    }
+
+    pub(super) fn invoke_launcher(
         &self,
-    ) -> Vec<crate::agents::provider_registry::LaunchableProvider> {
-        self.registry
-            .request(|registry| registry.agents.providers().launchable_providers())
-            .unwrap_or_else(|| {
-                crate::agents::provider_registry::ProviderRegistry::builtin().launchable_providers()
-            })
+        plugin_id: &str,
+        action_id: &str,
+    ) -> std::result::Result<corvid_extension_host::PluginLauncherState, String> {
+        self.plugins
+            .invoke_launcher(plugin_id, action_id, std::time::Duration::from_millis(3500))
     }
 }
 

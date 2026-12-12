@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(test)]
 use corvid_core::agent::Provider;
 use corvid_core::layout::{Axis, Layout, Location};
 use corvid_protocol::ProtocolFault;
@@ -102,26 +103,7 @@ pub(super) fn resolve_switch(
             Destination::CreateTab(String::new(), None),
             checked,
         ),
-        Destination::Tab(TabCommand::LaunchAgent(provider, axis)) => {
-            let launch = new_launch(Some(provider));
-            let destination = match axis {
-                Some(axis) => Destination::Split(axis, Some(launch)),
-                None => Destination::CreateTab(String::new(), Some(launch)),
-            };
-            resolve_switch(registry, layout, old, destination, checked)
-        }
-        Destination::Tab(TabCommand::LaunchAgentId {
-            provider_id,
-            provider,
-            program,
-            label,
-            axis,
-        }) => {
-            let _ = provider_id;
-            let mut launch = new_launch(Some(provider.unwrap_or(Provider::Terminal)));
-            launch.provider_program = Some(program);
-            launch.provider_label = Some(label);
-            launch.use_shell_env = true;
+        Destination::Tab(TabCommand::Launch { launch, axis }) => {
             let destination = match axis {
                 Some(axis) => Destination::Split(axis, Some(launch)),
                 None => Destination::CreateTab(String::new(), Some(launch)),
@@ -218,6 +200,7 @@ pub(super) fn resolve_switch(
     }
 }
 
+#[cfg(test)]
 fn new_launch(provider: Option<Provider>) -> Launch {
     Launch {
         argv: Vec::new(),
@@ -268,8 +251,7 @@ fn select_tab(
         }
         TabCommand::Next | TabCommand::Previous => {}
         TabCommand::Create
-        | TabCommand::LaunchAgent(_, _)
-        | TabCommand::LaunchAgentId { .. }
+        | TabCommand::Launch { .. }
         | TabCommand::Split(_)
         | TabCommand::SplitAt(_, _)
         | TabCommand::NextPane
@@ -557,6 +539,7 @@ mod title_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    #[cfg(test)]
     use corvid_core::agent::Provider;
     use corvid_core::layout::Layout;
     use corvid_core::{InputRoute, Viewport};
@@ -615,7 +598,10 @@ mod title_tests {
             &registry,
             &mut layout,
             &old,
-            Destination::Tab(TabCommand::LaunchAgent(Provider::Claude, None)),
+            Destination::Tab(TabCommand::Launch {
+                launch: new_launch(Some(Provider::Claude)),
+                axis: None,
+            }),
             None,
         ) else {
             panic!("expected resolved launch for new agent tab");

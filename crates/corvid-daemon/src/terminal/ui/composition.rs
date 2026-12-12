@@ -832,10 +832,12 @@ impl super::super::lease::Lease {
                 String::new()
             };
             if picker_changed && let Some(overlay) = picker {
+                let plugin_commands = scope.leader_commands();
                 ansi.push_str(&overlay.paint(
                     &display.layout,
                     self.location,
                     self.keymap,
+                    &plugin_commands,
                     self.viewport.outer,
                     &cache.picker_motion,
                 ));
@@ -875,19 +877,35 @@ impl super::super::lease::Lease {
             ansi.push_str(&editor.paint(self.viewport.outer));
             editor.dirty = false;
         } else if let Some(overlay) = &self.overlay {
+            let plugin_commands = scope.leader_commands();
             ansi.push_str(&overlay.paint(
                 &display.layout,
                 self.location,
                 self.keymap,
+                &plugin_commands,
                 self.viewport.outer,
                 &cache.picker_motion,
             ));
         } else if self.leader.is_some() {
+            let mut parts: Vec<String> = corvid_core::navigation::leader_summary_hints()
+                .iter()
+                .map(|hint| format!("{} {}", hint.keys, hint.label))
+                .collect();
+            if self.keymap.tabs {
+                let plugin_hints: Vec<String> = scope
+                    .leader_commands()
+                    .into_iter()
+                    .map(|cmd| format!("{} {}", cmd.leader_key, cmd.title))
+                    .collect();
+                if !plugin_hints.is_empty()
+                    && let Some(pos) = parts.iter().position(|part| part.starts_with("? "))
+                {
+                    parts.splice(pos..pos, plugin_hints);
+                }
+            }
             ansi.push_str(&super::navigation::paint_lines(
                 self.viewport.outer,
-                &[corvid_core::navigation::format_hints(
-                    corvid_core::navigation::leader_summary_hints(self.keymap.tabs),
-                )],
+                &[parts.join(" · ")],
             ));
         } else if let Some(notice) = &self.notice {
             ansi.push_str(&super::navigation::paint_lines(

@@ -1,6 +1,6 @@
 use super::{Command, LeaderEntry, Overlay, collect_panes};
 use crate::workspace::*;
-use corvid_core::navigation::{KeyHint, agent_launcher_hints, pane_mode_hints, tab_mode_hints};
+use corvid_core::navigation::{KeyHint, launcher_hints, pane_mode_hints, tab_mode_hints};
 use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::TabStep;
 use gpui::{AnyElement, ElementId, MouseButton};
@@ -457,7 +457,7 @@ impl WorkspaceView {
                     .into_any_element()
             }),
             rows,
-            agent_launcher_hints(true),
+            launcher_hints(true),
         )
     }
 

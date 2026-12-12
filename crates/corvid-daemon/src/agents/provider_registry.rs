@@ -5,18 +5,11 @@ use std::path::Path;
 use corvid_core::agent::catalog::MAX_MANIFEST_BYTES;
 use corvid_core::agent::{Provider, ProviderCatalog, ProviderId};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LaunchableProvider {
-    pub(crate) id: ProviderId,
-    pub(crate) label: String,
-    pub(crate) program: String,
-    pub(crate) known: Option<Provider>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProviderRegistry(ProviderCatalog);
 
 impl ProviderRegistry {
+    #[cfg(test)]
     pub(crate) fn builtin() -> Self {
         Self(ProviderCatalog::builtin())
     }
@@ -32,40 +25,6 @@ impl ProviderRegistry {
 
     pub(crate) fn launch_program(&self, id: &ProviderId) -> Option<&str> {
         self.0.launch_program(id)
-    }
-
-    pub(crate) fn launchable_providers(&self) -> Vec<LaunchableProvider> {
-        let mut list = Vec::new();
-        for &known in Provider::LAUNCHABLE {
-            let id = ProviderId::from_provider(known);
-            if let Some(descriptor) = self.0.all().iter().find(|d| d.id == id && d.launchable)
-                && let Some(program) = descriptor.command_names.first()
-            {
-                list.push(LaunchableProvider {
-                    id,
-                    label: descriptor.display_name.clone(),
-                    program: program.clone(),
-                    known: Some(known),
-                });
-            }
-        }
-        let mut custom: Vec<_> = self
-            .0
-            .all()
-            .iter()
-            .filter(|d| {
-                d.launchable && !d.command_names.is_empty() && d.id.into_known_provider().is_none()
-            })
-            .map(|d| LaunchableProvider {
-                id: d.id.clone(),
-                label: d.display_name.clone(),
-                program: d.command_names[0].clone(),
-                known: None,
-            })
-            .collect();
-        custom.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-        list.extend(custom);
-        list
     }
 
     pub(crate) fn display_name(&self, id: &ProviderId) -> Option<&str> {
