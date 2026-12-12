@@ -60,29 +60,11 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     if policy.profile == SandboxProfile::UiSurface {
         sbpl.push_str(
             "(allow process-info*)\n\
-             (allow ipc-posix-shm-read-data)\n\
-             (allow mach-lookup\n\
-               (global-name \"com.apple.SecurityServer\")\n\
-               (global-name \"com.apple.windowserver.active\")\n\
-               (global-name \"com.apple.dock.server\")\n\
-               (global-name \"com.apple.fonts\")\n\
-               (global-name \"com.apple.FontObjectsServer\")\n\
-               (global-name \"com.apple.pasteboard.1\")\n\
-               (global-name \"com.apple.tccd.system\")\n\
-               (global-name \"com.apple.CARenderServer\")\n\
-               (global-name \"com.apple.MTLCompilerService\")\n\
-               (global-name \"com.apple.CoreDisplay.master\")\n\
-               (global-name \"com.apple.windowserver.session\")\n\
-               (global-name \"com.apple.cfprefsd.daemon\")\n\
-               (global-name \"com.apple.cfprefsd.agent\")\n\
-               (global-name \"com.apple.coreservices.launchservicesd\")\n\
-               (global-name \"com.apple.lsd.mapdb\")\n\
-               (global-name \"com.apple.distributed_notifications@Uv3\")\n\
-               (global-name \"com.apple.iconservices\")\n\
-               (global-name \"com.apple.tsm.uiserver\")\n\
-               (global-name \"com.apple.usernoted.client\")\n\
-               (global-name \"com.apple.hiservices-xpcservice\"))\n\
+             (allow mach-register)\n\
+             (allow mach-lookup (global-name-prefix \"com.apple.\"))\n\
              (allow iokit-open)\n\
+             (allow iokit-get-properties)\n\
+             (allow ipc-posix-shm*)\n\
              (allow user-preference-read)\n",
         );
     }
@@ -97,12 +79,20 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
            (subpath \"/private/var/db\")\n\
            (subpath \"/dev\")\n",
     );
+    if policy.profile == SandboxProfile::UiSurface {
+        sbpl.push_str("  (subpath \"/private/etc\")\n");
+    }
 
+    let ui_temp_dir = (policy.profile == SandboxProfile::UiSurface)
+        .then(|| canonical_or_orig(&std::env::temp_dir()));
     let mut ro_paths = vec![
         install_dir.clone(),
         runtime_dir.clone(),
         plugin_data_dir.clone(),
     ];
+    if let Some(ref temp) = ui_temp_dir {
+        ro_paths.push(temp.clone());
+    }
     if let Some(parent) = policy.executable_path.parent() {
         ro_paths.push(canonical_or_orig(parent));
         if parent.file_name().is_some_and(|n| n == "MacOS")
@@ -157,6 +147,9 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         "  (subpath \"{}\")",
         escape_sbpl_string(&plugin_data_dir)
     );
+    if let Some(ref temp) = ui_temp_dir {
+        let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(temp));
+    }
     for p in &policy.extra_rw_dirs {
         let p = canonical_or_orig(p);
         let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(&p));
@@ -303,7 +296,10 @@ mod tests {
         let profile = build_sbpl_profile(&policy);
         assert!(profile.contains("(literal \"/tmp/r/plugin-data\")"));
         assert!(profile.contains("(subpath \"/tmp/Corvid Agent Deck.app\")"));
-        assert!(profile.contains("com.apple.cfprefsd.agent"));
-        assert!(profile.contains("(allow ipc-posix-shm-read-data)"));
+        assert!(profile.contains("(allow mach-register)"));
+        assert!(profile.contains("(global-name-prefix \"com.apple.\")"));
+        assert!(profile.contains("(allow iokit-get-properties)"));
+        assert!(profile.contains("(allow ipc-posix-shm*)"));
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
     }
 }
