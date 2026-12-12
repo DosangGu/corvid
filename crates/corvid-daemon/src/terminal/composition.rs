@@ -987,6 +987,7 @@ mod tests {
             layout: std::sync::Arc::new(layout),
             titles: Default::default(),
             program_statuses: Default::default(),
+            program_resumes: Default::default(),
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),

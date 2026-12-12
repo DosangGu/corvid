@@ -1,9 +1,11 @@
 use std::io::{ErrorKind, Read};
 
 use anyhow::Result;
+use base64::Engine as _;
 use corvid_core::Viewport;
 use corvid_protocol::wire::TerminalHistory;
 use portable_pty::{CommandBuilder, ExitStatus};
+use uuid::Uuid;
 
 use super::{TerminalPty, TerminalScreen};
 use corvid_vt::input::{InputQueue, WriteFailure};
@@ -21,9 +23,17 @@ pub(super) struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub(super) fn start(command: CommandBuilder, viewport: Viewport) -> Result<Self> {
+    pub(super) fn start(mut command: CommandBuilder, viewport: Viewport) -> Result<Self> {
         let mut screen = TerminalScreen::new(viewport)?;
         let _ = screen.set_local_hostname(super::launch::local_hostname().map(str::to_owned));
+        // Never inherit an outer terminal's OSC 7577 token; each PTY gets its
+        // own fresh cryptographic token unless running with elevated privileges.
+        command.env_remove(corvid_vt::PROGRAM_RESUME_TOKEN_ENV);
+        if should_issue_program_resume_token() {
+            let token = generate_program_resume_token();
+            command.env(corvid_vt::PROGRAM_RESUME_TOKEN_ENV, &token);
+            screen.set_program_resume_token(Some(token));
+        }
         Ok(Self {
             pty: TerminalPty::spawn(command, viewport)?,
             screen,
@@ -156,6 +166,24 @@ impl TerminalSession {
     pub(super) fn stop(&mut self) -> Option<ExitStatus> {
         self.pty.stop()
     }
+}
+
+fn should_issue_program_resume_token() -> bool {
+    #[cfg(unix)]
+    {
+        !nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn generate_program_resume_token() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 #[cfg(all(test, windows))]

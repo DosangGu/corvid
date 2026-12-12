@@ -1229,6 +1229,7 @@ pub(super) struct Running {
     reported_execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     reported_user_vars: Vec<corvid_protocol::wire::UserVar>,
     clipboard_route: Option<InputRoute>,
+    last_resume_sweep: Instant,
     pub(super) exit: Option<ExitStatus>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     process: TerminalProcess,
@@ -1275,8 +1276,10 @@ impl Running {
             let location = scope.location;
             let host_version = session.host_version();
             let host_outdated = session.host_outdated();
+            let pty_pid = session.pid();
             scope.registry.request(move |registry| {
                 registry.terminal_started(id, location, host_version, host_outdated);
+                registry.register_program_resume_terminal(id, pty_pid);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
                 }
@@ -1301,6 +1304,7 @@ impl Running {
             reported_execution_context: None,
             reported_user_vars: Vec::new(),
             clipboard_route: None,
+            last_resume_sweep: Instant::now(),
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
@@ -1354,10 +1358,15 @@ impl Running {
         let location = scope.location;
         let host_version = session.host_version();
         let host_outdated = session.host_outdated();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let pty_pid = session.pid();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pty_pid = None;
         scope
             .registry
             .request(move |registry| {
                 registry.terminal_started(saved.id, location, host_version, host_outdated);
+                registry.register_program_resume_terminal(saved.id, pty_pid);
             })
             .ok_or_else(terminal_fault)?;
         Ok(Self {
@@ -1373,6 +1382,7 @@ impl Running {
             reported_execution_context: None,
             reported_user_vars: Vec::new(),
             clipboard_route: None,
+            last_resume_sweep: Instant::now(),
             exit: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
@@ -1415,6 +1425,13 @@ impl Running {
             self.reported_user_vars = tick.user_vars;
             obs.user_vars = Some(self.reported_user_vars.clone());
         }
+        if !tick.program_resume_events.is_empty() {
+            obs.program_resume_events = tick.program_resume_events;
+        }
+        if self.last_resume_sweep.elapsed() >= Duration::from_secs(1) {
+            self.last_resume_sweep = Instant::now();
+            obs.sweep_program_resumes = true;
+        }
         self.dirty |= tick.output;
         if let Some(status) = tick.exit {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1452,9 +1469,10 @@ impl Drop for Running {
         if self.exit.is_none() && !self.session.is_retained() {
             let _ = self.session.stop();
         }
+        let clean_exit = self.exit.as_ref().is_some_and(ExitStatus::success);
         let id = self.id;
         self.registry
-            .request(move |registry| registry.terminal_closed(id, None));
+            .request(move |registry| registry.terminal_closed_with_exit(id, None, clean_exit));
     }
 }
 

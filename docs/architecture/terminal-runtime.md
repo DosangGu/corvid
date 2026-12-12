@@ -1,6 +1,7 @@
 # Terminal Runtime, Rendering, and Input
 
 > Split from the Corvid implementation design. See [Architecture Overview](overview.md) for context,
+> [Native OSC Policy & OSC 7577](osc-policy.md) for the four-tier OSC trust model and native-vs-plugin boundary,
 > [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) for UX parity,
 > and [Terminal Qualification](../qualification/terminal.md) for runtime benchmarks.
 
@@ -64,6 +65,14 @@ Desktop delivers `t=m` hover coordinates, `t=M` drops, chunked base64 payloads
 up to 16 MiB, and directory entries, while TUI clients relay `t=a`/`t=A`/`t=r`
 to an outer Kitty-compatible terminal. Applications without DnD registrations
 receive shell-escaped path-paste fallback on drop.
+
+For token-authenticated session persistence (`program_resume.v1`), daemon-owned
+PTYs inject a per-PTY `OSC7577_TOKEN` (never issued for root or Direct Mode)
+and verify `OSC 7577` reports inside `corvid-vt` using a bounded 4096-byte
+framer, constant-time SHA-256 MAC check, and ±60 s per-PID monotonic timestamp
+validation; tokens and active `OSC 7577` records survive `RIS` (`ESC c`) and
+transfer privately across `live_migrate.v1` terminal-host upgrades. See
+[Native OSC Policy & OSC 7577](osc-policy.md).
 
 ### 7.2 Rendering and recovery
 

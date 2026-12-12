@@ -149,6 +149,9 @@ fn merge_agent_environment(
             .map(|(key, _)| key.as_os_str())
             .collect();
         for (key, value) in &shell_env.vars {
+            if key == corvid_vt::PROGRAM_RESUME_TOKEN_ENV {
+                continue;
+            }
             if !non_empty_daemon_keys.contains(key.as_os_str()) {
                 result.push((key.clone(), value.clone()));
             }

@@ -39,8 +39,8 @@ pub const MAX_HISTORICAL_RUNS: usize = 128;
 pub use cache::{Snapshot, SnapshotAssembler, SynchronizedSnapshot};
 pub use project::{
     ProjectedAgent, ProjectedAttention, ProjectedLocation, ProjectedRequestEvidence,
-    SnapshotProjection, is_attention_unlinked_input, is_pending_confirmed, project_entities,
-    project_snapshot,
+    ProjectedTerminal, SnapshotProjection, is_attention_unlinked_input, is_pending_confirmed,
+    project_entities, project_snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

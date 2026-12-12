@@ -85,6 +85,7 @@ Read the relevant guide before making changes in that area:
 | Architecture, state ownership, lifecycle, slots, or roadmap | [docs/architecture/overview.md](docs/architecture/overview.md) |
 | IPC, Protobuf schema, SSH transport, or snapshot/watch sync | [docs/architecture/protocol.md](docs/architecture/protocol.md) |
 | PTYs, terminal emulation, rendering, input, or overload | [docs/architecture/terminal-runtime.md](docs/architecture/terminal-runtime.md) |
+| Terminal OSC trust tiers, native-vs-plugin OSC policy, or OSC 7577 resume | [docs/architecture/osc-policy.md](docs/architecture/osc-policy.md) |
 | Provider adapters, hooks, AgentMonitor, or WezTerm focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
 | Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/guides/plugins.md](docs/guides/plugins.md) |
 | Rust style, naming, testing conventions, or acceptance matrix | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |

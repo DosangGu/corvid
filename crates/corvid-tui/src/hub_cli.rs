@@ -36,9 +36,16 @@ enum HubCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List live terminals and empty panes carrying persisted OSC resume metadata.
+    Terminals {
+        #[arg(long)]
+        host: Option<Uuid>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Stream Hub events (one JSON object per line with --json).
     Events {
-        /// Comma-separated topics: hosts, agents, attention.
+        /// Comma-separated topics: hosts, agents, attention, terminals.
         #[arg(long, value_delimiter = ',')]
         topics: Vec<String>,
         /// Skip replaying current Hub state on subscribe.
@@ -146,6 +153,39 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                 }
             }
         }
+        HubCommand::Terminals { host, json } => {
+            let terminals = client.list_terminals(host)?;
+            if json {
+                serde_json::to_writer(&mut stdout, &terminals)?;
+                writeln!(stdout)?;
+            } else {
+                for term in terminals {
+                    let state = if term.is_live { "live" } else { "empty" };
+                    let title = term
+                        .pane_title
+                        .as_deref()
+                        .map(corvid_core::layout::clean_title)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "-".to_owned());
+                    let resume = term.program_resume.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |info| {
+                            let prog = corvid_core::layout::clean_title(&info.program);
+                            if info.osc_7577 {
+                                format!("{prog}(osc7577)")
+                            } else {
+                                prog
+                            }
+                        },
+                    );
+                    writeln!(
+                        stdout,
+                        "{}  {}  resume={}  {}",
+                        term.key.pane_id, state, resume, title
+                    )?;
+                }
+            }
+        }
         HubCommand::Events {
             topics,
             no_replay,
@@ -191,7 +231,12 @@ pub(crate) fn run(options: Options) -> Result<u32> {
 
 fn parse_topics(raw: &[String]) -> Result<Vec<HubTopic>> {
     if raw.is_empty() {
-        return Ok(vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention]);
+        return Ok(vec![
+            HubTopic::Hosts,
+            HubTopic::Agents,
+            HubTopic::Attention,
+            HubTopic::Terminals,
+        ]);
     }
     let mut topics = Vec::with_capacity(raw.len());
     for item in raw {
@@ -199,7 +244,10 @@ fn parse_topics(raw: &[String]) -> Result<Vec<HubTopic>> {
             "hosts" => topics.push(HubTopic::Hosts),
             "agents" => topics.push(HubTopic::Agents),
             "attention" => topics.push(HubTopic::Attention),
-            other => bail!("unknown Hub topic '{other}' (expected hosts, agents, or attention)"),
+            "terminals" => topics.push(HubTopic::Terminals),
+            other => bail!(
+                "unknown Hub topic '{other}' (expected hosts, agents, attention, or terminals)"
+            ),
         }
     }
     Ok(topics)
@@ -224,11 +272,16 @@ mod tests {
     fn parses_hub_topics_and_rejects_unknown() {
         assert_eq!(
             parse_topics(&[]).unwrap(),
-            vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention]
+            vec![
+                HubTopic::Hosts,
+                HubTopic::Agents,
+                HubTopic::Attention,
+                HubTopic::Terminals,
+            ]
         );
         assert_eq!(
-            parse_topics(&["hosts".into(), "Agents".into()]).unwrap(),
-            vec![HubTopic::Hosts, HubTopic::Agents]
+            parse_topics(&["hosts".into(), "Agents".into(), "Terminals".into()]).unwrap(),
+            vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Terminals]
         );
         assert!(parse_topics(&["unknown".into()]).is_err());
     }

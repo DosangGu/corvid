@@ -9,7 +9,7 @@ use corvid_async::watch;
 use corvid_core::agent::{AgentSessionKey, Provider, ProviderId, valid_session_id};
 use corvid_core::layout::Layout;
 use corvid_core::layout::{CwdObservation, Location};
-use corvid_protocol::wire::{HistoricalRun, ProgramStatus};
+use corvid_protocol::wire::{HistoricalRun, ProgramResumeInfo, ProgramStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{History, RunRecord};
@@ -45,6 +45,93 @@ struct Stored {
     history: Arc<History>,
     #[serde(default)]
     resumes: Arc<BTreeMap<Uuid, SavedSession>>,
+    #[serde(default, skip_serializing_if = "is_empty_program_resumes")]
+    program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
+    #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
+    auto_restore_guards: Arc<BTreeMap<Uuid, AutoRestoreGuard>>,
+}
+
+fn is_empty_program_resumes(map: &Arc<BTreeMap<Uuid, SavedProgramResume>>) -> bool {
+    map.is_empty()
+}
+
+fn is_empty_auto_restore_guards(map: &Arc<BTreeMap<Uuid, AutoRestoreGuard>>) -> bool {
+    map.is_empty()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct AutoRestoreGuard {
+    pub(crate) last_attempt_unix_secs: u64,
+    pub(crate) consecutive_attempts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct SavedProgramResume {
+    pub(crate) argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cwd: Option<String>,
+    #[serde(default)]
+    pub(crate) cwd_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_uid: Option<u32>,
+    pub(crate) reported_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_id: Option<ProviderId>,
+}
+
+impl SavedProgramResume {
+    pub(crate) fn matches_current_user(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.owner_uid
+                .is_none_or(|uid| uid == nix::unistd::geteuid().as_raw())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.owner_uid;
+            true
+        }
+    }
+
+    pub(crate) fn summary(&self) -> ProgramResumeInfo {
+        let raw_prog = self.argv.first().map(String::as_str).unwrap_or("");
+        let base = raw_prog
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|part| !part.is_empty())
+            .unwrap_or(raw_prog);
+        let program = sanitize_bounded_display(base, 128);
+        let program = if program.is_empty() {
+            "program".to_owned()
+        } else {
+            program
+        };
+        let cwd = self
+            .cwd
+            .as_deref()
+            .map(|path| sanitize_bounded_display(path, 1024))
+            .filter(|path| !path.is_empty());
+        ProgramResumeInfo {
+            program,
+            cwd,
+            reported_unix_secs: self.reported_unix_secs,
+            provider_id: self.provider_id.as_ref().map(|id| id.as_str().to_owned()),
+            arg_count: u32::try_from(self.argv.len()).unwrap_or(u32::MAX),
+            osc_7577: true,
+        }
+    }
+}
+
+fn sanitize_bounded_display(value: &str, max_bytes: usize) -> String {
+    let cleaned = corvid_core::layout::clean_title(value);
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -62,6 +149,44 @@ impl SavedSession {
             .clone()
             .unwrap_or_else(|| ProviderId::from_provider(self.key.provider))
     }
+
+    pub(crate) fn summary(
+        &self,
+        providers: &crate::provider_registry::ProviderRegistry,
+    ) -> Option<ProgramResumeInfo> {
+        if !self.verified || !self.key.has_valid_id() {
+            return None;
+        }
+        let provider_id = self.resolved_provider_id();
+        if !providers.supports_resume(&provider_id) {
+            return None;
+        }
+        let program = providers
+            .launch_program(&provider_id)
+            .unwrap_or(provider_id.as_str());
+        let program = sanitize_bounded_display(program, 128);
+        if program.is_empty() {
+            return None;
+        }
+        let cwd = self
+            .cwd
+            .as_ref()
+            .and_then(|cwd| crate::platform::decode_os_string(&cwd.path))
+            .and_then(|os| os.into_string().ok())
+            .map(|path| sanitize_bounded_display(&path, 1024))
+            .filter(|path| !path.is_empty());
+        Some(ProgramResumeInfo {
+            program,
+            cwd,
+            reported_unix_secs: self
+                .cwd
+                .as_ref()
+                .map_or(0, |cwd| cwd.observed_unix_ms / 1000),
+            provider_id: Some(provider_id.as_str().to_owned()),
+            arg_count: 0,
+            osc_7577: false,
+        })
+    }
 }
 
 impl Stored {
@@ -70,6 +195,8 @@ impl Stored {
             layout: Arc::new(layout),
             history: Arc::new(History::default()),
             resumes: Arc::default(),
+            program_resumes: Arc::default(),
+            auto_restore_guards: Arc::default(),
         }
     }
 
@@ -77,6 +204,8 @@ impl Stored {
         Arc::ptr_eq(&self.layout, &other.layout)
             && Arc::ptr_eq(&self.history, &other.history)
             && Arc::ptr_eq(&self.resumes, &other.resumes)
+            && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
+            && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
     }
 }
 
@@ -148,6 +277,7 @@ pub(crate) struct DisplayLayout {
     pub(crate) layout: Arc<Layout>,
     pub(crate) titles: Arc<HashMap<Uuid, String>>,
     pub(crate) program_statuses: Arc<HashMap<Uuid, ProgramStatus>>,
+    pub(crate) program_resumes: Arc<HashMap<Uuid, ProgramResumeInfo>>,
     pub(crate) reported_directories: Arc<HashMap<Uuid, corvid_protocol::wire::ReportedDirectory>>,
     pub(crate) execution_contexts: Arc<HashMap<Uuid, corvid_protocol::wire::ExecutionContext>>,
     pub(crate) user_vars: Arc<HashMap<Uuid, Vec<corvid_protocol::wire::UserVar>>>,
@@ -159,11 +289,139 @@ pub(crate) struct MetadataUpdates(
     watch::Sender<Stored>,
     watch::Sender<DisplayLayout>,
     watch::Sender<Arc<Vec<HistoricalRun>>>,
+    async_channel::Sender<()>,
 );
 
 impl MetadataUpdates {
     pub(crate) fn saved_session(&self, pane: Uuid) -> Option<SavedSession> {
         self.0.borrow().resumes.get(&pane).cloned()
+    }
+
+    pub(crate) fn saved_program_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
+        self.0.borrow().program_resumes.get(&pane).cloned()
+    }
+
+    pub(crate) fn auto_restore_guard(&self, pane: Uuid) -> Option<AutoRestoreGuard> {
+        self.0.borrow().auto_restore_guards.get(&pane).cloned()
+    }
+
+    pub(crate) fn record_auto_restore_attempts(&self, attempts: &[(Uuid, AutoRestoreGuard)]) {
+        if attempts.is_empty() {
+            return;
+        }
+        self.0.send_modify(|stored| {
+            let guards = Arc::make_mut(&mut stored.auto_restore_guards);
+            for (pane, guard) in attempts {
+                guards.insert(*pane, guard.clone());
+            }
+        });
+        let _ = self.3.try_send(());
+    }
+
+    pub(crate) fn clear_auto_restore_guard(&self, pane: Uuid) {
+        self.0.send_if_modified(|stored| {
+            if !stored.auto_restore_guards.contains_key(&pane) {
+                return false;
+            }
+            Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
+            true
+        });
+    }
+
+    pub(crate) fn observe_program_resume(
+        &self,
+        location: Location,
+        resume: Option<SavedProgramResume>,
+    ) -> bool {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            if !stored.layout.contains(location) {
+                return false;
+            }
+            let previous = stored.program_resumes.get(&location.pane);
+            match resume {
+                Some(next) => {
+                    if previous == Some(&next) {
+                        return false;
+                    }
+                    Arc::make_mut(&mut stored.program_resumes).insert(location.pane, next);
+                    if stored.auto_restore_guards.contains_key(&location.pane) {
+                        Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+                    }
+                    changed = true;
+                    true
+                }
+                None => {
+                    if previous.is_none() {
+                        return false;
+                    }
+                    Arc::make_mut(&mut stored.program_resumes).remove(&location.pane);
+                    if stored.auto_restore_guards.contains_key(&location.pane) {
+                        Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+                    }
+                    changed = true;
+                    true
+                }
+            }
+        });
+        changed
+    }
+
+    pub(crate) fn clear_program_resume(&self, pane: Uuid) -> bool {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            if !stored.program_resumes.contains_key(&pane) {
+                return false;
+            }
+            Arc::make_mut(&mut stored.program_resumes).remove(&pane);
+            changed = true;
+            true
+        });
+        changed
+    }
+
+    /// Clears both OSC 7577 `program_resumes` and template `SavedSession` for `pane`
+    /// when an authenticated `OSC 7577` `clear=1` indicates an intentional exit.
+    pub(crate) fn clear_pane_resume_records(&self, pane: Uuid) -> bool {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            let had_7577 = stored.program_resumes.contains_key(&pane);
+            let had_session = stored.resumes.contains_key(&pane);
+            if !had_7577 && !had_session {
+                return false;
+            }
+            if had_7577 {
+                Arc::make_mut(&mut stored.program_resumes).remove(&pane);
+            }
+            if had_session {
+                Arc::make_mut(&mut stored.resumes).remove(&pane);
+            }
+            if stored.auto_restore_guards.contains_key(&pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
+            }
+            changed = true;
+            true
+        });
+        changed
+    }
+
+    pub(crate) fn pane_resume_summaries(
+        &self,
+        providers: &crate::provider_registry::ProviderRegistry,
+    ) -> HashMap<Uuid, ProgramResumeInfo> {
+        let stored = self.0.borrow();
+        let mut summaries = HashMap::new();
+        for (&pane, session) in stored.resumes.iter() {
+            if let Some(info) = session.summary(providers) {
+                summaries.insert(pane, info);
+            }
+        }
+        for (&pane, resume) in stored.program_resumes.iter() {
+            if resume.matches_current_user() && !resume.argv.is_empty() {
+                summaries.insert(pane, resume.summary());
+            }
+        }
+        summaries
     }
 
     #[cfg(test)]
@@ -211,7 +469,11 @@ impl MetadataUpdates {
             if previous == Some(&next) {
                 return false;
             }
+            let is_verified = next.verified;
             Arc::make_mut(&mut stored.resumes).insert(location.pane, next);
+            if is_verified && stored.auto_restore_guards.contains_key(&location.pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+            }
             true
         });
     }
@@ -231,7 +493,7 @@ impl MetadataUpdates {
         });
     }
 
-    fn new(updates: watch::Sender<Stored>) -> Self {
+    fn new(updates: watch::Sender<Stored>, flush: async_channel::Sender<()>) -> Self {
         let titles = Arc::new(HashMap::new());
         let (layout, history) = {
             let stored = updates.borrow();
@@ -244,6 +506,7 @@ impl MetadataUpdates {
             layout,
             titles,
             program_statuses: Arc::default(),
+            program_resumes: Arc::default(),
             reported_directories: Arc::default(),
             execution_contexts: Arc::default(),
             user_vars: Arc::default(),
@@ -253,6 +516,7 @@ impl MetadataUpdates {
             updates,
             watch::channel(display).0,
             watch::channel(history).0,
+            flush,
         )
     }
 
@@ -271,6 +535,17 @@ impl MetadataUpdates {
                 statuses.insert(pane, status);
             } else {
                 statuses.remove(&pane);
+            }
+        });
+    }
+
+    pub(crate) fn publish_program_resume(&self, pane: Uuid, resume: Option<ProgramResumeInfo>) {
+        self.1.send_modify(|display| {
+            let resumes = Arc::make_mut(&mut display.program_resumes);
+            if let Some(resume) = resume {
+                resumes.insert(pane, resume);
+            } else {
+                resumes.remove(&pane);
             }
         });
     }
@@ -333,7 +608,8 @@ impl MetadataUpdates {
     #[cfg(test)]
     pub(crate) fn in_memory(layout: Layout) -> Self {
         let (updates, _) = watch::channel(Stored::from_layout(layout));
-        Self::new(updates)
+        let (flush, _) = async_channel::bounded(1);
+        Self::new(updates, flush)
     }
 
     pub(crate) fn layout(&self) -> Arc<Layout> {
@@ -358,6 +634,22 @@ impl MetadataUpdates {
                     layout.locations().map(|location| location.pane).collect();
                 if stored.resumes.keys().any(|pane| !panes.contains(pane)) {
                     Arc::make_mut(&mut stored.resumes).retain(|pane, _| panes.contains(pane));
+                }
+                if stored
+                    .program_resumes
+                    .keys()
+                    .any(|pane| !panes.contains(pane))
+                {
+                    Arc::make_mut(&mut stored.program_resumes)
+                        .retain(|pane, _| panes.contains(pane));
+                }
+                if stored
+                    .auto_restore_guards
+                    .keys()
+                    .any(|pane| !panes.contains(pane))
+                {
+                    Arc::make_mut(&mut stored.auto_restore_guards)
+                        .retain(|pane, _| panes.contains(pane));
                 }
                 stored.layout = layout;
             }
@@ -405,13 +697,14 @@ pub(crate) fn start(
         store.save(&stored)?;
     }
     let (updates, snapshots) = watch::channel(stored.clone());
-    let updates = MetadataUpdates::new(updates);
+    let (flush_tx, flush_rx) = async_channel::bounded(1);
+    let updates = MetadataUpdates::new(updates, flush_tx);
     let history = updates.2.subscribe();
     let (results, saved) = watch::channel(Saved {
         stored,
         succeeded: true,
     });
-    let task = executor::spawn(write_loop(store, snapshots.clone(), results));
+    let task = executor::spawn(write_loop(store, snapshots.clone(), results, flush_rx));
     Ok((
         MetadataView {
             updates: snapshots,
@@ -429,6 +722,7 @@ async fn write_loop(
     mut store: Store,
     mut updates: watch::Receiver<Stored>,
     saved: watch::Sender<Saved>,
+    flush_rx: async_channel::Receiver<()>,
 ) {
     const RETRY_BACKOFFS: [Duration; 3] = [
         Duration::from_millis(250),
@@ -451,7 +745,11 @@ async fn write_loop(
         } else if updates.changed().await.is_err() {
             return;
         }
-        crate::executor::time::sleep(DEBOUNCE).await;
+        corvid_async::select! {
+            _ = crate::executor::time::sleep(DEBOUNCE) => {}
+            _ = flush_rx.recv() => {}
+        }
+        while flush_rx.try_recv().is_ok() {}
         let stored = updates.borrow_and_update().clone();
 
         let mut retry_idx = 0usize;

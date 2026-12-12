@@ -4,15 +4,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use corvid_ai_agents::intelligence::{AgentSnapshot, TOPIC_AGENTS_UPDATED};
-use corvid_ai_agents::{AI_AGENTS_SERVICE_ID, LAUNCH_AGENT_ACTION};
+use corvid_ai_agents::intelligence::{AgentSnapshot, ResumableSessionEntry, TOPIC_AGENTS_UPDATED};
+use corvid_ai_agents::{AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID, LAUNCH_AGENT_ACTION};
 use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, PluginPermission, PluginScope,
     PluginSupervisor,
 };
 use corvid_hub::{
     HostSnapshot, HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubServer,
-    UnavailableActions,
+    HubTerminalKey, HubTerminalRecord, ProgramResumeInfo, UnavailableActions,
 };
 use corvid_plugin_sdk::{HostClient, HostEvent};
 use uuid::Uuid;
@@ -22,13 +22,16 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     let dir = tempfile::tempdir().unwrap();
     let install_dir = dir.path().join("install");
     let plugins_dir = install_dir.join("plugins");
+    let user_plugins_dir = dir.path().join("user-plugins");
     let ai_agents_dir = plugins_dir.join("ai-agents");
     let agent_deck_dir = plugins_dir.join("agent-deck");
+    let sessions_consumer_dir = user_plugins_dir.join("sessions-consumer");
     let hub_dir = dir.path().join("hub");
     let ext_dir = dir.path().join("ext");
 
     std::fs::create_dir_all(&ai_agents_dir).unwrap();
     std::fs::create_dir_all(&agent_deck_dir).unwrap();
+    std::fs::create_dir_all(&sessions_consumer_dir).unwrap();
 
     // Stage a clean packaged layout outside target/ with only the installed files.
     let bin_name = if cfg!(windows) {
@@ -51,10 +54,28 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         include_str!("../../agent-deck/plugin.json"),
     )
     .unwrap();
+    std::fs::write(
+        sessions_consumer_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.sessions-consumer",
+            "name": "Sessions Consumer",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["ui-surface"],
+            "scope": ["local"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "sessions-consumer" },
+            "requires": ["ai.sessions.v1"],
+            "permissions": ["service.consume", "ui.surface"]
+        }"#,
+    )
+    .unwrap();
 
     let registry = ExtensionRegistry::discover_in_dirs_for_scope(
         &[plugins_dir],
-        &[],
+        &[user_plugins_dir],
         None,
         PluginScope::Local,
     );
@@ -70,8 +91,8 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     let plan = registry.startup_order_for_scope(Some(PluginScope::Local));
     assert!(plan.blocked.is_empty());
     assert_eq!(
-        plan.ordered_plugin_ids,
-        vec![
+        plan.ordered_plugin_ids[..2],
+        [
             "corvid.ai-agents".to_owned(),
             "corvid.agent-deck".to_owned()
         ]
@@ -102,6 +123,14 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         epoch: epoch_a,
         agent_run_id: run_a,
     };
+    let empty_ws = Uuid::new_v4();
+    let empty_tab = Uuid::new_v4();
+    let empty_pane = Uuid::new_v4();
+    let empty_term_key = HubTerminalKey {
+        host_id: host_a,
+        epoch: epoch_a,
+        pane_id: empty_pane,
+    };
     hub_handle.upsert_host_snapshot(
         host_a,
         "local".to_owned(),
@@ -124,6 +153,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     terminal_available: true,
                     session_title: Some("Claude Code".to_owned()),
                     program_status: None,
+                    program_resume: None,
                     last_observed_unix_ms: Some(1_000_000),
                     response_observed_unix_ms: None,
                 },
@@ -148,6 +178,29 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     provider_id: Some("claude".to_owned()),
                     session_title: Some("Claude Code".to_owned()),
                     acknowledged: false,
+                },
+            )]),
+            terminals: BTreeMap::from([(
+                empty_term_key,
+                HubTerminalRecord {
+                    key: empty_term_key,
+                    terminal_id: None,
+                    workspace_id: empty_ws,
+                    tab_id: empty_tab,
+                    pane_title: Some("Rebooted Claude".to_owned()),
+                    is_live: false,
+                    program_status: None,
+                    program_resume: Some(ProgramResumeInfo {
+                        program: "claude".to_owned(),
+                        cwd: Some("/work/repo".to_owned()),
+                        reported_unix_secs: 1_700_000_000,
+                        provider_id: Some("claude".to_owned()),
+                        arg_count: 2,
+                        osc_7577: true,
+                    }),
+                    reported_directory: None,
+                    execution_context: None,
+                    user_vars: Vec::new(),
                 },
             )]),
         },
@@ -212,6 +265,24 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     assert_eq!(initial_snapshot.agents[0].provider_id, "claude");
     assert_eq!(initial_snapshot.agents[0].unseen_attention, 1);
 
+    let (sessions_consumer, _sessions_events) = HostClient::connect(
+        &ext_dir,
+        "community.sessions-consumer",
+        "0.1.0",
+        &[PluginPermission::ServiceConsume],
+    )
+    .unwrap();
+    let resumable_sessions: Vec<ResumableSessionEntry> = sessions_consumer
+        .call_service_json(AI_SESSIONS_SERVICE_ID, "list_resumable_sessions", &())
+        .unwrap();
+    assert_eq!(resumable_sessions.len(), 1);
+    assert_eq!(resumable_sessions[0].pane_id, empty_pane);
+    assert!(!resumable_sessions[0].is_live);
+    assert!(resumable_sessions[0].terminal_id.is_none());
+    assert_eq!(resumable_sessions[0].resume.program, "claude");
+    assert!(resumable_sessions[0].resume.osc_7577);
+    drop(sessions_consumer);
+
     // 2. Verify Ctrl+] a (launch_agent) emits LauncherPresented with builtin providers.
     ext_handle
         .invoke_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
@@ -264,11 +335,13 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     terminal_available: true,
                     session_title: Some("Codex".to_owned()),
                     program_status: None,
+                    program_resume: None,
                     last_observed_unix_ms: Some(1_000_100),
                     response_observed_unix_ms: None,
                 },
             )]),
             attention: BTreeMap::new(),
+            terminals: BTreeMap::new(),
         },
     );
 

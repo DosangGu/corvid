@@ -4,12 +4,13 @@ use corvid_protocol::wire::{
     HubAgentKey as WireAgentKey, HubAgentRecord as WireAgentRecord,
     HubAttentionKey as WireAttentionKey, HubAttentionRecord as WireAttentionRecord,
     HubConnectionState as WireConnectionState, HubEventItem, HubHostRecord as WireHostRecord,
+    HubTerminalKey as WireTerminalKey, HubTerminalRecord as WireTerminalRecord,
 };
 use uuid::Uuid;
 
 use crate::state::{
     HostConnectionState, HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey,
-    HubAttentionRecord, HubEvent,
+    HubAttentionRecord, HubEvent, HubTerminalKey, HubTerminalRecord,
 };
 
 pub fn connection_to_wire(state: HostConnectionState) -> i32 {
@@ -82,6 +83,7 @@ pub fn agent_to_wire(agent: &HubAgentRecord) -> WireAgentRecord {
         terminal_available: agent.terminal_available,
         session_title: agent.session_title.clone(),
         program_status: agent.program_status.clone(),
+        program_resume: agent.program_resume.clone(),
         last_observed_unix_ms: agent.last_observed_unix_ms,
         response_observed_unix_ms: agent.response_observed_unix_ms,
     }
@@ -103,8 +105,62 @@ pub fn agent_from_wire(agent: &WireAgentRecord) -> Result<HubAgentRecord> {
         terminal_available: agent.terminal_available,
         session_title: agent.session_title.clone(),
         program_status: agent.program_status.clone(),
+        program_resume: agent.program_resume.clone(),
         last_observed_unix_ms: agent.last_observed_unix_ms,
         response_observed_unix_ms: agent.response_observed_unix_ms,
+    })
+}
+
+pub fn terminal_key_to_wire(key: HubTerminalKey) -> WireTerminalKey {
+    WireTerminalKey {
+        host_id: key.host_id.to_string(),
+        epoch: key.epoch.to_string(),
+        pane_id: key.pane_id.to_string(),
+    }
+}
+
+pub fn terminal_key_from_wire(key: &WireTerminalKey) -> Result<HubTerminalKey> {
+    Ok(HubTerminalKey {
+        host_id: Uuid::parse_str(&key.host_id)?,
+        epoch: Uuid::parse_str(&key.epoch)?,
+        pane_id: Uuid::parse_str(&key.pane_id)?,
+    })
+}
+
+pub fn terminal_to_wire(record: &HubTerminalRecord) -> WireTerminalRecord {
+    WireTerminalRecord {
+        key: Some(terminal_key_to_wire(record.key)),
+        workspace_id: record.workspace_id.to_string(),
+        tab_id: record.tab_id.to_string(),
+        terminal_id: record.terminal_id.map(|id| id.to_string()),
+        pane_title: record.pane_title.clone(),
+        is_live: record.is_live,
+        program_status: record.program_status.clone(),
+        program_resume: record.program_resume.clone(),
+        reported_directory: record.reported_directory.clone(),
+        execution_context: record.execution_context.clone(),
+        user_vars: record.user_vars.clone(),
+    }
+}
+
+pub fn terminal_from_wire(record: &WireTerminalRecord) -> Result<HubTerminalRecord> {
+    let key = terminal_key_from_wire(record.key.as_ref().context("missing HubTerminalKey")?)?;
+    Ok(HubTerminalRecord {
+        key,
+        workspace_id: Uuid::parse_str(&record.workspace_id)?,
+        tab_id: Uuid::parse_str(&record.tab_id)?,
+        terminal_id: record
+            .terminal_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()?,
+        pane_title: record.pane_title.clone(),
+        is_live: record.is_live,
+        program_status: record.program_status.clone(),
+        program_resume: record.program_resume.clone(),
+        reported_directory: record.reported_directory.clone(),
+        execution_context: record.execution_context.clone(),
+        user_vars: record.user_vars.clone(),
     })
 }
 
@@ -158,6 +214,8 @@ pub fn event_to_wire(event: &HubEvent) -> HubEventItem {
         HubEvent::AgentRemoved(key) => WireEvent::AgentRemoved(agent_key_to_wire(*key)),
         HubEvent::AttentionAdded(att) => WireEvent::AttentionAdded(attention_to_wire(att)),
         HubEvent::AttentionRemoved(key) => WireEvent::AttentionRemoved(attention_key_to_wire(key)),
+        HubEvent::TerminalUpserted(term) => WireEvent::TerminalUpserted(terminal_to_wire(term)),
+        HubEvent::TerminalRemoved(key) => WireEvent::TerminalRemoved(terminal_key_to_wire(*key)),
     };
     HubEventItem { event: Some(inner) }
 }
@@ -170,6 +228,12 @@ pub fn event_from_wire(item: &HubEventItem) -> Result<HubEvent> {
         WireEvent::AttentionAdded(att) => Ok(HubEvent::AttentionAdded(attention_from_wire(att)?)),
         WireEvent::AttentionRemoved(key) => {
             Ok(HubEvent::AttentionRemoved(attention_key_from_wire(key)?))
+        }
+        WireEvent::TerminalUpserted(term) => {
+            Ok(HubEvent::TerminalUpserted(terminal_from_wire(term)?))
+        }
+        WireEvent::TerminalRemoved(key) => {
+            Ok(HubEvent::TerminalRemoved(terminal_key_from_wire(key)?))
         }
     }
 }
@@ -196,6 +260,25 @@ pub fn budget_attention_list(
     items: Vec<WireAttentionRecord>,
     max_items: usize,
 ) -> Vec<WireAttentionRecord> {
+    use prost::Message as _;
+
+    let mut out = Vec::new();
+    let mut bytes = 16usize;
+    for item in items.into_iter().take(max_items) {
+        let item_bytes = item.encoded_len() + 4;
+        if !out.is_empty() && bytes.saturating_add(item_bytes) > HUB_BODY_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(item_bytes);
+        out.push(item);
+    }
+    out
+}
+
+pub fn budget_terminal_list(
+    items: Vec<WireTerminalRecord>,
+    max_items: usize,
+) -> Vec<WireTerminalRecord> {
     use prost::Message as _;
 
     let mut out = Vec::new();
@@ -276,6 +359,7 @@ mod tests {
                 terminal_available: true,
                 session_title: Some(long_title.clone()),
                 program_status: None,
+                program_resume: None,
                 last_observed_unix_ms: Some(1),
                 response_observed_unix_ms: None,
             };

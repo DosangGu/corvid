@@ -15,7 +15,7 @@ pub(crate) use client::HostConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use server::run_adopt_helper;
 pub use server::run_helper;
-pub(super) use wire::Operation;
+pub(super) use wire::{Operation, ProgramResumeEventWire};
 
 pub const COMMAND: &str = "terminal-host";
 #[cfg(any(target_os = "linux", target_os = "macos"))]

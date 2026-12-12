@@ -11,6 +11,7 @@
 
 - [Protocol & IPC](protocol.md) — Discovery, SSH transport, Public protocol v1, framing, schema evolution, snapshot/watch barrier
 - [Terminal Runtime](terminal-runtime.md) — PTY/screen pipeline, rendering, writer ownership, input protocols, overload bounds
+- [Native OSC Policy & OSC 7577](osc-policy.md) — Four-tier OSC trust model, native-vs-plugin consumption boundary, and token-authenticated program resume (`OSC 7577`)
 - [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`OscAgents`), FocusAgent & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
 - [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract
@@ -152,9 +153,9 @@ Blocking PTY reads/writes and disk I/O stay off the coordinator.
 
 ### 3.3 Extensible VT events, ProviderRegistry, and `corvid-hub`
 
-- **Single-pass VT/OSC events (`corvid-vt`)**: Terminal parsing runs in a single `vte::Parser` pass and emits bounded `VtEvent` queues (`ProgramStatusChanged`, `Notification`) so fast `OSC 7501` status transitions are not lost between poll ticks.
+- **Single-pass VT/OSC events (`corvid-vt`)**: Terminal parsing runs in a single `vte::Parser` pass and emits bounded `VtEvent` queues (`ProgramStatusChanged`, `Notification`, `ProgramResume`) so fast `OSC 7501` status transitions and token-authenticated `OSC 7577` resume updates are not lost between poll ticks. See [Native OSC Policy & OSC 7577](osc-policy.md).
 - **Extensible provider identity (`corvid-core`, `corvid-protocol`, `corvid-daemon`)**: Built-in providers (`claude`, `codex`, `antigravity`) and declarative JSON manifests under `~/.config/corvid/providers/*.json` resolve through `ProviderRegistry` (`provider_registry.v1`). Unknown `OSC 7501 app=<name>` identifiers are preserved via `ProviderId` alongside `AgentProvider::Terminal`.
-- **Multi-host Hub boundary (`corvid-hub`, `corvid-agent-deck-core`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction, state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `corvid-agent-deck-core` and `plugins/agent-deck`.
+- **Multi-host Hub boundary (`corvid-hub`, `corvid-agent-deck-core`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction (including `HubTopic::Terminals` for normalized native OSC state and empty rebooted resumable panes), state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `corvid-agent-deck-core` and `plugins/agent-deck`.
 
 ## 4. Identity and execution location
 
@@ -474,7 +475,11 @@ needed. It joins a live terminal in the default workspace or opens the user's
 shell when the workspace has no live terminal. The user starts agents by running
 their commands in a Corvid shell or by requesting a managed launch in a separate tab.
 The background process uses the bundled terminal profile. A control relay alone cannot start the
-daemon. Saved layout metadata does not start programs.
+daemon. Plain shell layout metadata does not spawn arbitrary shells; however, on
+unplanned daemon restart or OS reboot, verified resumable sessions (authenticated
+`OSC 7577` and verified `SavedSession`) are automatically restored at daemon startup
+under a persisted crash-loop circuit breaker (opt-out via `--no-auto-restore` or
+`CORVID_AUTO_RESTORE=off`).
 
 Detach or working SSH loss retires that ClientId and its binding, releases its leases,
 discards queued input, and keeps last PTY sizes. The daemon continues parsing output and

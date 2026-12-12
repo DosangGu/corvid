@@ -9,7 +9,8 @@ use compio::time::timeout;
 use corvid_protocol::local::{AcceptOptions, accept_session, ensure_runtime_dir};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList, HubTopic, Pong,
+    HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList,
+    HubTopic, Pong,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use crate::extract::HostSnapshot;
 use crate::state::{
     HostConnectionState, HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey,
-    HubAttentionRecord, HubEvent, HubState,
+    HubAttentionRecord, HubEvent, HubState, HubTerminalRecord,
 };
 use crate::transport::{self, ServerStream};
 use crate::wire;
@@ -155,6 +156,10 @@ impl HubHandle {
         self.inner.lock().unwrap().state.attention(host_id)
     }
 
+    pub fn terminals(&self, host_id: Option<Uuid>) -> Vec<HubTerminalRecord> {
+        self.inner.lock().unwrap().state.terminals(host_id)
+    }
+
     pub fn subscribe(
         &self,
         topics: &[i32],
@@ -165,6 +170,7 @@ impl HubHandle {
                 HubTopic::Hosts as i32,
                 HubTopic::Agents as i32,
                 HubTopic::Attention as i32,
+                HubTopic::Terminals as i32,
             ]
             .into_iter()
             .collect()
@@ -203,6 +209,15 @@ impl HubHandle {
                         .attention(None)
                         .into_iter()
                         .map(HubEvent::AttentionAdded),
+                );
+            }
+            if topic_set.contains(&(HubTopic::Terminals as i32)) {
+                batch.extend(
+                    inner
+                        .state
+                        .terminals(None)
+                        .into_iter()
+                        .map(HubEvent::TerminalUpserted),
                 );
             }
             batch
@@ -263,6 +278,7 @@ fn event_topic(event: &HubEvent) -> i32 {
         HubEvent::HostStateChanged(_) => HubTopic::Hosts as i32,
         HubEvent::AgentUpserted(_) | HubEvent::AgentRemoved(_) => HubTopic::Agents as i32,
         HubEvent::AttentionAdded(_) | HubEvent::AttentionRemoved(_) => HubTopic::Attention as i32,
+        HubEvent::TerminalUpserted(_) | HubEvent::TerminalRemoved(_) => HubTopic::Terminals as i32,
     }
 }
 
@@ -455,6 +471,42 @@ async fn serve_peer(
                     &mut writer,
                     request_id,
                     Body::HubAttentionList(HubAttentionList { attention }),
+                )
+                .await?;
+            }
+            Body::ListHubTerminals(query) => {
+                let filter = match query.host_id.as_deref() {
+                    Some(raw) => match Uuid::parse_str(raw) {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            let fault = ProtocolFault::new("InvalidArgument", "invalid host_id");
+                            send_reply(
+                                &session,
+                                &mut writer,
+                                request_id,
+                                Body::Error(fault.into_wire()),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let raw_terminals: Vec<_> = handle
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .state
+                    .terminals(filter)
+                    .iter()
+                    .map(wire::terminal_to_wire)
+                    .collect();
+                let terminals = wire::budget_terminal_list(raw_terminals, MAX_HUB_LIST_ITEMS);
+                send_reply(
+                    &session,
+                    &mut writer,
+                    request_id,
+                    Body::HubTerminalList(HubTerminalList { terminals }),
                 )
                 .await?;
             }

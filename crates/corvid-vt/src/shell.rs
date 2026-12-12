@@ -42,6 +42,7 @@ pub fn default_shell_command(directory: Option<&Path>) -> CommandBuilder {
     {
         command.cwd(dir);
     }
+    command.env_remove(crate::PROGRAM_RESUME_TOKEN_ENV);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "ghostty");

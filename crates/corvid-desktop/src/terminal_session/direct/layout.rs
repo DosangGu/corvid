@@ -122,6 +122,7 @@ impl DirectLayout {
                     title,
                     manual_name: None,
                     body: Some(NodeBody::PaneId(pane_id.clone())),
+                    resume_info: None,
                 });
             }
             Self::Split { axis, children } => {
@@ -137,6 +138,7 @@ impl DirectLayout {
                         axis: *axis as i32,
                         children: child_indices,
                     })),
+                    resume_info: None,
                 };
             }
         }

@@ -144,7 +144,11 @@ pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
                 .as_ref()
                 .ok_or_else(|| resync("terminal location missing"))?;
             require(
-                pane_exists(entries, location),
+                pane_exists(entries, location)
+                    && terminal
+                        .program_resume
+                        .as_ref()
+                        .is_none_or(valid_program_resume_info),
                 "terminal location is missing from layout",
             )
         }
@@ -400,7 +404,11 @@ fn validate_tree<'a>(nodes: &'a [LayoutNodeState], ids: &mut BTreeSet<&'a str>) 
     for (index, node) in nodes.iter().enumerate() {
         require(
             (node.title.is_empty() || valid_display(&node.title))
-                && node.manual_name.as_deref().is_none_or(valid_display),
+                && node.manual_name.as_deref().is_none_or(valid_display)
+                && node
+                    .resume_info
+                    .as_ref()
+                    .is_none_or(valid_program_resume_info),
             "invalid pane title",
         )?;
         let depth = depths[index];
@@ -484,6 +492,14 @@ fn valid_location(location: &ViewSelection) -> bool {
 
 fn valid_display(value: &str) -> bool {
     value.len() <= 1024 && !value.chars().any(char::is_control)
+}
+
+fn valid_program_resume_info(info: &crate::wire::ProgramResumeInfo) -> bool {
+    !info.program.is_empty()
+        && valid_display(&info.program)
+        && info.cwd.as_deref().is_none_or(valid_display)
+        && info.provider_id.as_deref().is_none_or(valid_provider_id)
+        && info.arg_count <= 64
 }
 
 fn require(condition: bool, message: &str) -> Result<()> {

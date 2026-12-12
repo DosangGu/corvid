@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use corvid_hub::{
     HostConnectionState, HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord,
-    HubAttentionKey, HubAttentionRecord, HubClient, HubEvent, HubServer,
+    HubAttentionKey, HubAttentionRecord, HubClient, HubEvent, HubServer, HubTerminalKey,
+    HubTerminalRecord,
 };
-use corvid_protocol::wire::HubTopic;
 use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::{HubTopic, ProgramResumeInfo};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -49,6 +50,7 @@ fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid, provider_id: &str) -> 
         terminal_available: true,
         session_title: Some("Aider Session".to_owned()),
         program_status: None,
+        program_resume: None,
         last_observed_unix_ms: Some(1234),
         response_observed_unix_ms: None,
     }
@@ -89,6 +91,32 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         session_title: Some("Aider Session".to_owned()),
         acknowledged: false,
     };
+    let term_pane = Uuid::new_v4();
+    let term_key = HubTerminalKey {
+        host_id: host_a,
+        epoch: epoch_a,
+        pane_id: term_pane,
+    };
+    let term_a = HubTerminalRecord {
+        key: term_key,
+        terminal_id: None,
+        workspace_id: Uuid::new_v4(),
+        tab_id: Uuid::new_v4(),
+        pane_title: Some("Saved Claude".to_owned()),
+        is_live: false,
+        program_status: None,
+        program_resume: Some(ProgramResumeInfo {
+            program: "claude".to_owned(),
+            cwd: Some("/work/repo".to_owned()),
+            reported_unix_secs: 1_700_000_000,
+            provider_id: Some("claude".to_owned()),
+            arg_count: 2,
+            osc_7577: true,
+        }),
+        reported_directory: None,
+        execution_context: None,
+        user_vars: Vec::new(),
+    };
     handle.upsert_host_snapshot(
         host_a,
         "alpha".to_owned(),
@@ -97,6 +125,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
             sequence: 1,
             agents: BTreeMap::from([(agent_a.key, agent_a.clone())]),
             attention: BTreeMap::from([(att_a.key.clone(), att_a.clone())]),
+            terminals: BTreeMap::from([(term_key, term_a.clone())]),
         },
     );
 
@@ -107,6 +136,10 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         vec![agent_a]
     );
     assert_eq!(client.list_attention(None).await.unwrap(), vec![att_a]);
+    assert_eq!(
+        client.list_terminals(Some(host_a)).await.unwrap(),
+        vec![term_a]
+    );
 
     // Safe actions succeed and reach HubActionHandler.
     client
@@ -134,12 +167,21 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     let sub_client = HubClient::connect(&runtime, "sub-plugin").await.unwrap();
     let (initial, mut stream) = sub_client
         .subscribe_events(
-            vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+            vec![
+                HubTopic::Hosts,
+                HubTopic::Agents,
+                HubTopic::Attention,
+                HubTopic::Terminals,
+            ],
             true,
         )
         .await
         .unwrap();
-    assert_eq!(initial.len(), 3);
+    assert_eq!(initial.len(), 4);
+    assert!(matches!(
+        &initial[3],
+        HubEvent::TerminalUpserted(t) if t.key == term_key && !t.is_live
+    ));
 
     let host_b = Uuid::new_v4();
     handle.set_host_connection(host_b, "beta".to_owned(), HostConnectionState::Connecting);
@@ -167,6 +209,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
             sequence: 1,
             agents: bulk_agents,
             attention: BTreeMap::new(),
+            terminals: BTreeMap::new(),
         },
     );
     let bulk_sub_client = HubClient::connect(&runtime, "bulk-sub").await.unwrap();

@@ -30,6 +30,7 @@ pub(super) struct Tick {
     pub(super) clipboard: Option<String>,
     pub(super) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
     pub(super) dnd_requests: Vec<corvid_protocol::wire::TerminalDndRequest>,
+    pub(super) program_resume_events: Vec<corvid_vt::ProgramResumeEvent>,
 }
 
 impl Backend {
@@ -95,6 +96,7 @@ impl Backend {
                 };
                 let mut program_status_transitions = Vec::new();
                 let mut notifications = Vec::new();
+                let mut program_resume_events = Vec::new();
                 for event in session.screen.take_vt_events() {
                     match event {
                         corvid_vt::VtEvent::ProgramStatusChanged(status) => {
@@ -102,6 +104,9 @@ impl Backend {
                         }
                         corvid_vt::VtEvent::Notification(notification) => {
                             notifications.push(notification);
+                        }
+                        corvid_vt::VtEvent::ProgramResume(resume) => {
+                            program_resume_events.push(resume);
                         }
                     }
                 }
@@ -118,6 +123,7 @@ impl Backend {
                     clipboard: session.screen.take_clipboard(),
                     notifications,
                     dnd_requests: session.screen.take_dnd_requests(),
+                    program_resume_events,
                 })
             }
             Self::Hosted(client) => {
@@ -129,6 +135,11 @@ impl Backend {
                     .program_status_transitions
                     .into_iter()
                     .map(|transition| transition.status)
+                    .collect();
+                let program_resume_events = response
+                    .program_resume_events
+                    .into_iter()
+                    .filter_map(super::host::ProgramResumeEventWire::into_vt)
                     .collect();
                 Ok(Tick {
                     title: response.title.clone(),
@@ -143,6 +154,7 @@ impl Backend {
                     clipboard: response.clipboard,
                     notifications: response.notifications,
                     dnd_requests: response.dnd_requests,
+                    program_resume_events,
                 })
             }
         }

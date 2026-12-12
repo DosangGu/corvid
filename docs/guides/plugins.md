@@ -6,10 +6,10 @@ Corvid supports out-of-process plugins that extend Desktop with toolbar items, S
 
 Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
 
-1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
-2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `OpenPluginSurface` / `RetirePlugin`, and request `FocusDesktopTarget`.
+1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
+2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `OpenPluginSurface` / `RetirePlugin`, and request `FocusDesktopTarget` or `RequestSessionRestore`.
 
-Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema.
+Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
 ## Plugin Manifest (`plugin.json`)
 
@@ -38,6 +38,10 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 - Optional `"scope"` supports `["local"]`, `["remote"]`, or `["local", "remote"]` to indicate whether the plugin is intended for local Desktop hosts, remote SSH/WSL daemon hosts, or both.
 - Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
 - High-trust permissions such as `read.workspace_files`, `read.workspace_git`, `scm.pr.read`, `scm.pr.write`, and `net.http` are authorized when the user installs or enables the plugin; `scm.pr.write` lets an enabled plugin execute `gh pr comment` when `ScmPrQueryRequest.confirmed` is set as a plugin-side safety latch (no per-call host confirmation popup is shown).
+- **Native OSC terminal state permissions**:
+  - `read.terminals`: Grants `list_terminals` / `HubTopic::Terminals`, exposing normalized per-pane native OSC state (`program_status`, sanitized `program_resume`, `reported_directory`, `execution_context`) for both live terminals and empty rebooted panes carrying persisted resume metadata (`is_live = false`, `terminal_id = null`).
+  - `read.user_vars`: Required *in addition to* `read.terminals` to receive `OSC 1337;SetUserVar` entries; otherwise `ExtensionServer` strips `user_vars` on both queries and event streams.
+  - Bundled `corvid.ai-agents` exposes `list_resumable_sessions` on `ai.sessions.v1` backed by `HubTopic::Terminals`.
 
 ## Installing & Managing Plugins (Desktop & CLI)
 
@@ -86,7 +90,8 @@ Non-Rust plugins (Python, Node/Bun, Go, Shell) can consume the exact same Hub DT
 corvid hub hosts --json
 corvid hub agents --json
 corvid hub attention --json
-corvid hub events --topics hosts,agents,attention --json
+corvid hub terminals --json
+corvid hub events --topics hosts,agents,attention,terminals --json
 corvid hub focus --host <UUID> --epoch <UUID> --run <UUID>
 corvid hub ack --host <UUID> --epoch <UUID> --run <UUID> --attention <ID>
 ```

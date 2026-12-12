@@ -287,10 +287,21 @@ pub fn run() -> ExitCode {
                 let status = pane.status();
                 failed |= status == PaneRestoreStatus::Failed;
                 let location = pane.location.context("missing restored pane")?;
+                let resume_label = pane.resume_info.as_ref().map_or_else(String::new, |info| {
+                    let program = corvid_core::layout::clean_title(&info.program);
+                    if program.is_empty() {
+                        String::new()
+                    } else if info.osc_7577 {
+                        format!(" ({program}, osc7577)")
+                    } else {
+                        format!(" ({program})")
+                    }
+                });
                 println!(
-                    "{}: {:?}{}",
+                    "{}: {:?}{}{}",
                     location.pane_id,
                     status,
+                    resume_label,
                     pane.error.map_or_else(String::new, |error| format!(
                         " — {}: {}",
                         error.code, error.message

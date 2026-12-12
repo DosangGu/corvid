@@ -178,6 +178,33 @@ impl WorkspaceView {
                         })
                         .cloned()
                 })
+            })
+            .or_else(|| {
+                ui.inventory.as_ref().and_then(|inventory| {
+                    inventory
+                        .workspaces
+                        .iter()
+                        .filter(|ws| ws.workspace_id == workspace_id)
+                        .find_map(|ws| {
+                            ws.tabs.iter().find_map(|tab| {
+                                tab.nodes.iter().find_map(|node| {
+                                    let Some(
+                                        corvid_protocol::wire::layout_node_state::Body::PaneId(
+                                            ref id,
+                                        ),
+                                    ) = node.body
+                                    else {
+                                        return None;
+                                    };
+                                    pane_id.is_none_or(|p| p == id).then(|| ViewSelection {
+                                        workspace_id: ws.workspace_id.clone(),
+                                        tab_id: tab.tab_id.clone(),
+                                        pane_id: id.clone(),
+                                    })
+                                })
+                            })
+                        })
+                })
             });
         let Some(view) = view else {
             return false;

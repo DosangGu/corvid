@@ -219,6 +219,7 @@ pub(super) fn build_command(
         }
         _ => bail!("direct backend requires a direct destination"),
     };
+    command.env_remove(corvid_vt::PROGRAM_RESUME_TOKEN_ENV);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "ghostty");

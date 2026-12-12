@@ -81,6 +81,7 @@ fn workspace(location: &ViewSelection) -> Body {
                 title: String::new(),
                 manual_name: None,
                 body: Some(layout_node_state::Body::PaneId(location.pane_id.clone())),
+                resume_info: None,
             }],
         }],
     })

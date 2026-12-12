@@ -87,6 +87,8 @@ pub const RESUME_ATTACH_CAPABILITY: &str = "attach.resume.v1";
 pub const RESTORE_AGENTS_CAPABILITY: &str = "workspace.restore_agents.v1";
 /// Opt in to a single-pane WorkspaceRestored reply before attaching to a recoverable empty pane.
 pub const ATTACH_RECOVERY_CAPABILITY: &str = "attach.recovery.v1";
+/// Native OSC 7577 Program Resume Protocol support (per-PTY token, verified persistence, and restore).
+pub const PROGRAM_RESUME_CAPABILITY: &str = "program_resume.v1";
 pub const CLIPBOARD_WRITE_CAPABILITY: &str = "clipboard_write.v1";
 pub const CLIPBOARD_WRITE_MAX_BYTES: usize = 64 * 1024;
 

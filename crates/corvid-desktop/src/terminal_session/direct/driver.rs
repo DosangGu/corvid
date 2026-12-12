@@ -295,6 +295,7 @@ impl DirectWorkspace {
                     pane_id: pane.pane_id.clone(),
                 }),
                 program_status: pane.screen.program_status(),
+                program_resume: None,
                 reported_directory: pane.screen.reported_directory(),
                 execution_context: pane.screen.execution_context(),
                 user_vars: pane.screen.user_vars(),

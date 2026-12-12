@@ -8,10 +8,10 @@ use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AgentRestoreMode, CallService, FocusDesktopTarget, HubAcknowledgeAttention, HubFocusAgent,
-    ListHubAgents, ListHubAttention, ListHubHosts, PluginHttpHeader, PluginHttpRequest,
-    PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
-    PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent, RegisterPlugin,
-    RegisterService, RemoveToolbarItem, RequestSessionRestore,
+    ListHubAgents, ListHubAttention, ListHubHosts, ListHubTerminals, PluginHttpHeader,
+    PluginHttpRequest, PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet,
+    PluginStorageSet, PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent,
+    RegisterPlugin, RegisterService, RemoveToolbarItem, RequestSessionRestore,
     ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SubscribeHubEvents,
     SubscribeService, UpsertToolbarItem, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
@@ -30,8 +30,9 @@ use crate::types::{
     AgentInfo, AgentKey, AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader,
     HttpRequest, HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
     RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
-    ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    TerminalInfo, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
+    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -832,6 +833,28 @@ impl HostClient {
         .await
     }
 
+    pub fn list_terminals(&self, host_id: Option<Uuid>) -> Result<Vec<TerminalInfo>, SdkError> {
+        self.call_rpc_sync(
+            Body::ListHubTerminals(ListHubTerminals {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_terminals,
+        )
+    }
+
+    pub async fn list_terminals_async(
+        &self,
+        host_id: Option<Uuid>,
+    ) -> Result<Vec<TerminalInfo>, SdkError> {
+        self.call_rpc_async(
+            Body::ListHubTerminals(ListHubTerminals {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_terminals,
+        )
+        .await
+    }
+
     fn subscribe_hub_events_body(topics: &[HubTopic], replay_initial: bool) -> Body {
         Body::SubscribeHubEvents(SubscribeHubEvents {
             topics: topics
@@ -1074,6 +1097,19 @@ pub(crate) fn decode_hub_attention(body: Body) -> Result<Vec<AttentionInfo>, Sdk
             .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(SdkError::from_anyhow),
         other => Err(unexpected_reply("HubAttentionList", other)),
+    }
+}
+
+pub(crate) fn decode_hub_terminals(body: Body) -> Result<Vec<TerminalInfo>, SdkError> {
+    match body {
+        Body::HubTerminalList(list) => list
+            .terminals
+            .iter()
+            .map(corvid_hub::wire::terminal_from_wire)
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(SdkError::from_anyhow),
+        other => Err(unexpected_reply("HubTerminalList", other)),
     }
 }
 

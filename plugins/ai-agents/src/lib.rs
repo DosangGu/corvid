@@ -45,6 +45,7 @@ pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadHosts,
     PluginPermission::ReadAgents,
     PluginPermission::ReadAttention,
+    PluginPermission::ReadTerminals,
     PluginPermission::ServiceProvide,
     PluginPermission::ActionLaunchPane,
     PluginPermission::ActionRestoreSession,
@@ -73,7 +74,12 @@ pub fn run_with_client_and_hub(
         let mut initial_sub = HubClient::connect(&hub_dir, "corvid.ai-agents")
             .and_then(|hub| {
                 hub.subscribe(
-                    &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                    &[
+                        HubTopic::Hosts,
+                        HubTopic::Agents,
+                        HubTopic::Attention,
+                        HubTopic::Terminals,
+                    ],
                     true,
                 )
             })
@@ -98,7 +104,12 @@ pub fn run_with_client_and_hub(
                         } else {
                             HubClient::connect(&hub_dir, "corvid.ai-agents").and_then(|hub| {
                                 hub.subscribe(
-                                    &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                                    &[
+                                        HubTopic::Hosts,
+                                        HubTopic::Agents,
+                                        HubTopic::Attention,
+                                        HubTopic::Terminals,
+                                    ],
                                     true,
                                 )
                                 .map(|sub| (sub, true))
@@ -188,7 +199,12 @@ pub fn run_with_client_and_hub(
         let mut initial = None;
         for attempt in 0..3 {
             match client.subscribe_hub_events(
-                &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+                &[
+                    HubTopic::Hosts,
+                    HubTopic::Agents,
+                    HubTopic::Attention,
+                    HubTopic::Terminals,
+                ],
                 true,
             ) {
                 Ok(events) => {
@@ -401,6 +417,13 @@ fn handle_service_call(
     } else if call.service_id == AI_SESSIONS_SERVICE_ID {
         match call.method.as_str() {
             "list_resumable_providers" => respond_json(client, &call.call_id, &catalog.resumable()),
+            "list_resumable_sessions" => {
+                let sessions = engine
+                    .lock()
+                    .expect("agent state engine lock")
+                    .resumable_sessions();
+                respond_json(client, &call.call_id, &sessions)
+            }
             "resolve_resume_spec" => {
                 match serde_json::from_slice::<ResolveResumeSpecRequest>(&call.payload_json) {
                     Ok(req) => match ProviderId::parse(&req.provider_id) {

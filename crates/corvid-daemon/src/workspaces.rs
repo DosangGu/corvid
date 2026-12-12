@@ -167,6 +167,7 @@ pub(crate) struct Registry {
     slots: HashMap<Uuid, Slot>,
     retired: Vec<Task>,
     restores: HashMap<Uuid, restore::Attempt>,
+    program_resumes: crate::program_resume::ProgramResumeTracker,
     epoch: Uuid,
 }
 
@@ -253,7 +254,12 @@ impl Workspaces {
         epoch: Uuid,
     ) -> Self {
         let providers = Arc::new(providers);
-        let publication = Publication::seed(projection::layout(&metadata.layout()));
+        let initial_resumes = metadata.pane_resume_summaries(&providers);
+        let publication = Publication::seed(projection::named_layout_with_resumes(
+            &metadata.layout(),
+            &HashMap::new(),
+            &initial_resumes,
+        ));
         Self {
             registry: RegistryActor::start(Registry {
                 agents: Agents::with_providers(Arc::clone(&providers)),
@@ -272,6 +278,7 @@ impl Workspaces {
                 slots: HashMap::new(),
                 retired: Vec::new(),
                 restores: HashMap::new(),
+                program_resumes: crate::program_resume::ProgramResumeTracker::default(),
             }),
             metadata,
             providers,
@@ -798,6 +805,7 @@ impl Workspaces {
                 registry.agents.relocate_terminal(terminal, location);
                 let display = registry.metadata.display();
                 let status = display.program_statuses.get(&location.pane).cloned();
+                let resume = display.program_resumes.get(&location.pane).cloned();
                 let directory = display.reported_directories.get(&location.pane).cloned();
                 let context = display.execution_contexts.get(&location.pane).cloned();
                 let user_vars = display
@@ -816,6 +824,7 @@ impl Workspaces {
                         terminal,
                         location,
                         status,
+                        resume,
                         directory,
                         context,
                         user_vars,
@@ -1200,10 +1209,19 @@ impl Registry {
         self.commit(projections, None);
     }
 
+    fn layout_projection_for(&self, layout: &Layout) -> Projection {
+        let resumes = self.metadata.pane_resume_summaries(self.agents.providers());
+        projection::named_layout_with_resumes(layout, &self.titles, &resumes)
+    }
+
+    fn layout_projection(&self) -> Projection {
+        self.layout_projection_for(&self.metadata.layout())
+    }
+
     fn publish_layout(&mut self, layout: Arc<Layout>, mut projections: Vec<Projection>) {
         self.restores
             .retain(|pane, _| layout.locations().any(|location| location.pane == *pane));
-        projections.push(projection::named_layout(&layout, &self.titles));
+        projections.push(self.layout_projection_for(&layout));
         self.commit(projections, Some(layout));
     }
 
@@ -1220,6 +1238,10 @@ impl Registry {
                 .publish_pending_input_panes(self.agents.pending_input_panes());
         }
         self.publication.commit(projections);
+    }
+
+    pub(crate) fn register_program_resume_terminal(&mut self, id: Uuid, pty_root_pid: Option<u32>) {
+        self.program_resumes.register_terminal(id, pty_root_pid);
     }
 
     pub(crate) fn terminal_started(
@@ -1240,6 +1262,7 @@ impl Registry {
         self.publish(vec![terminal_projection(
             id,
             location,
+            None,
             None,
             None,
             None,
@@ -1269,6 +1292,7 @@ impl Registry {
 
         let display = self.metadata.display();
         let mut status = display.program_statuses.get(&location.pane).cloned();
+        let mut program_resume = display.program_resumes.get(&location.pane).cloned();
         let mut directory = display.reported_directories.get(&location.pane).cloned();
         let mut context = display.execution_contexts.get(&location.pane).cloned();
         let mut user_vars = display
@@ -1316,6 +1340,7 @@ impl Registry {
                             location,
                             Some((provider_id, sid.to_owned())),
                         );
+                        emit_layout = true;
                     }
                 }
             }
@@ -1334,13 +1359,76 @@ impl Registry {
 
         if let Some(vars) = obs.user_vars {
             self.metadata.publish_user_vars(location.pane, vars.clone());
-            self.sync_user_var_session(id, location, context.as_ref(), &vars);
+            if self.sync_user_var_session(id, location, context.as_ref(), &vars) {
+                emit_layout = true;
+            }
             user_vars = vars;
             emit_terminal = true;
         }
 
         if let Some(cwd) = obs.cwd {
             self.record_cwd(id, &cwd, CwdSource::ProcessDirectory);
+        }
+
+        if !obs.program_resume_events.is_empty()
+            || (obs.sweep_program_resumes && self.program_resumes.has_records(id))
+        {
+            let is_nested_remote = corvid_protocol::execution_context::is_nested_remote(
+                context.as_ref(),
+                workspaces_local_hostname(),
+            );
+            let fallback_cwd = self
+                .metadata
+                .layout()
+                .last_cwd(location)
+                .and_then(|obs| crate::platform::decode_os_string(&obs.path))
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute());
+            let terminal_provider = self.agents.provider_id_for_terminal(id);
+            let now = std::time::Instant::now();
+            let mut next_resume: Option<Option<crate::metadata::SavedProgramResume>> = None;
+            let mut explicit_clear = false;
+            for event in obs.program_resume_events {
+                let is_clear = matches!(event, corvid_vt::ProgramResumeEvent::Cleared { .. });
+                if let Some(updated) = self.program_resumes.apply_event(
+                    id,
+                    event,
+                    is_nested_remote,
+                    fallback_cwd.as_ref(),
+                    terminal_provider.as_ref(),
+                    self.agents.providers(),
+                    now,
+                ) {
+                    if is_clear && updated.is_none() {
+                        explicit_clear = true;
+                    } else if updated.is_some() {
+                        explicit_clear = false;
+                    }
+                    next_resume = Some(updated);
+                }
+            }
+            if obs.sweep_program_resumes
+                && let Some(updated) = self.program_resumes.sweep_exited_owners(id, now)
+            {
+                next_resume = Some(updated);
+            }
+            if let Some(updated) = next_resume {
+                let next_summary = updated.as_ref().map(|saved| saved.summary());
+                let meta_changed = if explicit_clear && updated.is_none() {
+                    self.metadata.clear_pane_resume_records(location.pane)
+                } else {
+                    self.metadata.observe_program_resume(location, updated)
+                };
+                if next_summary != program_resume {
+                    self.metadata
+                        .publish_program_resume(location.pane, next_summary.clone());
+                    program_resume = next_summary;
+                    emit_terminal = true;
+                }
+                if meta_changed {
+                    emit_layout = true;
+                }
+            }
         }
 
         let notif_changed = !obs.notifications.is_empty()
@@ -1351,10 +1439,7 @@ impl Registry {
         if emit_layout || emit_terminal || notif_changed {
             let mut projections = Vec::new();
             if emit_layout {
-                projections.push(projection::named_layout(
-                    &self.metadata.layout(),
-                    &self.titles,
-                ));
+                projections.push(self.layout_projection());
             }
             if emit_terminal {
                 let (host_version, host_outdated) =
@@ -1363,6 +1448,7 @@ impl Registry {
                     id,
                     location,
                     status,
+                    program_resume,
                     directory,
                     context,
                     user_vars,
@@ -1440,10 +1526,12 @@ impl Registry {
             .publish_program_status(location.pane, final_status.clone());
         let (host_version, host_outdated) =
             self.terminal_hosts.get(&id).cloned().unwrap_or_default();
+        let program_resume = display.program_resumes.get(&location.pane).cloned();
         self.publish(vec![terminal_projection(
             id,
             location,
             final_status,
+            program_resume,
             directory,
             context,
             user_vars,
@@ -1469,6 +1557,7 @@ impl Registry {
         };
         let display = self.metadata.display();
         let status = display.program_statuses.get(&location.pane).cloned();
+        let program_resume = display.program_resumes.get(&location.pane).cloned();
         let directory = display.reported_directories.get(&location.pane).cloned();
         let user_vars = display
             .user_vars
@@ -1483,6 +1572,7 @@ impl Registry {
             id,
             location,
             status,
+            program_resume,
             directory,
             context,
             user_vars,
@@ -1502,6 +1592,7 @@ impl Registry {
         };
         let display = self.metadata.display();
         let status = display.program_statuses.get(&location.pane).cloned();
+        let program_resume = display.program_resumes.get(&location.pane).cloned();
         let directory = display.reported_directories.get(&location.pane).cloned();
         let context = display.execution_contexts.get(&location.pane).cloned();
         self.metadata
@@ -1513,6 +1604,7 @@ impl Registry {
             id,
             location,
             status,
+            program_resume,
             directory,
             context,
             user_vars,
@@ -1545,9 +1637,9 @@ impl Registry {
         location: Location,
         context: Option<&corvid_protocol::wire::ExecutionContext>,
         user_vars: &[corvid_protocol::wire::UserVar],
-    ) {
+    ) -> bool {
         let Some((session_id, explicit_provider)) = extract_session_user_vars(user_vars) else {
-            return;
+            return false;
         };
         match session_id {
             None => {
@@ -1557,11 +1649,13 @@ impl Registry {
                     workspaces_local_hostname(),
                 ) {
                     self.metadata.observe_provider_session(location, None);
+                    return true;
                 }
+                false
             }
             Some(session_id) => {
                 if !corvid_core::agent::valid_session_id(session_id) {
-                    return;
+                    return false;
                 }
                 let provider_id = explicit_provider
                     .filter(|raw| !raw.trim().is_empty())
@@ -1569,7 +1663,7 @@ impl Registry {
                     .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
                     .or_else(|| self.agents.provider_id_for_terminal(id));
                 let Some(provider_id) = provider_id else {
-                    return;
+                    return false;
                 };
                 self.agents.record_session_id(
                     id,
@@ -1582,7 +1676,9 @@ impl Registry {
                         location,
                         Some((provider_id, session_id.to_owned())),
                     );
+                    return true;
                 }
+                false
             }
         }
     }
@@ -1619,26 +1715,38 @@ impl Registry {
         }
     }
 
-    pub(crate) fn terminal_closed(&mut self, id: Uuid, _association: Option<Uuid>) {
+    #[cfg(test)]
+    pub(crate) fn terminal_closed(&mut self, id: Uuid, association: Option<Uuid>) {
+        self.terminal_closed_with_exit(id, association, false);
+    }
+
+    pub(crate) fn terminal_closed_with_exit(
+        &mut self,
+        id: Uuid,
+        _association: Option<Uuid>,
+        clean_exit: bool,
+    ) {
         if let Some(record) = self.agents.retire_osc_terminal(id, self.epoch) {
             self.metadata.update(None, std::iter::once(record));
         }
+        let clear_resume = self.program_resumes.terminal_closed(id, clean_exit);
         self.terminal_hosts.remove(&id);
         if let Some(location) = self.terminals.remove(&id) {
             self.metadata.publish_program_status(location.pane, None);
+            self.metadata.publish_program_resume(location.pane, None);
             self.metadata
                 .publish_reported_directory(location.pane, None);
             self.metadata.publish_execution_context(location.pane, None);
             self.metadata.publish_user_vars(location.pane, Vec::new());
+            if clear_resume {
+                self.metadata.clear_program_resume(location.pane);
+            }
             if self.titles.contains_key(&location.pane) {
                 Arc::make_mut(&mut self.titles).remove(&location.pane);
                 self.metadata.publish_display(&self.titles);
             }
         }
-        let mut projections = vec![
-            (Group::Terminal(id), Vec::new()),
-            projection::named_layout(&self.metadata.layout(), &self.titles),
-        ];
+        let mut projections = vec![(Group::Terminal(id), Vec::new()), self.layout_projection()];
         let mut cleared = Vec::new();
         for (client_id, client) in &mut self.clients {
             if client
@@ -1815,6 +1923,8 @@ pub(crate) struct RegistryObservation {
     pub(crate) user_vars: Option<Vec<corvid_protocol::wire::UserVar>>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
+    pub(crate) program_resume_events: Vec<corvid_vt::ProgramResumeEvent>,
+    pub(crate) sweep_program_resumes: bool,
 }
 
 impl RegistryObservation {
@@ -1826,6 +1936,8 @@ impl RegistryObservation {
             && self.user_vars.is_none()
             && self.cwd.is_none()
             && self.notifications.is_empty()
+            && self.program_resume_events.is_empty()
+            && !self.sweep_program_resumes
     }
 }
 
@@ -1834,6 +1946,7 @@ fn terminal_projection(
     id: Uuid,
     location: Location,
     program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    program_resume: Option<corvid_protocol::wire::ProgramResumeInfo>,
     reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     user_vars: Vec<corvid_protocol::wire::UserVar>,
@@ -1844,6 +1957,7 @@ fn terminal_projection(
         terminal_id: id.to_string(),
         location: Some(projection::selection(location)),
         program_status,
+        program_resume,
         reported_directory,
         execution_context,
         user_vars,
@@ -2010,6 +2124,7 @@ mod observation_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
+            program_resumes: crate::program_resume::ProgramResumeTracker::default(),
             epoch: Uuid::new_v4(),
         };
         let terminal_id = Uuid::new_v4();
@@ -2112,6 +2227,7 @@ mod restart_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
+            program_resumes: crate::program_resume::ProgramResumeTracker::default(),
             epoch: Uuid::new_v4(),
         };
         let old_id = Uuid::new_v4();

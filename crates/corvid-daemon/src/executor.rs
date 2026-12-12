@@ -45,10 +45,28 @@ mod native {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) async fn run(
         runtime_path: &Path,
         state_path: &Path,
         autostarted: bool,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
+        run_with_policy(
+            runtime_path,
+            state_path,
+            autostarted,
+            crate::AutoRestorePolicy::from_env(),
+            shutdown,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_policy(
+        runtime_path: &Path,
+        state_path: &Path,
+        autostarted: bool,
+        auto_restore: crate::AutoRestorePolicy,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
         let runtime_path = runtime_path.to_owned();
@@ -62,10 +80,11 @@ mod native {
                 let result = Runtime::new()
                     .map_err(anyhow::Error::from)
                     .and_then(|executor| {
-                        executor.block_on(crate::run_native(
+                        executor.block_on(crate::run_native_with_policy(
                             &runtime_path,
                             &state_path,
                             autostarted,
+                            auto_restore,
                             async move {
                                 let _ = stopped.await;
                             },
@@ -84,7 +103,11 @@ mod native {
     }
 }
 
-pub(crate) use native::{PeerTasks, run};
+pub(crate) use native::PeerTasks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use native::run;
+#[cfg(windows)]
+pub(crate) use native::run_with_policy;
 
 use anyhow::Result;
 use std::future::Future;
@@ -107,6 +130,10 @@ impl Task {
 
     pub(crate) async fn finish(self) -> Result<()> {
         join_result(self.0).await
+    }
+
+    pub(crate) async fn cancel(self) {
+        let _ = self.0.cancel().await;
     }
 }
 

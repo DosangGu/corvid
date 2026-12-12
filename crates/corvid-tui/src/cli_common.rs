@@ -112,6 +112,9 @@ pub(super) enum PlatformCommand {
         state_dir: Option<PathBuf>,
         #[arg(long, hide = true)]
         autostarted: bool,
+        /// Disable automatic restoration of saved sessions on daemon startup.
+        #[arg(long)]
+        no_auto_restore: bool,
     },
     /// Start the background daemon if needed without attaching a terminal.
     EnsureDaemon {
@@ -259,10 +262,11 @@ pub(super) fn dispatch(
         PlatformCommand::Daemon {
             state_dir,
             autostarted,
+            no_auto_restore,
         } => {
             let runtime = runtime_path(runtime_dir)?;
             let state = state_path(state_dir)?;
-            crate::daemon_bootstrap::foreground(&runtime, &state, autostarted)
+            crate::daemon_bootstrap::foreground(&runtime, &state, autostarted, no_auto_restore)
         }
         PlatformCommand::Control {
             stdio: false,

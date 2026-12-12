@@ -36,9 +36,17 @@ per-CLI hook configuration.
 
 ### 6.2 Trust and provenance boundaries
 
-- Terminal OSC payloads are untrusted terminal content. They drive observation
-  badges, attention alerts, and Agent Deck slot visibility, **never** control
-  commands, automatic approvals, or keystroke injection.
+- Corvid classifies all terminal OSC sequences under the four-tier trust model
+  in [Native OSC Policy & OSC 7577](osc-policy.md). Untrusted Tier 0/1 OSC
+  payloads (`OSC 7501`, `OSC 9;4`, notifications, CWD/user vars) drive display
+  titles, observation badges, attention alerts, and provider-catalog session
+  hints — **never** arbitrary command execution, automatic approvals, or
+  keystroke injection.
+- Tier 3 `OSC 7577` (Program Resume Protocol) requires per-PTY cryptographic
+  authentication (`OSC7577_TOKEN` + SHA-256 MAC + ±60 s monotonic `time` + same
+  UID + non-root + non-remote) and authorizes only shell-free pane restoration
+  when explicitly invoked through `workspace.restore_agents.v1` /
+  `attach.recovery.v1`.
 - Exact focus (`FocusAgent`) targets a live `terminal_id` / `agent_run_id`
   resolved by the daemon coordinator and verified against the client's
   `binding_revision`.

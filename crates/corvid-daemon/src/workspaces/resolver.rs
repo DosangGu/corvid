@@ -670,6 +670,7 @@ mod title_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
+            program_resumes: crate::program_resume::ProgramResumeTracker::default(),
             epoch: Uuid::new_v4(),
         };
         let old = View {

@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubAcknowledgeAttention, HubFocusAgent, ListHubAgents, ListHubAttention, ListHubHosts, Ping,
+    HubAcknowledgeAttention, HubFocusAgent, ListHubAgents, ListHubAttention, ListHubHosts,
+    ListHubTerminals, Ping,
 };
 use uuid::Uuid;
 
 use crate::error::SdkError;
-use crate::host::{decode_hub_agents, decode_hub_attention, decode_hub_hosts, decode_unit};
+use crate::host::{
+    decode_hub_agents, decode_hub_attention, decode_hub_hosts, decode_hub_terminals, decode_unit,
+};
 use crate::types::{
-    AgentInfo, AgentKey, AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic,
+    AgentInfo, AgentKey, AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic, TerminalInfo,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
@@ -171,6 +174,28 @@ impl HubClient {
                 host_id: host_id.map(|id| id.to_string()),
             }),
             decode_hub_attention,
+        )
+        .await
+    }
+
+    pub fn list_terminals(&self, host_id: Option<Uuid>) -> Result<Vec<TerminalInfo>, SdkError> {
+        self.call_sync(
+            Body::ListHubTerminals(ListHubTerminals {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_terminals,
+        )
+    }
+
+    pub async fn list_terminals_async(
+        &self,
+        host_id: Option<Uuid>,
+    ) -> Result<Vec<TerminalInfo>, SdkError> {
+        self.call_async(
+            Body::ListHubTerminals(ListHubTerminals {
+                host_id: host_id.map(|id| id.to_string()),
+            }),
+            decode_hub_terminals,
         )
         .await
     }

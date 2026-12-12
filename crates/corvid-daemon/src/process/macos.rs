@@ -178,6 +178,7 @@ fn stat(pid: u32) -> Observation<Stat> {
         birth: BirthIdentity::from_raw(started),
         foreground_group: i32::try_from(info.e_tpgid).ok().filter(|group| *group > 0),
         exited: info.pbi_status == 5, // SZOMB, from Darwin's sys/proc.h.
+        uid: Some(info.pbi_uid),
     })
 }
 

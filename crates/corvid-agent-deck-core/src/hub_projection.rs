@@ -38,6 +38,7 @@ impl HubDeckProjection {
                 HubEvent::AttentionRemoved(key) => {
                     self.attention.remove(key);
                 }
+                HubEvent::TerminalUpserted(_) | HubEvent::TerminalRemoved(_) => {}
             }
         }
     }
@@ -198,6 +199,7 @@ mod tests {
             terminal_available: true,
             session_title: Some(format!("{provider_id}-session")),
             program_status: None,
+            program_resume: None,
             last_observed_unix_ms: Some(observed_ms),
             response_observed_unix_ms: None,
         }
