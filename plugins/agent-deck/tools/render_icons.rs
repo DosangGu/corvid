@@ -1,4 +1,4 @@
-// cargo run -p corvid-agent-deck --example render-icons
+// cargo run -p corvid-agent-deck-ui --example render-icons
 use resvg::{tiny_skia, usvg};
 use std::{fs, path::PathBuf};
 

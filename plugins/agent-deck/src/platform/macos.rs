@@ -1,9 +1,9 @@
 use super::Callbacks;
 use anyhow::{Context, Result};
-use corvid_agent_deck_core::native::{
+use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, Event, NativeError, NativeServices, Status,
 };
-use corvid_agent_deck_core::notifications::Notice;
+use corvid_agent_deck_ui::deck_core::notifications::Notice;
 use corvid_async::oneshot;
 use corvid_async::time::timeout;
 use std::collections::VecDeque;

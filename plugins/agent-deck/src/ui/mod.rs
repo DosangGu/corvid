@@ -1,13 +1,13 @@
 use crate::app::Session;
 use crate::app::signal::Presentation;
-use corvid_agent_deck_core::notifications::{Notice, now_ms};
-use corvid_agent_deck_core::provider::run_display_name as provider;
-use corvid_agent_deck_core::status::{
+use corvid_agent_deck_ui::deck_core::notifications::{Notice, now_ms};
+use corvid_agent_deck_ui::deck_core::provider::run_display_name as provider;
+use corvid_agent_deck_ui::deck_core::status::{
     StatusColor, binding_label, card_title, connection_text, evidence_label, observation_age,
     placement_label, safe_code, sanitize_display_text, short_id, status,
     working_with_unverified_input,
 };
-use corvid_agent_deck_core::{
+use corvid_agent_deck_ui::deck_core::{
     actions::{Actions, FocusAction},
     gesture::{Gesture, Input},
 };

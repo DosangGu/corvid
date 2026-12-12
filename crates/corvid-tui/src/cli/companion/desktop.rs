@@ -1,8 +1,9 @@
 use std::env;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use async_process::Command;
+use corvid_companion::launch::{DesktopStartup, prepare_desktop};
 
 pub(crate) async fn open(instance: &str, state: &Path, alias: Option<String>) -> Result<()> {
     let cli = env::current_exe()?;
@@ -16,7 +17,20 @@ pub(crate) async fn open(instance: &str, state: &Path, alias: Option<String>) ->
         }
         command
     } else {
-        return corvid_agent_deck::launch::open(instance, state, alias.as_deref()).await;
+        match prepare_desktop(instance, state, alias.as_deref()).await? {
+            DesktopStartup::NeedsHost => {
+                bail!("first use requires an OpenSSH alias: corvid companion open work-host")
+            }
+            DesktopStartup::Reuse(_) | DesktopStartup::Start(_) => {}
+        }
+        let deck = corvid_update::layout::agent_deck_executable(&cli)?;
+        ensure!(
+            deck.is_file(),
+            "Corvid Desktop and Agent Deck executables were not found alongside corvid"
+        );
+        let mut command = Command::new(deck);
+        command.arg("--state-dir").arg(state);
+        command
     };
     command.args(["--pipe-instance", instance]);
     corvid_async::select! {

@@ -4,7 +4,7 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use corvid_agent_deck::{connection, desktop::Settings, lifecycle};
+use corvid_agent_deck_ui::standalone::{connection, desktop::Settings, lifecycle};
 use corvid_async::time::{sleep, timeout};
 use corvid_async::{mpsc, oneshot};
 use corvid_companion::{Config, HostEndpoint};

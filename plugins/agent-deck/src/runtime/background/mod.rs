@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::app::signal::UiSignal;
 use anyhow::{Context, Result};
-use corvid_agent_deck::connection;
+use corvid_agent_deck_ui::standalone::connection;
 use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_async::time::sleep;
 use corvid_async::{mpsc, oneshot, watch};
@@ -21,10 +21,10 @@ use crate::runtime::ai_agents_client::AiAgentsBridge;
 use crate::runtime::delivery::Delivery;
 use crate::runtime::hosts;
 use crate::runtime::parent::{self, DesktopLink};
-use corvid_agent_deck_core::native::{
+use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, Event, NativeError, NativeServices, Status,
 };
-use corvid_agent_deck_core::notifications::{Ledger, Notice, Settings, now_ms};
+use corvid_agent_deck_ui::deck_core::notifications::{Ledger, Notice, Settings, now_ms};
 
 #[cfg(test)]
 mod tests;
@@ -782,7 +782,7 @@ fn batch(mut notices: Vec<Notice>) -> Vec<Notice> {
 fn test_notice(host: Uuid, activation: bool) -> Notice {
     Notice {
         summary: true,
-        key: corvid_agent_deck_core::notifications::Key {
+        key: corvid_agent_deck_ui::deck_core::notifications::Key {
             host,
             epoch: Uuid::new_v4(),
             run: Uuid::new_v4(),

@@ -4,8 +4,6 @@ use semver::Version;
 pub mod connection;
 pub mod desktop;
 #[cfg(windows)]
-pub mod launch;
-#[cfg(windows)]
 pub mod lifecycle;
 pub mod scope;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -393,11 +393,11 @@ Unavailable or ended targets remain in history without opening a new terminal.
 
 ## Assets and source map
 
-- [`src/desktop.rs`](../../crates/corvid-agent-deck/src/desktop.rs): Desktop launch and focus adapter.
-- [`src/connection.rs`](../../crates/corvid-agent-deck/src/connection.rs), `src/runtime/parent.rs`: private activation/registration protocol.
+- [`src/standalone/desktop.rs`](../../plugins/agent-deck/src/standalone/desktop.rs): Desktop launch and focus adapter.
+- [`src/standalone/connection.rs`](../../plugins/agent-deck/src/standalone/connection.rs), `src/runtime/parent.rs`: private activation/registration protocol.
 - [`src/runtime/background/mod.rs`](../../plugins/agent-deck/src/runtime/background/mod.rs): independent observation and notification lifetime.
 - [Shell](../../plugins/agent-deck/src/shell/mod.rs) and [UI](../../plugins/agent-deck/src/ui/mod.rs): native window or panel handling, GPUI content, and view controls.
-- [Agent Deck core](../../crates/corvid-agent-deck-core/): grid choices, notification policy, gesture capture, action tracking, and the native service contract.
+- [Agent Deck core](../../plugins/agent-deck/src/deck_core/mod.rs): grid choices, notification policy, gesture capture, action tracking, and the native service contract.
 - [`src/platform/mod.rs`](../../plugins/agent-deck/src/platform/mod.rs): OS adapter selection, bounded callback delivery, and capability updates.
 - [`src/app/signal.rs`](../../plugins/agent-deck/src/app/signal.rs): coalesced worker updates and latched open/quit requests.
 - [`src/platform`](../../plugins/agent-deck/src/platform/): Windows tray, shortcuts, toast delivery; Linux fallback in `platform/mod.rs`.

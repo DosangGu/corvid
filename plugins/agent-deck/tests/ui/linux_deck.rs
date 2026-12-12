@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use async_process::{Child, Command};
-use corvid_agent_deck::connection::Client as DeckClient;
-use corvid_agent_deck::desktop::FocusRequest;
-use corvid_agent_deck_core::layout::{BAR_HEIGHT, GAP, KEY_HEIGHT, KEY_WIDTH};
+use corvid_agent_deck_ui::deck_core::layout::{BAR_HEIGHT, GAP, KEY_HEIGHT, KEY_WIDTH};
+use corvid_agent_deck_ui::standalone::connection::Client as DeckClient;
+use corvid_agent_deck_ui::standalone::desktop::FocusRequest;
 use corvid_async::io::{AsyncRead, AsyncWrite};
 use corvid_async::task::JoinSet;
 use corvid_async::time::{sleep, timeout};

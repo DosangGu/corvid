@@ -278,10 +278,12 @@ fn notice(
         run: id(&run.agent_run_id)?,
         attention: id(&item.attention_id)?,
     };
-    let provider =
-        crate::provider::known_display_name_with_id(item.provider_id.as_deref(), item.provider)
-            .and_then(sanitize_text)
-            .unwrap_or_else(|| "Agent".to_owned());
+    let provider = crate::deck_core::provider::known_display_name_with_id(
+        item.provider_id.as_deref(),
+        item.provider,
+    )
+    .and_then(sanitize_text)
+    .unwrap_or_else(|| "Agent".to_owned());
     let raw_title = match AttentionReason::try_from(item.reason)? {
         AttentionReason::Input
             if item.request_status == Some(InputRequestStatus::Pending as i32) =>

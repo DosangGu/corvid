@@ -1,4 +1,4 @@
-use corvid_agent_deck_core::native::{Capabilities, Event, NativeError};
+use corvid_agent_deck_ui::deck_core::native::{Capabilities, Event, NativeError};
 use corvid_async::{mpsc, watch};
 
 use crate::app::signal::UiSignal;

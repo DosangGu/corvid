@@ -1,4 +1,4 @@
-use crate::actions::FocusAction;
+use crate::deck_core::actions::FocusAction;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Input {

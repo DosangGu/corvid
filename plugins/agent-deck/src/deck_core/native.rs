@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 
-use crate::notifications::Notice;
+use crate::deck_core::notifications::Notice;
 
 /// Availability of one service in this instance. Ready means requests can be
 /// attempted; OS policy can still reject an individual request.

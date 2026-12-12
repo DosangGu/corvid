@@ -13,8 +13,6 @@ pub use registry::{discovery, state};
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
 pub use spec::{builtin, env, manifest, permissions};
-#[cfg(feature = "host-runtime")]
-pub use supervisor::surface;
 
 pub use builtin::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
@@ -72,5 +70,3 @@ pub use supervisor::{
     ReconcileMode, StoreFingerprint, executable_fingerprint, reconcile_registry_update,
     retire_and_shutdown, run_reconcile_loop, store_fingerprint,
 };
-#[cfg(feature = "host-runtime")]
-pub use surface::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};

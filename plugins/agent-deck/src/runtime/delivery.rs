@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use corvid_async::time::{Instant, sleep};
 
-use corvid_agent_deck_core::notifications::{Key, Notice};
+use corvid_agent_deck_ui::deck_core::notifications::{Key, Notice};
 
 #[cfg(not(windows))]
 use corvid_protocol::unix::RuntimeDir as StateDirectory;

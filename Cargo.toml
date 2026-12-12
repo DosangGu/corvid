@@ -1,7 +1,5 @@
 [workspace]
 members = [
-    "crates/corvid-agent-deck",
-    "crates/corvid-agent-deck-core",
     "crates/corvid-async",
     "crates/corvid-client",
     "crates/corvid-companion",
@@ -53,8 +51,6 @@ publish = false
 
 [workspace.dependencies]
 # Keep the registry versions of workspace crates in sync with the release version.
-corvid-agent-deck = { path = "crates/corvid-agent-deck", version = "=0.17.0" }
-corvid-agent-deck-core = { path = "crates/corvid-agent-deck-core", version = "=0.17.0" }
 corvid-ai-agents = { path = "plugins/ai-agents", version = "=0.17.0" }
 anyhow = "1.0"
 async-channel = "=2.5.0"

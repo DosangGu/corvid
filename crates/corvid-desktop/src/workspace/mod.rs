@@ -100,7 +100,7 @@ pub struct WorkspaceView {
     updates: Option<Task<()>>,
     events: Option<Task<()>>,
     error: Option<String>,
-    extension_host: corvid_extension_host::ExtensionHostSettings,
+    monitor_settings: crate::terminal::session::MonitorSettings,
     extensions: corvid_extension_host::ExtensionRegistry,
     switcher_open: bool,
     switcher: switcher::Picker,
@@ -146,7 +146,7 @@ impl WorkspaceView {
                 .last()
                 .and_then(|saved| Destination::from_saved(saved.target).ok())
         });
-        let extension_host = windows.settings();
+        let monitor_settings = windows.settings();
         let extensions = windows.current_extensions();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
@@ -181,7 +181,7 @@ impl WorkspaceView {
             updates: None,
             events: None,
             error: None,
-            extension_host,
+            monitor_settings,
             extensions,
             switcher_open: false,
             switcher: switcher::Picker::default(),

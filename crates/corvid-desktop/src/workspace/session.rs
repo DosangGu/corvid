@@ -416,7 +416,7 @@ impl WorkspaceView {
         let destination = destination.with_daemon_mode(false);
         let result = Session::start(
             destination.clone(),
-            self.extension_host.clone(),
+            self.monitor_settings.clone(),
             self.store.clone(),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -460,7 +460,7 @@ impl WorkspaceView {
         }
         let result = Session::start(
             destination.clone(),
-            self.extension_host.clone(),
+            self.monitor_settings.clone(),
             self.store.clone(),
             target,
             explicit,
@@ -626,7 +626,6 @@ impl WorkspaceView {
     }
 
     pub(super) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_agent_deck_badge_from_session();
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
             return;
         };

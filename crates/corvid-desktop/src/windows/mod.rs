@@ -6,9 +6,7 @@ use anyhow::{Context, Result};
 use corvid_async::{oneshot, watch};
 use corvid_client::view_state::ViewStore;
 use corvid_client::view_state::windows::{WindowRegistry, WindowState};
-use corvid_extension_host::{
-    DEFAULT_GRACEFUL_STOP_TIMEOUT, ExtensionHostSettings, retire_and_shutdown,
-};
+use corvid_extension_host::{DEFAULT_GRACEFUL_STOP_TIMEOUT, retire_and_shutdown};
 use gpui::{
     App, AppContext, Bounds, Entity, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowHandle, WindowId, WindowOptions, px, size,
@@ -16,7 +14,7 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::plugin_host::PluginServices;
-use crate::terminal::session::Destination;
+use crate::terminal::session::{Destination, MonitorSettings};
 use crate::workspace::{Lifetime, WorkspaceView};
 
 mod focus;
@@ -56,7 +54,7 @@ pub struct DesktopWindows(pub(crate) Rc<Inner>);
 pub(crate) struct Inner {
     storage: WindowStorage,
     pub(super) opening: Cell<usize>,
-    pub(crate) settings: ExtensionHostSettings,
+    pub(crate) settings: MonitorSettings,
     pub(crate) entries: RefCell<HashMap<Uuid, Entry>>,
     pub(super) quitting: Cell<bool>,
     pub(super) applying: Cell<bool>,
@@ -71,7 +69,7 @@ pub(crate) struct Inner {
 }
 
 impl DesktopWindows {
-    pub fn new(settings: ExtensionHostSettings) -> Result<Self> {
+    pub fn new(settings: MonitorSettings) -> Result<Self> {
         let storage = WindowStorage::start(WindowRegistry::new(
             settings.state_dir().join("desktop-view"),
         ))?;
@@ -190,20 +188,8 @@ impl DesktopWindows {
         entity
     }
 
-    pub fn settings(&self) -> ExtensionHostSettings {
-        if let Some(services) = self.0.plugins.borrow().as_ref() {
-            self.0
-                .settings
-                .clone()
-                .with_extension_runtime_dir(services.extension_runtime_dir.clone())
-                .with_extension_auth_token(
-                    services
-                        .extension_handle
-                        .get_or_issue_plugin_token(corvid_extension_host::AGENT_DECK_PLUGIN_ID),
-                )
-        } else {
-            self.0.settings.clone()
-        }
+    pub fn settings(&self) -> MonitorSettings {
+        self.0.settings.clone()
     }
 
     pub(crate) fn set_theme(

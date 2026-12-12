@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
 use crate::builtin::{
-    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID, AI_AGENTS_PLUGIN_ID,
-    builtin_agent_deck_manifest, builtin_ai_agents_manifest,
+    AGENT_DECK_PLUGIN_ID, AI_AGENTS_PLUGIN_ID, builtin_agent_deck_manifest,
+    builtin_ai_agents_manifest,
 };
 use crate::discovery::{
     DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
@@ -268,21 +268,6 @@ impl ExtensionRegistry {
         self.toolbar_items
             .retain(|item| !(item.plugin_id == plugin_id && item.item_id == item_id));
         Ok(self.toolbar_items.len() != before)
-    }
-
-    pub fn sync_agent_deck_badge(&mut self, needs_input: u32) {
-        let _ = self.upsert_toolbar_item(ToolbarItemState {
-            plugin_id: AGENT_DECK_PLUGIN_ID.into(),
-            item_id: AGENT_DECK_TOOLBAR_ITEM_ID.into(),
-            label: if needs_input > 0 {
-                format!("Agents · {needs_input} need input")
-            } else {
-                "Agents".into()
-            },
-            badge_count: needs_input,
-            highlighted: needs_input > 0,
-            action_id: AGENT_DECK_OPEN_ACTION.into(),
-        });
     }
 
     pub fn authorize_focus(&self, plugin_id: &str) -> Result<()> {
@@ -705,8 +690,8 @@ mod tests {
     }
 
     #[test]
-    fn discover_default_seeds_builtin_agent_deck_and_updates_badge() {
-        let mut registry = ExtensionRegistry::discover_default(None);
+    fn discover_default_seeds_builtin_agent_deck_toolbar_item() {
+        let registry = ExtensionRegistry::discover_default(None);
         assert!(
             registry
                 .plugins()
@@ -714,15 +699,6 @@ mod tests {
                 .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
         );
         assert_eq!(registry.toolbar_items().len(), 1);
-        assert_eq!(registry.toolbar_items()[0].label, "Agents");
-        assert!(!registry.toolbar_items()[0].highlighted);
-
-        registry.sync_agent_deck_badge(3);
-        assert_eq!(registry.toolbar_items()[0].label, "Agents · 3 need input");
-        assert_eq!(registry.toolbar_items()[0].badge_count, 3);
-        assert!(registry.toolbar_items()[0].highlighted);
-
-        registry.sync_agent_deck_badge(0);
         assert_eq!(registry.toolbar_items()[0].label, "Agents");
         assert_eq!(registry.toolbar_items()[0].badge_count, 0);
         assert!(!registry.toolbar_items()[0].highlighted);

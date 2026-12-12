@@ -1,7 +1,7 @@
 use gpui::{App, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 mod window;
-pub(crate) use corvid_agent_deck_core::layout::{
+pub(crate) use corvid_agent_deck_ui::deck_core::layout::{
     BAR_HEIGHT, GAP, GridLayout, KEY_HEIGHT, KEY_WIDTH, Orientation, Preset,
 };
 pub(crate) use window::Window;

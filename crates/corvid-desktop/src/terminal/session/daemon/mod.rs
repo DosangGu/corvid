@@ -8,7 +8,7 @@ use corvid_async::time::{Instant, timeout};
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_client::view_state::{Recorder, Target as SavedTarget, ViewStore};
 use corvid_client::{ControlEndpoint, InteractiveConnection, RemoteHost, SshRetry};
-use corvid_extension_host::{ExtensionHostSettings, FocusRequest, PluginSurfaceJob};
+use corvid_presentation::desktop_focus::FocusRequest;
 use corvid_presentation::desktop_focus::{FocusFailure, FocusReply};
 use corvid_protocol::ansi_screen::Decoder;
 use corvid_protocol::wire::create_view::Target;
@@ -95,33 +95,27 @@ impl SessionDriver for DaemonDriver {
             .take()
             .context("daemon driver started more than once")?;
         let close = self.close.take();
-        let mut plugin_surfaces = PluginSurfaceJob::default();
-        let result = {
-            let client = run_reconnecting(
-                self.destination.clone(),
-                self.state_dir.clone(),
-                self.target.clone(),
-                self.explicit,
-                requests,
-                &sink.0,
-                &mut plugin_surfaces,
-            );
-            corvid_async::pin!(client);
-            corvid_async::select! {
-                result = &mut client => result,
-                park = &mut stopped => {
-                    if let Some(close) = close {
-                        let _ = close.send(park.unwrap_or(false));
-                    }
-                    if timeout(DETACH_TIMEOUT, &mut client).await.is_err() {
-                        eprintln!("Timed out waiting for Desktop detach");
-                    }
-                    Ok("Detached from Corvid.".into())
+        let client = run_reconnecting(
+            self.destination.clone(),
+            self.state_dir.clone(),
+            self.target.clone(),
+            self.explicit,
+            requests,
+            &sink.0,
+        );
+        corvid_async::pin!(client);
+        corvid_async::select! {
+            result = &mut client => result,
+            park = &mut stopped => {
+                if let Some(close) = close {
+                    let _ = close.send(park.unwrap_or(false));
                 }
+                if timeout(DETACH_TIMEOUT, &mut client).await.is_err() {
+                    eprintln!("Timed out waiting for Desktop detach");
+                }
+                Ok("Detached from Corvid.".into())
             }
-        };
-        plugin_surfaces.close().await;
-        result
+        }
     }
 
     fn exit_state(&self, result: Result<String>) -> DriverExit {
@@ -163,7 +157,7 @@ impl SessionDriver for DaemonDriver {
 }
 
 pub(super) struct Requests {
-    pub(super) monitor: ExtensionHostSettings,
+    pub(super) monitor: super::MonitorSettings,
     pub(super) recorder: Option<Recorder>,
     pub(super) view_store: ViewStore,
     pub(super) actions: mpsc::Receiver<Action>,
@@ -185,8 +179,6 @@ struct Client<'a> {
     saved_target: SavedTarget,
     link: InteractiveConnection,
     endpoint: ControlEndpoint,
-    plugin_surfaces: &'a mut PluginSurfaceJob,
-    deck_requests: mpsc::Sender<FocusRequest>,
     deck_result: Option<FocusReply>,
     shared: &'a Shared,
     selected: ViewSelection,
@@ -252,7 +244,6 @@ pub(super) async fn run(
         wake_monitor,
     }: &mut Requests,
     shared: &Arc<Shared>,
-    plugin_surfaces: &mut PluginSurfaceJob,
 ) -> Result<String> {
     let AttachedSession {
         endpoint,
@@ -322,8 +313,6 @@ pub(super) async fn run(
         saved_target: destination.saved_target(),
         link,
         endpoint: endpoint.clone(),
-        plugin_surfaces,
-        deck_requests,
         deck_result: None,
         shared,
         selected,
@@ -436,11 +425,6 @@ pub(super) async fn run(
                 client.set_preview_tab(tab_id).await?;
             }
             Some(request) = deck_focus.recv() => client.focus_from_deck(request).await?,
-            result = client.plugin_surfaces.join_next() if !client.plugin_surfaces.is_empty() => {
-                if let Some(Err(error)) = result {
-                    shared.update_ui(move |ui| ui.message = format!("{error:#}"));
-                }
-            }
             _ = tick.tick() => {
                 let size = *sizes.borrow();
                 client.tick(size).await?;
@@ -468,7 +452,7 @@ pub(super) async fn run(
 }
 
 async fn refresh_agent_monitor(
-    settings: ExtensionHostSettings,
+    settings: super::MonitorSettings,
     endpoint: ControlEndpoint,
     host: Uuid,
     reconnect: bool,
@@ -649,22 +633,6 @@ impl Client<'_> {
                 } else {
                     self.queued_history = None;
                     self.read_history(read).await?;
-                }
-            }
-            Action::OpenPluginSurface {
-                plugin_id,
-                settings,
-            } => {
-                let host = self.link.session().host_id.clone();
-                if let Err(error) = self.plugin_surfaces.open_or_show(
-                    &plugin_id,
-                    settings,
-                    self.endpoint.clone(),
-                    host,
-                    self.deck_requests.clone(),
-                ) {
-                    self.shared
-                        .update_ui(move |ui| ui.message = format!("{error:#}"));
                 }
             }
             Action::Input {
