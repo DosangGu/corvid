@@ -15,7 +15,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TEST = "terminal_session::wsl_test::wsl_session_installs_and_reconnects_to_the_same_shell"
+TEST = "terminal::session::tests::wsl::wsl_session_installs_and_reconnects_to_the_same_shell"
 
 
 def run_wsl_phase(name, phase, command, *, timeout):
