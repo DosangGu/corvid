@@ -9,10 +9,11 @@ use corvid_protocol::windows::{DaemonPipe, StateDirectory};
 use crate::runtime::executor::PeerTasks;
 use crate::runtime::identity::Identity;
 use crate::runtime::platform::Listener;
+use crate::runtime::{handoff, upgrade};
+use crate::server::{control, tui};
+use crate::sync::metadata;
 use crate::workspaces::Workspaces;
-use crate::{
-    MAX_CONTROL_CONNECTIONS, MAX_TUI_CONNECTIONS, control, handoff, metadata, tui, upgrade,
-};
+use crate::{MAX_CONTROL_CONNECTIONS, MAX_TUI_CONNECTIONS};
 
 pub async fn run(
     runtime_path: &Path,

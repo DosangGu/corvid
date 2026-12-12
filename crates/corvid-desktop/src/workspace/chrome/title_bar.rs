@@ -4,7 +4,7 @@ use corvid_protocol::wire::AgentBadge;
 use gpui::{Anchor, MouseButton, anchored, deferred, px};
 
 #[cfg(windows)]
-use super::super::window_controls::{self, window_drag_region};
+use super::window_controls::{self, window_drag_region};
 #[cfg(target_os = "macos")]
 use crate::platform::macos::window_drag_region;
 
