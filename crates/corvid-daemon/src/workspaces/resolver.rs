@@ -109,41 +109,19 @@ pub(super) fn resolve_switch(
                 })?;
             Ok(Some((location, None)))
         }
-        Destination::Tab(TabCommand::Create) => {
-            let workspace = layout
-                .workspaces
-                .iter()
-                .find(|item| item.id == old.location.workspace)
-                .ok_or_else(target_gone)?;
-            let label = format!("Shell {}", workspace.tabs.len() + 1);
-            let result = resolve_switch(
-                registry,
-                layout,
-                old,
-                Destination::CreateTab(label, None),
-                checked,
-            )?;
-            if let Some((location, _)) = &result {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
-        }
+        Destination::Tab(TabCommand::Create) => resolve_switch(
+            registry,
+            layout,
+            old,
+            Destination::CreateTab(String::new(), None),
+            checked,
+        ),
         Destination::Tab(TabCommand::LaunchAgent(provider, axis)) => {
             let destination = match axis {
                 Some(axis) => Destination::Split(axis, Some(provider)),
-                None => Destination::CreateTab(provider.label().to_owned(), Some(provider)),
+                None => Destination::CreateTab(String::new(), Some(provider)),
             };
-            let result = resolve_switch(registry, layout, old, destination, checked)?;
-            if axis.is_none()
-                && let Some((location, _)) = &result
-            {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
+            resolve_switch(registry, layout, old, destination, checked)
         }
         Destination::Tab(TabCommand::LaunchAgentId {
             provider_id,
@@ -158,7 +136,7 @@ pub(super) fn resolve_switch(
             };
             let provider = provider.unwrap_or(Provider::Terminal);
             let _ = provider_id;
-            let result = resolve_switch(
+            resolve_switch(
                 registry,
                 layout,
                 old,
@@ -169,15 +147,7 @@ pub(super) fn resolve_switch(
                     label,
                 },
                 checked,
-            )?;
-            if axis.is_none()
-                && let Some((location, _)) = &result
-            {
-                Arc::make_mut(layout)
-                    .rename_tab(*location, None)
-                    .map_err(|_| target_gone())?;
-            }
-            Ok(result)
+            )
         }
         Destination::Tab(TabCommand::Split(axis)) => resolve_switch(
             registry,
@@ -213,12 +183,15 @@ pub(super) fn resolve_switch(
             let layout = Arc::make_mut(layout);
             let location = match target {
                 LaunchTarget::CreateTab(tab_label) => {
-                    let resolved_label = if tab_label.is_empty() {
-                        label
+                    if tab_label.is_empty() {
+                        layout.add_tab(old.location.workspace, label)
                     } else {
-                        tab_label
-                    };
-                    layout.add_tab(old.location.workspace, resolved_label)
+                        layout.add_tab_with_manual_name(
+                            old.location.workspace,
+                            tab_label.clone(),
+                            Some(tab_label),
+                        )
+                    }
                 }
                 LaunchTarget::Split(axis) => layout.split_pane(old.location, axis),
                 LaunchTarget::SplitPane(pane, axis) => layout.split_pane(
@@ -263,14 +236,23 @@ pub(super) fn resolve_switch(
                     layout.add_workspace_in(label, "Shell".into(), directory)
                 }
                 Destination::CreateTab(label, provider) => {
-                    let label = if label.is_empty()
-                        && let Some(provider) = provider
-                    {
-                        provider.label().to_owned()
+                    if label.is_empty() {
+                        let tab_count = layout
+                            .workspaces
+                            .iter()
+                            .find(|item| item.id == old.location.workspace)
+                            .map_or(0, |workspace| workspace.tabs.len());
+                        let fallback = provider
+                            .map(|provider| provider.label().to_owned())
+                            .unwrap_or_else(|| format!("Shell {}", tab_count + 1));
+                        layout.add_tab(old.location.workspace, fallback)
                     } else {
-                        label
-                    };
-                    layout.add_tab(old.location.workspace, label)
+                        layout.add_tab_with_manual_name(
+                            old.location.workspace,
+                            label.clone(),
+                            Some(label),
+                        )
+                    }
                 }
                 Destination::Split(axis, _) => layout.split_pane(old.location, axis),
                 Destination::SplitPane(pane, axis, _) => layout.split_pane(
@@ -404,21 +386,14 @@ pub(super) fn resolve(
             .ok_or_else(target_gone);
     }
     if let Some(label) = &target.new_tab {
-        let automatic = label.is_empty();
-        let label = if automatic {
-            "Shell".to_owned()
-        } else {
-            label.clone()
-        };
-        let location = Arc::make_mut(layout)
-            .add_tab(location.workspace, label)
-            .map_err(|_| invalid_layout())?;
-        if automatic {
-            Arc::make_mut(layout)
-                .rename_tab(location, None)
-                .map_err(|_| invalid_layout())?;
+        if label.is_empty() {
+            return Arc::make_mut(layout)
+                .add_tab(location.workspace, "Shell".to_owned())
+                .map_err(|_| invalid_layout());
         }
-        return Ok(location);
+        return Arc::make_mut(layout)
+            .add_tab_with_manual_name(location.workspace, label.clone(), Some(label.clone()))
+            .map_err(|_| invalid_layout());
     }
     if target.launch.as_ref().is_none_or(|launch| launch.if_empty) {
         let workspace = layout
@@ -641,7 +616,7 @@ mod title_tests {
     use corvid_core::{InputRoute, Viewport};
     use uuid::Uuid;
 
-    use super::{Destination, Registry, View, resolve_switch};
+    use super::{Destination, LaunchTarget, Registry, View, resolve_switch};
     use crate::agents::Agents;
     use crate::sync::metadata::MetadataUpdates;
     use crate::sync::projection;
@@ -715,5 +690,141 @@ mod title_tests {
         titles.insert(location.pane, "✳ Working on task".to_owned());
         let displayed = layout.display(&titles);
         assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Working on task");
+    }
+
+    #[test]
+    fn launched_agent_id_tab_with_empty_label_follows_automatic_terminal_title() {
+        let mut layout = Arc::new(Layout::empty_terminal());
+        let initial = layout.primary().expect("initial pane");
+        let metadata = MetadataUpdates::in_memory((*layout).clone());
+        let registry = Registry {
+            agents: Agents::default(),
+            metadata,
+            publication: Publication::seed(projection::layout(&layout)),
+            titles: Arc::default(),
+            terminals: HashMap::new(),
+            terminal_hosts: HashMap::new(),
+            clients: HashMap::new(),
+            controllers: Controllers::default(),
+            generation: 0,
+            claims: HashMap::new(),
+            pane_claims: HashMap::new(),
+            closing: Vec::new(),
+            slots: HashMap::new(),
+            retired: Vec::new(),
+            restores: HashMap::new(),
+            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
+            epoch: Uuid::new_v4(),
+        };
+        let old = View {
+            location: initial,
+            viewport: TuiViewport {
+                outer: Viewport::new(80, 24).expect("valid viewport"),
+                status_bar: false,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+            route: InputRoute {
+                client_id: Uuid::new_v4(),
+                connection_generation: 1,
+                view_revision: 1,
+                terminal_id: Uuid::new_v4(),
+                writer_lease_generation: 1,
+            },
+        };
+
+        let Ok(Some((location, _))) = resolve_switch(
+            &registry,
+            &mut layout,
+            &old,
+            Destination::LaunchAgentId {
+                target: LaunchTarget::CreateTab(String::new()),
+                provider: Provider::Claude,
+                program: "claude".into(),
+                label: "Claude Code".into(),
+            },
+            None,
+        ) else {
+            panic!("expected resolved launch for new agent_provider_id tab");
+        };
+
+        let tab = layout.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == location.tab)
+            .expect("created agent tab");
+        assert_eq!(tab.manual_name, None);
+
+        let titles = HashMap::from([(location.pane, "✳ Dynamic OSC Title".to_owned())]);
+        let displayed = layout.display(&titles);
+        assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Dynamic OSC Title");
+    }
+
+    #[test]
+    fn launched_agent_id_tab_with_explicit_label_pins_manual_name() {
+        let mut layout = Arc::new(Layout::empty_terminal());
+        let initial = layout.primary().expect("initial pane");
+        let metadata = MetadataUpdates::in_memory((*layout).clone());
+        let registry = Registry {
+            agents: Agents::default(),
+            metadata,
+            publication: Publication::seed(projection::layout(&layout)),
+            titles: Arc::default(),
+            terminals: HashMap::new(),
+            terminal_hosts: HashMap::new(),
+            clients: HashMap::new(),
+            controllers: Controllers::default(),
+            generation: 0,
+            claims: HashMap::new(),
+            pane_claims: HashMap::new(),
+            closing: Vec::new(),
+            slots: HashMap::new(),
+            retired: Vec::new(),
+            restores: HashMap::new(),
+            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
+            epoch: Uuid::new_v4(),
+        };
+        let old = View {
+            location: initial,
+            viewport: TuiViewport {
+                outer: Viewport::new(80, 24).expect("valid viewport"),
+                status_bar: false,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+            route: InputRoute {
+                client_id: Uuid::new_v4(),
+                connection_generation: 1,
+                view_revision: 1,
+                terminal_id: Uuid::new_v4(),
+                writer_lease_generation: 1,
+            },
+        };
+
+        let Ok(Some((location, _))) = resolve_switch(
+            &registry,
+            &mut layout,
+            &old,
+            Destination::LaunchAgentId {
+                target: LaunchTarget::CreateTab("Pinned".into()),
+                provider: Provider::Claude,
+                program: "claude".into(),
+                label: "Claude Code".into(),
+            },
+            None,
+        ) else {
+            panic!("expected resolved launch for pinned tab");
+        };
+
+        let tab = layout.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == location.tab)
+            .expect("created agent tab");
+        assert_eq!(tab.manual_name.as_deref(), Some("Pinned"));
+
+        let titles = HashMap::from([(location.pane, "Ignored OSC Title".to_owned())]);
+        let displayed = layout.display(&titles);
+        assert_eq!(displayed.workspaces[0].tabs[1].label, "Pinned");
     }
 }

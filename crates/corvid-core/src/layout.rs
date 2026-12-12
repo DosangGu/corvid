@@ -310,8 +310,7 @@ impl Layout {
             return Err(InvalidLayout);
         }
         let workspace = Uuid::new_v4();
-        let (mut tab, pane) = self.make_tab(tab_label)?;
-        tab.manual_name = None;
+        let (tab, pane) = self.make_tab(tab_label, None)?;
         let location = Location {
             workspace,
             tab: tab.id,
@@ -436,7 +435,16 @@ impl Layout {
     }
 
     pub fn add_tab(&mut self, workspace: Uuid, label: String) -> Result<Location, InvalidLayout> {
-        let (tab, pane) = self.make_tab(label)?;
+        self.add_tab_with_manual_name(workspace, label, None)
+    }
+
+    pub fn add_tab_with_manual_name(
+        &mut self,
+        workspace: Uuid,
+        label: String,
+        manual_name: Option<String>,
+    ) -> Result<Location, InvalidLayout> {
+        let (tab, pane) = self.make_tab(label, manual_name)?;
         let location = Location {
             workspace,
             tab: tab.id,
@@ -483,8 +491,15 @@ impl Layout {
         })
     }
 
-    fn make_tab(&self, label: String) -> Result<(Tab, Uuid), InvalidLayout> {
+    fn make_tab(
+        &self,
+        label: String,
+        manual_name: Option<String>,
+    ) -> Result<(Tab, Uuid), InvalidLayout> {
         validate_label(&label)?;
+        if let Some(name) = &manual_name {
+            validate_label(name)?;
+        }
         let tabs = self.workspaces.iter().flat_map(|workspace| &workspace.tabs);
         if tabs.clone().count() >= MAX_TABS
             || tabs.map(|tab| tab.root.node_count()).sum::<usize>() >= MAX_NODES
@@ -495,7 +510,7 @@ impl Layout {
         Ok((
             Tab {
                 id: Uuid::new_v4(),
-                manual_name: Some(label.clone()),
+                manual_name,
                 label,
                 root: Node::Pane {
                     id: pane,
@@ -796,7 +811,7 @@ mod tests {
             Some("한글; build 🐦")
         );
         let second = layout.add_tab(first.workspace, "temporary".into()).unwrap();
-        layout.rename_tab(second, None).unwrap();
+        assert_eq!(layout.workspaces[0].tabs[1].manual_name, None);
         layout.split_pane(second, Axis::Vertical).unwrap();
         assert_eq!(layout.display(&titles).workspaces[0].tabs[1].label, "Tab 2");
         layout.close(CloseTarget::Pane(split)).unwrap();
@@ -855,5 +870,31 @@ mod tests {
         assert!(validate_label("tab\u{202e}evil").is_err());
         assert!(validate_label("tab\u{2066}evil").is_err());
         assert!(validate_label("normal-tab").is_ok());
+    }
+
+    #[test]
+    fn add_tab_defaults_to_automatic_title_and_manual_name_is_opt_in() {
+        let mut layout = Layout::empty_terminal();
+        let first = layout.primary().unwrap();
+        let auto_tab = layout
+            .add_tab(first.workspace, "Claude Code".into())
+            .unwrap();
+        let pinned_tab = layout
+            .add_tab_with_manual_name(first.workspace, "Pinned".into(), Some("Pinned".into()))
+            .unwrap();
+
+        assert_eq!(layout.workspaces[0].tabs[1].manual_name, None);
+        assert_eq!(
+            layout.workspaces[0].tabs[2].manual_name.as_deref(),
+            Some("Pinned")
+        );
+
+        let titles = HashMap::from([
+            (auto_tab.pane, "✳ Fix title sync".to_owned()),
+            (pinned_tab.pane, "Ignored OSC title".to_owned()),
+        ]);
+        let displayed = layout.display(&titles);
+        assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Fix title sync");
+        assert_eq!(displayed.workspaces[0].tabs[2].label, "Pinned");
     }
 }
