@@ -11,28 +11,14 @@ use crate::runtime::executor::blocking;
 use crate::terminal::{Launch, TabCommand};
 
 #[derive(Clone)]
-pub(crate) enum LaunchTarget {
-    CreateTab(String),
-    Split(Axis),
-    SplitPane(Uuid, Axis),
-    Open(Location),
-}
-
-#[derive(Clone)]
 pub(crate) enum Destination {
     Exact(Location),
-    Open(Location, Option<Provider>),
+    Open(Location, Option<Launch>),
     Tab(TabCommand),
     CreateWorkspace(String, Option<Vec<u8>>),
-    CreateTab(String, Option<Provider>),
-    Split(Axis, Option<Provider>),
-    SplitPane(Uuid, Axis, Option<Provider>),
-    LaunchAgentId {
-        target: LaunchTarget,
-        provider: Provider,
-        program: String,
-        label: String,
-    },
+    CreateTab(String, Option<Launch>),
+    Split(Axis, Option<Launch>),
+    SplitPane(Uuid, Axis, Option<Launch>),
 }
 
 pub(super) fn resolve_switch(
@@ -49,12 +35,12 @@ pub(super) fn resolve_switch(
             }
             Ok(Some((location, None)))
         }
-        Destination::Open(location, provider) => {
+        Destination::Open(location, launch) => {
             if !layout.contains(location) {
                 return Err(target_gone().into());
             }
             let launch = if !registry.has_live_at(location) {
-                let mut launch = new_launch(provider);
+                let mut launch = launch.unwrap_or_default();
                 launch.if_empty = true;
                 launch.cwd =
                     CwdPaths::for_launch(layout, location, &launch, None).resolved(checked)?;
@@ -117,9 +103,10 @@ pub(super) fn resolve_switch(
             checked,
         ),
         Destination::Tab(TabCommand::LaunchAgent(provider, axis)) => {
+            let launch = new_launch(Some(provider));
             let destination = match axis {
-                Some(axis) => Destination::Split(axis, Some(provider)),
-                None => Destination::CreateTab(String::new(), Some(provider)),
+                Some(axis) => Destination::Split(axis, Some(launch)),
+                None => Destination::CreateTab(String::new(), Some(launch)),
             };
             resolve_switch(registry, layout, old, destination, checked)
         }
@@ -130,24 +117,16 @@ pub(super) fn resolve_switch(
             label,
             axis,
         }) => {
-            let target = match axis {
-                Some(axis) => LaunchTarget::Split(axis),
-                None => LaunchTarget::CreateTab(String::new()),
-            };
-            let provider = provider.unwrap_or(Provider::Terminal);
             let _ = provider_id;
-            resolve_switch(
-                registry,
-                layout,
-                old,
-                Destination::LaunchAgentId {
-                    target,
-                    provider,
-                    program,
-                    label,
-                },
-                checked,
-            )
+            let mut launch = new_launch(Some(provider.unwrap_or(Provider::Terminal)));
+            launch.provider_program = Some(program);
+            launch.provider_label = Some(label);
+            launch.use_shell_env = true;
+            let destination = match axis {
+                Some(axis) => Destination::Split(axis, Some(launch)),
+                None => Destination::CreateTab(String::new(), Some(launch)),
+            };
+            resolve_switch(registry, layout, old, destination, checked)
         }
         Destination::Tab(TabCommand::Split(axis)) => resolve_switch(
             registry,
@@ -170,80 +149,42 @@ pub(super) fn resolve_switch(
                 })
                 .map(|pane| (pane, None)))
         }
-        Destination::LaunchAgentId {
-            target,
-            provider,
-            program,
-            label,
-        } => {
-            let mut launch = new_launch(Some(provider));
-            launch.provider_program = Some(program);
-            launch.provider_label = Some(label.clone());
-            let inherited = saved_directory(layout, old.location);
-            let layout = Arc::make_mut(layout);
-            let location = match target {
-                LaunchTarget::CreateTab(tab_label) => {
-                    if tab_label.is_empty() {
-                        layout.add_tab(old.location.workspace, label)
-                    } else {
-                        layout.add_tab_with_manual_name(
-                            old.location.workspace,
-                            tab_label.clone(),
-                            Some(tab_label),
-                        )
-                    }
-                }
-                LaunchTarget::Split(axis) => layout.split_pane(old.location, axis),
-                LaunchTarget::SplitPane(pane, axis) => layout.split_pane(
-                    Location {
-                        pane,
-                        ..old.location
-                    },
-                    axis,
-                ),
-                LaunchTarget::Open(loc) => {
-                    if !layout.contains(loc) {
-                        return Err(target_gone().into());
-                    }
-                    let mut launch = launch;
-                    launch.if_empty = true;
-                    launch.cwd =
-                        CwdPaths::for_launch(layout, loc, &launch, None).resolved(checked)?;
-                    return Ok(Some((loc, Some(launch))));
-                }
-            }
-            .map_err(|_| invalid_layout())?;
-            let fallback = inherited.map(CwdFallback::Inherited);
-            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
-            Ok(Some((location, Some(launch))))
-        }
         Destination::Tab(command) => {
             Ok(select_tab(registry, layout, old, command).map(|location| (location, None)))
         }
         creation => {
-            let provider = match &creation {
+            let launch = match &creation {
                 Destination::CreateWorkspace(_, _) => None,
-                Destination::CreateTab(_, provider)
-                | Destination::Split(_, provider)
-                | Destination::SplitPane(_, _, provider) => *provider,
+                Destination::CreateTab(_, launch)
+                | Destination::Split(_, launch)
+                | Destination::SplitPane(_, _, launch) => launch.clone(),
                 _ => unreachable!("all other destinations have already been handled"),
             };
-            let mut launch = new_launch(provider);
+            let mut launch = launch.unwrap_or_default();
             let inherited = saved_directory(layout, old.location);
             let layout = Arc::make_mut(layout);
             let location = match creation {
                 Destination::CreateWorkspace(label, directory) => {
                     layout.add_workspace_in(label, "Shell".into(), directory)
                 }
-                Destination::CreateTab(label, provider) => {
+                Destination::CreateTab(label, _) => {
                     if label.is_empty() {
                         let tab_count = layout
                             .workspaces
                             .iter()
                             .find(|item| item.id == old.location.workspace)
                             .map_or(0, |workspace| workspace.tabs.len());
-                        let fallback = provider
-                            .map(|provider| provider.label().to_owned())
+                        let fallback = launch
+                            .provider_label
+                            .clone()
+                            .or_else(|| launch.provider.map(|provider| provider.label().to_owned()))
+                            .or_else(|| {
+                                launch
+                                    .argv
+                                    .first()
+                                    .map(|arg| arg.to_string_lossy().into_owned())
+                                    .filter(|arg| !arg.is_empty())
+                            })
                             .unwrap_or_else(|| format!("Shell {}", tab_count + 1));
                         layout.add_tab(old.location.workspace, fallback)
                     } else {
@@ -265,8 +206,13 @@ pub(super) fn resolve_switch(
                 _ => unreachable!("all other destinations have already been handled"),
             }
             .map_err(|_| invalid_layout())?;
-            let fallback = inherited.map(CwdFallback::Inherited);
-            launch.cwd = CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?;
+            launch.cwd = match launch.cwd.take() {
+                Some(explicit) => CwdPaths::Explicit(explicit).resolved(checked)?,
+                None => {
+                    let fallback = inherited.map(CwdFallback::Inherited);
+                    CwdPaths::defaults(layout, location, None, fallback).resolved(checked)?
+                }
+            };
             Ok(Some((location, Some(launch))))
         }
     }
@@ -616,7 +562,7 @@ mod title_tests {
     use corvid_core::{InputRoute, Viewport};
     use uuid::Uuid;
 
-    use super::{Destination, LaunchTarget, Registry, View, resolve_switch};
+    use super::{Destination, Registry, View, new_launch, resolve_switch};
     use crate::agents::Agents;
     use crate::sync::metadata::MetadataUpdates;
     use crate::sync::projection;
@@ -733,16 +679,14 @@ mod title_tests {
             },
         };
 
+        let mut launch = new_launch(Some(Provider::Claude));
+        launch.provider_program = Some("claude".into());
+        launch.provider_label = Some("Claude Code".into());
         let Ok(Some((location, _))) = resolve_switch(
             &registry,
             &mut layout,
             &old,
-            Destination::LaunchAgentId {
-                target: LaunchTarget::CreateTab(String::new()),
-                provider: Provider::Claude,
-                program: "claude".into(),
-                label: "Claude Code".into(),
-            },
+            Destination::CreateTab(String::new(), Some(launch)),
             None,
         ) else {
             panic!("expected resolved launch for new agent_provider_id tab");
@@ -801,16 +745,14 @@ mod title_tests {
             },
         };
 
+        let mut launch = new_launch(Some(Provider::Claude));
+        launch.provider_program = Some("claude".into());
+        launch.provider_label = Some("Claude Code".into());
         let Ok(Some((location, _))) = resolve_switch(
             &registry,
             &mut layout,
             &old,
-            Destination::LaunchAgentId {
-                target: LaunchTarget::CreateTab("Pinned".into()),
-                provider: Provider::Claude,
-                program: "claude".into(),
-                label: "Claude Code".into(),
-            },
+            Destination::CreateTab("Pinned".into(), Some(launch)),
             None,
         ) else {
             panic!("expected resolved launch for pinned tab");

@@ -76,10 +76,10 @@ impl WorkspaceView {
                         "Ctrl+] → p → d".into(),
                     ),
                 ];
-                if ui
-                    .as_ref()
-                    .is_some_and(|ui| !ui.direct_mode && ui.create_view_agent_supported)
-                {
+                if ui.as_ref().is_some_and(|ui| {
+                    !ui.direct_mode
+                        && (ui.create_view_launch_supported || ui.create_view_agent_supported)
+                }) {
                     for entry in self.extensions.leader_commands() {
                         if let Some(key) = &entry.leader_key {
                             items.push((

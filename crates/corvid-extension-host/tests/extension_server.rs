@@ -777,6 +777,7 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
                     label: "Claude Code".into(),
                     detail: Some("claude".into()),
                     provider_id: "claude".into(),
+                    argv: vec!["claude".into()],
                 }],
             }),
         ))
@@ -788,7 +789,35 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
     ));
     assert!(matches!(
         events.recv().await.unwrap(),
-        ExtensionHostEvent::LauncherPresented(l) if l.items.len() == 1 && l.items[0].provider_id == "claude"
+        ExtensionHostEvent::LauncherPresented(l)
+            if l.items.len() == 1
+                && l.items[0].provider_id == "claude"
+                && l.items[0].argv == vec!["claude".to_owned()]
+    ));
+
+    // Shell wrapper argv must be rejected with InvalidArgument.
+    writer
+        .envelope(&session.envelope(
+            Some("launch-shell-bad".into()),
+            Body::PresentPluginLauncher(PresentPluginLauncher {
+                plugin_id: "corvid.ai-agents".into(),
+                title: "Launch".into(),
+                subtitle: None,
+                leader_key: Some("a".into()),
+                items: vec![PluginLauncherItem {
+                    id: "shell".into(),
+                    label: "Shell".into(),
+                    detail: Some("bash -c id".into()),
+                    provider_id: String::new(),
+                    argv: vec!["bash".into(), "-c".into(), "id".into()],
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(_))
     ));
 
     // Invalid provider_id must be rejected.
@@ -805,6 +834,7 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
                     label: "Bad".into(),
                     detail: None,
                     provider_id: "Bad/Id".into(),
+                    argv: Vec::new(),
                 }],
             }),
         ))

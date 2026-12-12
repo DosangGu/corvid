@@ -62,6 +62,7 @@ impl wire::PromptObservation {
 pub const CLAIM_WORKSPACE_CAPABILITY: &str = "claim_workspace.v1";
 pub const CREATE_VIEW_CAPABILITY: &str = "create_view.v1";
 pub const CREATE_VIEW_AGENT_CAPABILITY: &str = "create_view.agent.v1";
+pub const CREATE_VIEW_LAUNCH_CAPABILITY: &str = "create_view.launch.v1";
 pub const WORKSPACE_DIRECTORY_CAPABILITY: &str = "workspace.directory.v1";
 pub const VIEW_TITLES_CAPABILITY: &str = "view_titles.v1";
 pub const CLOSE_VIEW_CAPABILITY: &str = "close_view.v1";
@@ -114,12 +115,13 @@ pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
 pub use extension::{
-    MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_LAUNCHER_ITEMS, MAX_SCM_OUTPUT_BYTES,
-    MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN,
-    MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, sanitize_fault_message, valid_http_domain,
-    valid_item_id, valid_leader_key, valid_plugin_id, valid_plugin_launcher, valid_service_id,
-    valid_service_method, valid_service_topic, valid_storage_key, valid_toolbar_item,
-    valid_workspace_relative_path,
+    MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_LAUNCHER_ARGV_BYTES,
+    MAX_LAUNCHER_ARGV_ITEMS, MAX_LAUNCHER_ITEMS, MAX_SCM_OUTPUT_BYTES, MAX_SERVICE_PAYLOAD_BYTES,
+    MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, MAX_WORKSPACE_DIR_ENTRIES,
+    MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message, valid_http_domain,
+    valid_item_id, valid_launcher_argv, valid_leader_key, valid_plugin_id, valid_plugin_launcher,
+    valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
+    valid_toolbar_item, valid_workspace_relative_path,
 };
 pub use schema::provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;

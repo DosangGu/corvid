@@ -534,6 +534,9 @@ pub struct LauncherItem {
     pub id: String,
     pub label: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
     pub provider_id: String,
 }
 

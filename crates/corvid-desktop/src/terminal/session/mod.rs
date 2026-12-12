@@ -679,18 +679,22 @@ impl Session {
     }
 
     pub fn create(&self, target: Target) {
-        self.change(Action::Create(target, None, None));
+        self.change(Action::Create(target, None));
     }
 
-    pub fn create_agent_by_id(&self, target: Target, provider_id: String) {
-        use corvid_protocol::wire::AgentProvider;
-        let legacy = match provider_id.as_str() {
-            "claude" => Some(AgentProvider::Claude),
-            "codex" => Some(AgentProvider::Codex),
-            "antigravity" => Some(AgentProvider::Antigravity),
-            _ => None,
-        };
-        self.change(Action::Create(target, legacy, Some(provider_id)));
+    pub fn create_with_launch(
+        &self,
+        target: Target,
+        argv: Vec<String>,
+        legacy_provider_id: Option<String>,
+    ) {
+        self.change(Action::Create(
+            target,
+            Some(state::CreateLaunch {
+                argv,
+                legacy_provider_id,
+            }),
+        ));
     }
 
     pub fn view_revision(&self) -> u64 {

@@ -25,7 +25,7 @@ use crate::process::{Probe, ProbeBudget};
 use crate::sync::metadata::MetadataUpdates;
 use crate::workspaces::WeakRegistry;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,

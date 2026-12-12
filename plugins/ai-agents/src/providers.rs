@@ -35,11 +35,19 @@ impl ProviderCatalog {
     pub fn launcher_items(&self) -> Vec<LauncherItem> {
         self.launchable()
             .into_iter()
-            .map(|entry| LauncherItem {
-                id: entry.id.as_str().to_owned(),
-                label: entry.display_name.clone(),
-                detail: entry.command_names.first().cloned(),
-                provider_id: entry.id.as_str().to_owned(),
+            .filter_map(|entry| {
+                let program = entry.command_names.first()?.clone();
+                let mut argv = Vec::with_capacity(1 + entry.launch_args.len());
+                argv.push(program);
+                argv.extend(entry.launch_args.iter().cloned());
+                let detail = Some(argv.join(" "));
+                Some(LauncherItem {
+                    id: entry.id.as_str().to_owned(),
+                    label: entry.display_name.clone(),
+                    detail,
+                    argv,
+                    provider_id: entry.id.as_str().to_owned(),
+                })
             })
             .collect()
     }

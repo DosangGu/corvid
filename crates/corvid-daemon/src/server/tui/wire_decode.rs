@@ -36,68 +36,31 @@ pub(super) fn exact_destination(
     }))
 }
 
-pub(super) async fn create_destination(
+fn legacy_agent_launch(
     view: &CreateView,
-    revision: u64,
     providers: &ProviderRegistry,
-) -> Result<Destination, ProtocolFault> {
-    use corvid_protocol::wire::create_view::Target;
-
-    require_view(view.expected_view_revision, revision)?;
-    let custom_provider = view
-        .agent_provider_id
-        .as_deref()
-        .map(|raw| {
-            let id = corvid_core::agent::ProviderId::parse(raw)
-                .ok_or_else(|| invalid("invalid agent_provider_id"))?;
-            let registry = providers;
-            let program = registry
-                .launch_program(&id)
-                .ok_or_else(|| invalid("unknown or non-launchable agent_provider_id"))?
-                .to_owned();
-            let label = registry
-                .display_name(&id)
-                .unwrap_or_else(|| id.as_str())
-                .to_owned();
-            let provider = id.into_known_provider().unwrap_or(Provider::Terminal);
-            Ok::<_, ProtocolFault>((provider, program, label))
-        })
-        .transpose()?;
-    if let Some((provider, program, label)) = custom_provider {
-        let target = match view
-            .target
-            .as_ref()
-            .ok_or_else(|| invalid("missing view target"))?
-        {
-            Target::WorkspaceLabel(_) | Target::Workspace(_) => {
-                return Err(invalid("agent launch requires a tab or pane target"));
-            }
-            Target::TabLabel(tab_label) => {
-                crate::workspaces::LaunchTarget::CreateTab(tab_label.clone())
-            }
-            Target::SplitAxis(axis) => match SplitAxis::try_from(*axis) {
-                Ok(SplitAxis::Horizontal) => {
-                    crate::workspaces::LaunchTarget::Split(Axis::Horizontal)
-                }
-                Ok(SplitAxis::Vertical) => crate::workspaces::LaunchTarget::Split(Axis::Vertical),
-                _ => return Err(invalid("invalid split axis")),
-            },
-            Target::SplitPane(split) => {
-                let axis = match SplitAxis::try_from(split.axis) {
-                    Ok(SplitAxis::Horizontal) => Axis::Horizontal,
-                    Ok(SplitAxis::Vertical) => Axis::Vertical,
-                    _ => return Err(invalid("invalid split axis")),
-                };
-                crate::workspaces::LaunchTarget::SplitPane(parse_id(&split.pane_id)?, axis)
-            }
-            Target::OpenPane(sel) => crate::workspaces::LaunchTarget::Open(parse_selection(sel)?),
-        };
-        return Ok(Destination::LaunchAgentId {
-            target,
-            provider,
-            program,
-            label,
-        });
+) -> Result<Option<Launch>, ProtocolFault> {
+    if let Some(raw) = view.agent_provider_id.as_deref() {
+        let id = corvid_core::agent::ProviderId::parse(raw)
+            .ok_or_else(|| invalid("invalid agent_provider_id"))?;
+        let program = providers
+            .launch_program(&id)
+            .ok_or_else(|| invalid("unknown or non-launchable agent_provider_id"))?
+            .to_owned();
+        let label = providers
+            .display_name(&id)
+            .unwrap_or_else(|| id.as_str())
+            .to_owned();
+        let provider = id.into_known_provider().unwrap_or(Provider::Terminal);
+        return Ok(Some(Launch {
+            argv: Vec::new(),
+            cwd: None,
+            provider: Some(provider),
+            provider_program: Some(program),
+            provider_label: Some(label),
+            if_empty: false,
+            use_shell_env: true,
+        }));
     }
     let provider = view
         .agent_provider
@@ -106,36 +69,68 @@ pub(super) async fn create_destination(
                 .ok_or_else(|| invalid("unsupported managed agent provider"))
         })
         .transpose()?;
+    Ok(provider.map(|provider| Launch {
+        argv: Vec::new(),
+        cwd: None,
+        provider: Some(provider),
+        provider_program: None,
+        provider_label: Some(provider.label().to_owned()),
+        if_empty: false,
+        use_shell_env: true,
+    }))
+}
+
+pub(super) async fn create_destination(
+    view: &CreateView,
+    revision: u64,
+    providers: &ProviderRegistry,
+) -> Result<Destination, ProtocolFault> {
+    use corvid_protocol::wire::create_view::Target;
+
+    require_view(view.expected_view_revision, revision)?;
+    if view.launch.is_some() && (view.agent_provider.is_some() || view.agent_provider_id.is_some())
+    {
+        return Err(invalid(
+            "cannot combine generic launch with legacy agent provider fields",
+        ));
+    }
+    let launch_spec = if let Some(command) = &view.launch {
+        let mut decoded = launch(command, false)?;
+        if decoded.argv.is_empty() && decoded.provider.is_none() {
+            return Err(invalid("launch command requires argv"));
+        }
+        decoded.use_shell_env = true;
+        Some(decoded)
+    } else {
+        legacy_agent_launch(view, providers)?
+    };
     match view
         .target
         .as_ref()
         .ok_or_else(|| invalid("missing view target"))?
     {
         Target::WorkspaceLabel(label) => {
-            if provider.is_some() {
-                return Err(invalid("agent launch requires a tab or pane target"));
+            if launch_spec.is_some() {
+                return Err(invalid("launch command requires a tab or pane target"));
             }
             Ok(Destination::CreateWorkspace(label.clone(), None))
         }
         Target::Workspace(workspace) => {
-            if provider.is_some() {
-                return Err(invalid("agent launch requires a tab or pane target"));
+            if launch_spec.is_some() {
+                return Err(invalid("launch command requires a tab or pane target"));
             }
             Ok(Destination::CreateWorkspace(
                 workspace.label.clone(),
                 Some(crate::workspaces::directories::resolve(workspace.directory.clone()).await?),
             ))
         }
-        Target::TabLabel(label) if label.is_empty() => match provider {
-            Some(provider) => Ok(Destination::Tab(crate::terminal::TabCommand::LaunchAgent(
-                provider, None,
-            ))),
-            None => Ok(Destination::Tab(crate::terminal::TabCommand::Create)),
-        },
-        Target::TabLabel(label) => Ok(Destination::CreateTab(label.clone(), provider)),
+        Target::TabLabel(label) if label.is_empty() && launch_spec.is_none() => {
+            Ok(Destination::Tab(crate::terminal::TabCommand::Create))
+        }
+        Target::TabLabel(label) => Ok(Destination::CreateTab(label.clone(), launch_spec)),
         Target::SplitAxis(axis) => match SplitAxis::try_from(*axis) {
-            Ok(SplitAxis::Horizontal) => Ok(Destination::Split(Axis::Horizontal, provider)),
-            Ok(SplitAxis::Vertical) => Ok(Destination::Split(Axis::Vertical, provider)),
+            Ok(SplitAxis::Horizontal) => Ok(Destination::Split(Axis::Horizontal, launch_spec)),
+            Ok(SplitAxis::Vertical) => Ok(Destination::Split(Axis::Vertical, launch_spec)),
             _ => Err(invalid("invalid split axis")),
         },
         Target::SplitPane(split) => {
@@ -147,10 +142,10 @@ pub(super) async fn create_destination(
             Ok(Destination::SplitPane(
                 parse_id(&split.pane_id)?,
                 axis,
-                provider,
+                launch_spec,
             ))
         }
-        Target::OpenPane(view) => Ok(Destination::Open(parse_selection(view)?, provider)),
+        Target::OpenPane(view) => Ok(Destination::Open(parse_selection(view)?, launch_spec)),
     }
 }
 
@@ -606,13 +601,12 @@ mod tests {
             target: Some(Target::TabLabel(String::new())),
             agent_provider: Some(AgentProvider::Claude as i32),
             agent_provider_id: None,
+            launch: None,
         };
         assert!(matches!(
             create_destination(&new_tab, 2, &ProviderRegistry::builtin()).await,
-            Ok(Destination::Tab(crate::terminal::TabCommand::LaunchAgent(
-                Provider::Claude,
-                None
-            )))
+            Ok(Destination::CreateTab(ref label, Some(ref launch)))
+                if label.is_empty() && launch.provider == Some(Provider::Claude)
         ));
 
         let split = CreateView {
@@ -620,10 +614,12 @@ mod tests {
             target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
             agent_provider: Some(AgentProvider::Codex as i32),
             agent_provider_id: None,
+            launch: None,
         };
         assert!(matches!(
             create_destination(&split, 2, &ProviderRegistry::builtin()).await,
-            Ok(Destination::Split(Axis::Horizontal, Some(Provider::Codex)))
+            Ok(Destination::Split(Axis::Horizontal, Some(ref launch)))
+                if launch.provider == Some(Provider::Codex)
         ));
 
         let split_pane = CreateView {
@@ -634,14 +630,12 @@ mod tests {
             })),
             agent_provider: Some(AgentProvider::Antigravity as i32),
             agent_provider_id: None,
+            launch: None,
         };
         assert!(matches!(
             create_destination(&split_pane, 2, &ProviderRegistry::builtin()).await,
-            Ok(Destination::SplitPane(
-                id,
-                Axis::Vertical,
-                Some(Provider::Antigravity)
-            )) if id == pane_id
+            Ok(Destination::SplitPane(id, Axis::Vertical, Some(ref launch)))
+                if id == pane_id && launch.provider == Some(Provider::Antigravity)
         ));
 
         let open_pane = CreateView {
@@ -653,10 +647,12 @@ mod tests {
             })),
             agent_provider: Some(AgentProvider::Claude as i32),
             agent_provider_id: None,
+            launch: None,
         };
         assert!(matches!(
             create_destination(&open_pane, 2, &ProviderRegistry::builtin()).await,
-            Ok(Destination::Open(_, Some(Provider::Claude)))
+            Ok(Destination::Open(_, Some(ref launch)))
+                if launch.provider == Some(Provider::Claude)
         ));
 
         let workspace_target = CreateView {
@@ -664,6 +660,7 @@ mod tests {
             target: Some(Target::WorkspaceLabel("ws".into())),
             agent_provider: Some(AgentProvider::Claude as i32),
             agent_provider_id: None,
+            launch: None,
         };
         assert!(
             create_destination(&workspace_target, 2, &ProviderRegistry::builtin())
@@ -676,10 +673,12 @@ mod tests {
             target: Some(Target::TabLabel(String::new())),
             agent_provider: None,
             agent_provider_id: Some("claude".into()),
+            launch: None,
         };
         assert!(matches!(
             create_destination(&custom_ok, 2, &ProviderRegistry::builtin()).await,
-            Ok(Destination::LaunchAgentId { program, .. }) if program == "claude"
+            Ok(Destination::CreateTab(ref label, Some(ref launch)))
+                if label.is_empty() && launch.provider_program.as_deref() == Some("claude")
         ));
 
         let custom_bad = CreateView {
@@ -687,9 +686,89 @@ mod tests {
             target: Some(Target::TabLabel(String::new())),
             agent_provider: None,
             agent_provider_id: Some("nonexistent-provider".into()),
+            launch: None,
         };
         assert!(
             create_destination(&custom_bad, 2, &ProviderRegistry::builtin())
+                .await
+                .is_err()
+        );
+
+        let generic_tab = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            agent_provider: None,
+            agent_provider_id: None,
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec(), b"--resume".to_vec(), b"abc".to_vec()],
+                cwd: Some(b"/tmp".to_vec()),
+                ..Default::default()
+            }),
+        };
+        assert!(matches!(
+            create_destination(&generic_tab, 2, &ProviderRegistry::builtin()).await,
+            Ok(Destination::CreateTab(ref label, Some(ref launch)))
+                if label.is_empty()
+                    && launch.use_shell_env
+                    && launch.provider.is_none()
+                    && launch.argv == vec![std::ffi::OsString::from("claude"), "--resume".into(), "abc".into()]
+                    && launch.cwd.as_deref() == Some(std::path::Path::new("/tmp"))
+        ));
+
+        let generic_split = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::SplitAxis(SplitAxis::Vertical as i32)),
+            launch: Some(LaunchCommand {
+                argv: vec![b"codex".to_vec()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            create_destination(&generic_split, 2, &ProviderRegistry::builtin()).await,
+            Ok(Destination::Split(Axis::Vertical, Some(ref launch)))
+                if launch.use_shell_env && launch.argv == vec![std::ffi::OsString::from("codex")]
+        ));
+
+        let generic_empty = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand::default()),
+            ..Default::default()
+        };
+        assert!(
+            create_destination(&generic_empty, 2, &ProviderRegistry::builtin())
+                .await
+                .is_err()
+        );
+
+        let generic_combined = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            agent_provider: Some(AgentProvider::Claude as i32),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            create_destination(&generic_combined, 2, &ProviderRegistry::builtin())
+                .await
+                .is_err()
+        );
+
+        let generic_workspace = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::WorkspaceLabel("ws".into())),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            create_destination(&generic_workspace, 2, &ProviderRegistry::builtin())
                 .await
                 .is_err()
         );

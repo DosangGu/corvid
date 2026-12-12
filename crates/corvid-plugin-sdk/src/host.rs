@@ -763,6 +763,7 @@ impl HostClient {
                     label: i.label,
                     detail: i.detail,
                     provider_id: i.provider_id,
+                    argv: i.argv,
                 })
                 .collect(),
         })
