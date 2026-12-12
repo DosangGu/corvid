@@ -34,7 +34,7 @@ pub(crate) async fn create(runtime: Option<PathBuf>, name: String) -> Result<u32
     };
     #[cfg(windows)]
     {
-        super::windows::start_attach(runtime, options).await
+        crate::platform::windows::start_attach(runtime, options).await
     }
     #[cfg(unix)]
     {
@@ -70,7 +70,7 @@ pub(crate) async fn attach_existing(runtime: &Path, mut options: AttachOptions) 
         }
     };
     #[cfg(windows)]
-    let result = super::windows::start_attach(runtime.to_owned(), options).await;
+    let result = crate::platform::windows::start_attach(runtime.to_owned(), options).await;
 
     match result {
         Err(error)
