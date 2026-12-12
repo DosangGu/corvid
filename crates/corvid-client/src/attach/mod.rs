@@ -11,15 +11,19 @@ use corvid_protocol::{
 };
 use uuid::Uuid;
 
-use crate::endpoint::TuiConnection;
-use crate::tty::Tty;
+use crate::transport::endpoint::TuiConnection;
 use crate::view_state;
 use crate::{AttachRecovery, ControlEndpoint};
+use tty::Tty;
 
+mod keys;
+mod kitty_dnd;
+mod kitty_graphics;
 mod negotiate;
 mod pump;
 mod recovery;
 mod route;
+mod tty;
 mod tty_ui;
 
 use negotiate::{request_attach, workspace_ui};
@@ -222,7 +226,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
     let probe = corvid_async::select! {
         biased;
         result = &mut shutdown => return result.map(|()| 0),
-        probe = crate::tty_colors::probe_tty() => probe,
+        probe = crate::attach::tty::colors::probe_tty() => probe,
     };
     if (cell_width_px == 0 || cell_height_px == 0)
         && let Some((w, h)) = probe.cell_size_px
@@ -421,7 +425,7 @@ mod restore_tests {
     #[cfg(windows)]
     use super::pump::peer_disconnected;
     use super::*;
-    use crate::compio_connection::LocalConnection as Connection;
+    use crate::transport::compio_connection::LocalConnection as Connection;
     use corvid_core::Viewport;
     use corvid_protocol::wire::envelope::Body;
     use corvid_protocol::wire::{FrameApplied, RouteToken};
