@@ -34,7 +34,7 @@ pub enum ReconcileMode {
         user_dirs: Vec<PathBuf>,
         state_dir: Option<PathBuf>,
         scope: PluginScope,
-        builtin_exe: Option<PathBuf>,
+        current_exe: Option<PathBuf>,
         on_registry_change: Option<RegistryChangeHook>,
         initial_fingerprint: Option<StoreFingerprint>,
     },
@@ -129,7 +129,7 @@ pub async fn run_reconcile_loop(
                 user_dirs,
                 state_dir,
                 scope,
-                builtin_exe,
+                current_exe,
                 on_registry_change,
                 ..
             } => {
@@ -148,7 +148,7 @@ pub async fn run_reconcile_loop(
                     let u = user_dirs.clone();
                     let s = state_dir.clone();
                     let scope = *scope;
-                    let exe = builtin_exe.clone();
+                    let exe = current_exe.clone();
                     let Some(next_registry) = runner
                         .run(move || {
                             if let Some(exe) = exe.as_deref() {

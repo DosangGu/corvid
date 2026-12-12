@@ -2,12 +2,11 @@ use std::collections::BTreeSet;
 
 use anyhow::Context as _;
 use corvid_extension_host::{
-    AGENT_DECK_PLUGIN_ID, AI_AGENTS_PLUGIN_ID, PluginInventoryRecord, PluginScope,
-    PluginStoreState, PreparedPluginPackage, builtin_agent_deck_manifest,
-    builtin_ai_agents_manifest, current_plugin_target, default_plugin_dirs,
-    download_and_verify_release, enabled_dependents_of, ensure_first_party_github_repo,
-    fetch_registry, install_verified_archive, list_installed_plugins, parse_github_repo,
-    primary_user_plugins_dir, search_github_plugins, uninstall_plugin,
+    PluginInventoryRecord, PluginScope, PluginStoreState, PreparedPluginPackage,
+    current_plugin_target, default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
+    ensure_first_party_github_repo, fetch_registry, install_verified_archive,
+    list_installed_plugins, parse_github_repo, primary_user_plugins_dir, search_github_plugins,
+    uninstall_plugin,
 };
 use gpui::{Context, PromptLevel, Window};
 
@@ -404,8 +403,10 @@ impl PluginsView {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
+                        let exe = std::env::current_exe().ok();
+                        let (bundled, _) = default_plugin_dirs(exe.as_deref());
                         primary_user_plugins_dir()
-                            .and_then(|dir| uninstall_plugin(&dir, &remove_id))
+                            .and_then(|dir| uninstall_plugin(&bundled, &dir, &remove_id))
                     })
                     .await;
                 if result.is_ok()
@@ -662,10 +663,13 @@ impl PluginsView {
                 let local_res = cx
                     .background_executor()
                     .spawn(async move {
+                        let exe = std::env::current_exe().ok();
+                        let (bundled, _) = default_plugin_dirs(exe.as_deref());
                         let user_dir = primary_user_plugins_dir()?;
                         install_verified_archive(
                             &package.archive_bytes,
                             &package.sha256,
+                            &bundled,
                             &user_dir,
                             Some(&package.manifest.id),
                         )
@@ -711,50 +715,7 @@ fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
     let exe = std::env::current_exe().ok();
     let (bundled, _) = default_plugin_dirs(exe.as_deref());
     let user_dir = primary_user_plugins_dir()?;
-    let mut records = list_installed_plugins(&bundled, &user_dir)?;
-    if !records.iter().any(|r| r.id == AGENT_DECK_PLUGIN_ID) {
-        let manifest = builtin_agent_deck_manifest();
-        records.insert(
-            0,
-            PluginInventoryRecord {
-                id: manifest.id,
-                name: manifest.name,
-                version: manifest.version,
-                publisher: manifest.publisher,
-                trust: manifest.trust,
-                kind: manifest.kind,
-                scope: manifest.scope,
-                permissions: manifest.permissions,
-                provides: manifest.provides,
-                requires: manifest.requires,
-                enabled: true,
-                executable_present: true,
-                description: manifest.contributions.settings.map(|s| s.description),
-            },
-        );
-    }
-    if !records.iter().any(|r| r.id == AI_AGENTS_PLUGIN_ID) {
-        let manifest = builtin_ai_agents_manifest();
-        records.insert(
-            0,
-            PluginInventoryRecord {
-                id: manifest.id,
-                name: manifest.name,
-                version: manifest.version,
-                publisher: manifest.publisher,
-                trust: manifest.trust,
-                kind: manifest.kind,
-                scope: manifest.scope,
-                permissions: manifest.permissions,
-                provides: manifest.provides,
-                requires: manifest.requires,
-                enabled: true,
-                executable_present: true,
-                description: manifest.contributions.settings.map(|s| s.description),
-            },
-        );
-    }
-    Ok(records)
+    list_installed_plugins(&bundled, &user_dir)
 }
 
 pub(super) fn format_scope(scope: &BTreeSet<PluginScope>) -> String {

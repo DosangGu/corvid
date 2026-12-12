@@ -110,10 +110,13 @@ pub fn run(options: Options) -> Result<u32> {
                     bail!("plugin installation cancelled");
                 }
             }
+            let exe = std::env::current_exe().ok();
+            let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
             let record = install_verified_archive(
                 &prepared.archive_bytes,
                 &prepared.sha256,
+                &bundled,
                 &user_dir,
                 Some(&prepared.manifest.id),
             )?;
@@ -147,9 +150,16 @@ pub fn run(options: Options) -> Result<u32> {
                 "plugin archive exceeds {} bytes",
                 MAX_PLUGIN_ARCHIVE_BYTES
             );
+            let exe = std::env::current_exe().ok();
+            let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
-            let record =
-                install_verified_archive(&archive_bytes, &sha256, &user_dir, id.as_deref())?;
+            let record = install_verified_archive(
+                &archive_bytes,
+                &sha256,
+                &bundled,
+                &user_dir,
+                id.as_deref(),
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&record)?);
             } else {
@@ -165,8 +175,10 @@ pub fn run(options: Options) -> Result<u32> {
             if !force {
                 ensure_no_enabled_dependents(&plugin_id, "remove")?;
             }
+            let exe = std::env::current_exe().ok();
+            let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
-            let removed = uninstall_plugin(&user_dir, &plugin_id)?;
+            let removed = uninstall_plugin(&bundled, &user_dir, &plugin_id)?;
             if json {
                 println!(
                     "{}",
@@ -305,7 +317,7 @@ mod tests {
         }
         let sha = sha256_hex(&tar_buf);
         let record =
-            install_verified_archive(&tar_buf, &sha, dir.path(), Some("community.cli-test"))
+            install_verified_archive(&tar_buf, &sha, &[], dir.path(), Some("community.cli-test"))
                 .unwrap();
         assert!(record.scope.contains(&PluginScope::Remote));
 
@@ -316,7 +328,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].enabled);
 
-        assert!(uninstall_plugin(dir.path(), "community.cli-test").unwrap());
+        assert!(uninstall_plugin(&[], dir.path(), "community.cli-test").unwrap());
     }
 
     #[test]
@@ -373,8 +385,8 @@ mod tests {
             }"#,
         );
 
-        install_verified_archive(&prov_tar, &sha256_hex(&prov_tar), dir.path(), None).unwrap();
-        install_verified_archive(&cons_tar, &sha256_hex(&cons_tar), dir.path(), None).unwrap();
+        install_verified_archive(&prov_tar, &sha256_hex(&prov_tar), &[], dir.path(), None).unwrap();
+        install_verified_archive(&cons_tar, &sha256_hex(&cons_tar), &[], dir.path(), None).unwrap();
 
         let listed = list_installed_plugins(&[], dir.path()).unwrap();
         let err = ensure_no_enabled_dependents_in(&listed, "corvid.ai-agents", "disable")

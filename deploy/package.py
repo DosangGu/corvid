@@ -105,12 +105,16 @@ def runtime(args):
         record_runtime(output, args.output / "ai-agents-manifest.json", args.target, version, revision)
 
 
-def build_ai_agents_archive(binary, target, destination):
-    suffix = ".exe" if target in WINDOWS_TARGETS else ""
+def build_plugin_archive(plugin_dir, binary, target, destination):
+    manifest_path = plugin_dir / "plugin.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    plugin_id = manifest["id"]
+    entrypoint = manifest["entrypoint"]
+    bin_name = entrypoint["windows"] if target in WINDOWS_TARGETS else entrypoint["unix"]
     members = sorted(
         [
-            (f"corvid-ai-agents{suffix}", binary, 0o755),
-            ("plugin.json", ROOT / "plugins/ai-agents/plugin.json", 0o644),
+            (bin_name, binary, 0o755),
+            ("plugin.json", manifest_path, 0o644),
         ],
         key=lambda item: item[0],
     )
@@ -128,6 +132,7 @@ def build_ai_agents_archive(binary, target, destination):
                 info.uname = ""
                 info.gname = ""
                 archive.addfile(info, io.BytesIO(data))
+    return plugin_id
 
 
 def daemon_asset_name(target, version):
@@ -222,13 +227,27 @@ def package(args):
                 # The SSH/WSL installer retains the historical managed filename.
                 copy(binary, remote / f"corvid{suffix_for_target}", True)
                 copy(metadata, remote / "manifest.json")
+                remote_plugins = []
                 ai_manifest = directory / "ai-agents-manifest.json"
                 if ai_manifest.exists():
                     ai_binary = verify_runtime_file(directory / f"corvid-ai-agents{suffix_for_target}", ai_manifest,
                                                     target, version, revision)
-                    ai_archive = remote / "ai-agents.tar.gz"
-                    build_ai_agents_archive(ai_binary, target, ai_archive)
-                    record_runtime(ai_archive, remote / "ai-agents-manifest.json", target, version, revision)
+                    plugin_dir = ROOT / "plugins/ai-agents"
+                    plugin_id = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["id"]
+                    archive_name = f"{plugin_id}.tar.gz"
+                    archive_path = remote / "plugins" / archive_name
+                    build_plugin_archive(plugin_dir, ai_binary, target, archive_path)
+                    remote_plugins.append({
+                        "id": plugin_id,
+                        "archive": archive_name,
+                        "size": archive_path.stat().st_size,
+                        "sha256": digest(archive_path),
+                    })
+                if remote_plugins:
+                    write_json(remote / "plugins" / "manifest.json", {
+                        **runtime_identity(target, version, revision),
+                        "plugins": remote_plugins,
+                    })
         write_json(stage / "package.json", {
             "schema_version": 1, "version": version, "source_revision": revision,
             "product": args.product, "target": args.target,

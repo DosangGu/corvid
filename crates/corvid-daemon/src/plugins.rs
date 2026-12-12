@@ -261,7 +261,7 @@ impl DaemonPlugins {
         user_dirs: Vec<PathBuf>,
         user_dir: Option<PathBuf>,
         reconcile_interval: Duration,
-        seed_builtin_exe: Option<PathBuf>,
+        current_exe: Option<PathBuf>,
     ) -> Result<Self> {
         let host_id = Uuid::parse_str(&identity.host_id).context("parsing daemon host_id")?;
         let epoch = Uuid::parse_str(&identity.epoch).context("parsing daemon epoch")?;
@@ -269,7 +269,7 @@ impl DaemonPlugins {
         let hub_runtime_dir = runtime_path.join("hub");
         let ext_runtime_dir = runtime_path.join("ext");
 
-        let current_registry = if let Some(exe) = seed_builtin_exe.as_deref() {
+        let current_registry = if let Some(exe) = current_exe.as_deref() {
             ExtensionRegistry::discover_for_scope(Some(exe), PluginScope::Remote)
         } else {
             ExtensionRegistry::discover_in_dirs_for_scope(
@@ -393,7 +393,7 @@ impl DaemonPlugins {
                     user_dirs,
                     state_dir: user_dir,
                     scope: PluginScope::Remote,
-                    builtin_exe: seed_builtin_exe,
+                    current_exe,
                     on_registry_change: None,
                     initial_fingerprint: initial_fp,
                 },
