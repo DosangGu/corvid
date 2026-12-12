@@ -266,10 +266,10 @@ impl WorkspaceView {
         }
     }
 
-    pub(in crate::workspace) fn launch_agent_by_id(
+    pub(in crate::workspace) fn launch_plugin_item(
         &mut self,
         plugin_id: &str,
-        provider_id: &str,
+        item: &PluginLauncherItemState,
         target: Target,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -284,9 +284,22 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        let valid_launch = if !item.argv.is_empty() {
+            corvid_protocol::valid_launcher_argv(&item.argv)
+        } else {
+            !item.provider_id.is_empty()
+        };
+        if !valid_launch {
+            self.error = Some(format!(
+                "Plugin '{plugin_id}' provided an invalid launch command."
+            ));
+            cx.notify();
+            return;
+        }
         self.error = None;
         self.dismiss_overlay(window, cx);
-        self.create_agent_by_id(target, provider_id.to_owned());
+        let legacy_provider_id = (!item.provider_id.is_empty()).then(|| item.provider_id.clone());
+        self.create_with_launch(target, item.argv.clone(), legacy_provider_id);
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -308,14 +321,14 @@ impl WorkspaceView {
             return;
         }
         index = index.min(count - 1);
-        let provider_id = items[index].provider_id.clone();
+        let selected = items[index].clone();
         match name {
             "up" | "k" => index = index.saturating_sub(1),
             "down" | "j" => index = (index + 1).min(count - 1),
             "enter" => {
-                self.launch_agent_by_id(
+                self.launch_plugin_item(
                     &plugin_id,
-                    &provider_id,
+                    &selected,
                     Target::TabLabel(String::new()),
                     window,
                     cx,
@@ -323,9 +336,9 @@ impl WorkspaceView {
                 return;
             }
             "r" => {
-                self.launch_agent_by_id(
+                self.launch_plugin_item(
                     &plugin_id,
-                    &provider_id,
+                    &selected,
                     Target::SplitAxis(SplitAxis::Horizontal as i32),
                     window,
                     cx,
@@ -333,9 +346,9 @@ impl WorkspaceView {
                 return;
             }
             "d" => {
-                self.launch_agent_by_id(
+                self.launch_plugin_item(
                     &plugin_id,
-                    &provider_id,
+                    &selected,
                     Target::SplitAxis(SplitAxis::Vertical as i32),
                     window,
                     cx,

@@ -9,7 +9,6 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::builtin::AGENT_DECK_PLUGIN_ID;
 use crate::discovery::{discover_in_dirs, resolve_entrypoint};
 use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
@@ -127,6 +126,7 @@ pub fn inspect_archive_manifest(
 pub fn install_verified_archive(
     archive_bytes: &[u8],
     expected_sha256: &str,
+    bundled_dirs: &[PathBuf],
     user_plugins_dir: &Path,
     expected_plugin_id: Option<&str>,
 ) -> Result<PluginInventoryRecord> {
@@ -146,7 +146,7 @@ pub fn install_verified_archive(
         PluginManifest::load_from_file(&extracted_root.join("plugin.json"), PluginTrust::User)?;
 
     ensure!(
-        manifest.id != AGENT_DECK_PLUGIN_ID,
+        !is_bundled_plugin_id(bundled_dirs, &manifest.id),
         "cannot overwrite bundled plugin '{}'",
         manifest.id
     );
@@ -232,13 +232,17 @@ pub fn install_verified_archive(
     })
 }
 
-pub fn uninstall_plugin(user_plugins_dir: &Path, plugin_id: &str) -> Result<bool> {
+pub fn uninstall_plugin(
+    bundled_dirs: &[PathBuf],
+    user_plugins_dir: &Path,
+    plugin_id: &str,
+) -> Result<bool> {
     ensure!(
         valid_plugin_id(plugin_id),
         "invalid plugin id '{plugin_id}'"
     );
     ensure!(
-        plugin_id != AGENT_DECK_PLUGIN_ID,
+        !is_bundled_plugin_id(bundled_dirs, plugin_id),
         "cannot uninstall bundled plugin '{plugin_id}'"
     );
     let target = user_plugins_dir.join(plugin_id);
@@ -292,6 +296,13 @@ pub fn list_installed_plugins(
             }
         })
         .collect())
+}
+
+fn is_bundled_plugin_id(bundled_dirs: &[PathBuf], plugin_id: &str) -> bool {
+    !bundled_dirs.is_empty()
+        && discover_in_dirs(bundled_dirs, &[])
+            .into_iter()
+            .any(|plugin| plugin.manifest.id == plugin_id)
 }
 
 pub(crate) fn enabled_dependents_from<'a, I>(
@@ -545,7 +556,6 @@ mod tests {
     use flate2::write::GzEncoder;
 
     use super::*;
-    use crate::AGENT_DECK_PLUGIN_ID;
 
     fn sample_manifest_json(id: &str) -> String {
         format!(
@@ -596,7 +606,8 @@ mod tests {
         assert_eq!(parse_sha256sums(&sums, "sample-linux.tar.gz").unwrap(), sha);
 
         let record =
-            install_verified_archive(&archive, &sha, dir.path(), Some("community.sample")).unwrap();
+            install_verified_archive(&archive, &sha, &[], dir.path(), Some("community.sample"))
+                .unwrap();
         assert_eq!(record.id, "community.sample");
         assert_eq!(record.version, "1.2.3");
         assert!(record.enabled);
@@ -606,7 +617,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "community.sample");
 
-        assert!(uninstall_plugin(dir.path(), "community.sample").unwrap());
+        assert!(uninstall_plugin(&[], dir.path(), "community.sample").unwrap());
         assert!(list_installed_plugins(&[], dir.path()).unwrap().is_empty());
     }
 
@@ -618,7 +629,7 @@ mod tests {
             sample_manifest_json("community.bad").as_bytes(),
         )]);
         let wrong_sha = "0".repeat(64);
-        assert!(install_verified_archive(&archive, &wrong_sha, dir.path(), None).is_err());
+        assert!(install_verified_archive(&archive, &wrong_sha, &[], dir.path(), None).is_err());
 
         let mut zip_buf = Cursor::new(Vec::new());
         {
@@ -631,7 +642,7 @@ mod tests {
         }
         let zip_bytes = zip_buf.into_inner();
         let zip_sha = sha256_hex(&zip_bytes);
-        assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
+        assert!(install_verified_archive(&zip_bytes, &zip_sha, &[], dir.path(), None).is_err());
     }
 
     #[test]
@@ -678,18 +689,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_protected_builtin_install_uninstall_and_directory_bombs() {
+    fn rejects_protected_bundled_install_uninstall_and_directory_bombs() {
         let dir = tempfile::tempdir().unwrap();
-        let protected_manifest = sample_manifest_json(AGENT_DECK_PLUGIN_ID);
+        let bundled_dir = dir.path().join("bundled");
+        let user_dir = dir.path().join("user");
+        let bundled_plugin = bundled_dir.join("agent-deck");
+        std::fs::create_dir_all(&bundled_plugin).unwrap();
+        let protected_manifest = sample_manifest_json("corvid.agent-deck");
+        std::fs::write(bundled_plugin.join("plugin.json"), &protected_manifest).unwrap();
+
         let protected_archive = build_tar_gz(&[
             ("plugin.json", protected_manifest.as_bytes()),
             ("sample-bin", b"#!/bin/sh\nexit 0\n"),
         ]);
         let protected_sha = sha256_hex(&protected_archive);
+        let bundled_dirs = std::slice::from_ref(&bundled_dir);
         assert!(
-            install_verified_archive(&protected_archive, &protected_sha, dir.path(), None).is_err()
+            install_verified_archive(
+                &protected_archive,
+                &protected_sha,
+                bundled_dirs,
+                &user_dir,
+                None
+            )
+            .is_err()
         );
-        assert!(uninstall_plugin(dir.path(), AGENT_DECK_PLUGIN_ID).is_err());
+        assert!(uninstall_plugin(bundled_dirs, &user_dir, "corvid.agent-deck").is_err());
 
         // > 512 directory entries rejected as archive bomb.
         let mut zip_buf = Cursor::new(Vec::new());
@@ -704,7 +729,7 @@ mod tests {
         }
         let zip_bytes = zip_buf.into_inner();
         let zip_sha = sha256_hex(&zip_bytes);
-        assert!(install_verified_archive(&zip_bytes, &zip_sha, dir.path(), None).is_err());
+        assert!(install_verified_archive(&zip_bytes, &zip_sha, &[], &user_dir, None).is_err());
 
         // Lying entry size (claims 0 bytes, actually decompresses > 0 bytes) is rejected.
         let mut lying_buf = Cursor::new(Vec::new());

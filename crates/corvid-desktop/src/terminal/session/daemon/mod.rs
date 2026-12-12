@@ -15,7 +15,7 @@ use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     ClaimWorkspaceWriter, CloseView, CreateView, DisconnectWorkspaceClients, FocusViewAgent,
-    FrameApplied, InputChunk, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory,
+    FrameApplied, InputChunk, LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory,
     ResizeViewport, RouteToken, SelectView, SetPreviewTab, ViewSelection,
 };
 use corvid_protocol::{
@@ -32,7 +32,7 @@ use super::model::{
     AttachTarget, DeckActivation, Destination, Grid, HistoryReply, validate_history,
 };
 use super::parked::ParkedConnections;
-use super::state::{Action, HistoryRead, Shared, ViewChange, publish_attached_view};
+use super::state::{Action, CreateLaunch, HistoryRead, Shared, ViewChange, publish_attached_view};
 use crate::connection::daemon_prompt::Prompts;
 use crate::connection::{local_bootstrap, remote_bootstrap};
 use connect::{
@@ -668,9 +668,7 @@ impl Client<'_> {
                 }
             }
             Action::Select(selection, open) => self.begin_select(selection, open, None).await?,
-            Action::Create(target, provider, provider_id) => {
-                self.create(target, provider, provider_id).await?
-            }
+            Action::Create(target, launch) => self.create(target, launch).await?,
             Action::Close(target) if target.workspace_id != self.selected.workspace_id => {
                 self.request(
                     Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
@@ -858,7 +856,7 @@ impl Client<'_> {
                 .await;
         }
         if open {
-            return self.create(Target::OpenPane(selection), None, None).await;
+            return self.create(Target::OpenPane(selection), None).await;
         }
         self.request(
             Body::SelectView(SelectView {
@@ -872,25 +870,41 @@ impl Client<'_> {
         .await
     }
 
-    async fn create(
-        &mut self,
-        target: Target,
-        provider: Option<corvid_protocol::wire::AgentProvider>,
-        provider_id: Option<String>,
-    ) -> Result<()> {
-        let target = if matches!(target, Target::TabLabel(_))
-            && self.shared.snapshot().ui.naming_supported
-        {
+    async fn create(&mut self, target: Target, launch: Option<CreateLaunch>) -> Result<()> {
+        let ui = self.shared.snapshot().ui.clone();
+        let target = if matches!(target, Target::TabLabel(_)) && ui.naming_supported {
             Target::TabLabel(String::new())
         } else {
             target
+        };
+        let (launch, agent_provider, agent_provider_id) = match launch {
+            Some(spec) if ui.create_view_launch_supported && !spec.argv.is_empty() => (
+                Some(LaunchCommand {
+                    argv: spec.argv.into_iter().map(String::into_bytes).collect(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+            ),
+            Some(spec) => {
+                use corvid_protocol::wire::AgentProvider;
+                let legacy_provider = spec.legacy_provider_id.as_deref().and_then(|id| match id {
+                    "claude" => Some(AgentProvider::Claude as i32),
+                    "codex" => Some(AgentProvider::Codex as i32),
+                    "antigravity" => Some(AgentProvider::Antigravity as i32),
+                    _ => None,
+                });
+                (None, legacy_provider, spec.legacy_provider_id)
+            }
+            None => (None, None, None),
         };
         self.request(
             Body::CreateView(CreateView {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
-                agent_provider: provider.map(|provider| provider as i32),
-                agent_provider_id: provider_id,
+                agent_provider,
+                agent_provider_id,
+                launch,
             }),
             Operation::View,
         )

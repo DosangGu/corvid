@@ -10,49 +10,12 @@ struct Correlation {
     response_for_prompt: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Provider {
-    Claude,
-    Codex,
-    Antigravity,
-    Terminal,
-    #[cfg(feature = "test-provider")]
-    Fixture,
-    #[cfg(feature = "test-provider")]
-    FixtureManual,
-    #[cfg(feature = "test-provider")]
-    FixtureUnverified,
-}
-
-impl Provider {
-    pub const LAUNCHABLE: &[Self] = &[Self::Antigravity, Self::Claude, Self::Codex];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Antigravity => "Antigravity",
-            Self::Terminal => "Terminal",
-            #[cfg(feature = "test-provider")]
-            Self::Fixture => "Fixture",
-            #[cfg(feature = "test-provider")]
-            Self::FixtureManual => "Fixture Manual",
-            #[cfg(feature = "test-provider")]
-            Self::FixtureUnverified => "Fixture Unverified",
-        }
-    }
-}
-
 /// Extensible provider identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderId(String);
 
 impl ProviderId {
-    pub const CLAUDE: &'static str = "claude";
-    pub const CODEX: &'static str = "codex";
-    pub const ANTIGRAVITY: &'static str = "antigravity";
     pub const TERMINAL: &'static str = "terminal";
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -71,38 +34,6 @@ impl ProviderId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
-    pub fn from_provider(provider: Provider) -> Self {
-        let raw = match provider {
-            Provider::Claude => Self::CLAUDE,
-            Provider::Codex => Self::CODEX,
-            Provider::Antigravity => Self::ANTIGRAVITY,
-            Provider::Terminal => Self::TERMINAL,
-            #[cfg(feature = "test-provider")]
-            Provider::Fixture => "fixture",
-            #[cfg(feature = "test-provider")]
-            Provider::FixtureManual => "fixture_manual",
-            #[cfg(feature = "test-provider")]
-            Provider::FixtureUnverified => "fixture_unverified",
-        };
-        Self(raw.to_owned())
-    }
-
-    pub fn into_known_provider(&self) -> Option<Provider> {
-        match self.0.as_str() {
-            Self::CLAUDE => Some(Provider::Claude),
-            Self::CODEX => Some(Provider::Codex),
-            Self::ANTIGRAVITY => Some(Provider::Antigravity),
-            Self::TERMINAL => Some(Provider::Terminal),
-            #[cfg(feature = "test-provider")]
-            "fixture" => Some(Provider::Fixture),
-            #[cfg(feature = "test-provider")]
-            "fixture_manual" => Some(Provider::FixtureManual),
-            #[cfg(feature = "test-provider")]
-            "fixture_unverified" => Some(Provider::FixtureUnverified),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderId {
@@ -117,51 +48,9 @@ impl AsRef<str> for ProviderId {
     }
 }
 
-impl From<Provider> for ProviderId {
-    fn from(provider: Provider) -> Self {
-        Self::from_provider(provider)
-    }
-}
-
-pub mod catalog;
-pub use catalog::{ProviderCatalog, ResolvedResumeSpec, ResumeSpecError, default_providers_dir};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderDescriptor {
-    pub id: ProviderId,
-    pub display_name: String,
-    #[serde(default)]
-    pub osc_app_names: Vec<String>,
-    #[serde(default)]
-    pub command_names: Vec<String>,
-    #[serde(default)]
-    pub launchable: bool,
-    #[serde(default)]
-    pub icon_hint: Option<String>,
-    #[serde(default)]
-    pub accent_color: Option<String>,
-    #[serde(default)]
-    pub launch_args: Vec<String>,
-    #[serde(default)]
-    pub resume_args: Vec<String>,
-}
-
 /// Validates a provider session identifier for safe storage and shell-free CLI resume.
 pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.starts_with('-') && !id.chars().any(char::is_control)
-}
-
-/// A provider conversation, independent of a process, pane, or daemon epoch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSessionKey {
-    pub provider: Provider,
-    pub provider_session_id: String,
-}
-
-impl AgentSessionKey {
-    pub fn has_valid_id(&self) -> bool {
-        valid_session_id(&self.provider_session_id)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,7 +208,8 @@ pub enum Badge {
 pub struct RunIdentity {
     pub id: Uuid,
     pub terminal_id: Uuid,
-    pub provider: Provider,
+    #[serde(default)]
+    pub provider_id: Option<ProviderId>,
     pub provider_session: Option<String>,
 }
 
@@ -533,20 +423,5 @@ mod tests {
         assert!(ProviderId::parse("").is_none());
         assert!(ProviderId::parse("bad/id").is_none());
         assert!(ProviderId::parse(&"x".repeat(65)).is_none());
-    }
-
-    #[test]
-    fn provider_id_round_trips_known_providers() {
-        for provider in [
-            Provider::Claude,
-            Provider::Codex,
-            Provider::Antigravity,
-            Provider::Terminal,
-        ] {
-            let id = ProviderId::from_provider(provider);
-            assert_eq!(id.into_known_provider(), Some(provider));
-        }
-        let custom = ProviderId::parse("gemini-cli").unwrap();
-        assert_eq!(custom.into_known_provider(), None);
     }
 }

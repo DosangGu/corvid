@@ -1,11 +1,8 @@
 pub(crate) mod history;
 pub(crate) mod osc;
 pub(crate) mod program_resume;
-pub(crate) mod provider;
-pub(crate) mod provider_registry;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use corvid_core::agent::ProviderId;
 use corvid_core::layout::Location;
@@ -13,7 +10,6 @@ use corvid_protocol::wire::{AgentList, ProgramStatus, TerminalNotification};
 use uuid::Uuid;
 
 use self::osc::OscAgents;
-use self::provider_registry::ProviderRegistry;
 use crate::sync::publication::Projection;
 
 #[derive(Default)]
@@ -22,17 +18,6 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
-    #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn with_providers(providers: Arc<ProviderRegistry>) -> Self {
-        Self {
-            osc: OscAgents::with_providers(providers),
-        }
-    }
-
-    pub(crate) fn providers(&self) -> &ProviderRegistry {
-        self.osc.providers()
-    }
-
     pub(crate) fn provider_id_for_terminal(&self, terminal_id: Uuid) -> Option<ProviderId> {
         self.osc.provider_id_for_terminal(terminal_id)
     }

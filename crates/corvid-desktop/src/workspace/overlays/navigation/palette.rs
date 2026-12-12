@@ -15,7 +15,8 @@ impl WorkspaceView {
             if self.session.as_ref().is_some_and(|session| {
                 !session.ui().direct_mode
                     && session.ui().connected
-                    && session.ui().create_view_agent_supported
+                    && (session.ui().create_view_launch_supported
+                        || session.ui().create_view_agent_supported)
             }) {
                 for entry in self.extensions.leader_commands() {
                     if let Some(key) = &entry.leader_key {
@@ -162,25 +163,6 @@ impl WorkspaceView {
                     self.show_navigation(Overlay::Panes(selected), window, cx);
                 }
             }
-            Workspace(WorkspaceCommand::LaunchAgent) => {
-                if let Some(entry) = self
-                    .extensions
-                    .leader_commands()
-                    .into_iter()
-                    .find(|cmd| cmd.leader_key.as_deref() == Some("a"))
-                    .cloned()
-                {
-                    self.invoke_plugin_action(
-                        &entry.plugin_id,
-                        &entry.action_id,
-                        corvid_extension_host::ActionOrigin::Command,
-                        window,
-                        cx,
-                    );
-                } else {
-                    self.error = Some("No agent launcher plugin is enabled.".into());
-                }
-            }
             Workspace(WorkspaceCommand::PreviousTab) => self.cycle_tab(true, window, cx),
             Workspace(WorkspaceCommand::NextTab) => self.cycle_tab(false, window, cx),
             PreviousPrompt => {
@@ -297,9 +279,7 @@ fn leader_entry_for_char(
     ch: char,
     extensions: &corvid_extension_host::ExtensionRegistry,
 ) -> Option<LeaderEntry> {
-    if let Some(cmd) =
-        WorkspaceCommand::from_key(ch).filter(|cmd| !matches!(cmd, WorkspaceCommand::LaunchAgent))
-    {
+    if let Some(cmd) = WorkspaceCommand::from_key(ch) {
         return Some(LeaderEntry::Core(cmd));
     }
     let mut key_buf = [0u8; 4];
@@ -379,15 +359,45 @@ mod tests {
     use crate::ui::text_input::{InputFilter, TextBuffer};
     use gpui::Keystroke;
 
+    fn sample_launcher_plugin() -> corvid_extension_host::DiscoveredPlugin {
+        let manifest: corvid_extension_host::manifest::PluginManifest = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.ai-agents",
+                "name": "AI Agents",
+                "version": "0.17.0",
+                "publisher": "corvid",
+                "trust": "bundled",
+                "kind": ["background-service"],
+                "scope": ["local", "remote"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "corvid-ai-agents" },
+                "permissions": ["ui.commands"],
+                "contributions": {
+                    "commands": [
+                        {
+                            "id": "launch-agent",
+                            "title": "Launch agent",
+                            "action": "launch_agent",
+                            "leader_key": "a"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("valid test plugin manifest");
+        corvid_extension_host::DiscoveredPlugin {
+            manifest,
+            root_dir: std::path::PathBuf::new(),
+            executable: None,
+        }
+    }
+
     #[test]
     fn leader_commands_match_korean_key_positions() {
         let empty_ext = corvid_extension_host::ExtensionRegistry::from_discovered(Vec::new());
         let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
-            corvid_extension_host::DiscoveredPlugin {
-                manifest: corvid_extension_host::builtin_ai_agents_manifest(),
-                root_dir: std::path::PathBuf::new(),
-                executable: None,
-            },
+            sample_launcher_plugin(),
         ]);
         for (stroke, command) in [
             ("w->ㅈ", WorkspaceCommand::Workspaces),
@@ -401,17 +411,16 @@ mod tests {
                 Some(LeaderEntry::Core(c)) if c == command
             ));
         }
-        // Without an agent-launcher plugin, 'a' / 'ㅁ' do not match.
+        // Without a launcher plugin, 'a' / 'ㅁ' do not match.
         assert!(leader_entry_for_key(&Keystroke::parse("a").unwrap(), &empty_ext).is_none());
         assert!(leader_entry_for_key(&Keystroke::parse("ㅁ").unwrap(), &empty_ext).is_none());
 
-        // With corvid.ai-agents enabled, 'a' and Korean 'ㅁ' dynamically route to launch_agent.
+        // With a launcher plugin enabled, 'a' and Korean 'ㅁ' dynamically route to launch_agent.
         for stroke in ["a", "ㅁ"] {
             assert!(matches!(
                 leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &with_ai_agents),
                 Some(LeaderEntry::Plugin { plugin_id, action_id, .. })
-                    if plugin_id == corvid_extension_host::AI_AGENTS_PLUGIN_ID
-                        && action_id == corvid_extension_host::AI_AGENTS_LAUNCH_ACTION
+                    if plugin_id == "corvid.ai-agents" && action_id == "launch_agent"
             ));
         }
         for stroke in ["k->ㅏ", "c->ㅊ", "shift-t->ㅆ", "ctrl-ㅅ", "t->한글"] {
@@ -424,11 +433,7 @@ mod tests {
     #[test]
     fn leader_text_maps_korean_ime_jamo_to_commands() {
         let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
-            corvid_extension_host::DiscoveredPlugin {
-                manifest: corvid_extension_host::builtin_ai_agents_manifest(),
-                root_dir: std::path::PathBuf::new(),
-                executable: None,
-            },
+            sample_launcher_plugin(),
         ]);
         for (text, command) in [
             ("ㅈ", WorkspaceCommand::Workspaces),
@@ -447,8 +452,7 @@ mod tests {
         }
         assert!(matches!(
             leader_entry_from_text("ㅁ", &with_ai_agents),
-            Some(LeaderEntry::Plugin { plugin_id, .. })
-                if plugin_id == corvid_extension_host::AI_AGENTS_PLUGIN_ID
+            Some(LeaderEntry::Plugin { plugin_id, .. }) if plugin_id == "corvid.ai-agents"
         ));
         for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", ""] {
             assert!(leader_entry_from_text(text, &with_ai_agents).is_none());
@@ -523,8 +527,8 @@ mod tests {
             Some("Ctrl+] t".into())
         );
         assert_eq!(
-            Command::Workspace(WorkspaceCommand::LaunchAgent).shortcut(),
-            Some("Ctrl+] a".into())
+            Command::Workspace(WorkspaceCommand::Workspaces).shortcut(),
+            Some("Ctrl+] w".into())
         );
         assert_eq!(Command::NewWorkspace.shortcut(), None);
         assert_eq!(Command::Zoom.shortcut(), None);

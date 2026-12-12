@@ -13,6 +13,7 @@ use crate::permissions::PluginPermission;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 pub const MAX_PLUGINS: usize = 32;
+pub const MAX_READ_CONFIG_SUBDIRS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +99,8 @@ pub struct SandboxConfig {
     pub profile: Option<SandboxProfile>,
     #[serde(default)]
     pub allow_http_domains: Vec<String>,
+    #[serde(default)]
+    pub read_config_subdirs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +238,21 @@ impl PluginManifest {
             ensure!(
                 valid_http_domain(domain),
                 "invalid sandbox allow_http_domains entry '{domain}'"
+            );
+        }
+        ensure!(
+            self.sandbox.read_config_subdirs.len() <= MAX_READ_CONFIG_SUBDIRS,
+            "too many read_config_subdirs entries (max {MAX_READ_CONFIG_SUBDIRS})"
+        );
+        let mut seen_subdirs = BTreeSet::new();
+        for subdir in &self.sandbox.read_config_subdirs {
+            ensure!(
+                valid_config_subdir(subdir),
+                "invalid sandbox read_config_subdirs entry '{subdir}'"
+            );
+            ensure!(
+                seen_subdirs.insert(subdir.as_str()),
+                "duplicate sandbox read_config_subdirs entry '{subdir}'"
             );
         }
         let has_net = self.permissions.contains(&PluginPermission::NetHttp);
@@ -405,6 +423,15 @@ impl PluginManifest {
 
 fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+fn valid_config_subdir(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value != "plugins"
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 pub(crate) fn valid_relative_subpath(raw: &str) -> bool {
@@ -696,6 +723,49 @@ pub(crate) mod tests {
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(PluginManifest::load_from_file(&link, PluginTrust::User).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_read_config_subdirs_and_workspace_bundled_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            PluginManifest::load_from_file(&p, PluginTrust::User)
+        };
+        let valid_json = sample_agent_deck_json().replace(
+            r#""permissions": ["#,
+            r#""sandbox": { "read_config_subdirs": ["providers"] }, "permissions": ["#,
+        );
+        let parsed = write("valid-subdir.json", &valid_json).unwrap();
+        assert_eq!(parsed.sandbox.read_config_subdirs, vec!["providers"]);
+
+        for bad in ["plugins", "../etc", "UPPER", "a/b", ""] {
+            let body = sample_agent_deck_json().replace(
+                r#""permissions": ["#,
+                &format!(r#""sandbox": {{ "read_config_subdirs": ["{bad}"] }}, "permissions": ["#),
+            );
+            assert!(
+                write("bad-subdir.json", &body).is_err(),
+                "should reject {bad}"
+            );
+        }
+
+        let dup = sample_agent_deck_json().replace(
+            r#""permissions": ["#,
+            r#""sandbox": { "read_config_subdirs": ["providers", "providers"] }, "permissions": ["#,
+        );
+        assert!(write("dup-subdir.json", &dup).is_err());
+
+        for folder in ["agent-deck", "ai-agents"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../plugins/{folder}/plugin.json"));
+            if path.is_file() {
+                let loaded = PluginManifest::load_from_file(&path, PluginTrust::Bundled)
+                    .unwrap_or_else(|e| panic!("failed to load {}: {e:#}", path.display()));
+                assert_eq!(loaded.trust, PluginTrust::Bundled);
+            }
         }
     }
 }

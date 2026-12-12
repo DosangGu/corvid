@@ -1378,6 +1378,7 @@ message CreateView {
   }
   optional AgentProvider agent_provider = 8;
   optional string agent_provider_id = 9;
+  optional LaunchCommand launch = 10;
 }
 
 message SplitPane {
@@ -1931,6 +1932,7 @@ message PluginLauncherItem {
   string label = 2;
   optional string detail = 3;
   string provider_id = 4;
+  repeated string argv = 5;
 }
 
 message PresentPluginLauncher {

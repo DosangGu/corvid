@@ -741,7 +741,7 @@ async fn run(
                                 pane.write_bytes(data);
                             }
                         }
-                        Action::Create(target, _, _) => {
+                        Action::Create(target, _) => {
                             if let Err(error) = workspace.create(target) {
                                 shared.update_ui(move |ui| ui.message = format!("{error:#}"));
                             } else {

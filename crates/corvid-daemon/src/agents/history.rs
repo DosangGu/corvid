@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use corvid_core::agent::{
-    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, Provider, RequestKind,
+    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, ProviderId, RequestKind,
     RequestStatus,
 };
 use corvid_core::layout::Location;
@@ -23,7 +23,8 @@ pub(crate) struct RunRecord {
     run: Uuid,
     terminal: Uuid,
     location: Location,
-    provider: Provider,
+    #[serde(default, alias = "provider")]
+    provider_id: Option<ProviderId>,
     session: Option<String>,
     parent: Option<Uuid>,
     lifecycle: Lifecycle,
@@ -105,7 +106,7 @@ impl RunRecord {
             run: run.identity.id,
             terminal: run.identity.terminal_id,
             location,
-            provider: run.identity.provider,
+            provider_id: run.identity.provider_id.clone(),
             session: run.identity.provider_session.clone(),
             parent: None,
             lifecycle: run.lifecycle.value,
@@ -152,7 +153,7 @@ impl RunRecord {
             server_epoch: self.epoch.to_string(),
             terminal_id: self.terminal.to_string(),
             last_location: Some(projection::selection(self.location)),
-            provider: crate::sync::projection::provider(self.provider) as i32,
+            provider: crate::sync::projection::wire_provider(self.provider_id.as_ref()) as i32,
             provider_session_id: self.session.clone(),
             parent_run_id: self.parent.map(|id| id.to_string()),
             last_lifecycle: projection::lifecycle(self.lifecycle) as i32,
@@ -168,7 +169,11 @@ impl RunRecord {
                 .collect(),
             agent_run_id: run_id,
             last_exit_code,
-            provider_id: None,
+            provider_id: self
+                .provider_id
+                .as_ref()
+                .filter(|id| id.as_str() != ProviderId::TERMINAL)
+                .map(|id| id.as_str().to_owned()),
         }
     }
 }
@@ -194,4 +199,71 @@ fn distinct_ids(ids: impl Iterator<Item = Uuid>) -> bool {
 
 fn valid_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_provider_and_generic_provider_id() {
+        let base = serde_json::json!({
+            "epoch": Uuid::new_v4(),
+            "run": Uuid::new_v4(),
+            "terminal": Uuid::new_v4(),
+            "location": {
+                "workspace": Uuid::new_v4(),
+                "tab": Uuid::new_v4(),
+                "pane": Uuid::new_v4()
+            },
+            "session": "ses_1",
+            "parent": null,
+            "lifecycle": "live",
+            "process": "running",
+            "activity": "working",
+            "evidence": {
+                "source": "terminal_osc",
+                "source_version": "1",
+                "observed_unix_ms": 1,
+                "provider_unix_ms": null,
+                "confidence": "confirmed",
+                "uncertainty": null,
+                "coverage_generation": 0,
+                "provider_event_id": null
+            },
+            "requests": [],
+            "attention": []
+        });
+
+        let mut legacy = base.clone();
+        legacy["provider"] = serde_json::json!("claude");
+        let parsed: RunRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.provider_id, ProviderId::parse("claude"));
+        let wire = parsed.wire();
+        assert_eq!(
+            wire.provider,
+            corvid_protocol::wire::AgentProvider::Claude as i32
+        );
+        assert_eq!(wire.provider_id.as_deref(), Some("claude"));
+
+        let mut terminal = base.clone();
+        terminal["provider"] = serde_json::json!("terminal");
+        let parsed_terminal: RunRecord = serde_json::from_value(terminal).unwrap();
+        let wire_terminal = parsed_terminal.wire();
+        assert_eq!(
+            wire_terminal.provider,
+            corvid_protocol::wire::AgentProvider::Terminal as i32
+        );
+        assert_eq!(wire_terminal.provider_id, None);
+
+        let mut custom = base;
+        custom["provider_id"] = serde_json::json!("aider");
+        let parsed_custom: RunRecord = serde_json::from_value(custom).unwrap();
+        let wire_custom = parsed_custom.wire();
+        assert_eq!(
+            wire_custom.provider,
+            corvid_protocol::wire::AgentProvider::Terminal as i32
+        );
+        assert_eq!(wire_custom.provider_id.as_deref(), Some("aider"));
+    }
 }

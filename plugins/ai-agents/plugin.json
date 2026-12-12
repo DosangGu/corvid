@@ -13,6 +13,9 @@
     "windows": "corvid-ai-agents.exe",
     "args": []
   },
+  "sandbox": {
+    "read_config_subdirs": ["providers"]
+  },
   "provides": [
     "ai.agents.v1",
     "ai.sessions.v1"

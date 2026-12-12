@@ -221,13 +221,9 @@ pub fn resolve_provider_metadata(
             _ => "terminal".to_owned(),
         });
 
-    if let Some(entry) = catalog.all().iter().find(|entry| {
-        entry.id.as_str() == raw_id
-            || entry
-                .osc_app_names
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(&raw_id))
-    }) {
+    if let Some(resolved_id) = catalog.resolve_osc_app(&raw_id)
+        && let Some(entry) = catalog.all().iter().find(|entry| entry.id == resolved_id)
+    {
         return ResolvedProviderMetadata {
             provider_id: entry.id.as_str().to_owned(),
             display_name: entry.display_name.clone(),

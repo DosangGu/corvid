@@ -499,6 +499,12 @@ impl Drop for ViewChange {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CreateLaunch {
+    pub(crate) argv: Vec<String>,
+    pub(crate) legacy_provider_id: Option<String>,
+}
+
 pub(super) enum Action {
     Rename(corvid_protocol::wire::RenameView),
     ReorderTab {
@@ -522,8 +528,7 @@ pub(super) enum Action {
     Select(ViewSelection, bool),
     Create(
         corvid_protocol::wire::create_view::Target,
-        Option<corvid_protocol::wire::AgentProvider>,
-        Option<String>,
+        Option<CreateLaunch>,
     ),
     Close(CloseView),
     RestartTerminal(ViewSelection),

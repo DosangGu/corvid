@@ -17,7 +17,8 @@ use crate::connection::daemon_prompt::{
 };
 
 const MAX_BINARY: u64 = 32 * 1024 * 1024;
-const MAX_MANIFEST: u64 = 4096;
+const MAX_MANIFEST: u64 = 16 * 1024;
+const MAX_REMOTE_PLUGIN_BUNDLES: usize = 16;
 
 #[cfg(test)]
 mod tests;
@@ -327,7 +328,7 @@ async fn install_and_connect(
     progress("Starting the Corvid daemon…");
     host.ensure_daemon(platform, DaemonInstallation::Managed)
         .await?;
-    sync_remote_ai_agents(&host, platform, DaemonInstallation::Managed, &progress).await;
+    sync_remote_plugins(&host, platform, DaemonInstallation::Managed, &progress).await;
     let link = host.interactive(capabilities).await?;
     Ok((host, link))
 }
@@ -348,46 +349,51 @@ async fn apply_upgrade(
         upgrade.expected_host,
     )
     .await?;
-    sync_remote_ai_agents(host, platform, DaemonInstallation::Managed, &progress).await;
+    sync_remote_plugins(host, platform, DaemonInstallation::Managed, &progress).await;
     progress("Connecting to Corvid…");
     Ok(())
 }
 
-async fn sync_remote_ai_agents(
+async fn sync_remote_plugins(
     host: &RemoteHost,
     platform: HostPlatform,
     daemon: DaemonInstallation,
     progress: &impl Fn(&str),
 ) {
-    let (archive, sha256) = match read_ai_agents_bundle(host, platform).await {
-        Ok(Some(bundle)) => bundle,
-        Ok(None) => return,
+    let bundles = match read_remote_plugin_bundles(host, platform).await {
+        Ok(bundles) => bundles,
         Err(error) => {
-            eprintln!("corvid-desktop: skipping remote ai-agents sync: {error:#}");
+            eprintln!("corvid-desktop: skipping remote plugin sync: {error:#}");
             return;
         }
     };
-    progress("Installing bundled AI Agents plugin on the execution host…");
-    if let Err(error) = host
-        .run_plugin_command(
-            platform,
-            daemon,
-            &[
-                "install-stdin",
-                "--sha256",
-                &sha256,
-                "--id",
-                "corvid.ai-agents",
-                "--json",
-            ],
-            Some(&archive),
-        )
-        .await
-    {
-        eprintln!(
-            "corvid-desktop: failed to sync remote ai-agents plugin to {}: {error:#}",
-            host.name()
-        );
+    if bundles.is_empty() {
+        return;
+    }
+    progress("Installing bundled plugins on the execution host…");
+    for bundle in bundles {
+        if let Err(error) = host
+            .run_plugin_command(
+                platform,
+                daemon,
+                &[
+                    "install-stdin",
+                    "--sha256",
+                    &bundle.sha256,
+                    "--id",
+                    &bundle.id,
+                    "--json",
+                ],
+                Some(&bundle.archive),
+            )
+            .await
+        {
+            eprintln!(
+                "corvid-desktop: failed to sync remote plugin '{}' to {}: {error:#}",
+                bundle.id,
+                host.name()
+            );
+        }
     }
 }
 
@@ -556,34 +562,117 @@ pub(crate) async fn read_bundle(
     )
 }
 
-pub(crate) async fn read_ai_agents_bundle(
+#[derive(Deserialize)]
+struct RemotePluginsManifest {
+    schema_version: u32,
+    target: String,
+    version: String,
+    plugins: Vec<RemotePluginBundleEntry>,
+}
+
+#[derive(Deserialize)]
+struct RemotePluginBundleEntry {
+    id: String,
+    archive: String,
+    size: u64,
+    sha256: String,
+}
+
+pub(crate) struct VerifiedRemotePluginBundle {
+    pub(crate) id: String,
+    pub(crate) archive: Vec<u8>,
+    pub(crate) sha256: String,
+}
+
+pub(crate) async fn read_remote_plugin_bundles(
     host: &RemoteHost,
     platform: HostPlatform,
-) -> Result<Option<(Vec<u8>, String)>> {
+) -> Result<Vec<VerifiedRemotePluginBundle>> {
     let target = host.probe_daemon_target(platform).await?;
     let exe = std::env::current_exe()?;
     let directory = corvid_update::layout::for_executable(&exe)?.remote_runtime(target);
-    read_ai_agents_bundle_for_target(&directory, target)
+    read_remote_plugin_bundles_for_target(&directory, target)
 }
 
-pub(crate) fn read_ai_agents_bundle_for_target(
+pub(crate) fn read_remote_plugin_bundles_for_target(
     directory: &Path,
     target: &str,
-) -> Result<Option<(Vec<u8>, String)>> {
-    if !directory.join("ai-agents-manifest.json").is_file()
-        || !directory.join("ai-agents.tar.gz").is_file()
-    {
-        return Ok(None);
+) -> Result<Vec<VerifiedRemotePluginBundle>> {
+    let plugins_dir = directory.join("plugins");
+    let manifest_path = plugins_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(Vec::new());
     }
-    let missing_msg = format!("The {target} ai-agents plugin bundle is unavailable");
-    read_verified_bundle_file(
-        directory,
-        "ai-agents-manifest.json",
-        "ai-agents.tar.gz",
-        target,
-        &missing_msg,
-    )
-    .map(Some)
+    let file = File::open(&manifest_path)
+        .with_context(|| format!("The {target} remote plugin bundle manifest is unavailable"))?;
+    let mut manifest_bytes = Vec::new();
+    file.take(MAX_MANIFEST + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    ensure!(
+        manifest_bytes.len() as u64 <= MAX_MANIFEST,
+        "remote plugin bundle manifest is too large"
+    );
+    let manifest: RemotePluginsManifest =
+        serde_json::from_slice(&manifest_bytes).context("reading remote plugin bundle manifest")?;
+    ensure!(
+        manifest.schema_version == 1 && manifest.target == target,
+        "invalid remote plugin bundle manifest"
+    );
+    ensure!(
+        manifest.version == env!("CARGO_PKG_VERSION"),
+        "The remote plugin bundle is version {}. Use the bundle for this Desktop build ({})",
+        manifest.version,
+        env!("CARGO_PKG_VERSION")
+    );
+    ensure!(
+        manifest.plugins.len() <= MAX_REMOTE_PLUGIN_BUNDLES,
+        "too many remote plugin bundles"
+    );
+
+    let max_archive = corvid_extension_host::MAX_PLUGIN_ARCHIVE_BYTES as u64;
+    let mut verified = Vec::with_capacity(manifest.plugins.len());
+    for entry in manifest.plugins {
+        ensure!(
+            corvid_protocol::valid_plugin_id(&entry.id),
+            "invalid remote plugin id '{}'",
+            entry.id
+        );
+        ensure!(
+            !entry.archive.is_empty()
+                && entry.archive.ends_with(".tar.gz")
+                && !entry.archive.contains('/')
+                && !entry.archive.contains('\\')
+                && !entry.archive.contains(".."),
+            "invalid remote plugin archive filename '{}'",
+            entry.archive
+        );
+        ensure!(
+            (1..=max_archive).contains(&entry.size),
+            "invalid remote plugin bundle size for '{}'",
+            entry.id
+        );
+        let file = File::open(plugins_dir.join(&entry.archive))
+            .with_context(|| format!("opening remote plugin bundle '{}'", entry.archive))?;
+        let mut bytes = Vec::new();
+        file.take(entry.size + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == entry.size,
+            "remote plugin bundle size did not match for '{}'",
+            entry.id
+        );
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        ensure!(
+            sha256 == entry.sha256,
+            "remote plugin bundle SHA-256 did not match for '{}'",
+            entry.id
+        );
+        verified.push(VerifiedRemotePluginBundle {
+            id: entry.id,
+            archive: bytes,
+            sha256,
+        });
+    }
+    Ok(verified)
 }
 
 fn read_verified_bundle_file(

@@ -4,10 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{valid_item_id, valid_plugin_id};
 
-use crate::builtin::{
-    AGENT_DECK_PLUGIN_ID, AI_AGENTS_PLUGIN_ID, builtin_agent_deck_manifest,
-    builtin_ai_agents_manifest,
-};
+use std::ffi::OsStr;
+
 use crate::discovery::{
     DiscoveredPlugin, default_plugin_dirs, discover_in_dirs, primary_user_plugins_dir,
     resolve_entrypoint,
@@ -73,20 +71,7 @@ impl ExtensionRegistry {
     pub fn discover_default(current_exe: Option<&Path>) -> Self {
         let (bundled, user) = default_plugin_dirs(current_exe);
         let mut plugins = discover_in_dirs(&bundled, &user);
-        strip_user_bundled_shadows(&mut plugins, current_exe);
         hydrate_bundled_executables(&mut plugins, current_exe);
-        seed_builtin_plugin(
-            &mut plugins,
-            current_exe,
-            "agent-deck",
-            builtin_agent_deck_manifest(),
-        );
-        seed_builtin_plugin(
-            &mut plugins,
-            current_exe,
-            "ai-agents",
-            builtin_ai_agents_manifest(),
-        );
         let disabled = primary_user_plugins_dir()
             .ok()
             .and_then(|dir| PluginStoreState::load(&dir).ok())
@@ -102,16 +87,7 @@ impl ExtensionRegistry {
             .into_iter()
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
-        strip_user_bundled_shadows(&mut plugins, current_exe);
         hydrate_bundled_executables(&mut plugins, current_exe);
-        let agent_deck = builtin_agent_deck_manifest();
-        if agent_deck.supports_scope(scope) {
-            seed_builtin_plugin(&mut plugins, current_exe, "agent-deck", agent_deck);
-        }
-        let ai_agents = builtin_ai_agents_manifest();
-        if ai_agents.supports_scope(scope) {
-            seed_builtin_plugin(&mut plugins, current_exe, "ai-agents", ai_agents);
-        }
         let disabled = state_dir
             .as_deref()
             .and_then(|dir| PluginStoreState::load(dir).ok())
@@ -126,25 +102,10 @@ impl ExtensionRegistry {
         state_dir: Option<&Path>,
         scope: PluginScope,
     ) -> Self {
-        let mut plugins: Vec<DiscoveredPlugin> = discover_in_dirs(bundled_dirs, user_dirs)
+        let plugins: Vec<DiscoveredPlugin> = discover_in_dirs(bundled_dirs, user_dirs)
             .into_iter()
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
-        strip_user_bundled_shadows(&mut plugins, None);
-        if scope == PluginScope::Local
-            && !plugins
-                .iter()
-                .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
-        {
-            plugins.insert(
-                0,
-                DiscoveredPlugin {
-                    manifest: builtin_agent_deck_manifest(),
-                    root_dir: PathBuf::new(),
-                    executable: None,
-                },
-            );
-        }
         let disabled = state_dir
             .and_then(|dir| PluginStoreState::load(dir).ok())
             .map(|state| state.disabled)
@@ -521,36 +482,13 @@ fn bundled_macos_helper_executable(
     )
 }
 
-fn bundled_plugin_executable(
-    current_exe: Option<&Path>,
-    folder: &str,
-    entrypoint: &crate::manifest::PluginEntrypoint,
-) -> Option<PathBuf> {
-    current_exe.and_then(Path::parent).and_then(|exe_dir| {
-        let mut candidates = vec![exe_dir.join("plugins").join(folder)];
-        if let Some(contents) = exe_dir.parent() {
-            candidates.push(contents.join("Resources").join("plugins").join(folder));
-        }
-        if let Some(found) = candidates
-            .into_iter()
-            .find_map(|dir| resolve_entrypoint(&dir, entrypoint))
-        {
-            return Some(found);
-        }
-        if cfg!(target_os = "macos")
-            && let Some(contents) = exe_dir.parent()
-            && let Some(found) = bundled_macos_helper_executable(contents, entrypoint)
-        {
-            return Some(found);
-        }
-        resolve_entrypoint(exe_dir, entrypoint)
-    })
-}
-
 fn hydrate_bundled_executables(plugins: &mut [DiscoveredPlugin], current_exe: Option<&Path>) {
     let Some(exe_dir) = current_exe.and_then(Path::parent) else {
         return;
     };
+    let deps_parent = (exe_dir.file_name() == Some(OsStr::new("deps")))
+        .then(|| exe_dir.parent())
+        .flatten();
     for plugin in plugins {
         if plugin.manifest.trust != PluginTrust::Bundled || plugin.executable.is_some() {
             continue;
@@ -565,51 +503,14 @@ fn hydrate_bundled_executables(plugins: &mut [DiscoveredPlugin], current_exe: Op
         }
         if let Some(found) = resolve_entrypoint(exe_dir, &plugin.manifest.entrypoint) {
             plugin.executable = Some(found);
+            continue;
+        }
+        if let Some(parent_dir) = deps_parent
+            && let Some(found) = resolve_entrypoint(parent_dir, &plugin.manifest.entrypoint)
+        {
+            plugin.executable = Some(found);
         }
     }
-}
-
-fn strip_user_bundled_shadows(plugins: &mut Vec<DiscoveredPlugin>, current_exe: Option<&Path>) {
-    let ai_agents_manifest = builtin_ai_agents_manifest();
-    let has_bundled_ai_agents =
-        plugins.iter().any(|plugin| {
-            plugin.manifest.id == AI_AGENTS_PLUGIN_ID
-                && plugin.manifest.trust == PluginTrust::Bundled
-        }) || bundled_plugin_executable(current_exe, "ai-agents", &ai_agents_manifest.entrypoint)
-            .is_some();
-    plugins.retain(|plugin| {
-        if plugin.manifest.trust != PluginTrust::User {
-            return true;
-        }
-        match plugin.manifest.id.as_str() {
-            AGENT_DECK_PLUGIN_ID => false,
-            AI_AGENTS_PLUGIN_ID => !has_bundled_ai_agents,
-            _ => true,
-        }
-    });
-}
-
-fn seed_builtin_plugin(
-    plugins: &mut Vec<DiscoveredPlugin>,
-    current_exe: Option<&Path>,
-    folder: &str,
-    manifest: crate::manifest::PluginManifest,
-) {
-    if plugins
-        .iter()
-        .any(|plugin| plugin.manifest.id == manifest.id)
-    {
-        return;
-    }
-    let executable = bundled_plugin_executable(current_exe, folder, &manifest.entrypoint);
-    plugins.insert(
-        0,
-        DiscoveredPlugin {
-            manifest,
-            root_dir: PathBuf::new(),
-            executable,
-        },
-    );
 }
 
 #[cfg(test)]
@@ -690,18 +591,37 @@ mod tests {
     }
 
     #[test]
-    fn discover_default_seeds_builtin_agent_deck_toolbar_item() {
-        let registry = ExtensionRegistry::discover_default(None);
+    fn discover_workspace_plugins_orders_dependencies_and_finds_toolbar_item() {
+        let workspace_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        if !workspace_plugins.is_dir() {
+            return;
+        }
+        let registry = ExtensionRegistry::discover_in_dirs_for_scope(
+            &[workspace_plugins],
+            &[],
+            None,
+            PluginScope::Local,
+        );
         assert!(
             registry
                 .plugins()
                 .iter()
-                .any(|plugin| plugin.manifest.id == AGENT_DECK_PLUGIN_ID)
+                .any(|plugin| plugin.manifest.id == "corvid.agent-deck")
         );
         assert_eq!(registry.toolbar_items().len(), 1);
         assert_eq!(registry.toolbar_items()[0].label, "Agents");
         assert_eq!(registry.toolbar_items()[0].badge_count, 0);
         assert!(!registry.toolbar_items()[0].highlighted);
+
+        let plan = registry.startup_order_for_scope(Some(PluginScope::Local));
+        assert!(plan.blocked.is_empty());
+        assert_eq!(
+            plan.ordered_plugin_ids,
+            vec![
+                "corvid.ai-agents".to_owned(),
+                "corvid.agent-deck".to_owned()
+            ]
+        );
     }
 
     #[test]
@@ -802,7 +722,7 @@ mod tests {
             .iter()
             .map(|p| p.manifest.id.as_str())
             .collect();
-        assert!(!ids.contains(&AGENT_DECK_PLUGIN_ID));
+        assert!(!ids.contains(&"corvid.agent-deck"));
         assert!(!ids.contains(&"community.local"));
         assert!(ids.contains(&"community.remote"));
         assert!(ids.contains(&"community.both"));
@@ -969,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_builtin_plugins_finds_packaged_sibling_and_macos_helper_executables() {
+    fn hydrate_bundled_executables_finds_packaged_sibling_and_macos_helper_executables() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("corvid-desktop");
         let ai_bin_name = if cfg!(windows) {
@@ -988,28 +908,29 @@ mod tests {
         let packaged_deck_dir = dir.path().join("plugins/agent-deck");
         std::fs::create_dir_all(&packaged_ai_dir).unwrap();
         std::fs::create_dir_all(&packaged_deck_dir).unwrap();
+        std::fs::write(
+            packaged_deck_dir.join("plugin.json"),
+            sample_agent_deck_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            packaged_ai_dir.join("plugin.json"),
+            sample_agent_deck_json()
+                .replace("corvid.agent-deck", "corvid.ai-agents")
+                .replace("corvid-agent-deck", "corvid-ai-agents")
+                .replace(r#""ui-surface", "#, ""),
+        )
+        .unwrap();
         let packaged_ai_bin = packaged_ai_dir.join(ai_bin_name);
         let packaged_deck_bin = packaged_deck_dir.join(deck_bin_name);
         std::fs::write(&packaged_ai_bin, b"bin").unwrap();
         std::fs::write(&packaged_deck_bin, b"bin").unwrap();
 
-        let mut plugins = Vec::new();
-        seed_builtin_plugin(
-            &mut plugins,
-            Some(&exe),
-            "agent-deck",
-            builtin_agent_deck_manifest(),
-        );
-        seed_builtin_plugin(
-            &mut plugins,
-            Some(&exe),
-            "ai-agents",
-            builtin_ai_agents_manifest(),
-        );
+        let plugins = discover_in_dirs(&[dir.path().join("plugins")], &[]);
         assert_eq!(
             plugins
                 .iter()
-                .find(|p| p.manifest.id == AI_AGENTS_PLUGIN_ID)
+                .find(|p| p.manifest.id == "corvid.ai-agents")
                 .unwrap()
                 .executable
                 .as_deref(),
@@ -1018,36 +939,26 @@ mod tests {
         assert_eq!(
             plugins
                 .iter()
-                .find(|p| p.manifest.id == AGENT_DECK_PLUGIN_ID)
+                .find(|p| p.manifest.id == "corvid.agent-deck")
                 .unwrap()
                 .executable
                 .as_deref(),
             Some(packaged_deck_bin.as_path())
         );
 
-        // 2. Fallback sibling layout: <exe_dir>/<bin>
-        std::fs::remove_dir_all(dir.path().join("plugins")).unwrap();
+        // 2. Fallback sibling layout: <exe_dir>/<bin> hydrated via hydrate_bundled_executables.
+        std::fs::remove_file(&packaged_ai_bin).unwrap();
+        std::fs::remove_file(&packaged_deck_bin).unwrap();
         let sibling_ai_bin = dir.path().join(ai_bin_name);
         let sibling_deck_bin = dir.path().join(deck_bin_name);
         std::fs::write(&sibling_ai_bin, b"bin").unwrap();
         std::fs::write(&sibling_deck_bin, b"bin").unwrap();
-        let mut plugins = Vec::new();
-        seed_builtin_plugin(
-            &mut plugins,
-            Some(&exe),
-            "agent-deck",
-            builtin_agent_deck_manifest(),
-        );
-        seed_builtin_plugin(
-            &mut plugins,
-            Some(&exe),
-            "ai-agents",
-            builtin_ai_agents_manifest(),
-        );
+        let mut plugins = discover_in_dirs(&[dir.path().join("plugins")], &[]);
+        hydrate_bundled_executables(&mut plugins, Some(&exe));
         assert_eq!(
             plugins
                 .iter()
-                .find(|p| p.manifest.id == AI_AGENTS_PLUGIN_ID)
+                .find(|p| p.manifest.id == "corvid.ai-agents")
                 .unwrap()
                 .executable
                 .as_deref(),
@@ -1056,7 +967,7 @@ mod tests {
         assert_eq!(
             plugins
                 .iter()
-                .find(|p| p.manifest.id == AGENT_DECK_PLUGIN_ID)
+                .find(|p| p.manifest.id == "corvid.agent-deck")
                 .unwrap()
                 .executable
                 .as_deref(),
@@ -1069,7 +980,11 @@ mod tests {
         std::fs::create_dir_all(&helper_macos).unwrap();
         let helper_bin = helper_macos.join("corvid-agent-deck");
         std::fs::write(&helper_bin, b"bin").unwrap();
-        let deck_manifest = builtin_agent_deck_manifest();
+        let deck_manifest = crate::manifest::PluginManifest::load_from_file(
+            &packaged_deck_dir.join("plugin.json"),
+            PluginTrust::Bundled,
+        )
+        .unwrap();
         assert_eq!(
             bundled_macos_helper_executable(&contents, &deck_manifest.entrypoint).as_deref(),
             Some(helper_bin.as_path())
@@ -1077,33 +992,25 @@ mod tests {
     }
 
     #[test]
-    fn strip_user_bundled_shadows_protects_bundled_plugins_from_user_shadowing() {
-        let mut agent_deck_user = builtin_agent_deck_manifest();
-        agent_deck_user.trust = PluginTrust::User;
-        let mut ai_agents_user = builtin_ai_agents_manifest();
-        ai_agents_user.trust = PluginTrust::User;
-        let ai_agents_bundled = builtin_ai_agents_manifest();
+    fn bundled_dir_precedence_protects_bundled_plugins_from_user_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("bundled/ai-agents");
+        let user = dir.path().join("user/ai-agents");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let bundled_json = sample_agent_deck_json().replace("Agent Deck", "Bundled Deck");
+        let user_json = sample_agent_deck_json().replace("Agent Deck", "Shadowed Deck");
+        std::fs::write(bundled.join("plugin.json"), bundled_json).unwrap();
+        std::fs::write(user.join("plugin.json"), user_json).unwrap();
 
-        let mut plugins = vec![
-            DiscoveredPlugin {
-                manifest: agent_deck_user,
-                root_dir: PathBuf::from("/tmp/user-deck"),
-                executable: None,
-            },
-            DiscoveredPlugin {
-                manifest: ai_agents_user,
-                root_dir: PathBuf::from("/tmp/user-ai"),
-                executable: None,
-            },
-            DiscoveredPlugin {
-                manifest: ai_agents_bundled,
-                root_dir: PathBuf::from("/tmp/bundled-ai"),
-                executable: None,
-            },
-        ];
-        strip_user_bundled_shadows(&mut plugins, None);
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].manifest.id, AI_AGENTS_PLUGIN_ID);
-        assert_eq!(plugins[0].manifest.trust, PluginTrust::Bundled);
+        let registry = ExtensionRegistry::discover_in_dirs_for_scope(
+            &[dir.path().join("bundled")],
+            &[dir.path().join("user")],
+            None,
+            PluginScope::Local,
+        );
+        assert_eq!(registry.plugins().len(), 1);
+        assert_eq!(registry.plugins()[0].manifest.name, "Bundled Deck");
+        assert_eq!(registry.plugins()[0].manifest.trust, PluginTrust::Bundled);
     }
 }

@@ -1,6 +1,6 @@
 use super::{Command, LeaderEntry, Overlay, collect_panes};
 use crate::workspace::*;
-use corvid_core::navigation::{KeyHint, agent_launcher_hints, pane_mode_hints, tab_mode_hints};
+use corvid_core::navigation::{KeyHint, launcher_hints, pane_mode_hints, tab_mode_hints};
 use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::TabStep;
 use gpui::{AnyElement, ElementId, MouseButton};
@@ -375,9 +375,9 @@ impl WorkspaceView {
                 let plugin_id_tab = plugin_id.to_owned();
                 let plugin_id_r = plugin_id.to_owned();
                 let plugin_id_d = plugin_id.to_owned();
-                let provider_tab = item.provider_id.clone();
-                let provider_r = item.provider_id.clone();
-                let provider_d = item.provider_id.clone();
+                let item_tab = item.clone();
+                let item_r = item.clone();
+                let item_d = item.clone();
                 let mut left = div()
                     .flex()
                     .flex_1()
@@ -385,8 +385,12 @@ impl WorkspaceView {
                     .items_center()
                     .gap(ui_px(6.))
                     .child(div().min_w_0().truncate().child(item.label.clone()));
-                if let Some(detail) = &item.detail {
-                    left = left.child(muted_tag(detail.clone()));
+                let preview = item
+                    .detail
+                    .clone()
+                    .or_else(|| (!item.argv.is_empty()).then(|| item.argv.join(" ")));
+                if let Some(detail) = preview {
+                    left = left.child(muted_tag(detail));
                 }
                 popover_row(("launch-agent-row", row), row == index)
                     .child(left)
@@ -400,9 +404,9 @@ impl WorkspaceView {
                                 action_chip(("launch-agent-split-r", row), "Split →", true)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
-                                        view.launch_agent_by_id(
+                                        view.launch_plugin_item(
                                             &plugin_id_r,
-                                            &provider_r,
+                                            &item_r,
                                             Target::SplitAxis(SplitAxis::Horizontal as i32),
                                             window,
                                             cx,
@@ -413,9 +417,9 @@ impl WorkspaceView {
                                 action_chip(("launch-agent-split-d", row), "Split ↓", true)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
-                                        view.launch_agent_by_id(
+                                        view.launch_plugin_item(
                                             &plugin_id_d,
-                                            &provider_d,
+                                            &item_d,
                                             Target::SplitAxis(SplitAxis::Vertical as i32),
                                             window,
                                             cx,
@@ -424,9 +428,9 @@ impl WorkspaceView {
                             ),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.launch_agent_by_id(
+                        view.launch_plugin_item(
                             &plugin_id_tab,
-                            &provider_tab,
+                            &item_tab,
                             Target::TabLabel(String::new()),
                             window,
                             cx,
@@ -453,7 +457,7 @@ impl WorkspaceView {
                     .into_any_element()
             }),
             rows,
-            agent_launcher_hints(true),
+            launcher_hints(true),
         )
     }
 

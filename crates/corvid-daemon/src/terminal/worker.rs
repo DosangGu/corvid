@@ -480,12 +480,12 @@ impl Worker {
                 ));
             }
             (None, Some(launch)) => {
-                let provider = launch.provider;
+                let display_label = launch.display_label.clone();
                 self.terminal = Some(Running::spawn(launch, content, &self.scope).map_err(
                     |error| {
                         ProtocolFault::new(
                             "TerminalStartFailed",
-                            &spawn_error_message(provider, &error),
+                            &spawn_error_message(display_label.as_deref(), &error),
                         )
                     },
                 )?);
@@ -778,17 +778,24 @@ impl Worker {
                     }
                     Some(KeyCommand::Browse(kind)) => {
                         let display = display.expect("workspace navigation has a layout");
-                        let providers = if matches!(kind, super::ui::navigation::Kind::Agents) {
-                            self.scope.launchable_providers()
-                        } else {
-                            Vec::new()
-                        };
-                        lease.overlay = Some(Overlay::open(
-                            kind,
-                            &display.layout,
-                            lease.location,
-                            providers,
-                        ));
+                        lease.overlay = Some(Overlay::open(kind, &display.layout, lease.location));
+                    }
+                    Some(KeyCommand::InvokeLeaderPlugin {
+                        plugin_id,
+                        action_id,
+                    }) => {
+                        match self.scope.invoke_launcher(&plugin_id, &action_id) {
+                            Ok(launcher) if !launcher.items.is_empty() => {
+                                lease.overlay = Some(Overlay::Launcher {
+                                    title: launcher.title,
+                                    index: 0,
+                                    items: launcher.items,
+                                });
+                            }
+                            Ok(_) => lease.set_notice("Plugin launcher returned no items."),
+                            Err(message) => lease.set_notice(message),
+                        }
+                        lease.navigation_dirty = true;
                     }
                     Some(KeyCommand::PreviousCommand) => {
                         let rows = lease.history_rows();
@@ -1288,7 +1295,7 @@ impl Running {
         };
         #[cfg(windows)]
         let (session, shell) = {
-            let shell = launch.provider.is_none() && launch.argv.is_empty();
+            let shell = launch.argv.is_empty();
             (Self::start_native(launch, viewport, scope, id)?, shell)
         };
         Ok(Self {

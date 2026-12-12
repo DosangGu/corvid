@@ -5,20 +5,6 @@ mod spec;
 #[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
 
-#[cfg(feature = "plugin-runtime")]
-pub use registry::host;
-#[cfg(feature = "installer")]
-pub use registry::{catalog, installer};
-pub use registry::{discovery, state};
-#[cfg(feature = "plugin-runtime")]
-pub use server::{http_proxy, storage};
-pub use spec::{builtin, env, manifest, permissions};
-
-pub use builtin::{
-    AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,
-    AI_AGENTS_LAUNCH_ACTION, AI_AGENTS_PLUGIN_ID, AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID,
-    builtin_agent_deck_manifest, builtin_ai_agents_manifest,
-};
 #[cfg(feature = "installer")]
 pub use catalog::{
     CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
@@ -57,11 +43,19 @@ pub use manifest::{
 };
 pub use permissions::PluginPermission;
 #[cfg(feature = "plugin-runtime")]
+pub use registry::host;
+#[cfg(feature = "installer")]
+pub use registry::{catalog, installer};
+pub use registry::{discovery, state};
+#[cfg(feature = "plugin-runtime")]
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionHostMediator, ExtensionServer,
     ExtensionServerHandle, ExtensionServerStream, PluginLauncherItemState, PluginLauncherState,
     SessionRestoreRequest, UnavailableMediator, connect_extension,
 };
+#[cfg(feature = "plugin-runtime")]
+pub use server::{http_proxy, storage};
+pub use spec::{env, manifest, permissions};
 pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{

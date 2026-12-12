@@ -922,6 +922,7 @@ pub(super) async fn handle_rpc(
                         id: item.id,
                         label: item.label,
                         detail: item.detail,
+                        argv: item.argv,
                         provider_id: item.provider_id,
                     })
                     .collect(),

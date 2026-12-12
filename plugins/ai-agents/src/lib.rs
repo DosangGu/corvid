@@ -755,6 +755,20 @@ mod tests {
             .map(|item| item.provider_id.as_str())
             .collect();
         assert_eq!(ids, vec!["claude", "codex", "antigravity", "aider"]);
+        let argvs: Vec<&[String]> = launcher
+            .items
+            .iter()
+            .map(|item| item.argv.as_slice())
+            .collect();
+        assert_eq!(
+            argvs,
+            vec![
+                ["claude".to_owned()].as_slice(),
+                ["codex".to_owned()].as_slice(),
+                ["agy".to_owned()].as_slice(),
+                ["aider".to_owned()].as_slice(),
+            ]
+        );
 
         // Consumer calls list_launchable_providers over Service Bus.
         let (consumer, _cons_events) = HostClient::connect(

@@ -17,7 +17,7 @@ pub trait PackageLayout {
     fn resource_directory(&self) -> PathBuf;
     fn executable_suffix(&self) -> &'static str;
 
-    fn app_helper(&self) -> Option<PathBuf> {
+    fn plugin_helper(&self, _app_bundle_name: &str, _executable_name: &str) -> Option<PathBuf> {
         None
     }
 
@@ -39,16 +39,31 @@ pub trait PackageLayout {
         self.resource_directory().join("daemon").join(target)
     }
 
-    fn agent_deck_candidates(&self) -> Vec<PathBuf> {
+    fn plugin_candidates(
+        &self,
+        folder: &str,
+        binary_stem: &str,
+        macos_app_bundle: Option<&str>,
+    ) -> Vec<PathBuf> {
         let directory = self.binary_directory();
-        let binary = format!("corvid-agent-deck{}", self.executable_suffix());
-        self.app_helper()
+        let binary = format!("{binary_stem}{}", self.executable_suffix());
+        macos_app_bundle
+            .and_then(|app| self.plugin_helper(app, &binary))
             .into_iter()
             .chain([
-                directory.join("plugins/agent-deck").join(&binary),
+                directory.join("plugins").join(folder).join(&binary),
                 directory.join(binary),
             ])
             .collect()
+    }
+
+    /// Launch candidates for the standalone Agent Deck GUI launcher shim (`corvid-agent-deck-launch`).
+    fn agent_deck_candidates(&self) -> Vec<PathBuf> {
+        self.plugin_candidates(
+            "agent-deck",
+            "corvid-agent-deck",
+            Some("Corvid Agent Deck.app"),
+        )
     }
 }
 
@@ -75,8 +90,9 @@ impl PackageLayout for FlatPackage<'_> {
         self.suffix
     }
 
-    fn app_helper(&self) -> Option<PathBuf> {
-        self.macos.then(|| macos_helper(&self.directory.join("..")))
+    fn plugin_helper(&self, app_bundle_name: &str, executable_name: &str) -> Option<PathBuf> {
+        self.macos
+            .then(|| macos_helper(&self.directory.join(".."), app_bundle_name, executable_name))
     }
 }
 
@@ -104,13 +120,21 @@ impl PackageLayout for MacAppBundle<'_> {
         ""
     }
 
-    fn app_helper(&self) -> Option<PathBuf> {
-        Some(macos_helper(self.contents))
+    fn plugin_helper(&self, app_bundle_name: &str, executable_name: &str) -> Option<PathBuf> {
+        Some(macos_helper(
+            self.contents,
+            app_bundle_name,
+            executable_name,
+        ))
     }
 }
 
-fn macos_helper(contents: &Path) -> PathBuf {
-    contents.join("Helpers/Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck")
+fn macos_helper(contents: &Path, app_bundle_name: &str, executable_name: &str) -> PathBuf {
+    contents
+        .join("Helpers")
+        .join(app_bundle_name)
+        .join("Contents/MacOS")
+        .join(executable_name)
 }
 
 pub fn for_executable(executable: &Path) -> Result<Box<dyn PackageLayout + '_>> {
