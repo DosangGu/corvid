@@ -60,6 +60,7 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     if policy.profile == SandboxProfile::UiSurface {
         sbpl.push_str(
             "(allow process-info*)\n\
+             (allow ipc-posix-shm-read-data)\n\
              (allow mach-lookup\n\
                (global-name \"com.apple.SecurityServer\")\n\
                (global-name \"com.apple.windowserver.active\")\n\
@@ -71,7 +72,15 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
                (global-name \"com.apple.CARenderServer\")\n\
                (global-name \"com.apple.MTLCompilerService\")\n\
                (global-name \"com.apple.CoreDisplay.master\")\n\
-               (global-name \"com.apple.windowserver.session\"))\n\
+               (global-name \"com.apple.windowserver.session\")\n\
+               (global-name \"com.apple.cfprefsd.daemon\")\n\
+               (global-name \"com.apple.cfprefsd.agent\")\n\
+               (global-name \"com.apple.coreservices.launchservicesd\")\n\
+               (global-name \"com.apple.lsd.mapdb\")\n\
+               (global-name \"com.apple.distributed_notifications@Uv3\")\n\
+               (global-name \"com.apple.iconservices\")\n\
+               (global-name \"com.apple.tsm.uiserver\")\n\
+               (global-name \"com.apple.usernoted.client\"))\n\
              (allow iokit-open)\n\
              (allow user-preference-read)\n",
         );
@@ -95,6 +104,18 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     ];
     if let Some(parent) = policy.executable_path.parent() {
         ro_paths.push(canonical_or_orig(parent));
+        if parent.file_name().is_some_and(|n| n == "MacOS")
+            && let Some(contents) = parent
+                .parent()
+                .filter(|c| c.file_name().is_some_and(|n| n == "Contents"))
+            && let Some(bundle) = contents.parent().filter(|b| {
+                b.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            })
+        {
+            ro_paths.push(canonical_or_orig(bundle));
+        }
     }
     for p in &policy.extra_ro_dirs {
         ro_paths.push(canonical_or_orig(p));
@@ -106,9 +127,14 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(&p));
     }
     let mut ancestor_seen = std::collections::BTreeSet::new();
-    for base in [&policy.runtime_dir, &runtime_dir]
-        .into_iter()
-        .chain(policy.extra_rw_dirs.iter())
+    for base in [
+        &policy.runtime_dir,
+        &runtime_dir,
+        &policy.plugin_data_dir,
+        &plugin_data_dir,
+    ]
+    .into_iter()
+    .chain(policy.extra_rw_dirs.iter())
     {
         for p in [base.clone(), canonical_or_orig(base)] {
             for anc in p.ancestors().skip(1) {
@@ -252,5 +278,31 @@ mod tests {
         assert!(profile.contains("(subpath \"/bin\")"));
         assert!(profile.contains("(subpath \"/usr/bin\")"));
         assert!(profile.contains("(deny network-outbound (remote ip))"));
+    }
+
+    #[test]
+    fn sbpl_ui_surface_allows_plugin_data_ancestors_bundle_and_appkit_services() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.agent-deck".to_owned(),
+            profile: SandboxProfile::UiSurface,
+            fallback: SandboxFallback::FailClosed,
+            executable_path: PathBuf::from(
+                "/tmp/Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck",
+            ),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/Corvid.app/Contents/Resources/plugins/agent-deck"),
+            runtime_dir: PathBuf::from("/tmp/r/ext"),
+            plugin_data_dir: PathBuf::from("/tmp/r/plugin-data/corvid.agent-deck"),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let profile = build_sbpl_profile(&policy);
+        assert!(profile.contains("(literal \"/tmp/r/plugin-data\")"));
+        assert!(profile.contains("(subpath \"/tmp/Corvid Agent Deck.app\")"));
+        assert!(profile.contains("com.apple.cfprefsd.agent"));
+        assert!(profile.contains("(allow ipc-posix-shm-read-data)"));
     }
 }

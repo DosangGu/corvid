@@ -19,12 +19,12 @@ sys.path.insert(0, str(DEPLOY))
 
 SMOKE = {
     "Linux": ("desktop-paste", "deck-window"),
-    "Windows": ("desktop-window", "deck-window"),
+    "Windows": ("desktop-window",),
     "Darwin": ("desktop-paste", "deck-window"),
 }
 CASES = {
     "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "deck-focus", "deck-ui"),
-    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-tray"),
+    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "deck-tray"),
     "Darwin": (*SMOKE["Darwin"], "deck-focus", "dmg-windows"),
 }
 
