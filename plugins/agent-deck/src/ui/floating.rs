@@ -340,7 +340,7 @@ fn project_deck(
     order
 }
 
-fn tiles(catalog: &crate::catalog::View) -> Vec<(RunKey, Tile<'_>)> {
+fn tiles(catalog: &crate::runtime::catalog::View) -> Vec<(RunKey, Tile<'_>)> {
     let keyed = |tile: Tile<'_>| RunKey::try_from(tile.run()?.key.as_ref()?).ok();
     let mut tiles = Vec::new();
     for host in catalog
@@ -371,7 +371,7 @@ fn tiles(catalog: &crate::catalog::View) -> Vec<(RunKey, Tile<'_>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Host, View};
+    use crate::runtime::catalog::{Host, View};
 
     fn run(host: Uuid, epoch: u128, id: u128) -> PresentedRun {
         PresentedRun {

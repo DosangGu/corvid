@@ -1,21 +1,10 @@
-#[cfg(windows)]
-mod doctor;
-mod executor;
 mod ipc;
-mod last_known;
-#[cfg(any(windows, target_os = "macos"))]
-pub mod launch;
 pub mod monitor;
 mod platform;
-pub mod priority;
-mod remote;
 mod service;
-mod slots;
-mod store;
+mod state;
 
 pub use corvid_hub as hub;
-#[cfg(windows)]
-pub use doctor::{Check, CheckStatus, diagnose};
 pub use ipc::run_native;
 pub use ipc::{
     PRESENTATION_ATTENTION_CAPABILITY, PRESENTATION_ATTENTION_LIMIT, PRESENTATION_CAPABILITY,
@@ -25,6 +14,11 @@ pub use ipc::{
 #[cfg(windows)]
 pub use ipc::{WEZTERM_CAPABILITY, WEZTERM_SELECTION_CAPABILITY};
 #[cfg(windows)]
+pub use monitor::doctor::{Check, CheckStatus, diagnose};
+#[cfg(any(windows, target_os = "macos"))]
+pub use monitor::launch;
+#[cfg(windows)]
 pub use platform::{WezTermCandidate, discover_wezterm_panes};
-pub use slots::{MAX_SLOTS, MAX_TRACKED, RunKey, RunObservation, Slot, SlotLayout};
-pub use store::{Config, HostEndpoint, Recovery, Store, initialize};
+pub use state::priority;
+pub use state::slots::{MAX_SLOTS, MAX_TRACKED, RunKey, RunObservation, Slot, SlotLayout};
+pub use state::store::{Config, HostEndpoint, Recovery, Store, initialize};

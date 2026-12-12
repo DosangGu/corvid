@@ -111,7 +111,10 @@ impl DeckView {
                 .bg(colors.panel)
                 .rounded_lg()
                 .child(header_row);
-            for (snapshot, run) in host.runs().take(crate::catalog::HOST_PREVIEW_LIMIT) {
+            for (snapshot, run) in host
+                .runs()
+                .take(crate::runtime::catalog::HOST_PREVIEW_LIMIT)
+            {
                 entry = entry.child(colors.muted(format!(
                     "{} · {} · {} pending",
                     run.key
@@ -124,7 +127,7 @@ impl DeckView {
             let omitted = host
                 .runs()
                 .count()
-                .saturating_sub(crate::catalog::HOST_PREVIEW_LIMIT);
+                .saturating_sub(crate::runtime::catalog::HOST_PREVIEW_LIMIT);
             if omitted > 0 {
                 entry = entry.child(colors.muted(format!("{omitted} additional runs in the Deck")));
             }

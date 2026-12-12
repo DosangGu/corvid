@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui_signal::UiSignal;
+use crate::app::signal::UiSignal;
 
 #[test]
 fn each_toast_callback_keeps_its_original_notice() -> Result<()> {

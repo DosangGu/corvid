@@ -15,7 +15,7 @@ on:
       - 'crates/corvid-daemon/src/runtime/upgrade.rs'
       - 'crates/corvid-desktop/src/windows/update/**'
       - 'crates/corvid-protocol/src/schema/upgrade.rs'
-      - 'crates/corvid-tui/src/update.rs'
+      - 'crates/corvid-tui/src/cli/update.rs'
       - 'crates/corvid-tui/assets/**'
       - 'plugins/agent-deck/assets/**'
       - 'deploy/cargo-desktop/**'

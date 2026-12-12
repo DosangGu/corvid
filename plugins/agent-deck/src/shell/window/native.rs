@@ -3,7 +3,7 @@
 mod implementation;
 
 #[cfg(windows)]
-#[path = "windows.rs"]
+#[path = "windows/mod.rs"]
 mod implementation;
 
 pub(super) use implementation::{configure, set_bounds};

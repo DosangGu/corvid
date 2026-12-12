@@ -22,8 +22,8 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use crate::host::ToolbarItemState;
-use crate::http_proxy::execute_http_proxy;
 use crate::permissions::PluginPermission;
+use crate::server::http_proxy::execute_http_proxy;
 
 use super::{
     ExtensionHostEvent, ExtensionHostMediator, ExtensionServerHandle,
