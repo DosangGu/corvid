@@ -102,7 +102,11 @@ mod native {
     }
 }
 
-pub(crate) use native::{PeerTasks, run};
+pub(crate) use native::PeerTasks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use native::run;
+#[cfg(windows)]
+pub(crate) use native::run_with_policy;
 
 use anyhow::Result;
 use std::future::Future;
