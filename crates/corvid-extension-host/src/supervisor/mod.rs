@@ -15,6 +15,8 @@ use crate::server::ExtensionServerHandle;
 pub mod fingerprint;
 pub mod policy;
 pub mod reconcile;
+#[cfg(feature = "host-runtime")]
+pub mod surface;
 
 pub use fingerprint::{
     ExecutableFingerprint, FINGERPRINT_HASH_LIMIT_BYTES, PluginFingerprint, StoreFingerprint,

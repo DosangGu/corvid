@@ -2,7 +2,7 @@ use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::CompanionConnection;
 use uuid::Uuid;
 
-use crate::remote::Remote;
+use crate::service::remote::Remote;
 
 pub(super) struct ReadySnapshot {
     pub(super) generation: Uuid,

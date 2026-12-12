@@ -1,25 +1,20 @@
-pub mod builtin;
-#[cfg(feature = "installer")]
-pub mod catalog;
-pub mod discovery;
-pub mod env;
-#[cfg(feature = "plugin-runtime")]
-pub mod host;
-#[cfg(feature = "plugin-runtime")]
-pub mod http_proxy;
-#[cfg(feature = "installer")]
-pub mod installer;
-pub mod manifest;
-pub mod permissions;
+mod registry;
 #[cfg(feature = "plugin-runtime")]
 pub mod server;
-pub mod state;
-#[cfg(feature = "plugin-runtime")]
-pub mod storage;
+mod spec;
 #[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
+
+#[cfg(feature = "plugin-runtime")]
+pub use registry::host;
+#[cfg(feature = "installer")]
+pub use registry::{catalog, installer};
+pub use registry::{discovery, state};
+#[cfg(feature = "plugin-runtime")]
+pub use server::{http_proxy, storage};
+pub use spec::{builtin, env, manifest, permissions};
 #[cfg(feature = "host-runtime")]
-pub mod surface;
+pub use supervisor::surface;
 
 pub use builtin::{
     AGENT_DECK_OPEN_ACTION, AGENT_DECK_PLUGIN_ID, AGENT_DECK_TOOLBAR_ITEM_ID,

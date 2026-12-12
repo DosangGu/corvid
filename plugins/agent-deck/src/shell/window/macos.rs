@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use gpui::{Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::ui_signal::Presentation;
+use crate::app::signal::Presentation;
 
 unsafe extern "C" {
     fn corvid_panel_prepare();

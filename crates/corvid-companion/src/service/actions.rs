@@ -15,7 +15,7 @@ use super::TerminalRecord;
 use super::{Outcome, Remote, Service, observations, store_fault};
 #[cfg(windows)]
 use crate::platform::WezTermPane;
-use crate::remote::{invalid, parse_id};
+use crate::service::remote::{invalid, parse_id};
 use crate::{RunKey, SlotLayout};
 
 impl Service {

@@ -11,7 +11,7 @@ use corvid_protocol::wire::{
 };
 
 use super::{Outcome, Service};
-use crate::remote::invalid;
+use crate::service::remote::invalid;
 use crate::{MAX_SLOTS, PRESENTATION_PAGE_SIZE, Recovery, RunKey};
 
 impl Service {
@@ -214,7 +214,7 @@ mod tests {
 
     use super::super::Connection;
     use super::*;
-    use crate::remote::ObservedRun;
+    use crate::service::remote::ObservedRun;
     use crate::{HostEndpoint, RunObservation, Store, initialize};
 
     #[test]
@@ -273,7 +273,7 @@ mod tests {
         for id in 5..=count + 5 {
             runs.insert(key(id), current(key(id), true));
         }
-        service.publish_ready(crate::remote::Remote {
+        service.publish_ready(crate::service::remote::Remote {
             epoch,
             sequence: 42,
             bindings: BTreeMap::new(),

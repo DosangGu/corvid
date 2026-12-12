@@ -1,18 +1,18 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod cli_common;
-mod companion;
+mod cli;
+mod daemon;
+mod platform;
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod daemon_bootstrap;
-mod hub_cli;
+use cli::{companion, hub as hub_cli, plugin as plugin_cli, update, workspace as workspace_cli};
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use daemon::retirement;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use daemon::{bootstrap as daemon_bootstrap, retirement};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod linux;
-mod plugin_cli;
-mod retirement;
-mod update;
+use platform::unix as linux;
 #[cfg(windows)]
-mod windows;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod workspace_cli;
+use platform::windows;
 
 use std::future::Future;
 use std::io::{self, BufRead, Read};
@@ -110,7 +110,7 @@ enum Command {
     Companion(companion::Options),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(flatten)]
-    Platform(cli_common::PlatformCommand),
+    Platform(cli::PlatformCommand),
 }
 
 /// Start the daemon for this runtime using the same executable as the caller.
@@ -141,8 +141,6 @@ pub async fn monitor_agent_host(
 pub fn monitor_executable() -> Result<PathBuf> {
     corvid_update::layout::local_daemon_executable(&std::env::current_exe()?)
 }
-
-mod directory_picker;
 
 async fn attach_monitored(runtime: &Path, options: corvid_client::AttachOptions) -> Result<u32> {
     corvid_client::check_tty()?;
@@ -333,7 +331,7 @@ pub fn run() -> ExitCode {
         Some(Command::Plugin(options)) => plugin_cli::run(options),
         Some(Command::Companion(companion)) => companion::dispatch(companion, daemon_runtime),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Some(Command::Platform(command)) => cli_common::dispatch(command, daemon_runtime, started),
+        Some(Command::Platform(command)) => cli::dispatch(command, daemon_runtime, started),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         None => execute(move || linux::start(daemon_runtime)),
         #[cfg(windows)]
