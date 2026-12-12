@@ -57,11 +57,16 @@ pub(super) fn build_sandbox_policy(
     env: Vec<(String, String)>,
 ) -> SandboxPolicy {
     let extra_rw_dirs = Vec::new();
-    let extra_ro_dirs = if plugin.manifest.id == crate::AI_AGENTS_PLUGIN_ID {
+    let mut extra_ro_dirs = if plugin.manifest.id == crate::AI_AGENTS_PLUGIN_ID {
         ai_agents_extra_ro_dirs()
     } else {
         Vec::new()
     };
+    if let Some(app_bundle) = macos_app_bundle_dir(executable)
+        && !extra_ro_dirs.contains(&app_bundle)
+    {
+        extra_ro_dirs.push(app_bundle);
+    }
 
     let fallback = match plugin.manifest.trust {
         PluginTrust::Bundled => SandboxFallback::EnforceOrDegrade,
@@ -178,4 +183,17 @@ fn ai_agents_extra_ro_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+fn macos_app_bundle_dir(executable: &Path) -> Option<PathBuf> {
+    let macos_dir = executable.parent()?;
+    if macos_dir.file_name() != Some(std::ffi::OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name() != Some(std::ffi::OsStr::new("Contents")) {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    (app_dir.extension() == Some(std::ffi::OsStr::new("app"))).then(|| app_dir.to_path_buf())
 }

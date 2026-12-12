@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -7,9 +7,11 @@ use std::time::Duration;
 use crate::app::signal::UiSignal;
 use anyhow::{Context, Result};
 use corvid_agent_deck::connection;
+use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_async::time::sleep;
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_companion::{Config, PresentationAddress};
+use corvid_plugin_sdk::FocusTarget;
 use corvid_presentation::{desktop_focus, ipc::Completion};
 use corvid_protocol::wire::PresentationAttention;
 use uuid::Uuid;
@@ -52,11 +54,57 @@ pub struct Background {
     worker: Option<JoinHandle<()>>,
 }
 
+enum RunTarget {
+    Companion {
+        state: PathBuf,
+        address: <PresentationAddress as ToOwned>::Owned,
+        config: Config,
+    },
+    Sdk {
+        data_dir: PathBuf,
+    },
+}
+
+enum FocusMode {
+    Companion { state: PathBuf, host_id: Uuid },
+    Sdk,
+}
+
 impl Background {
     pub fn start<N: NativeServices>(
         state: PathBuf,
         address: <PresentationAddress as ToOwned>::Owned,
         config: Config,
+        updates: mpsc::Receiver<Update>,
+        ctx: UiSignal,
+        ai_agents: AiAgentsBridge,
+        native: impl FnOnce(Callbacks, Uuid, &Path, &PresentationAddress) -> Result<N> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_target(
+            RunTarget::Companion {
+                state,
+                address,
+                config,
+            },
+            updates,
+            ctx,
+            ai_agents,
+            native,
+        )
+    }
+
+    pub fn start_sdk<N: NativeServices>(
+        data_dir: PathBuf,
+        updates: mpsc::Receiver<Update>,
+        ctx: UiSignal,
+        ai_agents: AiAgentsBridge,
+        native: impl FnOnce(Callbacks, Uuid, &Path, &PresentationAddress) -> Result<N> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_target(RunTarget::Sdk { data_dir }, updates, ctx, ai_agents, native)
+    }
+
+    fn start_with_target<N: NativeServices>(
+        target: RunTarget,
         updates: mpsc::Receiver<Update>,
         ctx: UiSignal,
         ai_agents: AiAgentsBridge,
@@ -83,7 +131,7 @@ impl Background {
                     started: started.clone(),
                     stopped,
                 };
-                if let Err(error) = run(state, address, config, channels, ai_agents, native).await {
+                if let Err(error) = run(target, channels, ai_agents, native).await {
                     let _ = started.try_send(Err(error.to_string()));
                     views.send_modify(|view| {
                         view.status = error.to_string();
@@ -150,9 +198,7 @@ struct Channels {
 }
 
 async fn run<N: NativeServices>(
-    state: PathBuf,
-    address: <PresentationAddress as ToOwned>::Owned,
-    config: Config,
+    target: RunTarget,
     channels: Channels,
     ai_agents: AiAgentsBridge,
     start_native: impl FnOnce(Callbacks, Uuid, &Path, &PresentationAddress) -> Result<N>,
@@ -168,7 +214,61 @@ async fn run<N: NativeServices>(
         started,
         mut stopped,
     } = channels;
-    let storage = StateDirectory::create_all(&state.join("agent-deck"))?;
+    let (
+        storage_root,
+        native_state,
+        native_address,
+        controller_id,
+        companion_host,
+        delivery,
+        focus_mode,
+    ) = match target {
+        RunTarget::Companion {
+            state,
+            address,
+            config,
+        } => {
+            let delivery = Delivery::open(hosts::root(&state, config.host_id))?;
+            let host_id = config.host_id;
+            let controller_id = config.controller_id;
+            (
+                state.clone(),
+                state,
+                address,
+                controller_id,
+                Some(host_id),
+                Some(delivery),
+                FocusMode::Companion {
+                    state: PathBuf::new(),
+                    host_id,
+                },
+            )
+        }
+        RunTarget::Sdk { data_dir } => {
+            let controller_id = Uuid::new_v4();
+            #[cfg(windows)]
+            let address = controller_id.simple().to_string();
+            #[cfg(not(windows))]
+            let address = data_dir.join("sdk");
+            (
+                data_dir.clone(),
+                data_dir,
+                address,
+                controller_id,
+                None,
+                None,
+                FocusMode::Sdk,
+            )
+        }
+    };
+    let focus_mode = match focus_mode {
+        FocusMode::Companion { host_id, .. } => FocusMode::Companion {
+            state: native_state.clone(),
+            host_id,
+        },
+        FocusMode::Sdk => FocusMode::Sdk,
+    };
+    let storage = StateDirectory::create_all(&storage_root.join("agent-deck"))?;
     let _lock = storage.lock_storage()?;
     let ledger: Ledger = storage
         .read_private_file("notifications.json", 1024 * 1024)?
@@ -185,10 +285,11 @@ async fn run<N: NativeServices>(
         capabilities,
         signal: ctx.clone(),
     };
-    let (native, issue) = match start_native(callbacks, config.controller_id, &state, &address) {
-        Ok(native) => (Some(native), String::new()),
-        Err(error) => (None, error.to_string()),
-    };
+    let (native, issue) =
+        match start_native(callbacks, controller_id, &native_state, &native_address) {
+            Ok(native) => (Some(native), String::new()),
+            Err(error) => (None, error.to_string()),
+        };
     let mut capabilities = *capability_rx.borrow_and_update();
     if native.is_none() {
         capabilities = capabilities.stopped();
@@ -201,20 +302,26 @@ async fn run<N: NativeServices>(
         ..Default::default()
     });
     let (peers, mut peer_rx) = mpsc::channel(8);
-    let (listening, listening_rx) = oneshot::channel();
     let mut jobs = corvid_async::task::JoinSet::new();
-    jobs.spawn(connection::listen(config.controller_id, peers, listening));
-    corvid_async::select! {
-        _ = &mut stopped => return Ok(()),
-        result = listening_rx => result.context("Agent Deck instance already exists or its private endpoint is unavailable")?,
-        result = jobs.join_next() => { anyhow::bail!("Agent Deck endpoint unavailable: {result:?}"); }
+    let listen_peers = companion_host.is_some();
+    if listen_peers {
+        let (listening, listening_rx) = oneshot::channel();
+        jobs.spawn(connection::listen(controller_id, peers, listening));
+        corvid_async::select! {
+            _ = &mut stopped => return Ok(()),
+            result = listening_rx => result.context("Agent Deck instance already exists or its private endpoint is unavailable")?,
+            result = jobs.join_next() => { anyhow::bail!("Agent Deck endpoint unavailable: {result:?}"); }
+        }
+    } else {
+        drop(peers);
     }
-    let delivery = Delivery::open(hosts::root(&state, config.host_id))?;
+    let test_host = companion_host.unwrap_or_else(Uuid::new_v4);
     let epoch = Uuid::new_v4();
     let mut clients = corvid_async::task::JoinSet::new();
     let mut monitor = Monitor {
         storage,
         delivery,
+        claimed_fallback: BTreeSet::new(),
         ai_agents,
         hosts: BTreeMap::new(),
         host_labels: BTreeMap::new(),
@@ -246,13 +353,13 @@ async fn run<N: NativeServices>(
                 monitor.set_capabilities(monitor.capabilities.startup_timed_out());
                 monitor.error("Native service initialization timed out".into());
             }
-            peer = peer_rx.recv() => {
+            peer = peer_rx.recv() if listen_peers => {
                 let peer = peer.context("Agent Deck listener closed")?;
                 if clients.len() < 8 {
                     let bridge = bridge.clone();
                     let scope = parent::Scope {
-                        host: config.host_id,
-                        controller: config.controller_id,
+                        host: test_host,
+                        controller: controller_id,
                         epoch,
                         completed: completed.clone(),
                         ctx: monitor.ctx.clone(),
@@ -261,7 +368,7 @@ async fn run<N: NativeServices>(
                 }
             }
             _ = clients.join_next() if !clients.is_empty() => {}
-            result = jobs.join_next() => {
+            result = jobs.join_next() if !jobs.is_empty() => {
                 anyhow::bail!("Agent Deck background service stopped: {result:?}");
             }
             result = snapshot_rx.recv() if notifications_ready && snapshots_open => {
@@ -278,7 +385,7 @@ async fn run<N: NativeServices>(
             test = tests.recv() => {
                 test.context("notification test channel closed")?;
                 let activation = monitor.capabilities.activation.ready();
-                monitor.notify(test_notice(config.host_id, activation)).await;
+                monitor.notify(test_notice(test_host, activation)).await;
             }
             result = capability_rx.changed() if capabilities_open => {
                 capabilities_open = result.is_ok();
@@ -304,7 +411,7 @@ async fn run<N: NativeServices>(
             }
             event = event_rx.recv() if events_open => {
                 match event {
-                    Some(event) => monitor.event(event, &state, config.host_id).await,
+                    Some(event) => monitor.event(event, &focus_mode).await,
                     None => events_open = false,
                 }
             }
@@ -314,7 +421,8 @@ async fn run<N: NativeServices>(
 
 struct Monitor<N> {
     storage: StateDirectory,
-    delivery: Delivery,
+    delivery: Option<Delivery>,
+    claimed_fallback: BTreeSet<NotificationKey>,
     ai_agents: AiAgentsBridge,
     hosts: BTreeMap<Uuid, HostStatus>,
     host_labels: BTreeMap<Uuid, String>,
@@ -430,7 +538,10 @@ impl<N: NativeServices> Monitor<N> {
             };
             match claimed {
                 Some(notices) => notices,
-                None => self.delivery.claim(observation.notices).await?,
+                None => match &mut self.delivery {
+                    Some(delivery) => delivery.claim(observation.notices).await?,
+                    None => claim_in_memory(&mut self.claimed_fallback, observation.notices),
+                },
             }
         } else {
             Vec::new()
@@ -586,15 +697,29 @@ impl<N: NativeServices> Monitor<N> {
         self.ctx.notify();
     }
 
-    async fn event(&mut self, event: Event, state: &Path, current: Uuid) {
+    async fn event(&mut self, event: Event, focus_mode: &FocusMode) {
         match event {
             Event::OpenNotifications => self.open_notice(None),
             Event::Activate(notice) if notice.summary => self.open_notice(Some(notice)),
             Event::Activate(notice) => {
-                let error = focus_notice(state, current, &notice)
-                    .await
-                    .err()
-                    .map(|error| error.to_string());
+                let outcome = match focus_mode {
+                    FocusMode::Companion { state, host_id } => {
+                        focus_notice(state, *host_id, &notice).await
+                    }
+                    FocusMode::Sdk => {
+                        let ai = self.ai_agents.clone();
+                        let target = FocusTarget {
+                            host_id: notice.key.host,
+                            remote_epoch: notice.key.epoch,
+                            agent_run_id: Some(notice.key.run),
+                            pane_id: None,
+                        };
+                        corvid_async::task::spawn_blocking(move || ai.focus_target(target))
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                    }
+                };
+                let error = outcome.err().map(|error| error.to_string());
                 if self.ledger.record_focus(notice, error) {
                     if let Err(error) = save(&self.storage, &self.ledger) {
                         self.error(format!("Could not save notification focus result: {error}"));
@@ -677,4 +802,21 @@ fn test_notice(host: Uuid, activation: bool) -> Notice {
 
 fn save(storage: &StateDirectory, ledger: &Ledger) -> Result<()> {
     storage.replace_private_file("notifications.json", &serde_json::to_vec(ledger)?)
+}
+
+fn claim_in_memory(seen: &mut BTreeSet<NotificationKey>, notices: Vec<Notice>) -> Vec<Notice> {
+    if seen.len() > 4096 {
+        seen.clear();
+    }
+    notices
+        .into_iter()
+        .filter(|notice| {
+            seen.insert(NotificationKey {
+                host_id: notice.key.host,
+                epoch: notice.key.epoch,
+                agent_run_id: notice.key.run,
+                attention_id: notice.key.attention.to_string(),
+            })
+        })
+        .collect()
 }

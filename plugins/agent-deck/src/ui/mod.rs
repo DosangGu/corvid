@@ -166,6 +166,11 @@ impl DeckView {
             .catalog_view
             .hosts
             .get(&host)
+            .or_else(|| {
+                host.is_nil()
+                    .then(|| self.catalog_view.hosts.values().next())
+                    .flatten()
+            })
             .map_or_else(Display::default, |host| Display {
                 link: host.link,
                 snapshot: host.pages.first().cloned(),

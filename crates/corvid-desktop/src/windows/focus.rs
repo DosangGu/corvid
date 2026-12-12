@@ -46,19 +46,13 @@ impl DesktopWindows {
         let Some(endpoint) = endpoint else {
             return;
         };
-        let (result, _) = oneshot::channel();
-        self.route_deck_focus(
-            endpoint,
-            FocusRequest {
-                run: corvid_protocol::wire::PresentedRunKey {
-                    host_id: host_id.to_string(),
-                    remote_epoch: remote_epoch.to_string(),
-                    agent_run_id: agent_run_id.to_string(),
-                },
-                result: result.into(),
-            },
-            cx,
-        );
+        let (request, done) = build_plugin_focus_request(host_id, remote_epoch, agent_run_id);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = done.await;
+            })
+            .detach();
+        self.route_deck_focus(endpoint, request, cx);
     }
 
     fn route_deck_focus(&self, endpoint: ControlEndpoint, request: FocusRequest, cx: &mut App) {
@@ -113,6 +107,28 @@ impl DesktopWindows {
                 .send(Err("No Desktop window is available.".into()));
         }
     }
+}
+
+fn build_plugin_focus_request(
+    host_id: Uuid,
+    remote_epoch: Uuid,
+    agent_run_id: Uuid,
+) -> (
+    FocusRequest,
+    oneshot::Receiver<Result<(), corvid_presentation::desktop_focus::FocusFailure>>,
+) {
+    let (result, done) = oneshot::channel();
+    (
+        FocusRequest {
+            run: corvid_protocol::wire::PresentedRunKey {
+                host_id: host_id.to_string(),
+                remote_epoch: remote_epoch.to_string(),
+                agent_run_id: agent_run_id.to_string(),
+            },
+            result: result.into(),
+        },
+        done,
+    )
 }
 
 async fn listen_for_deck(
@@ -173,5 +189,25 @@ async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_focus_request_keeps_reply_channel_open_while_receiver_lives() {
+        let host_id = Uuid::new_v4();
+        let remote_epoch = Uuid::new_v4();
+        let agent_run_id = Uuid::new_v4();
+        let (request, done) = build_plugin_focus_request(host_id, remote_epoch, agent_run_id);
+
+        assert!(!request.result.is_closed());
+        assert_eq!(request.run.host_id, host_id.to_string());
+        assert_eq!(request.run.remote_epoch, remote_epoch.to_string());
+        assert_eq!(request.run.agent_run_id, agent_run_id.to_string());
+        drop(done);
+        assert!(request.result.is_closed());
     }
 }
