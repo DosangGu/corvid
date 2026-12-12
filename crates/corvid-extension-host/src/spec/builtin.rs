@@ -89,8 +89,10 @@ pub fn builtin_ai_agents_manifest() -> PluginManifest {
         permissions: BTreeSet::from([
             PluginPermission::ReadHosts,
             PluginPermission::ReadTerminals,
+            PluginPermission::ReadUserVars,
             PluginPermission::ReadAgents,
             PluginPermission::ReadAttention,
+            PluginPermission::StoragePrivate,
             PluginPermission::ServiceProvide,
             PluginPermission::ActionLaunchPane,
             PluginPermission::ActionRestoreSession,

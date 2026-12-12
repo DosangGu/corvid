@@ -48,6 +48,22 @@ impl ProviderCatalog {
         self.0.resumable()
     }
 
+    pub fn contains_id(&self, id: &ProviderId) -> bool {
+        self.0.contains_id(id)
+    }
+
+    pub fn supports_resume(&self, id: &ProviderId) -> bool {
+        self.0.supports_resume(id)
+    }
+
+    pub fn launch_program(&self, id: &ProviderId) -> Option<&str> {
+        self.0.launch_program(id)
+    }
+
+    pub fn resolve_osc_app(&self, app: &str) -> (corvid_core::agent::Provider, Option<ProviderId>) {
+        self.0.resolve_osc_app(app)
+    }
+
     pub fn resolve_resume_spec(
         &self,
         provider_id: &ProviderId,

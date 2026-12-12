@@ -4,7 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use corvid_ai_agents::intelligence::{AgentSnapshot, ResumableSessionEntry, TOPIC_AGENTS_UPDATED};
+use corvid_ai_agents::intelligence::{
+    AgentSnapshot, ResolvedPaneResume, ResumableSessionEntry, TOPIC_AGENTS_UPDATED,
+};
+use corvid_ai_agents::sessions::SavedSessionRecord;
 use corvid_ai_agents::{AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID, LAUNCH_AGENT_ACTION};
 use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, PluginPermission, PluginScope,
@@ -15,6 +18,7 @@ use corvid_hub::{
     HubTerminalKey, HubTerminalRecord, ProgramResumeInfo, UnavailableActions,
 };
 use corvid_plugin_sdk::{HostClient, HostEvent};
+use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ReportedDirectory, UserVar};
 use uuid::Uuid;
 
 #[test]
@@ -370,6 +374,364 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     drop(consumer);
     drop(ext_stop_tx);
     ext_thread.join().unwrap().unwrap();
+    drop(hub_stop_tx);
+    hub_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn packaged_ai_agents_persists_saved_sessions_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    let user_plugins_dir = dir.path().join("user-plugins");
+    let ai_agents_dir = plugins_dir.join("ai-agents");
+    let sessions_consumer_dir = user_plugins_dir.join("sessions-consumer");
+    let hub_dir = dir.path().join("hub");
+    let ext_dir = dir.path().join("ext");
+    let storage_dir = dir.path().join("storage");
+
+    std::fs::create_dir_all(&ai_agents_dir).unwrap();
+    std::fs::create_dir_all(&sessions_consumer_dir).unwrap();
+    let bin_name = if cfg!(windows) {
+        "corvid-ai-agents.exe"
+    } else {
+        "corvid-ai-agents"
+    };
+    let installed_bin = ai_agents_dir.join(bin_name);
+    std::fs::copy(env!("CARGO_BIN_EXE_corvid-ai-agents"), &installed_bin).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        ai_agents_dir.join("plugin.json"),
+        include_str!("../plugin.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_consumer_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.sessions-consumer",
+            "name": "Sessions Consumer",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["ui-surface"],
+            "scope": ["local"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "sessions-consumer" },
+            "requires": ["ai.sessions.v1"],
+            "permissions": ["service.consume", "ui.surface"]
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::discover_in_dirs_for_scope(
+        &[plugins_dir],
+        &[user_plugins_dir],
+        None,
+        PluginScope::Local,
+    );
+
+    let (hub_server, hub_handle) = HubServer::new(
+        &hub_dir,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Arc::new(UnavailableActions),
+    )
+    .unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx)))
+    });
+    hub_ready_rx.recv_blocking().unwrap();
+
+    let host_id = Uuid::new_v4();
+    let epoch_1 = Uuid::new_v4();
+    let ws = Uuid::new_v4();
+    let tab = Uuid::new_v4();
+    let pane_7501 = Uuid::new_v4();
+    let pane_user_var = Uuid::new_v4();
+
+    hub_handle.upsert_host_snapshot(
+        host_id,
+        "local".to_owned(),
+        HostSnapshot {
+            epoch: epoch_1,
+            sequence: 1,
+            agents: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            terminals: BTreeMap::from([
+                (
+                    HubTerminalKey {
+                        host_id,
+                        epoch: epoch_1,
+                        pane_id: pane_7501,
+                    },
+                    HubTerminalRecord {
+                        key: HubTerminalKey {
+                            host_id,
+                            epoch: epoch_1,
+                            pane_id: pane_7501,
+                        },
+                        terminal_id: Some(Uuid::new_v4()),
+                        workspace_id: ws,
+                        tab_id: tab,
+                        pane_title: Some("Claude OSC 7501".into()),
+                        is_live: true,
+                        program_status: Some(ProgramStatus {
+                            phase: ProgramPhase::Working as i32,
+                            app: "claude".into(),
+                            osc_7501: true,
+                            session_id: Some("ses_e2e_7501".into()),
+                            ..Default::default()
+                        }),
+                        program_resume: None,
+                        reported_directory: Some(ReportedDirectory {
+                            host: None,
+                            path: "/work/e2e-claude".into(),
+                        }),
+                        execution_context: None,
+                        user_vars: Vec::new(),
+                    },
+                ),
+                (
+                    HubTerminalKey {
+                        host_id,
+                        epoch: epoch_1,
+                        pane_id: pane_user_var,
+                    },
+                    HubTerminalRecord {
+                        key: HubTerminalKey {
+                            host_id,
+                            epoch: epoch_1,
+                            pane_id: pane_user_var,
+                        },
+                        terminal_id: Some(Uuid::new_v4()),
+                        workspace_id: ws,
+                        tab_id: tab,
+                        pane_title: Some("Codex UserVar".into()),
+                        is_live: true,
+                        program_status: None,
+                        program_resume: None,
+                        reported_directory: Some(ReportedDirectory {
+                            host: None,
+                            path: "/work/e2e-codex".into(),
+                        }),
+                        execution_context: None,
+                        user_vars: vec![
+                            UserVar {
+                                key: "corvid_provider_id".into(),
+                                value: "codex".into(),
+                            },
+                            UserVar {
+                                key: "corvid_session_id".into(),
+                                value: "ses_e2e_codex".into(),
+                            },
+                        ],
+                    },
+                ),
+            ]),
+        },
+    );
+
+    // Boot 1: ExtensionServer with private storage directory; verify SavedSession capture & RPCs.
+    {
+        let (ext_server, ext_handle, ext_events) = ExtensionServer::new_with_storage_dir(
+            &ext_dir,
+            &storage_dir,
+            registry.clone(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
+        let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+        let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+        let ext_thread = std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+        });
+        ext_ready_rx.recv_blocking().unwrap();
+
+        let mut supervisor = PluginSupervisor::with_scope(PluginScope::Local);
+        supervisor.set_extension_handle(ext_handle.clone());
+        assert!(
+            supervisor
+                .spawn_background_services(&registry, &ext_dir)
+                .is_empty()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Ok(ExtensionHostEvent::PluginConnected { ref plugin_id, .. }) =
+                ext_events.recv_blocking()
+                && plugin_id == "corvid.ai-agents"
+            {
+                break;
+            }
+        }
+
+        ext_handle.set_require_auth_token(false);
+        let (consumer, _events) = HostClient::connect(
+            &ext_dir,
+            "community.sessions-consumer",
+            "0.1.0",
+            &[PluginPermission::ServiceConsume],
+        )
+        .unwrap();
+        let saved: Vec<SavedSessionRecord> = loop {
+            match consumer.call_service_json::<_, Vec<SavedSessionRecord>>(
+                AI_SESSIONS_SERVICE_ID,
+                "list_saved_sessions",
+                &serde_json::json!({ "host_id": host_id }),
+            ) {
+                Ok(list) if list.len() == 2 => break list,
+                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Err(err) => panic!("list_saved_sessions failed: {err:#}"),
+                Ok(list) => panic!("expected 2 saved sessions, got {list:?}"),
+            }
+        };
+        assert!(
+            saved
+                .iter()
+                .any(|s| s.pane_id == pane_7501 && s.session_id == "ses_e2e_7501")
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|s| s.pane_id == pane_user_var && s.session_id == "ses_e2e_codex")
+        );
+
+        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
+        supervisor.stop_plugin("corvid.ai-agents");
+        drop(supervisor);
+        drop(consumer);
+        drop(ext_stop_tx);
+        ext_thread.join().unwrap().unwrap();
+    }
+
+    // Simulate daemon restart: new epoch with empty terminals in Hub.
+    let epoch_2 = Uuid::new_v4();
+    hub_handle.upsert_host_snapshot(
+        host_id,
+        "local".to_owned(),
+        HostSnapshot {
+            epoch: epoch_2,
+            sequence: 2,
+            agents: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            terminals: BTreeMap::new(),
+        },
+    );
+
+    // Boot 2: fresh ExtensionServer + corvid-ai-agents reading the same storage_dir.
+    {
+        let (ext_server, ext_handle, ext_events) = ExtensionServer::new_with_storage_dir(
+            &ext_dir,
+            &storage_dir,
+            registry.clone(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
+        let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+        let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+        let ext_thread = std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+        });
+        ext_ready_rx.recv_blocking().unwrap();
+
+        let mut supervisor = PluginSupervisor::with_scope(PluginScope::Local);
+        supervisor.set_extension_handle(ext_handle.clone());
+        assert!(
+            supervisor
+                .spawn_background_services(&registry, &ext_dir)
+                .is_empty()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Ok(ExtensionHostEvent::PluginConnected { ref plugin_id, .. }) =
+                ext_events.recv_blocking()
+                && plugin_id == "corvid.ai-agents"
+            {
+                break;
+            }
+        }
+
+        ext_handle.set_require_auth_token(false);
+        let (consumer, _events) = HostClient::connect(
+            &ext_dir,
+            "community.sessions-consumer",
+            "0.1.0",
+            &[PluginPermission::ServiceConsume],
+        )
+        .unwrap();
+        let sessions: Vec<ResumableSessionEntry> = loop {
+            match consumer.call_service_json(AI_SESSIONS_SERVICE_ID, "list_resumable_sessions", &())
+            {
+                Ok(list) => break list,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(err) => panic!("list_resumable_sessions failed after restart: {err:#}"),
+            }
+        };
+        assert_eq!(sessions.len(), 2);
+        let claude_entry = sessions.iter().find(|s| s.pane_id == pane_7501).unwrap();
+        assert!(!claude_entry.is_live);
+        assert!(claude_entry.terminal_id.is_none());
+        assert!(!claude_entry.resume.osc_7577);
+        assert_eq!(claude_entry.session_id.as_deref(), Some("ses_e2e_7501"));
+        assert_eq!(claude_entry.resume.cwd.as_deref(), Some("/work/e2e-claude"));
+
+        let resolved: ResolvedPaneResume = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "resolve_pane_resume",
+                &serde_json::json!({ "host_id": host_id, "pane_id": pane_7501 }),
+            )
+            .unwrap();
+        match resolved {
+            ResolvedPaneResume::SavedSession { cwd, spec, .. } => {
+                assert_eq!(cwd.as_deref(), Some("/work/e2e-claude"));
+                assert_eq!(spec.program, "claude");
+                assert_eq!(spec.argv, vec!["--resume", "ses_e2e_7501"]);
+            }
+            other => panic!("expected SavedSession resolution, got {other:?}"),
+        }
+
+        let forget_res: serde_json::Value = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "forget_saved_session",
+                &serde_json::json!({ "host_id": host_id, "pane_id": pane_7501 }),
+            )
+            .unwrap();
+        assert_eq!(forget_res["removed"], true);
+        let remaining: Vec<SavedSessionRecord> = consumer
+            .call_service_json(AI_SESSIONS_SERVICE_ID, "list_saved_sessions", &())
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].pane_id, pane_user_var);
+
+        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
+        supervisor.stop_plugin("corvid.ai-agents");
+        drop(supervisor);
+        drop(consumer);
+        drop(ext_stop_tx);
+        ext_thread.join().unwrap().unwrap();
+    }
+
+    let _ = hub_handle;
     drop(hub_stop_tx);
     hub_thread.join().unwrap().unwrap();
 }

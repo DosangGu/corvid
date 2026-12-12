@@ -476,10 +476,11 @@ shell when the workspace has no live terminal. The user starts agents by running
 their commands in a Corvid shell or by requesting a managed launch in a separate tab.
 The background process uses the bundled terminal profile. A control relay alone cannot start the
 daemon. Plain shell layout metadata does not spawn arbitrary shells; however, on
-unplanned daemon restart or OS reboot, verified resumable sessions (authenticated
-`OSC 7577` and verified `SavedSession`) are automatically restored at daemon startup
-under a persisted crash-loop circuit breaker (opt-out via `--no-auto-restore` or
-`CORVID_AUTO_RESTORE=off`).
+unplanned daemon restart or OS reboot, authenticated `OSC 7577` program-resume
+sessions are automatically restored at daemon startup under a persisted crash-loop
+circuit breaker (opt-out via `--no-auto-restore` or `CORVID_AUTO_RESTORE=off`).
+AI-agent-specific `SavedSession` tracking (`OSC 7501 session=` / `SetUserVar`)
+is managed separately by the bundled `corvid.ai-agents` plugin.
 
 Detach or working SSH loss retires that ClientId and its binding, releases its leases,
 discards queued input, and keeps last PTY sizes. The daemon continues parsing output and

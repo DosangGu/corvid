@@ -14,7 +14,7 @@ use super::{Launch, ProtocolFault, Registry, Reply, Workspaces};
 use crate::AutoRestorePolicy;
 use crate::agents::provider_registry::ProviderRegistry;
 use crate::runtime::executor::{blocking, spawn};
-use crate::sync::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume, SavedSession};
+use crate::sync::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume};
 use crate::sync::projection;
 use crate::terminal::TerminalHandle;
 
@@ -95,7 +95,6 @@ impl Workspaces {
                         .and_then(|()| {
                             prepare_pane_launch(
                                 registry.metadata.saved_program_resume(location.pane),
-                                registry.metadata.saved_session(location.pane),
                                 registry.agents.providers(),
                             )
                         })
@@ -238,25 +237,14 @@ impl Workspaces {
                     {
                         continue;
                     }
-                    let saved_program = registry
+                    let Some(saved_program) = registry
                         .metadata
                         .saved_program_resume(location.pane)
-                        .filter(SavedProgramResume::matches_current_user);
-                    let saved_session = (policy == AutoRestorePolicy::All)
-                        .then(|| registry.metadata.saved_session(location.pane))
-                        .flatten()
-                        .filter(|saved| saved.summary(registry.agents.providers()).is_some());
-                    if saved_program.is_none() && saved_session.is_none() {
+                        .filter(SavedProgramResume::matches_current_user)
+                    else {
                         continue;
-                    }
-                    let resume_info = saved_program
-                        .as_ref()
-                        .map(SavedProgramResume::summary)
-                        .or_else(|| {
-                            saved_session
-                                .as_ref()
-                                .and_then(|saved| saved.summary(registry.agents.providers()))
-                        });
+                    };
+                    let resume_info = Some(saved_program.summary());
                     let guard = registry
                         .metadata
                         .auto_restore_guard(location.pane)
@@ -348,15 +336,11 @@ impl Workspaces {
                         {
                             continue;
                         }
-                        let saved_session = (policy == AutoRestorePolicy::All)
-                            .then(|| registry.metadata.saved_session(location.pane))
-                            .flatten();
                         let prepared = registry
                             .check_not_closing(location)
                             .and_then(|()| {
                                 prepare_pane_launch(
                                     registry.metadata.saved_program_resume(location.pane),
-                                    saved_session,
                                     registry.agents.providers(),
                                 )
                             })
@@ -426,15 +410,7 @@ impl Registry {
             .metadata
             .saved_program_resume(location.pane)
             .filter(SavedProgramResume::matches_current_user);
-        let saved_session = self.metadata.saved_session(location.pane);
-        let resume_info = saved_program
-            .as_ref()
-            .map(SavedProgramResume::summary)
-            .or_else(|| {
-                saved_session
-                    .as_ref()
-                    .and_then(|saved| saved.summary(self.agents.providers()))
-            });
+        let resume_info = saved_program.as_ref().map(SavedProgramResume::summary);
         if self.has_live_at(location) {
             let mut result =
                 pane_result_with_info(location, PaneRestoreStatus::Existing, resume_info);
@@ -461,42 +437,21 @@ impl Registry {
                 Err(error) => failed_with_info(location, error, resume_info),
             };
         }
-        match saved_session {
-            None => pane_result_with_info(location, PaneRestoreStatus::Empty, None),
-            Some(saved) if saved.verified => {
-                let provider_id = saved.resolved_provider_id();
-                match self
-                    .agents
-                    .providers()
-                    .resume_argv(&provider_id, &saved.key.provider_session_id)
-                {
-                    Ok(_) => {
-                        pane_result_with_info(location, PaneRestoreStatus::Available, resume_info)
-                    }
-                    Err(error) => failed_with_info(location, error, resume_info),
-                }
-            }
-            Some(_) => failed_with_info(
-                location,
-                ProtocolFault::new(
-                    "SessionUnverified",
-                    "the last conversation transition could not be verified; open a shell to choose the session",
-                ),
-                None,
-            ),
-        }
+        pane_result_with_info(location, PaneRestoreStatus::Empty, None)
     }
 }
 
 fn prepare_pane_launch(
     program_resume: Option<SavedProgramResume>,
-    saved_session: Option<SavedSession>,
     providers: &ProviderRegistry,
 ) -> Reply<(Launch, bool)> {
-    if let Some(resume) = program_resume.filter(SavedProgramResume::matches_current_user) {
-        return prepare_program_resume_launch(&resume, providers);
-    }
-    prepare_launch(saved_session, providers).map(|launch| (launch, true))
+    let Some(resume) = program_resume.filter(SavedProgramResume::matches_current_user) else {
+        return Err(ProtocolFault::new(
+            "InvalidResumeRecord",
+            "no saved OSC 7577 resume command is available for this pane",
+        ));
+    };
+    prepare_program_resume_launch(&resume, providers)
 }
 
 fn prepare_program_resume_launch(
@@ -543,36 +498,6 @@ fn prepare_program_resume_launch(
     ))
 }
 
-fn prepare_launch(saved: Option<SavedSession>, providers: &ProviderRegistry) -> Reply<Launch> {
-    let saved = saved
-        .filter(|saved| saved.verified && saved.key.has_valid_id())
-        .ok_or_else(|| {
-            ProtocolFault::new(
-                "SessionUnverified",
-                "no verified saved conversation is available for this pane",
-            )
-        })?;
-    let provider_id = saved.resolved_provider_id();
-    let (program, argv, display_name) =
-        providers.resume_argv(&provider_id, &saved.key.provider_session_id)?;
-    let cwd = saved
-        .cwd
-        .as_ref()
-        .and_then(|cwd| crate::runtime::platform::decode_os_string(&cwd.path))
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(resume_directory_unavailable)?;
-    Ok(Launch {
-        argv,
-        cwd: Some(cwd),
-        provider: provider_id.into_known_provider(),
-        provider_program: Some(program),
-        provider_label: Some(display_name),
-        if_empty: true,
-        use_shell_env: true,
-    })
-}
-
 fn resume_directory_unavailable() -> ProtocolFault {
     ProtocolFault::new(
         "ResumeDirectoryUnavailable",
@@ -615,8 +540,8 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
-    use corvid_core::agent::{AgentSessionKey, Provider, ProviderDescriptor, ProviderId};
-    use corvid_core::layout::{CwdObservation, CwdSource, Layout};
+    use corvid_core::agent::ProviderId;
+    use corvid_core::layout::Layout;
     use corvid_protocol::wire::UserVar;
 
     use super::*;
@@ -629,474 +554,146 @@ mod tests {
     use crate::sync::metadata::MetadataUpdates;
 
     #[test]
-    fn prepare_launch_builds_shell_free_resume_argv_and_rejects_invalid_state() {
+    fn prepare_program_resume_launch_validates_argv_and_cwd_requirements() {
         let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
-        let cwd = CwdObservation {
-            path: dir.path().as_os_str().as_encoded_bytes().to_vec(),
-            source: CwdSource::LaunchDirectory,
-            observed_unix_ms: 1,
+        let abs_dir = dir.path().to_str().unwrap().to_owned();
+        let providers = ProviderRegistry::builtin();
+        let program = if cfg!(windows) {
+            r"C:\Tools\claude.exe"
+        } else {
+            "/usr/local/bin/claude"
         };
-        let providers = ProviderRegistry::with_extra_descriptors(vec![ProviderDescriptor {
-            id: ProviderId::parse("aider").unwrap(),
-            display_name: "Aider".to_owned(),
-            osc_app_names: vec!["aider".to_owned()],
-            command_names: vec!["aider".to_owned()],
-            launchable: true,
-            icon_hint: None,
-            accent_color: None,
-            launch_args: Vec::new(),
-            resume_args: vec!["--restore".to_owned(), "{session_id}".to_owned()],
-        }]);
 
-        let claude = SavedSession {
-            key: AgentSessionKey {
-                provider: Provider::Claude,
-                provider_session_id: "ses_claude".to_owned(),
-            },
+        let valid = SavedProgramResume {
+            argv: vec![program.into(), "--resume".into(), "ses_1".into()],
+            cwd: Some(abs_dir.clone()),
+            cwd_required: true,
+            owner_uid: None,
+            reported_unix_secs: 1_795_543_200,
             provider_id: Some(ProviderId::parse("claude").unwrap()),
-            cwd: Some(cwd.clone()),
-            verified: true,
         };
-        let launch = prepare_launch(Some(claude), &providers).unwrap();
-        assert_eq!(launch.provider, Some(Provider::Claude));
-        assert_eq!(launch.provider_program.as_deref(), Some("claude"));
-        assert_eq!(
-            launch.argv,
-            [OsStr::new("--resume"), OsStr::new("ses_claude")]
-        );
+        let (launch, cwd_required) = prepare_program_resume_launch(&valid, &providers).unwrap();
+        assert!(cwd_required);
+        assert_eq!(launch.provider_label.as_deref(), Some("Claude Code"));
         assert_eq!(launch.cwd.as_deref(), Some(dir.path()));
-
-        let custom = SavedSession {
-            key: AgentSessionKey {
-                provider: Provider::Terminal,
-                provider_session_id: "ses_aider".to_owned(),
-            },
-            provider_id: Some(ProviderId::parse("aider").unwrap()),
-            cwd: Some(cwd.clone()),
-            verified: true,
-        };
-        let launch = prepare_launch(Some(custom), &providers).unwrap();
-        assert_eq!(launch.provider, None);
-        assert_eq!(launch.provider_program.as_deref(), Some("aider"));
         assert_eq!(
             launch.argv,
-            [OsStr::new("--restore"), OsStr::new("ses_aider")]
+            vec![
+                OsStr::new(program),
+                OsStr::new("--resume"),
+                OsStr::new("ses_1")
+            ]
         );
 
-        let unsupported = SavedSession {
-            key: AgentSessionKey {
-                provider: Provider::Antigravity,
-                provider_session_id: "agy_1".to_owned(),
-            },
-            provider_id: Some(ProviderId::parse("antigravity").unwrap()),
-            cwd: Some(cwd.clone()),
-            verified: true,
+        let optional_missing_cwd = SavedProgramResume {
+            cwd: None,
+            cwd_required: false,
+            ..valid.clone()
         };
-        assert_eq!(
-            prepare_launch(Some(unsupported), &providers)
-                .unwrap_err()
-                .code,
-            "ResumeUnsupported"
-        );
+        let (launch, cwd_required) =
+            prepare_program_resume_launch(&optional_missing_cwd, &providers).unwrap();
+        assert!(!cwd_required);
+        assert!(launch.cwd.is_none());
 
-        let unverified = SavedSession {
-            key: AgentSessionKey {
-                provider: Provider::Codex,
-                provider_session_id: "ses_codex".to_owned(),
-            },
-            provider_id: Some(ProviderId::parse("codex").unwrap()),
-            cwd: Some(cwd),
-            verified: false,
+        let required_missing_cwd = SavedProgramResume {
+            cwd: Some("relative/path".into()),
+            cwd_required: true,
+            ..valid.clone()
         };
         assert_eq!(
-            prepare_launch(Some(unverified), &providers)
-                .unwrap_err()
-                .code,
-            "SessionUnverified"
-        );
-
-        let missing_cwd = SavedSession {
-            key: AgentSessionKey {
-                provider: Provider::Codex,
-                provider_session_id: "ses_codex".to_owned(),
-            },
-            provider_id: Some(ProviderId::parse("codex").unwrap()),
-            cwd: Some(CwdObservation {
-                path: b"relative/path".to_vec(),
-                source: CwdSource::LaunchDirectory,
-                observed_unix_ms: 1,
-            }),
-            verified: true,
-        };
-        assert_eq!(
-            prepare_launch(Some(missing_cwd), &providers)
+            prepare_program_resume_launch(&required_missing_cwd, &providers)
                 .unwrap_err()
                 .code,
             "ResumeDirectoryUnavailable"
         );
-    }
 
-    #[cfg(unix)]
-    #[compio::test]
-    async fn persisted_sessions_survive_restart_isolate_failures_and_resume() -> anyhow::Result<()>
-    {
-        let root = tempfile::tempdir_in(
-            std::env::home_dir().ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?,
-        )?;
-        let dir_a = root.path().join("project_a");
-        let dir_b = root.path().join("project_b");
-        let dir_missing = root.path().join("project_missing");
-        std::fs::create_dir_all(&dir_a)?;
-        std::fs::create_dir_all(&dir_b)?;
-        std::fs::create_dir_all(&dir_missing)?;
-
-        let providers = ProviderRegistry::with_extra_descriptors(vec![ProviderDescriptor {
-            id: ProviderId::parse("mock-sleep").unwrap(),
-            display_name: "Mock Sleep".to_owned(),
-            osc_app_names: vec!["mock-sleep".to_owned()],
-            command_names: vec!["sleep".to_owned()],
-            launchable: true,
-            icon_hint: None,
-            accent_color: None,
-            launch_args: Vec::new(),
-            resume_args: vec!["{session_id}".to_owned()],
-        }]);
-
-        let open = || StateDirectory::create_all(&root.path().join("state"));
-        let state = open()?;
-        let lock = state.lock_storage()?;
-        let (mut view, updates, saver) = metadata::start(state, lock)?;
-        let mut layout = (*updates.layout()).clone();
-        let resumable_ok = layout.primary().unwrap();
-        let missing_cwd = layout.add_tab(resumable_ok.workspace, "Missing".into())?;
-        let unsupported = layout.add_tab(resumable_ok.workspace, "Unsupported".into())?;
-        let unverified = layout.add_tab(resumable_ok.workspace, "Unverified".into())?;
-        let empty = layout.add_tab(resumable_ok.workspace, "Empty".into())?;
-
-        for (location, path) in [
-            (resumable_ok, &dir_a),
-            (missing_cwd, &dir_missing),
-            (unsupported, &dir_b),
-            (unverified, &dir_b),
-        ] {
-            layout.record_cwd(
-                location,
-                CwdObservation {
-                    path: path.as_os_str().as_encoded_bytes().to_vec(),
-                    source: CwdSource::LaunchDirectory,
-                    observed_unix_ms: 1,
-                },
-            )?;
-        }
-        updates.update(Some(Arc::new(layout)), std::iter::empty());
-        let mock_sleep = ProviderId::parse("mock-sleep").unwrap();
-        let antigravity = ProviderId::parse("antigravity").unwrap();
-        let claude = ProviderId::parse("claude").unwrap();
-        updates.observe_provider_session(resumable_ok, Some((mock_sleep.clone(), "30".into())));
-        updates.observe_provider_session(missing_cwd, Some((mock_sleep, "30".into())));
-        updates.observe_provider_session(unsupported, Some((antigravity, "agy-1".into())));
-        updates.observe_provider_session(unverified, Some((claude, "ses-unverified".into())));
-        updates.observe_provider_session(unverified, None);
-
-        assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
-        drop(updates);
-        drop(view);
-        timeout(Duration::from_secs(5), saver.finish()).await??;
-
-        // Remove dir_missing before restarting daemon to simulate a deleted working directory.
-        std::fs::remove_dir_all(&dir_missing)?;
-
-        let state = open()?;
-        let lock = state.lock_storage()?;
-        let (_view, updates, _saver) = metadata::start(state, lock)?;
-        let workspaces = Workspaces::with_providers(updates, providers);
-
-        let inspect = RestoreWorkspace {
-            workspace_id: resumable_ok.workspace.to_string(),
-            pane_id: None,
-            mode: AgentRestoreMode::Inspect as i32,
+        let flag_argv0 = SavedProgramResume {
+            argv: vec!["--flag-not-program".into()],
+            ..valid
         };
-        let inspected = workspaces.restore_workspace(&inspect, "inspect-1").await?;
-        for (location, expected_status, expected_code) in [
-            (resumable_ok, PaneRestoreStatus::Available, None),
-            (missing_cwd, PaneRestoreStatus::Available, None),
-            (
-                unsupported,
-                PaneRestoreStatus::Failed,
-                Some("ResumeUnsupported"),
-            ),
-            (
-                unverified,
-                PaneRestoreStatus::Failed,
-                Some("SessionUnverified"),
-            ),
-            (empty, PaneRestoreStatus::Empty, None),
-        ] {
-            let sel = projection::selection(location);
-            let pane = inspected
-                .panes
-                .iter()
-                .find(|pane| pane.location.as_ref() == Some(&sel))
-                .unwrap();
-            assert_eq!(pane.status(), expected_status);
-            assert_eq!(pane.error.as_ref().map(|e| e.code.as_str()), expected_code);
-        }
-
-        // Verify attach_recovery offers recovery for resumable pane and not for empty pane.
-        let recovery_ok = workspaces
-            .registry
-            .request(move |registry| registry.attach_recovery(resumable_ok))
-            .await
-            .unwrap();
-        assert_eq!(recovery_ok.status(), PaneRestoreStatus::Available);
-        let recovery_empty = workspaces
-            .registry
-            .request(move |registry| registry.attach_recovery(empty))
-            .await;
-        assert!(recovery_empty.is_none());
-
-        // Resume workspace: resumable_ok succeeds while missing_cwd fails cleanly without fallback.
-        let resume = RestoreWorkspace {
-            mode: AgentRestoreMode::Resume as i32,
-            ..inspect.clone()
-        };
-        let mut reply = workspaces.restore_workspace(&resume, "resume-1").await?;
-        let restored = timeout(Duration::from_secs(10), async {
-            loop {
-                if reply
-                    .panes
-                    .iter()
-                    .all(|pane| pane.status() != PaneRestoreStatus::Starting)
-                {
-                    break reply;
-                }
-                sleep(Duration::from_millis(25)).await;
-                reply = workspaces
-                    .restore_workspace(&inspect, "inspect-poll")
-                    .await
-                    .unwrap();
-            }
-        })
-        .await?;
-
-        let ok_sel = projection::selection(resumable_ok);
-        let ok_pane = restored
-            .panes
-            .iter()
-            .find(|pane| pane.location.as_ref() == Some(&ok_sel))
-            .unwrap();
-        assert_eq!(ok_pane.status(), PaneRestoreStatus::Resumed);
-        let ok_terminal_id = ok_pane.terminal_id.clone().expect("resumed terminal_id");
-
-        let missing_sel = projection::selection(missing_cwd);
-        let missing_pane = restored
-            .panes
-            .iter()
-            .find(|pane| pane.location.as_ref() == Some(&missing_sel))
-            .unwrap();
-        assert_eq!(missing_pane.status(), PaneRestoreStatus::Failed);
         assert_eq!(
-            missing_pane.error.as_ref().map(|e| e.code.as_str()),
-            Some("ResumeDirectoryUnavailable")
+            prepare_program_resume_launch(&flag_argv0, &providers)
+                .unwrap_err()
+                .code,
+            "InvalidResumeRecord"
         );
-        assert!(missing_pane.terminal_id.is_none());
-
-        // Recreate dir_missing and retry just missing_cwd.
-        std::fs::create_dir_all(&dir_missing)?;
-        let retry = RestoreWorkspace {
-            workspace_id: missing_cwd.workspace.to_string(),
-            pane_id: Some(missing_cwd.pane.to_string()),
-            mode: AgentRestoreMode::Retry as i32,
-        };
-        let mut retried = workspaces.restore_workspace(&retry, "retry-1").await?;
-        let retried = timeout(Duration::from_secs(10), async {
-            let inspect_one = RestoreWorkspace {
-                mode: AgentRestoreMode::Inspect as i32,
-                ..retry.clone()
-            };
-            loop {
-                if retried
-                    .panes
-                    .iter()
-                    .all(|pane| pane.status() != PaneRestoreStatus::Starting)
-                {
-                    break retried;
-                }
-                sleep(Duration::from_millis(25)).await;
-                retried = workspaces
-                    .restore_workspace(&inspect_one, "inspect-retry")
-                    .await
-                    .unwrap();
-            }
-        })
-        .await?;
-        assert_eq!(retried.panes[0].status(), PaneRestoreStatus::Resumed);
-        assert!(retried.panes[0].terminal_id.is_some());
-
-        // Re-running Resume on resumable_ok must not launch a duplicate terminal.
-        let again = workspaces
-            .restore_workspace(
-                &RestoreWorkspace {
-                    workspace_id: resumable_ok.workspace.to_string(),
-                    pane_id: Some(resumable_ok.pane.to_string()),
-                    mode: AgentRestoreMode::Resume as i32,
-                },
-                "resume-2",
-            )
-            .await?;
-        assert_eq!(again.panes[0].status(), PaneRestoreStatus::Resumed);
-        assert_eq!(again.panes[0].terminal_id.as_ref(), Some(&ok_terminal_id));
-
-        workspaces.shutdown().await?;
-        Ok(())
     }
 
     #[compio::test]
-    async fn user_var_capture_persists_session_independent_of_osc_order() {
-        let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    async fn osc_7501_and_user_vars_observe_without_creating_daemon_resume_records() {
+        use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
+
         let layout = Layout::empty_terminal();
-        let first = layout.primary().unwrap();
+        let pane = layout.primary().unwrap();
         let metadata = MetadataUpdates::in_memory(layout);
         let workspaces = Workspaces::new(metadata.clone());
-
-        let term1 = Uuid::new_v4();
-        let term2 = Uuid::new_v4();
-        let mut layout = metadata.layout();
-        let second = Arc::make_mut(&mut layout)
-            .add_tab(first.workspace, "Second".into())
-            .unwrap();
-        metadata.update(Some(layout), std::iter::empty());
+        let term = Uuid::new_v4();
 
         workspaces
             .registry
             .request(move |registry| {
-                registry.terminal_started(term1, first, None, false);
-                registry.terminal_started(term2, second, None, false);
-
-                // Order A: OSC 7501 app=claude arrives before SetUserVar corvid_session_id
+                registry.terminal_started(term, pane, None, false);
                 registry.record_program_status(
-                    term1,
+                    term,
                     Some(corvid_protocol::wire::ProgramStatus {
                         phase: corvid_protocol::wire::ProgramPhase::Working as i32,
                         app: "claude".into(),
                         osc_7501: true,
+                        session_id: Some("ses_7501_obs".into()),
                         ..Default::default()
                     }),
                 );
                 registry.record_user_vars(
-                    term1,
+                    term,
                     vec![UserVar {
                         key: "corvid_session_id".into(),
-                        value: "ses_order_a".into(),
-                    }],
-                );
-
-                // Order B: SetUserVar corvid_session_id arrives before OSC 7501 app=codex
-                registry.record_user_vars(
-                    term2,
-                    vec![UserVar {
-                        key: "corvid_session_id".into(),
-                        value: "ses_order_b".into(),
-                    }],
-                );
-                registry.record_program_status(
-                    term2,
-                    Some(corvid_protocol::wire::ProgramStatus {
-                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
-                        app: "codex".into(),
-                        osc_7501: true,
-                        ..Default::default()
-                    }),
-                );
-
-                registry.record_cwd(term1, dir.path(), CwdSource::ProcessDirectory);
-            })
-            .await;
-
-        let saved1 = metadata.saved_session(first.pane).unwrap();
-        assert_eq!(saved1.resolved_provider_id().as_str(), "claude");
-        assert_eq!(saved1.key.provider_session_id, "ses_order_a");
-        assert!(saved1.verified);
-        assert!(saved1.cwd.is_some());
-
-        let saved2 = metadata.saved_session(second.pane).unwrap();
-        assert_eq!(saved2.resolved_provider_id().as_str(), "codex");
-        assert_eq!(saved2.key.provider_session_id, "ses_order_b");
-        assert!(saved2.verified);
-
-        // Clearing user var marks saved session unverified.
-        workspaces
-            .registry
-            .request(move |registry| {
-                registry.record_user_vars(
-                    term1,
-                    vec![UserVar {
-                        key: "corvid_session_id".into(),
-                        value: String::new(),
+                        value: "ses_var_obs".into(),
                     }],
                 );
             })
             .await;
-        assert!(!metadata.saved_session(first.pane).unwrap().verified);
 
-        // OSC 7501 ProgramStatus with session_id persists a verified SavedSession.
-        workspaces
-            .registry
-            .request(move |registry| {
-                registry.record_program_status(
-                    term1,
-                    Some(corvid_protocol::wire::ProgramStatus {
-                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
-                        app: "claude".into(),
-                        osc_7501: true,
-                        session_id: Some("ses_7501_live".into()),
-                        ..Default::default()
-                    }),
-                );
-            })
-            .await;
-        let saved7501 = metadata.saved_session(first.pane).unwrap();
-        assert_eq!(saved7501.resolved_provider_id().as_str(), "claude");
-        assert_eq!(saved7501.key.provider_session_id, "ses_7501_live");
-        assert!(saved7501.verified);
+        assert!(metadata.saved_program_resume(pane.pane).is_none());
+        assert!(metadata.pane_resume_summaries().is_empty());
 
-        // Nested remote ExecutionContext blocks OSC 7501 from overwriting SavedSession.
-        workspaces
-            .registry
-            .request(move |registry| {
-                registry.record_execution_context(
-                    term1,
-                    Some(corvid_protocol::wire::ExecutionContext {
-                        entries: vec![corvid_protocol::wire::ExecutionContextEntry {
-                            id: "ssh-1".into(),
-                            kind: "ssh".into(),
-                            user: Some("alice".into()),
-                            host: Some("remote-box.example".into()),
-                            container: None,
-                        }],
-                    }),
-                );
-                registry.record_program_status(
-                    term1,
-                    Some(corvid_protocol::wire::ProgramStatus {
-                        phase: corvid_protocol::wire::ProgramPhase::Working as i32,
-                        app: "codex".into(),
-                        osc_7501: true,
-                        session_id: Some("ses_remote_spoof".into()),
-                        ..Default::default()
-                    }),
-                );
+        let snap = workspaces.snapshot(false).await.unwrap();
+        let agent_info = snap
+            .entities
+            .iter()
+            .find_map(|entity| match entity.body.as_ref() {
+                Some(EntityBody::Agent(agent)) => agent.summary.clone(),
+                _ => None,
             })
-            .await;
-        let still_local = metadata.saved_session(first.pane).unwrap();
-        assert_eq!(still_local.resolved_provider_id().as_str(), "claude");
-        assert_eq!(still_local.key.provider_session_id, "ses_7501_live");
+            .expect("AgentState snapshot entry");
+        assert_eq!(
+            agent_info.provider_session_id.as_deref(),
+            Some("ses_7501_obs")
+        );
+
+        let term_state = snap
+            .entities
+            .iter()
+            .find_map(|entity| match entity.body.as_ref() {
+                Some(EntityBody::Terminal(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("TerminalState snapshot entry");
+        assert_eq!(
+            term_state
+                .program_status
+                .as_ref()
+                .and_then(|s| s.session_id.as_deref()),
+            Some("ses_7501_obs")
+        );
+        assert_eq!(term_state.user_vars.len(), 1);
+        assert_eq!(term_state.user_vars[0].key, "corvid_session_id");
+        assert_eq!(term_state.user_vars[0].value, "ses_var_obs");
 
         workspaces.shutdown().await.unwrap();
     }
 
     #[compio::test]
-    async fn osc_7577_takes_priority_and_clear_removes_both_7577_and_saved_session() {
+    async fn osc_7577_report_and_clear_updates_metadata_and_auto_restore_guard() {
         let layout = Layout::empty_terminal();
         let pane = layout.primary().unwrap();
         let metadata = MetadataUpdates::in_memory(layout);
@@ -1110,34 +707,19 @@ mod tests {
             "/usr/local/bin/claude"
         };
 
-        // Seed both a verified SavedSession (OSC 7501) and an OSC 7577 report.
         workspaces
             .registry
             .request(move |registry| {
                 registry.terminal_started(term, pane, None, false);
-                registry.record_cwd(term, dir.path(), CwdSource::LaunchDirectory);
                 registry.record_terminal_observation(
                     term,
                     crate::workspaces::RegistryObservation {
-                        program_status_transitions: vec![Some(
-                            corvid_protocol::wire::ProgramStatus {
-                                phase: corvid_protocol::wire::ProgramPhase::Working as i32,
-                                app: "claude".into(),
-                                osc_7501: true,
-                                session_id: Some("ses_old_7501".into()),
-                                ..Default::default()
-                            },
-                        )],
                         program_resume_events: vec![corvid_vt::ProgramResumeEvent::Reported(
                             corvid_vt::ProgramResumeRecord {
                                 pid: std::process::id(),
                                 reported_unix_secs: 1_795_543_200,
-                                argv: vec![
-                                    program.into(),
-                                    "--resume".into(),
-                                    "ses_new_7577".into(),
-                                ],
-                                cwd: Some(dir_str.clone()),
+                                argv: vec![program.into(), "--resume".into(), "ses_7577".into()],
+                                cwd: Some(dir_str),
                             },
                         )],
                         ..Default::default()
@@ -1146,28 +728,16 @@ mod tests {
             })
             .await;
 
-        assert!(metadata.saved_session(pane.pane).is_some());
         let saved7577 = metadata.saved_program_resume(pane.pane).unwrap();
-        assert_eq!(saved7577.argv[2], "ses_new_7577");
+        assert_eq!(saved7577.argv[2], "ses_7577");
+        metadata.record_auto_restore_attempts(&[(
+            pane.pane,
+            AutoRestoreGuard {
+                last_attempt_unix_secs: 1_795_543_201,
+                consecutive_attempts: 2,
+            },
+        )]);
 
-        // Prepare launch prioritizes OSC 7577 over SavedSession.
-        let (launch, cwd_required) = prepare_pane_launch(
-            metadata.saved_program_resume(pane.pane),
-            metadata.saved_session(pane.pane),
-            &ProviderRegistry::builtin(),
-        )
-        .unwrap();
-        assert!(cwd_required);
-        assert_eq!(
-            launch.argv,
-            vec![
-                OsStr::new(program),
-                OsStr::new("--resume"),
-                OsStr::new("ses_new_7577"),
-            ]
-        );
-
-        // Policy A3: OSC 7577 clear=1 removes BOTH program_resumes AND SavedSession.
         workspaces
             .registry
             .request(move |registry| {
@@ -1184,7 +754,7 @@ mod tests {
             })
             .await;
         assert!(metadata.saved_program_resume(pane.pane).is_none());
-        assert!(metadata.saved_session(pane.pane).is_none());
+        assert!(metadata.auto_restore_guard(pane.pane).is_none());
 
         workspaces.shutdown().await.unwrap();
     }
@@ -1366,6 +936,52 @@ mod tests {
             recorded,
             "--resume\n$(echo SHELL_INJECTION_FORBIDDEN); literal\n"
         );
+
+        // Re-running Resume on ok_pane does not replace the live terminal.
+        let ok_terminal_id = by_pane(&final_state.panes, ok_pane).terminal_id;
+        let again = workspaces
+            .restore_workspace(
+                &RestoreWorkspace {
+                    workspace_id: ws_id.to_string(),
+                    pane_id: Some(ok_pane.to_string()),
+                    mode: AgentRestoreMode::Resume as i32,
+                },
+                "resume-7577-again",
+            )
+            .await?;
+        assert_eq!(again.panes[0].status(), PaneRestoreStatus::Resumed);
+        assert_eq!(again.panes[0].terminal_id, ok_terminal_id);
+
+        // Verify Retry succeeds after missing directory is restored.
+        std::fs::create_dir_all(&missing_dir)?;
+        let _ = workspaces
+            .restore_workspace(
+                &RestoreWorkspace {
+                    workspace_id: ws_id.to_string(),
+                    pane_id: Some(missing_cwd_pane.to_string()),
+                    mode: AgentRestoreMode::Retry as i32,
+                },
+                "retry-7577",
+            )
+            .await?;
+        let retried = loop {
+            let reply = workspaces
+                .restore_workspace(
+                    &RestoreWorkspace {
+                        workspace_id: ws_id.to_string(),
+                        pane_id: Some(missing_cwd_pane.to_string()),
+                        mode: AgentRestoreMode::Inspect as i32,
+                    },
+                    "poll-retry-7577",
+                )
+                .await?;
+            if reply.panes[0].status() != PaneRestoreStatus::Starting {
+                break reply;
+            }
+            assert!(std::time::Instant::now() < deadline, "retry timed out");
+            sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(retried.panes[0].status(), PaneRestoreStatus::Resumed);
 
         workspaces.shutdown().await?;
         drop(store_task);
@@ -1634,20 +1250,27 @@ mod tests {
         );
         assert_eq!(
             AutoRestorePolicy::parse("osc7577"),
-            Some(AutoRestorePolicy::Osc7577Only)
+            Some(AutoRestorePolicy::Osc7577)
         );
         assert_eq!(
             AutoRestorePolicy::parse("OSC7577"),
-            Some(AutoRestorePolicy::Osc7577Only)
+            Some(AutoRestorePolicy::Osc7577)
         );
-        assert_eq!(AutoRestorePolicy::parse("1"), Some(AutoRestorePolicy::All));
+        assert_eq!(
+            AutoRestorePolicy::parse("1"),
+            Some(AutoRestorePolicy::Osc7577)
+        );
         assert_eq!(
             AutoRestorePolicy::parse("true"),
-            Some(AutoRestorePolicy::All)
+            Some(AutoRestorePolicy::Osc7577)
+        );
+        assert_eq!(
+            AutoRestorePolicy::parse("on"),
+            Some(AutoRestorePolicy::Osc7577)
         );
         assert_eq!(
             AutoRestorePolicy::parse("all"),
-            Some(AutoRestorePolicy::All)
+            Some(AutoRestorePolicy::Osc7577)
         );
         assert_eq!(AutoRestorePolicy::parse("unknown"), None);
     }
@@ -1709,7 +1332,7 @@ mod tests {
             let rt = runtime_dir.clone();
             let st = state_dir.clone();
             let daemon = corvid_async::task::spawn(async move {
-                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::All, async {
+                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::Osc7577, async {
                     let _ = stop_rx.await;
                 })
                 .await
@@ -1743,7 +1366,7 @@ mod tests {
             let rt = runtime_dir.clone();
             let st = state_dir.clone();
             let daemon = corvid_async::task::spawn(async move {
-                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::All, async {
+                crate::run_native_with_policy(&rt, &st, false, AutoRestorePolicy::Osc7577, async {
                     let _ = stop_rx.await;
                 })
                 .await
@@ -1807,8 +1430,7 @@ mod tests {
 
     #[cfg(unix)]
     #[compio::test]
-    async fn daemon_startup_auto_restore_respects_off_and_osc7577_only_policies()
-    -> anyhow::Result<()> {
+    async fn daemon_startup_auto_restore_respects_off_and_osc7577_policies() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir_in(
@@ -1823,32 +1445,11 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&osc_script, perms)?;
 
-        let providers = ProviderRegistry::with_extra_descriptors(vec![ProviderDescriptor {
-            id: ProviderId::parse("mock-sleep").unwrap(),
-            display_name: "Mock Sleep".to_owned(),
-            osc_app_names: vec!["mock-sleep".to_owned()],
-            command_names: vec!["sleep".to_owned()],
-            launchable: true,
-            icon_hint: None,
-            accent_color: None,
-            launch_args: Vec::new(),
-            resume_args: vec!["{session_id}".to_owned()],
-        }]);
-
         let directory = StateDirectory::create_all(&state_dir)?;
         let lock = directory.lock_storage()?;
         let (view, metadata, store_task) = metadata::start(directory, lock)?;
-        let mut layout = Layout::empty_terminal();
+        let layout = Layout::empty_terminal();
         let osc_pane = layout.primary().unwrap();
-        let session_pane = layout.add_tab(osc_pane.workspace, "Saved".into())?;
-        layout.record_cwd(
-            session_pane,
-            CwdObservation {
-                path: work_dir.as_os_str().as_encoded_bytes().to_vec(),
-                source: CwdSource::LaunchDirectory,
-                observed_unix_ms: 1,
-            },
-        )?;
         metadata.update(Some(Arc::new(layout)), std::iter::empty());
         metadata.observe_program_resume(
             osc_pane,
@@ -1861,14 +1462,10 @@ mod tests {
                 provider_id: None,
             }),
         );
-        metadata.observe_provider_session(
-            session_pane,
-            Some((ProviderId::parse("mock-sleep").unwrap(), "10".into())),
-        );
 
-        let workspaces = Workspaces::with_providers(metadata, providers);
+        let workspaces = Workspaces::new(metadata);
 
-        // Policy::Off leaves both panes empty.
+        // Policy::Off leaves the OSC 7577 pane empty.
         workspaces
             .auto_restore_on_startup(AutoRestorePolicy::Off, view.clone())
             .await;
@@ -1882,16 +1479,11 @@ mod tests {
                 "inspect-off",
             )
             .await?;
-        assert!(
-            after_off
-                .panes
-                .iter()
-                .all(|pane| pane.status() == PaneRestoreStatus::Available)
-        );
+        assert_eq!(after_off.panes[0].status(), PaneRestoreStatus::Available);
 
-        // Policy::Osc7577Only restores only the OSC 7577 pane and leaves SavedSession Available.
+        // Policy::Osc7577 restores the OSC 7577 pane automatically.
         workspaces
-            .auto_restore_on_startup(AutoRestorePolicy::Osc7577Only, view)
+            .auto_restore_on_startup(AutoRestorePolicy::Osc7577, view)
             .await;
         let after_osc = workspaces
             .restore_workspace(
@@ -1903,16 +1495,7 @@ mod tests {
                 "inspect-osc-only",
             )
             .await?;
-        let status_for = |pane_id: Uuid| {
-            after_osc
-                .panes
-                .iter()
-                .find(|p| p.location.as_ref().unwrap().pane_id == pane_id.to_string())
-                .unwrap()
-                .status()
-        };
-        assert_eq!(status_for(osc_pane.pane), PaneRestoreStatus::Resumed);
-        assert_eq!(status_for(session_pane.pane), PaneRestoreStatus::Available);
+        assert_eq!(after_osc.panes[0].status(), PaneRestoreStatus::Resumed);
 
         workspaces.shutdown().await?;
         drop(store_task);
