@@ -209,8 +209,6 @@ def package(args):
                 copy(ROOT / "plugins/agent-deck/plugin.json", stage / "plugins" / "agent-deck" / "plugin.json")
             if windows:
                 copy(args.build / "corvid-desktop-launch.exe", stage / "corvid-desktop-launch.exe", True)
-                if not args.without_agent_deck:
-                    copy(args.build / "corvid-agent-deck-launch.exe", stage / "corvid-agent-deck-launch.exe", True)
                 copy(ROOT / "deploy/windows/Set-CorvidStartup.ps1", stage / "Set-CorvidStartup.ps1")
             for target, directory in [
                 (LINUX, args.linux_runtime), (LINUX_ARM64, args.linux_arm64_runtime),

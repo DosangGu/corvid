@@ -160,7 +160,7 @@ impl DesktopWindows {
         let windows = self.clone();
         cx.spawn(async move |cx| {
             while let Some((host_id, remote_epoch, run_id)) = focus_rx.recv().await {
-                cx.update(|cx| windows.route_plugin_focus(host_id, remote_epoch, run_id, cx));
+                cx.update(|cx| windows.route_plugin_focus(host_id, remote_epoch, run_id, None, cx));
             }
         })
         .detach();
@@ -418,9 +418,10 @@ impl DesktopWindows {
                 host_id,
                 remote_epoch,
                 agent_run_id: Some(run_id),
+                peer_pid,
                 ..
             } => {
-                self.route_plugin_focus(host_id, remote_epoch, run_id, cx);
+                self.route_plugin_focus(host_id, remote_epoch, run_id, peer_pid, cx);
             }
             ExtensionHostEvent::LauncherPresented(launcher) => {
                 let target_id = self.0.last_action_window.get();

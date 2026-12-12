@@ -680,7 +680,7 @@ mod tests {
     fn windows_launcher_follows_version_switch_and_rejects_invalid_pointers() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
-        let launcher = root.join("bin/corvid-agent-deck.exe");
+        let launcher = root.join("bin/corvid-desktop.exe");
         let install = WindowsInstall::from_launcher(&launcher).unwrap();
         let pointer = root.join("current.txt");
         for version in ["0.2.0", "0.2.1"] {

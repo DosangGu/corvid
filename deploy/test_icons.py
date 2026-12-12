@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SIZES = [16, 20, 24, 32, 48, 64, 128, 256]
 BINARIES = [
     "corvid", "corvid-desktop", "corvid-agent-deck",
-    "corvid-launch", "corvid-desktop-launch", "corvid-agent-deck-launch",
+    "corvid-launch", "corvid-desktop-launch",
 ]
 
 
@@ -167,13 +167,22 @@ def linux_menu():
             subprocess.run(["sh", ROOT / "deploy/linux/install-desktop.sh", root],
                            env=environment, check=True, timeout=15)
 
+        (data / "applications").mkdir(parents=True)
+        agent_entry = data / "applications/corvid-agent-deck.desktop"
+        escaped_root = str(root).replace("\\", "\\\\")
+        agent_entry.write_text(
+            "[Desktop Entry]\n"
+            "Name=Corvid Agent Deck\n"
+            f"X-Corvid-InstallRoot={escaped_root}\n"
+        )
+
         install()
         entry = data / "applications/Corvid.Desktop.desktop"
         before = entry.read_bytes()
         assert b"StartupWMClass=Corvid.Desktop\n" in before
         assert b"%%percent" in before and b"\\\\$cash" in before
         assert b'\\\\"quote\\\\"' in before and b"\\\\\\\\slash" in before
-        assert (data / "applications/corvid-agent-deck.desktop").is_file()
+        assert not agent_entry.exists(), "Corvid-owned standalone Agent Deck entry must be removed"
         icon = data / "icons/hicolor/scalable/apps/corvid.svg"
         assert icon.resolve() == first / "icons/corvid.svg"
         current.unlink()
@@ -181,10 +190,7 @@ def linux_menu():
         install()
         assert entry.read_bytes() == before
         assert icon.resolve() == second / "icons/corvid.svg"
-        (second / "plugins/agent-deck/corvid-agent-deck").unlink()
-        install()
-        agent_entry = data / "applications/corvid-agent-deck.desktop"
-        assert not agent_entry.exists(), "Removed plugins must not leave a dead menu entry"
+        assert not agent_entry.exists(), "Desktop entry must not recreate standalone Agent Deck"
         agent_entry.write_text("[Desktop Entry]\nName=Foreign Agent Deck\n")
         entry.write_text("[Desktop Entry]\nName=Another installation\n")
         icon.unlink()

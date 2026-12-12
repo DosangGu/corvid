@@ -282,6 +282,11 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
             ro.push(home.join(".config").join("fontconfig"));
             ro.push(home.join(".local").join("share").join("fonts"));
         }
+        if let Some(xauth) = std::env::var_os("XAUTHORITY").filter(|x| !x.is_empty()) {
+            ro.push(PathBuf::from(xauth));
+        } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            ro.push(PathBuf::from(home).join(".Xauthority"));
+        }
         rw.extend([
             PathBuf::from("/tmp/.X11-unix"),
             PathBuf::from("/dev/dri"),
@@ -590,6 +595,30 @@ mod tests {
         };
         let (ro, _, _) = collect_landlock_paths(&policy);
         assert!(!ro.contains(&PathBuf::from("/proc/self")));
+    }
+
+    #[test]
+    fn collect_landlock_paths_includes_xauthority_for_ui_surface() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.linux-ui-test".into(),
+            executable_path: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/install"),
+            plugin_data_dir: PathBuf::from("/tmp/data"),
+            runtime_dir: PathBuf::from("/tmp/runtime"),
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            env: Vec::new(),
+            profile: SandboxProfile::UiSurface,
+            fallback: SandboxFallback::EnforceOrDegrade,
+        };
+        let (ro, _, _) = collect_landlock_paths(&policy);
+        if let Some(xauth) = std::env::var_os("XAUTHORITY").filter(|x| !x.is_empty()) {
+            assert!(ro.contains(&PathBuf::from(xauth)));
+        } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            assert!(ro.contains(&PathBuf::from(home).join(".Xauthority")));
+        }
     }
 
     #[test]

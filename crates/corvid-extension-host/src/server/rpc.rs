@@ -44,6 +44,7 @@ pub(super) async fn handle_rpc(
     )>,
     plugin_id: &str,
     generation: Uuid,
+    peer_pid: Option<u32>,
     granted: &BTreeSet<PluginPermission>,
     request_id: Option<String>,
     body: Body,
@@ -180,6 +181,7 @@ pub(super) async fn handle_rpc(
                     remote_epoch,
                     agent_run_id,
                     pane_id,
+                    peer_pid,
                 });
             Some(Body::Pong(Pong {}))
         }

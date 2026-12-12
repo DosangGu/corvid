@@ -2,7 +2,6 @@ mod toast;
 pub use toast::identify;
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use corvid_async::oneshot;
 use corvid_async::time::timeout;
-use uuid::Uuid;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::*;
@@ -32,7 +30,6 @@ type Reply = oneshot::Sender<Result<(), NativeError>>;
 
 enum Command {
     Notify(Notice, bool, Reply),
-    Startup(bool, Reply),
 }
 
 #[derive(Default)]
@@ -48,36 +45,22 @@ pub(crate) struct Windows {
     worker: Option<JoinHandle<()>>,
 }
 
-pub(crate) fn start(
-    callbacks: Callbacks,
-    controller: Uuid,
-    state: &Path,
-    address: &str,
-) -> Result<Windows> {
+pub(crate) fn start(callbacks: Callbacks) -> Result<Windows> {
     callbacks.capabilities.send_replace(Capabilities {
         status_icon: Availability::Starting,
         notifications: Availability::Starting,
         activation: Availability::Starting,
         sound: Availability::Starting,
-        login_startup: Availability::Starting,
+        login_startup: Availability::Unavailable,
     });
     let pending = Arc::new(Mutex::new(Pending::default()));
     let worker_pending = pending.clone();
     let worker_callbacks = callbacks.clone();
     let (ready, started) = sync_channel(1);
-    let state = state.to_owned();
-    let address = address.to_owned();
     let worker = std::thread::Builder::new()
         .name("corvid-agent-deck-tray".into())
         .spawn(move || {
-            let result = run(
-                worker_pending,
-                worker_callbacks.clone(),
-                controller,
-                state,
-                address,
-                &ready,
-            );
+            let result = run(worker_pending, worker_callbacks.clone(), &ready);
             worker_callbacks
                 .capabilities
                 .send_modify(|state| *state = state.stopped());
@@ -148,9 +131,8 @@ impl NativeServices for Windows {
             .await
     }
 
-    async fn set_login_startup(&mut self, enabled: bool) -> Result<(), NativeError> {
-        self.callbacks.capabilities.borrow().login_startup.check()?;
-        self.request(|reply| Command::Startup(enabled, reply)).await
+    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
+        Err(NativeError::Unsupported)
     }
 }
 
@@ -179,13 +161,10 @@ struct State {
 fn run(
     pending: Arc<Mutex<Pending>>,
     callbacks: Callbacks,
-    controller: Uuid,
-    state: std::path::PathBuf,
-    address: String,
     ready: &SyncSender<Result<usize, String>>,
 ) -> Result<()> {
     let apartment = toast::Apartment::new()?;
-    let toast = match toast::Sink::new(controller, &state, &address, callbacks.clone()) {
+    let toast = match toast::Sink::new(callbacks.clone()) {
         Ok(sink) => Some(sink),
         Err(error) => {
             callbacks.issue(NativeError::Rejected(format!(
@@ -256,7 +235,7 @@ fn run(
         notifications: toast_state,
         activation: toast_state,
         sound: toast_state,
-        login_startup: toast_state,
+        login_startup: Availability::Unavailable,
     });
     if ready.send(Ok(window as usize)).is_err() {
         unsafe {
@@ -342,14 +321,6 @@ impl State {
                     .as_mut()
                     .context("Windows notifications are unavailable")
                     .and_then(|sink| sink.show(notice, sound));
-                (reply, result)
-            }
-            Command::Startup(enabled, reply) if !reply.is_closed() => {
-                let result = self
-                    .toast
-                    .as_ref()
-                    .context("Windows app registration is unavailable")
-                    .and_then(|sink| sink.startup(enabled));
                 (reply, result)
             }
             _ => return,

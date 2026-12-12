@@ -30,13 +30,8 @@ impl PathInputs for Inputs<'_> {
     }
 }
 
-fn state_roles<P: PlatformPaths>(inputs: &Inputs<'_>, expected: [&str; 4]) {
-    let roles = [
-        StateRole::Daemon,
-        StateRole::Companion,
-        StateRole::AgentDeck,
-        StateRole::TuiViews,
-    ];
+fn state_roles<P: PlatformPaths>(inputs: &Inputs<'_>, expected: [&str; 3]) {
+    let roles = [StateRole::Daemon, StateRole::Companion, StateRole::TuiViews];
     for (role, expected) in roles.into_iter().zip(expected) {
         assert_eq!(P::state(inputs, role, None).unwrap(), Path::new(expected));
         let explicit = PathBuf::from("/explicit");
@@ -57,7 +52,6 @@ fn existing_persistent_locations_need_no_migration() {
         [
             "/state/corvid",
             "/state/corvid/companion",
-            "/state/corvid/companion",
             "/state/corvid/clients/tui",
         ],
     );
@@ -68,7 +62,6 @@ fn existing_persistent_locations_need_no_migration() {
         },
         [
             "/home/.local/state/corvid",
-            "/home/.local/state/corvid/companion",
             "/home/.local/state/corvid/companion",
             "/home/.local/state/corvid/clients/tui",
         ],
@@ -81,7 +74,6 @@ fn existing_persistent_locations_need_no_migration() {
         [
             "/home/Library/Application Support/Corvid/daemon",
             "/home/Library/Application Support/Corvid/companion",
-            "/home/Library/Application Support/Corvid/companion",
             "/home/Library/Application Support/Corvid/clients/tui",
         ],
     );
@@ -92,7 +84,6 @@ fn existing_persistent_locations_need_no_migration() {
         },
         [
             "/appdata/Corvid/daemon",
-            "/appdata/Corvid/companion",
             "/appdata/Corvid/companion",
             "/appdata/Corvid/clients/tui",
         ],
@@ -114,18 +105,7 @@ fn state_roles_preserve_missing_and_empty_environment_behavior() {
             assert!(MacOs::state(&inputs, role, None).is_err());
             assert!(Windows::state(&inputs, role, None).is_err());
         }
-        assert!(MacOs::state(&inputs, StateRole::AgentDeck, None).is_err());
-        assert!(Windows::state(&inputs, StateRole::AgentDeck, None).is_err());
     }
-    assert!(Linux::state(&Inputs::default(), StateRole::AgentDeck, None).is_err());
-    let inputs = Inputs {
-        env: &[("HOME", "")],
-        ..Default::default()
-    };
-    assert_eq!(
-        Linux::state(&inputs, StateRole::AgentDeck, None).unwrap(),
-        Path::new(".local/state/corvid/companion"),
-    );
 }
 
 fn view_override<P: PlatformPaths>() {
@@ -222,27 +202,14 @@ fn linux_presentation_uses_xdg_directly_and_only_monitor_has_fallbacks() {
             let path = Linux::endpoint(&inputs, role, local).unwrap().path;
             assert_eq!(path, Path::new(expected).join(name));
         }
-        for (role, name) in [
-            (Companion, "corvid-companion"),
-            (
-                AgentDeck(CONTROLLER),
-                "cv-deck-0123456789abcdef0123456789abcdef",
-            ),
-            (
-                DesktopFocus(CONTROLLER),
-                "cv-focus-0123456789abcdef0123456789abcdef",
-            ),
-            (
-                DesktopRoute(CONTROLLER),
-                "cv-route-0123456789abcdef0123456789abcdef",
-            ),
-        ] {
-            let path = Linux::endpoint(&inputs, role, None);
-            if xdg.is_empty() {
-                assert!(path.is_err());
-            } else {
-                assert_eq!(path.unwrap().path, Path::new(xdg).join(name));
-            }
+        let companion_path = Linux::endpoint(&inputs, Companion, None);
+        if xdg.is_empty() {
+            assert!(companion_path.is_err());
+        } else {
+            assert_eq!(
+                companion_path.unwrap().path,
+                Path::new(xdg).join("corvid-companion")
+            );
         }
     }
     assert!(Linux::endpoint(&Inputs::default(), Monitor(None), None).is_err());
@@ -258,15 +225,6 @@ fn macos_endpoints_follow_boot_and_keep_controller_scope() {
         (
             Monitor(Some(CONTROLLER)),
             "s-0123456789abcdef0123456789abcdef",
-        ),
-        (AgentDeck(CONTROLLER), "d-0123456789abcdef0123456789abcdef"),
-        (
-            DesktopFocus(CONTROLLER),
-            "f-0123456789abcdef0123456789abcdef",
-        ),
-        (
-            DesktopRoute(CONTROLLER),
-            "r-0123456789abcdef0123456789abcdef",
         ),
     ];
     for (boot, base) in [
@@ -307,36 +265,6 @@ fn macos_endpoints_follow_boot_and_keep_controller_scope() {
             ..Default::default()
         };
         assert!(MacOs::runtime(&inputs, None).is_err());
-    }
-}
-
-#[test]
-fn macos_login_startup_resolves_saved_socket_names_in_the_current_boot() {
-    let inputs = Inputs {
-        env: &[("HOME", "/home")],
-        boot: Some(NEXT_BOOT),
-        ..Default::default()
-    };
-    for address in [
-        "/home/.corvid/r-01234567-89ab-cd/corvid-companion",
-        "/home/.corvid/r-76543210-abcd-ef/corvid-companion",
-    ] {
-        let name = startup_socket_name(&inputs, Path::new(address))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            named_socket(&inputs, name).unwrap().path,
-            Path::new("/home/.corvid/r-76543210-abcd-ef/corvid-companion")
-        );
-    }
-    for explicit in ["/custom/corvid-companion", "/home/.corvid/r-custom/scope"] {
-        assert_eq!(
-            startup_socket_name(&inputs, Path::new(explicit)).unwrap(),
-            None
-        );
-    }
-    for invalid in ["../escape", "", ".", "..", "dir/scope"] {
-        assert!(named_socket(&inputs, OsStr::new(invalid)).is_err());
     }
 }
 

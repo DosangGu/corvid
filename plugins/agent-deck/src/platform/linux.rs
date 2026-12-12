@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use async_process::Command;
@@ -7,7 +6,6 @@ use corvid_agent_deck_ui::deck_core::native::{
 };
 use corvid_agent_deck_ui::deck_core::notifications::Notice;
 use corvid_async::time::timeout;
-use uuid::Uuid;
 
 use super::Callbacks;
 
@@ -15,7 +13,7 @@ pub(crate) struct Linux {
     _capabilities: corvid_async::watch::Sender<Capabilities>,
 }
 
-pub(crate) fn start(callbacks: Callbacks, _: Uuid, _: &Path, _: &Path) -> anyhow::Result<Linux> {
+pub(crate) fn start(callbacks: Callbacks) -> anyhow::Result<Linux> {
     callbacks.capabilities.send_replace(Capabilities {
         notifications: Availability::Ready,
         ..Default::default()

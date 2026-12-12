@@ -36,8 +36,10 @@ OutputBaseFilename=corvid-desktop-{#Release}-{#Target}-setup
 Source: "{#Payload}\*"; DestDir: "{app}\versions\{#Release}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Payload}\corvid-launch.exe"; DestDir: "{app}\bin"; DestName: "corvid.exe"; Flags: onlyifdoesntexist
 Source: "{#Payload}\corvid-desktop-launch.exe"; DestDir: "{app}\bin"; DestName: "corvid-desktop.exe"; Flags: onlyifdoesntexist
-Source: "{#Payload}\corvid-agent-deck-launch.exe"; DestDir: "{app}\bin"; DestName: "corvid-agent-deck.exe"; Flags: onlyifdoesntexist
 Source: "{#Icon}"; DestDir: "{app}"; DestName: "corvid.ico"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{app}\bin\corvid-agent-deck.exe"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

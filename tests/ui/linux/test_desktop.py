@@ -18,7 +18,8 @@ import tempfile
 import termios
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tests/ui"))
 import monitor_fixture
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -38,11 +39,15 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
       tempfile.TemporaryDirectory(prefix=".cvr-", dir=Path.home()) as runtime_directory):
     root = Path(directory)
     if args.build:
-        binaries = ["corvid", "corvidd", "corvid-desktop"]
-        if not args.standalone_daemon:
-            binaries.append("corvid-agent-deck")
-        for binary in binaries:
+        for binary in ["corvid", "corvidd", "corvid-desktop"]:
             shutil.copy2(args.build / binary, root / binary)
+        if not args.standalone_daemon:
+            for plugin, binary in [("agent-deck", "corvid-agent-deck"),
+                                   ("ai-agents", "corvid-ai-agents")]:
+                plugin_dir = root / "plugins" / plugin
+                plugin_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(args.build / binary, plugin_dir / binary)
+                shutil.copy2(ROOT / "plugins" / plugin / "plugin.json", plugin_dir / "plugin.json")
     else:
         archive, = args.assets.glob(f"corvid-desktop-*-{platform.machine()}-unknown-linux-gnu.tar.gz")
         with tarfile.open(archive) as stream:
@@ -69,7 +74,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
     manager = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     desktop = None
     previous = None
-    decks = []
     try:
         for _ in range(80):
             ping = subprocess.run([str(root / "corvid"), "control", "ping"], env=environment, capture_output=True)
@@ -116,17 +120,25 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         def open_deck():
             # Open Deck after the monitor already synchronized. Only this isolated,
             # empty deck is captured; terminal windows are excluded from the image.
-            deck_binary = root / ("corvid-agent-deck" if args.build else "plugins/agent-deck/corvid-agent-deck")
-            deck = subprocess.Popen([str(deck_binary), "--state-dir", str(monitor_state)],
-                                    env=environment, start_new_session=True)
-            decks.append(deck)
-            for _ in range(80):
-                assert deck.poll() is None, f"Agent Deck exited with {deck.returncode}"
-                windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
-                if match := re.search(r'(0x[0-9a-f]+) "Corvid Agent Deck"', windows):
-                    deck_window = match[1]
-                    break
-                time.sleep(0.1)
+            subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
+            for _ in range(40):
+                subprocess.run(["xdotool", "key", "--clearmodifiers", "--delay", "150",
+                                "ctrl+bracketright", "question"], check=True, timeout=10)
+                subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "100", "Agents"],
+                               check=True, timeout=10)
+                time.sleep(0.2)
+                subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=10)
+                for _ in range(10):
+                    windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
+                    if match := re.search(r'(0x[0-9a-f]+) "Corvid Agent Deck"', windows):
+                        deck_window = match[1]
+                        break
+                    time.sleep(0.1)
+                else:
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", "Escape"], check=True, timeout=10)
+                    time.sleep(0.2)
+                    continue
+                break
             else:
                 raise AssertionError("Agent Deck did not open")
             monitor_fixture.assert_same(reader, monitor_epoch, environment)
@@ -811,7 +823,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
                 print(f"Could not capture fixture window: {error}", file=sys.stderr)
         raise
     finally:
-        for process in [*decks, desktop, previous, daemon, manager]:
+        for process in [desktop, previous, daemon, manager]:
             if process is not None and process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=15)

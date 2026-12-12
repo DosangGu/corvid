@@ -160,9 +160,10 @@ and pinning the Deck. The hosted ARM64 runner did not expose the Deck tray windo
 - Linux needs the Desktop build dependencies plus Xvfb, xauth, X11 utilities,
   xdotool, xclip, Openbox, scrot, and a Vulkan driver such as Mesa. The Deck
   focus case also needs OpenSSH client and server and a writable test home.
-- Windows smoke tests verify Desktop and Deck windows. They also check tab
-  isolation and paste on x64. Run `--case desktop-paste` on an unlocked
-  interactive ARM64 desktop with a US input source for the same input check.
+- Windows smoke tests verify Desktop on ARM64 and also check tab
+  isolation, paste, and opening Desktop-hosted Agent Deck (`deck-window`) on x64.
+  Run `--case desktop-paste` and `--case deck-window` on an unlocked
+  interactive ARM64 desktop with a US input source for those same input checks.
   The hosted ARM64 runner refused foreground activation during qualification.
 - macOS needs a logged-in GUI session, Xcode command line tools, and
   Accessibility permission to post input events. The runner wraps local Desktop

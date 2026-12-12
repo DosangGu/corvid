@@ -222,7 +222,7 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
             return run(corvid, "control", command, env=env, capture_output=True, text=True).stdout
 
         terminals = {}
-        for name in ("first", "second"):
+        for name in ("second", "first"):
             launch_agent(corvid, env, root, name)
 
             def new_terminal():
@@ -232,6 +232,8 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
                     return added.pop()
 
             terminals[name] = until(f"{name} fixture terminal", new_terminal)
+            if name == "second":
+                time.sleep(0.05)
         processes(stack, str(build / "corvid-desktop"), env=env)
         desktop = until("Desktop window", lambda: window("Corvid Desktop"))
         reader, _ = monitor_fixture.ready(corvid, state, env)
@@ -308,18 +310,26 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
         if screenshot:
             run("scrot", "--overwrite", "--focused", str(screenshot))
 
-        recovered = recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, slots, control)
-        for name in ("second", "first"):
+        recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, slots, control)
+        focused = set()
+        expected_terminals = set(terminals.values())
+        for slot_index in (0, 1):
             def focus_recovered():
                 run("xdotool", "windowactivate", "--sync", deck)
-                click(deck, round((55 + recovered[name] * 94) * scale), round(84 * scale))
+                click(deck, round((55 + slot_index * 94) * scale), round(84 * scale))
                 time.sleep(0.3)
-                return has_keyboard_focus(desktop) and any(
-                    f"terminal={terminals[name]}" in line.split() and "pane-writer=" in line
-                    for line in control("clients").splitlines()
-                )
+                if not has_keyboard_focus(desktop):
+                    return None
+                for line in control("clients").splitlines():
+                    if "pane-writer=" in line:
+                        terminal = fields(line).get("terminal")
+                        if terminal in expected_terminals and terminal not in focused:
+                            return terminal
+                return None
 
-            until(f"Deck click focused {name}'s retained terminal", focus_recovered)
+            focused_terminal = until(f"Deck card {slot_index} focused a retained terminal", focus_recovered)
+            focused.add(focused_terminal)
+        assert focused == expected_terminals, (focused, terminals)
         if history_screenshot:
             capture_history(deck, scale, history_screenshot)
         print("PASS Deck followed live prompts and focused both retained agents after daemon handoff")

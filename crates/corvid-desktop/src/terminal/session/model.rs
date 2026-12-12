@@ -1,12 +1,12 @@
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+use super::focus::FocusReply;
 use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
 use corvid_client::WslDistribution;
 use corvid_client::view_state::{SavedView, Target as SavedTarget};
 use corvid_client::{ControlEndpoint, RemoteHost, SshAlias};
-use corvid_presentation::desktop_focus::FocusReply;
 use corvid_protocol::snapshot::SynchronizedSnapshot;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{

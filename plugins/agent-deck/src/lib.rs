@@ -1,4 +1,3 @@
-//! Agent Deck shared policy (`deck_core`) and standalone lifecycle/connection helpers (`standalone`).
+//! Agent Deck policy shared by its views and tests.
 
 pub mod deck_core;
-pub mod standalone;

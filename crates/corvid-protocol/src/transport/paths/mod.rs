@@ -1,15 +1,15 @@
 //! State and local endpoint locations shared by Corvid entry points.
 
-#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
-use std::ffi::OsStr;
 #[cfg(any(test, target_os = "macos"))]
 use std::io;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+#[cfg(any(test, not(target_os = "macos")))]
+use anyhow::Context;
+use anyhow::Result;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -26,8 +26,6 @@ const COMPANION_SOCKET_NAME: &str = "corvid-companion";
 pub enum StateRole {
     Daemon,
     Companion,
-    /// Uses the companion store and retains Deck's Linux HOME fallback.
-    AgentDeck,
     TuiViews,
 }
 
@@ -166,7 +164,7 @@ trait PlatformPaths {
                 Some(name) => root.join(name),
                 None => root,
             },
-            StateRole::Companion | StateRole::AgentDeck => root.join("companion"),
+            StateRole::Companion => root.join("companion"),
             StateRole::TuiViews => root.join("clients").join("tui"),
         })
     }
@@ -202,16 +200,11 @@ impl PlatformPaths for Linux {
             return Ok(base.join("corvid"));
         }
 
-        let home = match role {
-            // The standalone Deck historically accepted an empty HOME here.
-            StateRole::AgentDeck => inputs.var("HOME").map(PathBuf::from),
-            _ => inputs.nonempty("HOME"),
-        };
+        let home = inputs.nonempty("HOME");
         let hint = match role {
             StateRole::Companion => {
                 "set HOME, XDG_STATE_HOME, or choose a companion state directory"
             }
-            StateRole::AgentDeck => "set XDG_STATE_HOME or pass --state-dir",
             _ => "set XDG_STATE_HOME or --state-dir",
         };
         Ok(home.context(hint)?.join(".local/state/corvid"))
@@ -262,9 +255,7 @@ fn is_boot_id(id: &str) -> bool {
 impl PlatformPaths for Windows {
     fn state_root(inputs: &impl PathInputs, role: StateRole) -> Result<PathBuf> {
         let hint = match role {
-            StateRole::Companion | StateRole::AgentDeck => {
-                "set LOCALAPPDATA or choose a companion state directory"
-            }
+            StateRole::Companion => "set LOCALAPPDATA or choose a companion state directory",
             _ => "LOCALAPPDATA is unavailable",
         };
         Ok(inputs
@@ -322,17 +313,11 @@ fn scoped_runtime(
 enum UnixEndpoint {
     Companion,
     Monitor(Option<Uuid>),
-    AgentDeck(Uuid),
-    DesktopFocus(Uuid),
-    DesktopRoute(Uuid),
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 trait UnixPaths: PlatformPaths {
     const SLOT_PREFIX: &'static str;
-    const DECK_PREFIX: &'static str;
-    const FOCUS_PREFIX: &'static str;
-    const ROUTE_PREFIX: &'static str;
 
     fn endpoint_base(
         inputs: &impl PathInputs,
@@ -352,15 +337,6 @@ trait UnixPaths: PlatformPaths {
             UnixEndpoint::Monitor(Some(controller)) => {
                 format!("{}{}", Self::SLOT_PREFIX, controller.simple())
             }
-            UnixEndpoint::AgentDeck(controller) => {
-                format!("{}{}", Self::DECK_PREFIX, controller.simple())
-            }
-            UnixEndpoint::DesktopFocus(controller) => {
-                format!("{}{}", Self::FOCUS_PREFIX, controller.simple())
-            }
-            UnixEndpoint::DesktopRoute(controller) => {
-                format!("{}{}", Self::ROUTE_PREFIX, controller.simple())
-            }
         };
         Ok(Self::endpoint_base(inputs, role, local_runtime)?.join(name))
     }
@@ -369,9 +345,6 @@ trait UnixPaths: PlatformPaths {
 #[cfg(any(test, target_os = "linux"))]
 impl UnixPaths for Linux {
     const SLOT_PREFIX: &'static str = "cv-slot-";
-    const DECK_PREFIX: &'static str = "cv-deck-";
-    const FOCUS_PREFIX: &'static str = "cv-focus-";
-    const ROUTE_PREFIX: &'static str = "cv-route-";
 
     fn endpoint_base(
         inputs: &impl PathInputs,
@@ -385,9 +358,6 @@ impl UnixPaths for Linux {
 
         let hint = match role {
             UnixEndpoint::Companion => "set XDG_RUNTIME_DIR or companion --socket-dir",
-            UnixEndpoint::AgentDeck(_)
-            | UnixEndpoint::DesktopFocus(_)
-            | UnixEndpoint::DesktopRoute(_) => "set XDG_RUNTIME_DIR for Agent Deck",
             UnixEndpoint::Monitor(_) => {
                 // An SSH session may lack XDG_RUNTIME_DIR even with a running user manager.
                 return inputs
@@ -409,9 +379,6 @@ impl UnixPaths for Linux {
 #[cfg(any(test, target_os = "macos"))]
 impl UnixPaths for MacOs {
     const SLOT_PREFIX: &'static str = "s-";
-    const DECK_PREFIX: &'static str = "d-";
-    const FOCUS_PREFIX: &'static str = "f-";
-    const ROUTE_PREFIX: &'static str = "r-";
 
     fn endpoint_base(
         inputs: &impl PathInputs,
@@ -437,70 +404,6 @@ pub fn monitor_socket(
 ) -> Result<RuntimePath> {
     Native::endpoint(&System, UnixEndpoint::Monitor(controller), local_runtime)
 }
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn agent_deck_socket(controller: Uuid) -> Result<RuntimePath> {
-    Native::endpoint(&System, UnixEndpoint::AgentDeck(controller), None)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn desktop_focus_socket(controller: Uuid) -> Result<RuntimePath> {
-    Native::endpoint(&System, UnixEndpoint::DesktopFocus(controller), None)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn desktop_route_socket(controller: Uuid) -> Result<RuntimePath> {
-    Native::endpoint(&System, UnixEndpoint::DesktopRoute(controller), None)
-}
-
-/// The macOS Deck prototype always uses the boot-scoped companion default.
-#[cfg(target_os = "macos")]
-pub fn macos_default_companion_socket() -> Result<RuntimePath> {
-    Ok(MacOs::default_runtime(&System)?.join(COMPANION_SOCKET_NAME))
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn named_socket(inputs: &impl PathInputs, name: &OsStr) -> Result<RuntimePath> {
-    anyhow::ensure!(
-        Path::new(name).file_name() == Some(name),
-        "invalid socket name"
-    );
-    Ok(MacOs::runtime(inputs, None)?.into_runtime_path().join(name))
-}
-
-#[cfg(target_os = "macos")]
-pub fn macos_named_socket(name: &OsStr) -> Result<RuntimePath> {
-    named_socket(&System, name)
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn startup_socket_name<'a>(
-    inputs: &impl PathInputs,
-    address: &'a Path,
-) -> Result<Option<&'a OsStr>> {
-    // A monitor address can come from saved discovery metadata for a prior boot.
-    // Persist the socket name so login startup resolves it in the new session.
-    let parent = address.parent();
-    let prior_boot = macos_home(inputs).is_ok_and(|home| {
-        parent
-            .and_then(|path| path.strip_prefix(home.join(".corvid")).ok())
-            .and_then(Path::to_str)
-            .and_then(|name| name.strip_prefix("r-"))
-            .is_some_and(|id| id.len() == 16 && is_boot_id(id))
-    });
-    if prior_boot || parent == Some(MacOs::runtime(inputs, None)?.path()) {
-        return Ok(Some(address.file_name().context("missing socket name")?));
-    }
-    Ok(None)
-}
-
-#[cfg(target_os = "macos")]
-pub fn macos_startup_socket_name(address: &Path) -> Result<Option<&OsStr>> {
-    startup_socket_name(&System, address)
-}
-
-#[cfg(windows)]
-pub const AGENT_DECK_PIPE_PREFIX: &str = "corvid-agent-deck-v1";
 
 #[cfg(any(test, windows))]
 pub fn monitor_pipe_instance(shared_instance: &str, controller: Option<Uuid>) -> String {

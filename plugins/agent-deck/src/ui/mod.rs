@@ -3,9 +3,8 @@ use crate::app::signal::Presentation;
 use corvid_agent_deck_ui::deck_core::notifications::{Notice, now_ms};
 use corvid_agent_deck_ui::deck_core::provider::run_display_name as provider;
 use corvid_agent_deck_ui::deck_core::status::{
-    StatusColor, binding_label, card_title, connection_text, evidence_label, observation_age,
-    placement_label, safe_code, sanitize_display_text, short_id, status,
-    working_with_unverified_input,
+    StatusColor, card_title, connection_text, evidence_label, observation_age, placement_label,
+    safe_code, sanitize_display_text, short_id, status, working_with_unverified_input,
 };
 use corvid_agent_deck_ui::deck_core::{
     actions::{Actions, FocusAction},
@@ -15,9 +14,7 @@ use corvid_companion::RunKey;
 use corvid_presentation::ipc::{Display, Link};
 use corvid_presentation::model::Snapshot;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    PresentedBinding, PresentedRun, PresentedRunKey, PresentedSlot, RunAvailability,
-};
+use corvid_protocol::wire::{PresentedRun, PresentedRunKey, PresentedSlot, RunAvailability};
 use gpui::{
     Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, MouseButton,
     Render, SharedString, Stateful, Window, div, prelude::*, px, rgba,
@@ -31,8 +28,6 @@ mod chrome;
 mod colors;
 mod deck;
 mod floating;
-#[cfg(windows)]
-mod pairing;
 mod sections;
 pub(crate) use chrome::DeckAssets;
 use colors::Colors;
@@ -47,7 +42,6 @@ pub(crate) struct DeckView {
     selected: usize,
     menu: Option<(std::sync::Arc<Snapshot>, PresentedSlot)>,
     view: Display,
-    binding: Option<PresentedBinding>,
     section: Section,
     page: u32,
     actions: Actions,
@@ -59,8 +53,6 @@ pub(crate) struct DeckView {
     window: crate::shell::Window,
     window_ready: bool,
     presentation: Option<Presentation>,
-    #[cfg(windows)]
-    pairing: pairing::Pairing,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -119,7 +111,6 @@ impl DeckView {
             theme_cache,
             colors: initial_colors,
             view: Display::default(),
-            binding: None,
             section: Section::Slots,
             page: 0,
             actions: Actions::default(),
@@ -135,8 +126,6 @@ impl DeckView {
             held: Gesture::default(),
             selected: 0,
             menu: None,
-            #[cfg(windows)]
-            pairing: pairing::Pairing::default(),
         };
         result.refresh_view();
         // Let X11 present its initial frame before the window manager changes
@@ -157,7 +146,6 @@ impl DeckView {
     }
 
     fn refresh_view(&mut self) {
-        let host = self.session.catalog.current_host;
         self.catalog_view = self.session.catalog.views.borrow().clone();
         while let Some(completion) = self.session.catalog.try_completion() {
             self.actions.complete(completion);
@@ -165,35 +153,13 @@ impl DeckView {
         let next = self
             .catalog_view
             .hosts
-            .get(&host)
-            .or_else(|| {
-                host.is_nil()
-                    .then(|| self.catalog_view.hosts.values().next())
-                    .flatten()
-            })
+            .values()
+            .next()
             .map_or_else(Display::default, |host| Display {
                 link: host.link,
                 snapshot: host.pages.first().cloned(),
                 ..Default::default()
             });
-        while let Some(completion) = self.session.background.try_completion() {
-            self.actions.complete(completion);
-        }
-        match (&self.view.snapshot, &next.snapshot) {
-            (Some(previous), Some(current))
-                if next.link == Link::Online
-                    && previous.link == current.link
-                    && previous.generation() == current.generation() =>
-            {
-                self.binding
-                    .take_if(|binding| !current.contains_binding(binding));
-            }
-            _ => {
-                self.binding = None;
-                #[cfg(windows)]
-                self.pairing.close();
-            }
-        }
         self.view = next;
         self.refresh_deck_order();
         let background = self.session.background.view.borrow().clone();
@@ -273,8 +239,6 @@ impl DeckView {
             .borrow()
             .capabilities
             .can_start_hidden();
-        #[cfg(windows)]
-        self.pairing.poll();
         if self.window_ready {
             self.window
                 .update(window, tray, self.presentation.take(), cx);
@@ -337,12 +301,6 @@ impl Render for DeckView {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     view.held.cancel();
-                    #[cfg(windows)]
-                    if view.pairing.is_open() {
-                        view.pairing.close();
-                        cx.notify();
-                        return;
-                    }
                     let menu_closed = view.menu.take().is_some();
                     if menu_closed {
                         view.refresh_view();
@@ -350,11 +308,6 @@ impl Render for DeckView {
                         view.window.hide(window);
                     }
                     cx.notify();
-                    return;
-                }
-                #[cfg(windows)]
-                if view.pairing.is_open() {
-                    view.pairing.key(event, cx);
                     return;
                 }
                 let actions = view.keyboard_actions();

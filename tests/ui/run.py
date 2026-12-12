@@ -19,12 +19,12 @@ sys.path.insert(0, str(DEPLOY))
 
 SMOKE = {
     "Linux": ("desktop-paste", "deck-window"),
-    "Windows": ("desktop-window", "deck-window"),
+    "Windows": ("desktop-window",),
     "Darwin": ("desktop-paste", "deck-window"),
 }
 CASES = {
     "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "deck-focus", "deck-ui"),
-    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-tray"),
+    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "deck-tray"),
     "Darwin": (*SMOKE["Darwin"], "deck-focus", "dmg-windows"),
 }
 
@@ -130,7 +130,7 @@ def native(system, cases, build, assets, artifacts):
     from scenario import run_case
 
     if system == "Darwin":
-        from macos.driver import Desktop, bundle_deck, bundle_desktop
+        from macos.driver import Desktop, bundle_desktop
         from macos.test_desktop_paste import verify_paste
     else:
         from windows.driver import Desktop
@@ -149,9 +149,7 @@ def native(system, cases, build, assets, artifacts):
             paths = binaries(stack, system, build, assets, root)
             if build and system == "Darwin" and case in ("deck-window", "deck-focus"):
                 cli, desktop, deck = paths
-                if case == "deck-focus":
-                    cli, desktop = bundle_desktop(cli, desktop, root)
-                paths = (cli, desktop, bundle_deck(deck, root))
+                paths = bundle_desktop(cli, desktop, deck, root)
             if case == "deck-tray":
                 env = dict(os.environ, CORVID_UI_DECK_BINARY=str(paths[2]))
                 subprocess.run(["cargo", "test", "--locked", "--release", "-p", "corvid-agent-deck-ui",

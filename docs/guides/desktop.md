@@ -525,7 +525,7 @@ flowchart LR
 | SSH client and relay | Carry the interactive TUI and the companion's separate control connection. The control connection uses `corvid control --stdio` directly or through the remote Corvid launcher. | [corvid-client](../../crates/corvid-client/src/lib.rs) |
 | Windows companion | Watches one configured daemon, assigns slots, serves the private named pipe, and verifies local WezTerm registrations before remote focus. | [corvid-companion](../../crates/corvid-companion/src/lib.rs) |
 | Desktop app | Attaches as a writer to the daemon, displays its tabs and split panes, and opens agent panes requested by Corvid Agent Deck. | [corvid-desktop](../../crates/corvid-desktop/src/main.rs) |
-| Corvid Agent Deck | Displays slots and queue, independently watches attention, and owns Windows tray/toasts/settings. Its pairing dialog lists verified local panes. | [corvid-agent-deck](../../plugins/agent-deck/src/main.rs) |
+| Corvid Agent Deck | Displays slots and queue as a Desktop-hosted `ui-surface` plugin, watches attention via `corvid.ai-agents`, and owns Windows tray/toasts/settings. | [corvid-agent-deck](../../plugins/agent-deck/src/main.rs) |
 | Windows CLI and deployment | Expose setup, inspection, diagnosis, and CLI pairing. The deployment scripts package the applications and manage optional login startup. | [CLI](../../crates/corvid-tui/src/cli/companion/mod.rs) · [deployment](../../deploy/windows/) |
 | Wire contract | Defines the bounded Protobuf messages shared by the presentation and control connections. | [corvid.proto](../../crates/corvid-protocol/proto/corvid.proto) |
 
@@ -696,15 +696,10 @@ It watches all workspaces on that host and survives closing the UI or terminal
 client. Reopening a display reads the same controller and slot state.
 On Linux Agent Deck requires `XDG_RUNTIME_DIR`.
 
-Desktop archives include Agent Deck as a built-in feature. For source builds, run
-`cargo build --locked -p corvid-agent-deck-ui` and place the resulting executable
-under `plugins/agent-deck/` next to the Desktop executable. You can also launch
-Deck directly using its configured `--state-dir` and `--socket-dir` on Linux
-or `--pipe-instance` on Windows. The companion must already be running, started
-by Desktop/TUI or explicitly with `corvid companion run`.
-The window uses the workspace GPUI version and connects directly to the private
-Protobuf endpoint. Linux uses the same X11 or XWayland and Vulkan requirements
-as Corvid Desktop.
+Desktop archives include Agent Deck as a built-in Desktop-hosted plugin. For source builds, run
+`cargo build --locked -p corvid-agent-deck-ui -p corvid-ai-agents` so Desktop discovers
+the plugin manifests and executables next to itself or in the workspace. Linux uses
+the same X11 or XWayland and Vulkan requirements as Corvid Desktop.
 
 To stop a monitor,
 use `corvid companion --state-dir STATE --pipe-instance INSTANCE stop` on Windows
@@ -851,7 +846,6 @@ companion process.
 | TUI views | `~/Library/Application Support/Corvid/clients/` |
 | Companion and Desktop views | `~/Library/Application Support/Corvid/companion/` |
 | Script installations | `~/Library/Application Support/Corvid/install/PRODUCT/` |
-| Agent Deck login startup | `~/Library/LaunchAgents/org.corvid.agent-deck.CONTROLLER.plist` |
 
 `CORVID_RUNTIME_DIR`, `--runtime-dir`, and explicit state paths remain available.
 Socket paths must fit Darwin's Unix socket limit, and runtime directories require
@@ -877,11 +871,11 @@ it, or right-click for settings and quit. The panel follows the system appearanc
 uses Liquid Glass on macOS 26 and later and the popover material on macOS 15,
 and uses a solid system background when Reduce Transparency is enabled.
 See **Deck status** in the expanded **Notifications** view for connection and
-action messages. Agent Deck supports native notifications and an opt-in login
-LaunchAgent. Notification permission is controlled in System Settings.
+action messages. Agent Deck runs as a Desktop-hosted plugin and supports native
+notifications. Notification permission is controlled in System Settings.
 Click actions are scoped to notices held by the live process and go through the
 existing run/binding fences. Notifications from an exited instance cannot select
-a different run. Login startup recomputes the boot-scoped socket directory.
+a different run.
 
 ## Build and validate
 

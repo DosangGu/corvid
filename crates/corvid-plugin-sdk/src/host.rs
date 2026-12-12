@@ -39,6 +39,7 @@ const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const EVENT_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
+type ReadyInfo = (Vec<PluginPermission>, bool, Option<u32>);
 
 enum Outbound {
     Rpc { body: Body, reply: ReplyTx<Body> },
@@ -50,6 +51,7 @@ pub struct HostClient {
     plugin_id: String,
     granted: Vec<PluginPermission>,
     supports_service_bus: bool,
+    host_pid: Option<u32>,
     tx: async_channel::Sender<Outbound>,
 }
 
@@ -122,8 +124,7 @@ impl HostClient {
         let (cmd_tx, cmd_rx) = async_channel::bounded::<Outbound>(32);
         let (stage_tx, stage_rx) = async_channel::bounded::<HostEvent>(256);
         let (event_tx, event_rx) = async_channel::bounded::<HostEvent>(64);
-        let (ready_tx, ready_rx) =
-            async_channel::bounded::<Result<(Vec<PluginPermission>, bool), SdkError>>(1);
+        let (ready_tx, ready_rx) = async_channel::bounded::<Result<ReadyInfo, SdkError>>(1);
 
         corvid_async::task::worker("corvid-sdk-host", move |runtime| {
             runtime.block_on(async move {
@@ -163,13 +164,14 @@ impl HostClient {
         })
         .map_err(|e| SdkError::Connection(e.to_string()))?;
 
-        let (granted, supports_service_bus) =
+        let (granted, supports_service_bus, host_pid) =
             ready_rx.recv_blocking().map_err(|_| SdkError::Closed)??;
         Ok((
             Self {
                 plugin_id: plugin_id_owned,
                 granted,
                 supports_service_bus,
+                host_pid,
                 tx: cmd_tx,
             },
             HostEventReceiver { rx: event_rx },
@@ -182,6 +184,11 @@ impl HostClient {
 
     pub fn supports_service_bus(&self) -> bool {
         self.supports_service_bus
+    }
+
+    /// OS process ID of the connected ExtensionHost peer, when authenticated by the local transport.
+    pub fn host_pid(&self) -> Option<u32> {
+        self.host_pid
     }
 
     fn call_rpc_sync<T>(
@@ -1137,7 +1144,7 @@ async fn run_host_session(
     cmd_rx: async_channel::Receiver<Outbound>,
     event_tx: async_channel::Sender<HostEvent>,
     event_rx: async_channel::Receiver<HostEvent>,
-    ready_tx: &async_channel::Sender<Result<(Vec<PluginPermission>, bool), SdkError>>,
+    ready_tx: &async_channel::Sender<Result<ReadyInfo, SdkError>>,
 ) -> Result<(), SdkError> {
     let stream = corvid_protocol::local::connect_runtime(
         runtime_dir,
@@ -1145,6 +1152,7 @@ async fn run_host_session(
     )
     .await
     .map_err(|e| SdkError::Connection(e.to_string()))?;
+    let host_pid = corvid_protocol::local::client_peer_pid(&stream).ok();
     let (read, write) = stream.split();
     let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
         .await
@@ -1215,7 +1223,9 @@ async fn run_host_session(
         .capabilities
         .iter()
         .any(|c| c == EXTENSION_SERVICE_BUS_CAPABILITY);
-    let _ = ready_tx.send(Ok((granted, supports_service_bus))).await;
+    let _ = ready_tx
+        .send(Ok((granted, supports_service_bus, host_pid)))
+        .await;
 
     // Dedicated reader task so CompioFrameReader is never cancelled mid-frame by select!.
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(16);

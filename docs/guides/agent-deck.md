@@ -34,64 +34,21 @@ this pass.
 
 ## Launch and lifetime
 
-Open **Agents** in the top bar (or **Settings → Agents → Open Agents**)
-in Desktop. Build source installations with
-`cargo build --locked -p corvid-agent-deck-ui`; Desktop finds the binary beside itself
-or in `plugins/agent-deck/` in an installed package. Direct launches discover
-existing monitored hosts in the default companion state directory. Use
-`--state-dir` to open another Desktop profile. Passing a host scope from
-that profile routes to the same Deck. Its saved presentation address is used
-by default.
+Open **Agents** in the top bar, via **Command Palette → Agents**, or in
+**Settings → Agents → Open Agents** inside Desktop. Build source installations
+with `cargo build --locked -p corvid-agent-deck-ui`; Desktop discovers
+`corvid.agent-deck` from `plugins/agent-deck/` beside itself or in the workspace.
+Agent Deck runs strictly as a Desktop-hosted `ui-surface` plugin supervised by
+`corvid-extension-host` (consuming `ai.agents.v1` from `corvid.ai-agents`) and
+exits when Desktop retires the plugin or closes. Focus activation uses the host
+OS PID supplied over the private ExtensionHost IPC session (`host_pid`).
 
-A Desktop profile shares one Agent Deck across its workspace windows and
-configured hosts. Opening Agents from another host reactivates that Deck. The
-profile saves the companion identity used for the Deck's private activation
-endpoint and preferences. Each host keeps its own monitor and slots. The
-Deck watches and displays alerts from all recognized local and remote hosts.
+During the 2026-11-12 Linux Xvfb pass, checks verified the Settings → Agents page,
+reactivating the Agents window from Settings and the toolbar, Notifications &
+settings, and unchanged terminal dimensions.
 
-The private named pipe on Windows or private Unix socket on Linux and macOS
-carries bounded Protobuf activation and Desktop focus requests. Host and
-controller identity and the connection generation are checked. The OS
-supplies the registering Desktop peer's process ID. Closing or switching
-Desktop retires its focus registration. Other hosts use their exact Desktop
-focus endpoints. On Linux and macOS, update and Desktop startup keep one
-running Deck per profile and retire the other Decks from older installations.
-On Windows, quit any extra instances once to use the shared launch path.
-
-On Windows, starting an updated Desktop checks the running Decks in its saved
-controller scopes, including hidden tray instances. It replaces an older Deck
-with the bundled executable and retains whether its window was visible. Opening
-Agents or launching Deck directly performs the same version check. Equal or
-newer Deck versions are reused; a stopped Deck is not started by the startup
-check. Replacement uses the existing GPUI quit loop, waits for process exit, and
-then reopens the same state directory, preserving controller identity, slots,
-window preferences, notification settings, and history. It also handles older
-Deck releases that have no lifecycle IPC. Failure to exit is reported without
-force-killing the process.
-
-Linux and macOS also refresh running Decks on Desktop startup, when opening
-Agents, or when launching a newer Deck directly. They reuse a version that is
-already current and leave stopped scopes alone during the startup check.
-The private Deck endpoint reports its version and accepts a scoped retirement
-request. A replacement waits on the old instance lock and reuses the saved
-controller state. macOS retains whether the AppKit panel was open. For older
-Linux builds, the launcher checks the running executable's version and uses
-a kernel process handle to signal that exact process. For older macOS builds
-without version reporting, AppKit requests termination of the verified Deck
-process. The daemon and companion stay running.
-
-Windows lifecycle qualification on 2026-11-16 replaced a published v0.1.4 GPUI
-Deck with a local build in an isolated controller scope. The old process exited,
-the replacement accepted a connection, and controller identity was unchanged.
-The automated native fixture covers hidden and visible windows, equal/newer
-version reuse, concurrent refresh and activation, saved settings, and host
-isolation. This qualification does not exercise mouse dragging.
-
-Desktop/TUI start the separate companion service automatically. Deck only
-subscribes to it. Quitting Deck does not kill that shared companion or any
-daemon, terminal, or agent. Existing Board
-state paths under `slot-board/` are deliberately retained, preserving controller
-identity, slots, and pins across the rename.
+The companion stores controller state under `slot-board/` while plugin-local
+UI preferences live under `CORVID_PLUGIN_DATA_DIR` (`plugin-data/corvid.agent-deck/`).
 
 | Windows action | Result |
 | --- | --- |
@@ -102,15 +59,14 @@ identity, slots, and pins across the rename.
 | Open tray menu | Reopen the previous Deck view, open notifications/settings, pause/resume, or quit. |
 | Click an agent notification | Bring the main Agent Deck grid forward. |
 | Click a batch or test notification | Open Notifications and settings. |
-| Choose Quit | Exit Deck and clear its Windows notification-center entries. |
-| Enable Start at login | Create a per-user background-launch shortcut. A pinned deck opens without taking focus. An unpinned deck starts hidden. Login startup defaults to off. |
+| Choose Quit | Exit the hosted Agent Deck plugin process and clear its Windows notification-center entries until Desktop reopens Agents. |
 
 If native tray setup fails, the window stays available and closing it exits.
-Windows uses an AppUserModelID per controller, a Start Menu shortcut, native WinRT
-toasts, executable/shortcut icons, and Shell tray integration. Explorer restart
-reinstalls the tray icon. Notification activation is handled while Deck is running;
-activation after process exit is not supported. Disable login startup in Deck
-before removing an installation.
+Windows reuses Corvid Desktop's `Corvid.Desktop` AppUserModelID for native WinRT
+toasts, executable icons, and Shell tray integration without creating separate
+Agent Deck Start Menu or login-startup `.lnk` shortcuts. Explorer restart
+reinstalls the tray icon. Notification activation is handled while Agent Deck is
+running; activation after process exit is not supported.
 
 Linux currently sends notifications through `notify-send` when available. It has
 no tray, login-startup backend, notification click callbacks, or Deck sound
@@ -120,8 +76,8 @@ On macOS, click the menu bar icon to open the Deck below it. Click it again,
 click outside the panel, or press Escape to dismiss it. Right-click the icon for
 notification settings, pause/resume, and quit. The panel can switch between the
 mini grid and expanded views, and monitoring continues while it is dismissed.
-Login startup shows only the menu bar icon. See the [macOS guide](../guides/desktop.md#macos)
-for installation and notification permissions.
+See the [macOS guide](../guides/desktop.md#macos) for installation and
+notification permissions.
 
 ## Deck layouts
 

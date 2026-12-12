@@ -9,20 +9,13 @@ impl DeckView {
     pub(super) fn focus_action(
         &self,
         snapshot: &Arc<Snapshot>,
-        slot: Option<&PresentedSlot>,
+        _slot: Option<&PresentedSlot>,
         run: Option<&PresentedRun>,
     ) -> Option<FocusAction> {
         if !self.ready(snapshot) {
             return None;
         }
         let run = run?;
-        if snapshot.host == self.session.catalog.current_host
-            && !self.session.background.desktop.connected()
-            && let (Some(slot), Some(binding)) = (slot, &self.binding)
-            && let Some(body) = snapshot.focus(slot, binding)
-        {
-            return Some(FocusAction::Companion(snapshot.clone(), Box::new(body)));
-        }
         let key = snapshot.live_key(run)?;
         snapshot.desktop_run_target(key)?;
         Some(FocusAction::Desktop(snapshot.clone(), key.clone()))

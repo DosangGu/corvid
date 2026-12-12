@@ -87,6 +87,7 @@ pub enum ExtensionHostEvent {
         remote_epoch: Uuid,
         agent_run_id: Option<Uuid>,
         pane_id: Option<Uuid>,
+        peer_pid: Option<u32>,
     },
     LauncherPresented(PluginLauncherState),
     SessionRestoreRequested(SessionRestoreRequest),
