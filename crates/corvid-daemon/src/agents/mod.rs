@@ -37,16 +37,6 @@ impl Agents {
         self.osc.provider_id_for_terminal(terminal_id)
     }
 
-    pub(crate) fn record_session_id(
-        &mut self,
-        terminal_id: Uuid,
-        location: Location,
-        provider_id: Option<ProviderId>,
-        session_id: Option<String>,
-    ) -> bool {
-        self.osc
-            .record_session_id(terminal_id, location, provider_id, session_id)
-    }
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
         self.osc.pending_input_panes().collect()
     }

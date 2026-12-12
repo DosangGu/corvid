@@ -79,9 +79,12 @@ ESC ] 7577 ; pid=<pid>:time=<unix>:argv=<b64_arg0>,<b64_arg1>:cwd=<b64_cwd>:mac=
 - Verified natively in `corvid-vt` (`SHA-256(head + ":" + token)`, ±60 s and
   per-PID monotonic `time`) and checked in `corvid-daemon` (same UID, local
   non-remote `OSC 3008` context, process-tree ancestor ownership).
-- Takes priority over Tier 1 `OSC 7501 session=` / `SetUserVar=corvid_session_id`
-  template resume; an authenticated `clear=1` leaving no active 7577 records on
-  the pane clears both `OSC 7577` and `SavedSession` metadata.
+- Sole native daemon resume & startup auto-restore mechanism in `corvidd`; an
+  authenticated `clear=1` leaving no active 7577 records clears the daemon's
+  persisted resume record (and `corvid.ai-agents` clears any plugin-side
+  `SavedSession` for that pane as well). AI-agent-specific `OSC 7501 session=`
+  / `SetUserVar` `SavedSession` tracking and provider `resume_args` templates live
+  in the bundled `corvid.ai-agents` plugin rather than `corvidd`.
 - Raw `argv` and `OSC7577_TOKEN` never cross into snapshots, Hub, or plugins;
   only sanitized `ProgramResumeInfo` summaries are projected. See
   [Native OSC Policy & OSC 7577](../architecture/osc-policy.md) for the full

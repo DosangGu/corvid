@@ -6,9 +6,9 @@ use uuid::Uuid;
 use crate::runtime::executor::{self, Task};
 use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
-use corvid_core::agent::{AgentSessionKey, Provider, ProviderId, valid_session_id};
+use corvid_core::agent::ProviderId;
 use corvid_core::layout::Layout;
-use corvid_core::layout::{CwdObservation, Location};
+use corvid_core::layout::Location;
 use corvid_protocol::wire::{HistoricalRun, ProgramResumeInfo, ProgramStatus};
 use serde::{Deserialize, Serialize};
 
@@ -43,8 +43,6 @@ struct LegacyLayout {
 struct Stored {
     layout: Arc<Layout>,
     history: Arc<History>,
-    #[serde(default)]
-    resumes: Arc<BTreeMap<Uuid, SavedSession>>,
     #[serde(default, skip_serializing_if = "is_empty_program_resumes")]
     program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
     #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
@@ -134,67 +132,11 @@ fn sanitize_bounded_display(value: &str, max_bytes: usize) -> String {
     cleaned[..end].to_owned()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct SavedSession {
-    pub(crate) key: AgentSessionKey,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_id: Option<ProviderId>,
-    pub(crate) cwd: Option<CwdObservation>,
-    pub(crate) verified: bool,
-}
-
-impl SavedSession {
-    pub(crate) fn resolved_provider_id(&self) -> ProviderId {
-        self.provider_id
-            .clone()
-            .unwrap_or_else(|| ProviderId::from_provider(self.key.provider))
-    }
-
-    pub(crate) fn summary(
-        &self,
-        providers: &crate::agents::provider_registry::ProviderRegistry,
-    ) -> Option<ProgramResumeInfo> {
-        if !self.verified || !self.key.has_valid_id() {
-            return None;
-        }
-        let provider_id = self.resolved_provider_id();
-        if !providers.supports_resume(&provider_id) {
-            return None;
-        }
-        let program = providers
-            .launch_program(&provider_id)
-            .unwrap_or(provider_id.as_str());
-        let program = sanitize_bounded_display(program, 128);
-        if program.is_empty() {
-            return None;
-        }
-        let cwd = self
-            .cwd
-            .as_ref()
-            .and_then(|cwd| crate::runtime::platform::decode_os_string(&cwd.path))
-            .and_then(|os| os.into_string().ok())
-            .map(|path| sanitize_bounded_display(&path, 1024))
-            .filter(|path| !path.is_empty());
-        Some(ProgramResumeInfo {
-            program,
-            cwd,
-            reported_unix_secs: self
-                .cwd
-                .as_ref()
-                .map_or(0, |cwd| cwd.observed_unix_ms / 1000),
-            provider_id: Some(provider_id.as_str().to_owned()),
-            arg_count: 0,
-            osc_7577: false,
-        })
-    }
-}
-
 impl Stored {
     fn from_layout(layout: Layout) -> Self {
         Self {
             layout: Arc::new(layout),
             history: Arc::new(History::default()),
-            resumes: Arc::default(),
             program_resumes: Arc::default(),
             auto_restore_guards: Arc::default(),
         }
@@ -203,7 +145,6 @@ impl Stored {
     fn same_revision(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.layout, &other.layout)
             && Arc::ptr_eq(&self.history, &other.history)
-            && Arc::ptr_eq(&self.resumes, &other.resumes)
             && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
             && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
     }
@@ -293,10 +234,6 @@ pub(crate) struct MetadataUpdates(
 );
 
 impl MetadataUpdates {
-    pub(crate) fn saved_session(&self, pane: Uuid) -> Option<SavedSession> {
-        self.0.borrow().resumes.get(&pane).cloned()
-    }
-
     pub(crate) fn saved_program_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
         self.0.borrow().program_resumes.get(&pane).cloned()
     }
@@ -370,33 +307,15 @@ impl MetadataUpdates {
     pub(crate) fn clear_program_resume(&self, pane: Uuid) -> bool {
         let mut changed = false;
         self.0.send_if_modified(|stored| {
-            if !stored.program_resumes.contains_key(&pane) {
-                return false;
-            }
-            Arc::make_mut(&mut stored.program_resumes).remove(&pane);
-            changed = true;
-            true
-        });
-        changed
-    }
-
-    /// Clears both OSC 7577 `program_resumes` and template `SavedSession` for `pane`
-    /// when an authenticated `OSC 7577` `clear=1` indicates an intentional exit.
-    pub(crate) fn clear_pane_resume_records(&self, pane: Uuid) -> bool {
-        let mut changed = false;
-        self.0.send_if_modified(|stored| {
             let had_7577 = stored.program_resumes.contains_key(&pane);
-            let had_session = stored.resumes.contains_key(&pane);
-            if !had_7577 && !had_session {
+            let had_guard = stored.auto_restore_guards.contains_key(&pane);
+            if !had_7577 && !had_guard {
                 return false;
             }
             if had_7577 {
                 Arc::make_mut(&mut stored.program_resumes).remove(&pane);
             }
-            if had_session {
-                Arc::make_mut(&mut stored.resumes).remove(&pane);
-            }
-            if stored.auto_restore_guards.contains_key(&pane) {
+            if had_guard {
                 Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
             }
             changed = true;
@@ -405,92 +324,15 @@ impl MetadataUpdates {
         changed
     }
 
-    pub(crate) fn pane_resume_summaries(
-        &self,
-        providers: &crate::agents::provider_registry::ProviderRegistry,
-    ) -> HashMap<Uuid, ProgramResumeInfo> {
+    pub(crate) fn pane_resume_summaries(&self) -> HashMap<Uuid, ProgramResumeInfo> {
         let stored = self.0.borrow();
         let mut summaries = HashMap::new();
-        for (&pane, session) in stored.resumes.iter() {
-            if let Some(info) = session.summary(providers) {
-                summaries.insert(pane, info);
-            }
-        }
         for (&pane, resume) in stored.program_resumes.iter() {
             if resume.matches_current_user() && !resume.argv.is_empty() {
                 summaries.insert(pane, resume.summary());
             }
         }
         summaries
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_session(&self, location: Location, key: Option<AgentSessionKey>) {
-        let mapped = key.map(|key| {
-            let provider_id = ProviderId::from_provider(key.provider);
-            (provider_id, key.provider_session_id)
-        });
-        self.observe_provider_session(location, mapped);
-    }
-
-    pub(crate) fn observe_provider_session(
-        &self,
-        location: Location,
-        session: Option<(ProviderId, String)>,
-    ) {
-        self.0.send_if_modified(|stored| {
-            if !stored.layout.contains(location) {
-                return false;
-            }
-            let previous = stored.resumes.get(&location.pane);
-            let next = match session.filter(|(_, id)| valid_session_id(id)) {
-                Some((provider_id, provider_session_id)) => {
-                    let key = AgentSessionKey {
-                        provider: provider_id
-                            .into_known_provider()
-                            .unwrap_or(Provider::Terminal),
-                        provider_session_id,
-                    };
-                    SavedSession {
-                        key,
-                        provider_id: Some(provider_id),
-                        cwd: stored.layout.last_cwd(location).cloned(),
-                        verified: true,
-                    }
-                }
-                None => match previous {
-                    Some(saved) if saved.verified => SavedSession {
-                        verified: false,
-                        ..saved.clone()
-                    },
-                    _ => return false,
-                },
-            };
-            if previous == Some(&next) {
-                return false;
-            }
-            let is_verified = next.verified;
-            Arc::make_mut(&mut stored.resumes).insert(location.pane, next);
-            if is_verified && stored.auto_restore_guards.contains_key(&location.pane) {
-                Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
-            }
-            true
-        });
-    }
-
-    pub(crate) fn refresh_saved_session_cwd(&self, location: Location, cwd: CwdObservation) {
-        self.0.send_if_modified(|stored| {
-            let Some(previous) = stored.resumes.get(&location.pane) else {
-                return false;
-            };
-            if !previous.verified || previous.cwd.as_ref() == Some(&cwd) {
-                return false;
-            }
-            let mut updated = previous.clone();
-            updated.cwd = Some(cwd);
-            Arc::make_mut(&mut stored.resumes).insert(location.pane, updated);
-            true
-        });
     }
 
     fn new(updates: watch::Sender<Stored>, flush: async_channel::Sender<()>) -> Self {
@@ -632,9 +474,6 @@ impl MetadataUpdates {
                 changed = true;
                 let panes: std::collections::HashSet<_> =
                     layout.locations().map(|location| location.pane).collect();
-                if stored.resumes.keys().any(|pane| !panes.contains(pane)) {
-                    Arc::make_mut(&mut stored.resumes).retain(|pane, _| panes.contains(pane));
-                }
                 if stored
                     .program_resumes
                     .keys()
@@ -878,9 +717,6 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
         ),
     };
     let stored = stored.map(|mut stored| {
-        if version.schema_version < 5 {
-            stored.resumes = Arc::default();
-        }
         if version.schema_version < 4 {
             for workspace in &mut Arc::make_mut(&mut stored.layout).workspaces {
                 for tab in &mut workspace.tabs {
@@ -899,7 +735,7 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
         Ok(stored)
             if stored.layout.validate().is_ok()
                 && stored.history.validate()
-                && valid_resumes(&stored) =>
+                && valid_program_resumes(&stored) =>
         {
             Ok(Candidate::Valid(stored, bytes))
         }
@@ -909,7 +745,10 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
 
 fn encode(stored: &Stored) -> Result<Vec<u8>> {
     stored.layout.validate()?;
-    ensure!(valid_resumes(stored), "invalid saved agent sessions");
+    ensure!(
+        valid_program_resumes(stored),
+        "invalid saved program resume records"
+    );
     let mut bytes = serde_json::to_vec(&Save {
         schema_version: SCHEMA_VERSION,
         stored,
@@ -922,109 +761,108 @@ fn encode(stored: &Stored) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn valid_resumes(stored: &Stored) -> bool {
+fn valid_program_resumes(stored: &Stored) -> bool {
     let panes: std::collections::HashSet<_> = stored
         .layout
         .locations()
         .map(|location| location.pane)
         .collect();
-    stored.resumes.iter().all(|(pane, saved)| {
+    stored.program_resumes.iter().all(|(pane, resume)| {
         panes.contains(pane)
-            && saved.key.has_valid_id()
-            && saved.cwd.as_ref().is_none_or(|cwd| {
-                !cwd.path.is_empty() && cwd.path.len() <= 4096 && !cwd.path.contains(&0)
-            })
+            && !resume.argv.is_empty()
+            && resume.argv.len() <= corvid_vt::MAX_PROGRAM_RESUME_ARGV
+            && !resume
+                .argv
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_core::agent::Provider;
     use corvid_core::layout::CloseTarget;
 
-    fn key(id: &str) -> AgentSessionKey {
-        AgentSessionKey {
-            provider: Provider::Claude,
-            provider_session_id: id.into(),
+    fn sample_resume(program: &str) -> SavedProgramResume {
+        SavedProgramResume {
+            argv: vec![program.to_owned(), "--continue".to_owned()],
+            cwd: Some("/tmp".to_owned()),
+            cwd_required: true,
+            owner_uid: None,
+            reported_unix_secs: 1_795_543_200,
+            provider_id: None,
         }
     }
 
     #[test]
-    fn saved_sessions_follow_pane_identity_and_are_removed_with_the_pane() {
+    fn program_resumes_follow_pane_identity_and_are_removed_with_the_pane() {
         let mut layout = Layout::empty_terminal();
         let first = layout.primary().unwrap();
         let second = layout.add_tab(first.workspace, "Second".into()).unwrap();
         let metadata = MetadataUpdates::in_memory(layout);
-        metadata.observe_session(first, Some(key("first")));
-        metadata.observe_session(second, Some(key("second")));
-        metadata.observe_session(first, Some(key("switched")));
+        metadata.observe_program_resume(first, Some(sample_resume("/usr/bin/claude")));
+        metadata.observe_program_resume(second, Some(sample_resume("/usr/bin/codex")));
         assert_eq!(
-            metadata.saved_session(first.pane).unwrap().key,
-            key("switched")
+            metadata.saved_program_resume(first.pane).unwrap().argv[0],
+            "/usr/bin/claude"
         );
         assert_eq!(
-            metadata.saved_session(second.pane).unwrap().key,
-            key("second")
+            metadata.saved_program_resume(second.pane).unwrap().argv[0],
+            "/usr/bin/codex"
         );
-        metadata.observe_session(first, None);
-        assert!(!metadata.saved_session(first.pane).unwrap().verified);
+
         let mut layout = metadata.layout();
         Arc::make_mut(&mut layout)
             .close(CloseTarget::Pane(first))
             .unwrap();
         metadata.update(Some(layout), std::iter::empty());
-        assert!(metadata.saved_session(first.pane).is_none());
-        assert!(metadata.saved_session(second.pane).is_some());
-        // A late event from a deleted pane cannot recreate its resume entry.
-        metadata.observe_session(first, Some(key("late")));
-        assert!(metadata.saved_session(first.pane).is_none());
+        assert!(metadata.saved_program_resume(first.pane).is_none());
+        assert!(metadata.saved_program_resume(second.pane).is_some());
+        // Late event for removed pane cannot recreate its resume entry.
+        metadata.observe_program_resume(first, Some(sample_resume("/usr/bin/late")));
+        assert!(metadata.saved_program_resume(first.pane).is_none());
     }
 
     #[test]
-    fn custom_provider_session_roundtrips_and_refreshes_cwd() {
+    fn legacy_state_with_resumes_key_loads_cleanly_and_drops_resumes_on_save() {
         let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
         let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
-        let mut layout = Layout::empty_terminal();
+        let layout = Layout::empty_terminal();
         let pane = layout.primary().unwrap();
-        let initial_cwd = CwdObservation {
-            path: root.path().as_os_str().as_encoded_bytes().to_vec(),
-            source: corvid_core::layout::CwdSource::LaunchDirectory,
-            observed_unix_ms: 1,
-        };
-        layout.record_cwd(pane, initial_cwd.clone()).unwrap();
-        let metadata = MetadataUpdates::in_memory(layout);
-        let aider = ProviderId::parse("aider").unwrap();
-        metadata.observe_provider_session(pane, Some((aider.clone(), "ses_custom_1".into())));
+        let mut stored = Stored::from_layout(layout);
+        Arc::make_mut(&mut stored.program_resumes)
+            .insert(pane.pane, sample_resume("/usr/bin/claude"));
 
-        let updated_dir = root.path().join("sub");
-        std::fs::create_dir_all(&updated_dir).unwrap();
-        let updated_cwd = CwdObservation {
-            path: updated_dir.as_os_str().as_encoded_bytes().to_vec(),
-            source: corvid_core::layout::CwdSource::ProcessDirectory,
-            observed_unix_ms: 2,
-        };
-        metadata.refresh_saved_session_cwd(pane, updated_cwd.clone());
-
-        let saved = metadata.saved_session(pane.pane).unwrap();
-        assert_eq!(saved.resolved_provider_id(), aider);
-        assert_eq!(saved.key.provider_session_id, "ses_custom_1");
-        assert_eq!(saved.cwd, Some(updated_cwd.clone()));
-        assert!(saved.verified);
-
-        let bytes = serde_json::to_vec(&Save {
+        let mut legacy = serde_json::to_value(Save {
             schema_version: SCHEMA_VERSION,
-            stored: &metadata.0.borrow(),
+            stored: &stored,
         })
         .unwrap();
+        legacy["resumes"] = serde_json::json!({
+            pane.pane.to_string(): {
+                "key": {
+                    "provider": "claude",
+                    "provider_session_id": "ses_legacy_ignored"
+                },
+                "provider_id": "claude",
+                "cwd": null,
+                "verified": true
+            }
+        });
+        let bytes = serde_json::to_vec(&legacy).unwrap();
         directory.replace_private_file(STATE, &bytes).unwrap();
+
         let Candidate::Valid(reloaded, _) = read(&directory, STATE).unwrap() else {
-            panic!("reloaded state rejected")
+            panic!("legacy state.json with resumes key should load cleanly")
         };
-        let reloaded_saved = reloaded.resumes.get(&pane.pane).unwrap();
-        assert_eq!(reloaded_saved.resolved_provider_id(), aider);
-        assert_eq!(reloaded_saved.key.provider_session_id, "ses_custom_1");
-        assert_eq!(reloaded_saved.cwd, Some(updated_cwd));
+        assert_eq!(
+            reloaded.program_resumes.get(&pane.pane),
+            Some(&sample_resume("/usr/bin/claude"))
+        );
+
+        let re_encoded = encode(&reloaded).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&re_encoded).unwrap();
+        assert!(value.get("resumes").is_none());
     }
 
     #[test]
@@ -1040,7 +878,7 @@ mod tests {
             let Candidate::Valid(stored, _) = read(&directory, STATE).unwrap() else {
                 panic!("legacy state rejected")
             };
-            assert!(stored.resumes.is_empty());
+            assert!(stored.program_resumes.is_empty());
             assert!(stored.layout.primary().is_some());
         }
         let bytes = br#"{"schema_version":99,"future":true}"#;

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionReason, HostConnection, HostInfo,
     HubEvent, ProgramResumeSummary, TerminalInfo,
@@ -8,7 +9,8 @@ use corvid_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::providers::ProviderCatalog;
+use crate::providers::{ProviderCatalog, ResolvedResumeSpec};
+use crate::sessions::{SavedSessionRecord, SavedSessionStore, sanitize_bounded_display};
 
 pub const TOPIC_AGENTS_UPDATED: &str = "agents.updated";
 
@@ -89,6 +91,29 @@ pub struct ResumableSessionEntry {
     pub pane_title: Option<String>,
     pub is_live: bool,
     pub resume: ProgramResumeSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedPaneResume {
+    Osc7577 {
+        host_id: Uuid,
+        workspace_id: Uuid,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        resume: ProgramResumeSummary,
+    },
+    SavedSession {
+        host_id: Uuid,
+        workspace_id: Uuid,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        spec: ResolvedResumeSpec,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,22 +293,12 @@ pub struct AgentStateEngine {
     terminals: BTreeMap<(Uuid, Uuid, Uuid), TerminalInfo>,
     pinned: Vec<AgentKey>,
     claims: NotificationClaimStore,
+    saved_sessions: SavedSessionStore,
 }
 
 const MAX_PINNED_AGENTS: usize = 256;
 const MAX_SESSION_TITLE_BYTES: usize = 256;
 const AGENT_SNAPSHOT_BUDGET_BYTES: usize = 60 * 1024;
-
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input[..end].to_owned()
-}
 
 impl AgentStateEngine {
     pub fn reset(&mut self) {
@@ -292,9 +307,36 @@ impl AgentStateEngine {
         self.attention.clear();
         self.terminals.clear();
         self.pinned.clear();
+        self.saved_sessions.clear_live_tracking();
+    }
+
+    pub fn load_saved_sessions(&mut self, bytes: &[u8]) -> bool {
+        self.saved_sessions.load_json_bytes(bytes)
+    }
+
+    pub fn take_saved_sessions_if_dirty(&mut self) -> Option<Vec<u8>> {
+        self.saved_sessions.take_dirty_json_bytes()
+    }
+
+    pub fn saved_sessions(&self, host_id: Option<Uuid>) -> Vec<SavedSessionRecord> {
+        self.saved_sessions.all(host_id)
+    }
+
+    pub fn forget_saved_session(&mut self, host_id: Uuid, pane_id: Uuid) -> bool {
+        self.saved_sessions.forget(host_id, pane_id)
     }
 
     pub fn apply_hub_events(&mut self, events: &[HubEvent]) -> bool {
+        let catalog = ProviderCatalog::builtin();
+        self.apply_hub_events_with_catalog(events, &catalog, now_unix_ms() / 1000)
+    }
+
+    pub fn apply_hub_events_with_catalog(
+        &mut self,
+        events: &[HubEvent],
+        catalog: &ProviderCatalog,
+        now_unix_secs: u64,
+    ) -> bool {
         let mut changed = false;
         for event in events {
             match event {
@@ -351,25 +393,77 @@ impl AgentStateEngine {
                         self.terminals.insert(k, term.clone());
                         changed = true;
                     }
+                    let host_label = self
+                        .hosts
+                        .get(&term.key.host_id)
+                        .map(|host| host.label.as_str());
+                    changed |= self.saved_sessions.observe_terminal(
+                        term,
+                        host_label,
+                        catalog,
+                        now_unix_secs,
+                    );
                 }
                 HubEvent::TerminalRemoved { key } => {
                     let k = (key.host_id, key.epoch, key.pane_id);
                     if self.terminals.remove(&k).is_some() {
                         changed = true;
                     }
+                    self.saved_sessions
+                        .observe_terminal_removed(key.host_id, key.pane_id);
                 }
             }
         }
         changed
     }
 
-    pub fn resumable_sessions(&self) -> Vec<ResumableSessionEntry> {
-        let mut sessions: Vec<ResumableSessionEntry> = self
-            .terminals
+    fn terminal_for_pane(&self, host_id: Uuid, pane_id: Uuid) -> Option<&TerminalInfo> {
+        let preferred_epoch = self.hosts.get(&host_id).and_then(|host| host.epoch);
+        if let Some(epoch) = preferred_epoch
+            && let Some(term) = self.terminals.get(&(host_id, epoch, pane_id))
+        {
+            return Some(term);
+        }
+        self.terminals
             .values()
-            .filter_map(|term| {
-                let resume = term.program_resume.clone()?;
-                Some(ResumableSessionEntry {
+            .find(|term| term.key.host_id == host_id && term.key.pane_id == pane_id)
+    }
+
+    pub fn resumable_sessions(&self, catalog: &ProviderCatalog) -> Vec<ResumableSessionEntry> {
+        let mut sessions = Vec::new();
+        let mut osc7577_panes = BTreeSet::new();
+
+        for term in self.terminals.values() {
+            let Some(resume) = term.program_resume.clone() else {
+                continue;
+            };
+            osc7577_panes.insert((term.key.host_id, term.key.pane_id));
+            sessions.push(ResumableSessionEntry {
+                host_id: term.key.host_id,
+                epoch: term.key.epoch,
+                workspace_id: term.workspace_id,
+                tab_id: term.tab_id,
+                pane_id: term.key.pane_id,
+                terminal_id: term.terminal_id,
+                pane_title: term
+                    .pane_title
+                    .as_deref()
+                    .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
+                is_live: term.is_live,
+                resume,
+                session_id: None,
+            });
+        }
+
+        for record in self.saved_sessions.all(None) {
+            if osc7577_panes.contains(&(record.host_id, record.pane_id)) {
+                continue;
+            }
+            let Some(resume) = record.summary(catalog) else {
+                continue;
+            };
+            if let Some(term) = self.terminal_for_pane(record.host_id, record.pane_id) {
+                sessions.push(ResumableSessionEntry {
                     host_id: term.key.host_id,
                     epoch: term.key.epoch,
                     workspace_id: term.workspace_id,
@@ -379,12 +473,35 @@ impl AgentStateEngine {
                     pane_title: term
                         .pane_title
                         .as_deref()
-                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
+                        .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
                     is_live: term.is_live,
                     resume,
-                })
-            })
-            .collect();
+                    session_id: Some(record.session_id),
+                });
+            } else {
+                let epoch = self
+                    .hosts
+                    .get(&record.host_id)
+                    .and_then(|host| host.epoch)
+                    .unwrap_or(record.last_epoch);
+                sessions.push(ResumableSessionEntry {
+                    host_id: record.host_id,
+                    epoch,
+                    workspace_id: record.workspace_id,
+                    tab_id: record.tab_id,
+                    pane_id: record.pane_id,
+                    terminal_id: None,
+                    pane_title: record
+                        .pane_title
+                        .as_deref()
+                        .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
+                    is_live: false,
+                    resume,
+                    session_id: Some(record.session_id),
+                });
+            }
+        }
+
         sessions.sort_by(|a, b| {
             a.host_id
                 .cmp(&b.host_id)
@@ -393,6 +510,52 @@ impl AgentStateEngine {
                 .then_with(|| a.pane_id.cmp(&b.pane_id))
         });
         sessions
+    }
+
+    pub fn resolve_pane_resume(
+        &self,
+        host_id: Uuid,
+        pane_id: Uuid,
+        catalog: &ProviderCatalog,
+    ) -> Result<ResolvedPaneResume, (&'static str, String)> {
+        if let Some(term) = self.terminal_for_pane(host_id, pane_id)
+            && let Some(resume) = term.program_resume.as_ref().filter(|r| r.osc_7577)
+        {
+            return Ok(ResolvedPaneResume::Osc7577 {
+                host_id: term.key.host_id,
+                workspace_id: term.workspace_id,
+                tab_id: term.tab_id,
+                pane_id: term.key.pane_id,
+                resume: resume.clone(),
+            });
+        }
+        let Some(record) = self.saved_sessions.get(host_id, pane_id) else {
+            return Err((
+                "NotFound",
+                "no resumable session recorded for this pane".to_owned(),
+            ));
+        };
+        if !record.verified {
+            return Err((
+                "SessionUnverified",
+                "the last conversation transition could not be verified; open a shell to choose the session".to_owned(),
+            ));
+        }
+        let Some(provider_id) = ProviderId::parse(&record.provider_id) else {
+            return Err((
+                "SessionUnverified",
+                "recorded session provider is invalid".to_owned(),
+            ));
+        };
+        let spec = catalog.resolve_resume_spec(&provider_id, &record.session_id)?;
+        Ok(ResolvedPaneResume::SavedSession {
+            host_id: record.host_id,
+            workspace_id: record.workspace_id,
+            tab_id: record.tab_id,
+            pane_id: record.pane_id,
+            cwd: record.cwd.clone(),
+            spec,
+        })
     }
 
     pub fn pin(&mut self, key: AgentKey) -> bool {
@@ -475,11 +638,19 @@ impl AgentStateEngine {
                 let urgent = agent.pending_requests.saturating_add(unseen_attention);
                 let recency = agent.last_observed_unix_ms.unwrap_or(0);
 
-                let program_resume = agent.program_resume.clone().or_else(|| {
-                    self.terminals
-                        .get(&(agent.key.host_id, agent.key.epoch, agent.pane_id))
-                        .and_then(|term| term.program_resume.clone())
-                });
+                let program_resume = agent
+                    .program_resume
+                    .clone()
+                    .or_else(|| {
+                        self.terminals
+                            .get(&(agent.key.host_id, agent.key.epoch, agent.pane_id))
+                            .and_then(|term| term.program_resume.clone())
+                    })
+                    .or_else(|| {
+                        self.saved_sessions
+                            .get(agent.key.host_id, agent.pane_id)
+                            .and_then(|rec| rec.summary(catalog))
+                    });
                 let normalized = NormalizedAgent {
                     key: agent.key,
                     terminal_id: agent.terminal_id,
@@ -500,7 +671,7 @@ impl AgentStateEngine {
                     session_title: agent
                         .session_title
                         .as_deref()
-                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
+                        .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
                     last_observed_unix_ms: agent.last_observed_unix_ms,
                     response_observed_unix_ms: agent.response_observed_unix_ms,
                     program_resume,
@@ -539,7 +710,7 @@ impl AgentStateEngine {
                     session_title: att
                         .session_title
                         .as_deref()
-                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
+                        .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
                 }
             })
             .collect();
@@ -865,7 +1036,8 @@ mod tests {
             }),
         ]));
 
-        let sessions = engine.resumable_sessions();
+        let catalog = ProviderCatalog::default();
+        let sessions = engine.resumable_sessions(&catalog);
         assert_eq!(sessions.len(), 2);
         let empty = sessions.iter().find(|s| s.pane_id == empty_pane).unwrap();
         assert!(!empty.is_live);
@@ -880,6 +1052,210 @@ mod tests {
                 pane_id: empty_pane,
             },
         }]));
-        assert_eq!(engine.resumable_sessions().len(), 1);
+        assert_eq!(engine.resumable_sessions(&catalog).len(), 1);
+    }
+
+    #[test]
+    fn saved_session_tracking_unifies_resumable_list_resolves_panes_and_survives_reset() {
+        use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
+
+        let catalog = ProviderCatalog::default();
+        let mut engine = AgentStateEngine::default();
+        let host = Uuid::new_v4();
+        let epoch_1 = Uuid::new_v4();
+        let epoch_2 = Uuid::new_v4();
+        let ws = Uuid::new_v4();
+        let tab = Uuid::new_v4();
+        let pane_saved = Uuid::new_v4();
+        let pane_both = Uuid::new_v4();
+        let pane_unverified = Uuid::new_v4();
+        let pane_unsupported = Uuid::new_v4();
+
+        let make_term =
+            |pane: Uuid,
+             app: &str,
+             session: Option<&str>,
+             osc_7577: bool,
+             user_vars: Vec<corvid_plugin_sdk::UserVarSummary>| TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch: epoch_1,
+                    pane_id: pane,
+                },
+                terminal_id: Some(Uuid::new_v4()),
+                workspace_id: ws,
+                tab_id: tab,
+                pane_title: Some(format!("Pane {app}")),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Working,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: app.to_owned(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: session.map(str::to_owned),
+                }),
+                program_resume: osc_7577.then(|| ProgramResumeSummary {
+                    program: "claude".into(),
+                    cwd: Some("/work/7577".into()),
+                    reported_unix_secs: 1_700_000_100,
+                    provider_id: Some("claude".into()),
+                    arg_count: 2,
+                    osc_7577: true,
+                }),
+                reported_directory: Some(corvid_plugin_sdk::ReportedDirectorySummary {
+                    host: None,
+                    path: "/work/saved".into(),
+                }),
+                execution_context: Vec::new(),
+                user_vars,
+            };
+
+        assert!(engine.apply_hub_events_with_catalog(
+            &[
+                HubEvent::HostStateChanged(HostInfo {
+                    host_id: host,
+                    label: "local".into(),
+                    epoch: Some(epoch_1),
+                    sequence: 1,
+                    connection: HostConnection::Ready,
+                }),
+                HubEvent::TerminalUpserted(make_term(
+                    pane_saved,
+                    "codex",
+                    Some("ses_codex_1"),
+                    false,
+                    vec![],
+                )),
+                HubEvent::TerminalUpserted(make_term(
+                    pane_both,
+                    "claude",
+                    Some("ses_claude_7501"),
+                    true,
+                    vec![],
+                )),
+                HubEvent::TerminalUpserted(make_term(
+                    pane_unverified,
+                    "claude",
+                    Some("ses_drop"),
+                    false,
+                    vec![],
+                )),
+                HubEvent::TerminalUpserted(make_term(
+                    pane_unsupported,
+                    "antigravity",
+                    Some("agy_1"),
+                    false,
+                    vec![],
+                )),
+            ],
+            &catalog,
+            500,
+        ));
+        assert!(engine.apply_hub_events_with_catalog(
+            &[HubEvent::TerminalUpserted(make_term(
+                pane_unverified,
+                "claude",
+                None,
+                false,
+                vec![corvid_plugin_sdk::UserVarSummary {
+                    key: "corvid_session_id".into(),
+                    value: String::new(),
+                }],
+            ))],
+            &catalog,
+            501,
+        ));
+
+        let list = engine.resumable_sessions(&catalog);
+        // pane_unverified and pane_unsupported are excluded from list_resumable_sessions.
+        assert_eq!(list.len(), 2);
+        let entry_saved = list.iter().find(|s| s.pane_id == pane_saved).unwrap();
+        assert!(!entry_saved.resume.osc_7577);
+        assert_eq!(entry_saved.session_id.as_deref(), Some("ses_codex_1"));
+        assert_eq!(entry_saved.resume.cwd.as_deref(), Some("/work/saved"));
+
+        // OSC 7577 takes precedence on pane_both.
+        let entry_both = list.iter().find(|s| s.pane_id == pane_both).unwrap();
+        assert!(entry_both.resume.osc_7577);
+        assert!(entry_both.session_id.is_none());
+
+        assert!(matches!(
+            engine.resolve_pane_resume(host, pane_both, &catalog),
+            Ok(ResolvedPaneResume::Osc7577 { .. })
+        ));
+        match engine
+            .resolve_pane_resume(host, pane_saved, &catalog)
+            .unwrap()
+        {
+            ResolvedPaneResume::SavedSession { cwd, spec, .. } => {
+                assert_eq!(cwd.as_deref(), Some("/work/saved"));
+                assert_eq!(spec.program, "codex");
+                assert_eq!(spec.argv, vec!["resume", "ses_codex_1"]);
+            }
+            other => panic!("expected SavedSession resolution, got {other:?}"),
+        }
+        assert_eq!(
+            engine
+                .resolve_pane_resume(host, pane_unverified, &catalog)
+                .unwrap_err()
+                .0,
+            "SessionUnverified"
+        );
+        assert_eq!(
+            engine
+                .resolve_pane_resume(host, pane_unsupported, &catalog)
+                .unwrap_err()
+                .0,
+            "ResumeUnsupported"
+        );
+        assert_eq!(
+            engine
+                .resolve_pane_resume(host, Uuid::new_v4(), &catalog)
+                .unwrap_err()
+                .0,
+            "NotFound"
+        );
+
+        // Simulated daemon restart / Hub reconnect: reset + new epoch + empty terminals preserves SavedSession.
+        let persisted = engine.take_saved_sessions_if_dirty().unwrap();
+        let mut rebooted = AgentStateEngine::default();
+        assert!(rebooted.load_saved_sessions(&persisted));
+        rebooted.reset();
+        rebooted.apply_hub_events_with_catalog(
+            &[HubEvent::HostStateChanged(HostInfo {
+                host_id: host,
+                label: "local".into(),
+                epoch: Some(epoch_2),
+                sequence: 2,
+                connection: HostConnection::Ready,
+            })],
+            &catalog,
+            600,
+        );
+        let post_reboot = rebooted.resumable_sessions(&catalog);
+        assert_eq!(post_reboot.len(), 2);
+        let reboot_codex = post_reboot
+            .iter()
+            .find(|s| s.pane_id == pane_saved)
+            .unwrap();
+        assert!(!reboot_codex.is_live);
+        assert!(reboot_codex.terminal_id.is_none());
+        assert_eq!(reboot_codex.epoch, epoch_2);
+        assert_eq!(reboot_codex.session_id.as_deref(), Some("ses_codex_1"));
+
+        // Forget removes the persisted SavedSession and marks store dirty.
+        assert!(rebooted.forget_saved_session(host, pane_saved));
+        assert!(!rebooted.forget_saved_session(host, pane_saved));
+        assert!(rebooted.take_saved_sessions_if_dirty().is_some());
+        assert_eq!(
+            rebooted
+                .resolve_pane_resume(host, pane_saved, &catalog)
+                .unwrap_err()
+                .0,
+            "NotFound"
+        );
     }
 }

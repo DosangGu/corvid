@@ -1,5 +1,6 @@
 pub mod intelligence;
 pub mod providers;
+pub mod sessions;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,18 @@ struct ResolveResumeSpecRequest {
     session_id: String,
 }
 
+#[derive(Default, Deserialize)]
+struct ListSavedSessionsRequest {
+    #[serde(default)]
+    host_id: Option<uuid::Uuid>,
+}
+
+#[derive(Deserialize)]
+struct PaneTargetRequest {
+    host_id: uuid::Uuid,
+    pane_id: uuid::Uuid,
+}
+
 #[derive(Deserialize)]
 struct RestoreSessionRpcRequest {
     workspace_id: String,
@@ -46,6 +59,8 @@ pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadAgents,
     PluginPermission::ReadAttention,
     PluginPermission::ReadTerminals,
+    PluginPermission::ReadUserVars,
+    PluginPermission::StoragePrivate,
     PluginPermission::ServiceProvide,
     PluginPermission::ActionLaunchPane,
     PluginPermission::ActionRestoreSession,
@@ -67,6 +82,16 @@ pub fn run_with_client_and_hub(
     hub_runtime_dir: Option<PathBuf>,
 ) -> Result<()> {
     let engine = Arc::new(Mutex::new(AgentStateEngine::default()));
+    match client.storage_get(sessions::SAVED_SESSIONS_STORAGE_KEY) {
+        Ok(Some(bytes)) => {
+            let mut guard = engine.lock().expect("agent state engine lock");
+            guard.load_saved_sessions(&bytes);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("corvid-ai-agents: failed to load persisted saved sessions: {err}");
+        }
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let mut _hub_thread = None;
 
@@ -85,8 +110,17 @@ pub fn run_with_client_and_hub(
             })
             .ok();
         if let Some(sub) = initial_sub.as_ref() {
-            let mut guard = engine.lock().expect("agent state engine lock");
-            guard.apply_hub_events(sub.initial_events());
+            let catalog = load_catalog(providers_dir.as_deref());
+            let dirty = {
+                let mut guard = engine.lock().expect("agent state engine lock");
+                guard.apply_hub_events_with_catalog(
+                    sub.initial_events(),
+                    &catalog,
+                    now_unix_ms() / 1000,
+                );
+                guard.take_saved_sessions_if_dirty()
+            };
+            persist_saved_sessions_if_dirty(&client, dirty);
         }
         client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
         let engine_bg = Arc::clone(&engine);
@@ -118,14 +152,20 @@ pub fn run_with_client_and_hub(
                         if let Ok((mut sub, reconnected)) = sub_result {
                             backoff = Duration::from_millis(250);
                             if reconnected {
-                                let initial_snapshot = {
+                                let (initial_snapshot, dirty) = {
+                                    let catalog = load_catalog(providers_bg.as_deref());
                                     let mut guard =
                                         engine_bg.lock().expect("agent state engine lock");
                                     guard.reset();
-                                    guard.apply_hub_events(sub.initial_events());
-                                    let catalog = load_catalog(providers_bg.as_deref());
-                                    guard.snapshot(&catalog, now_unix_ms())
+                                    guard.apply_hub_events_with_catalog(
+                                        sub.initial_events(),
+                                        &catalog,
+                                        now_unix_ms() / 1000,
+                                    );
+                                    let dirty = guard.take_saved_sessions_if_dirty();
+                                    (guard.snapshot(&catalog, now_unix_ms()), dirty)
                                 };
+                                persist_saved_sessions_if_dirty(&client_bg, dirty);
                                 match client_bg.publish_service_event_json(
                                     AI_AGENTS_SERVICE_ID,
                                     TOPIC_AGENTS_UPDATED,
@@ -152,16 +192,21 @@ pub fn run_with_client_and_hub(
                                 if stop_bg.load(Ordering::Acquire) {
                                     break 'reconnect;
                                 }
-                                let snapshot = {
+                                let (snapshot, dirty) = {
+                                    let catalog = load_catalog(providers_bg.as_deref());
                                     let mut guard =
                                         engine_bg.lock().expect("agent state engine lock");
-                                    if !guard.apply_hub_events(&batch) {
-                                        None
-                                    } else {
-                                        let catalog = load_catalog(providers_bg.as_deref());
-                                        Some(guard.snapshot(&catalog, now_unix_ms()))
-                                    }
+                                    let changed = guard.apply_hub_events_with_catalog(
+                                        &batch,
+                                        &catalog,
+                                        now_unix_ms() / 1000,
+                                    );
+                                    let dirty = guard.take_saved_sessions_if_dirty();
+                                    let snapshot =
+                                        changed.then(|| guard.snapshot(&catalog, now_unix_ms()));
+                                    (snapshot, dirty)
                                 };
+                                persist_saved_sessions_if_dirty(&client_bg, dirty);
                                 if let Some(snapshot) = snapshot {
                                     match client_bg.publish_service_event_json(
                                         AI_AGENTS_SERVICE_ID,
@@ -218,8 +263,13 @@ pub fn run_with_client_and_hub(
             }
         }
         if let Some(initial) = initial {
-            let mut guard = engine.lock().expect("agent state engine lock");
-            guard.apply_hub_events(&initial);
+            let catalog = load_catalog(providers_dir.as_deref());
+            let dirty = {
+                let mut guard = engine.lock().expect("agent state engine lock");
+                guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms() / 1000);
+                guard.take_saved_sessions_if_dirty()
+            };
+            persist_saved_sessions_if_dirty(&client, dirty);
         }
     }
 
@@ -241,15 +291,16 @@ pub fn run_with_client_and_hub(
                 handle_service_call(&client, &engine, &catalog, &call)?;
             }
             HostEvent::HubEvents(batch) => {
-                let snapshot = {
+                let (snapshot, dirty) = {
+                    let catalog = load_catalog(providers_dir.as_deref());
                     let mut guard = engine.lock().expect("agent state engine lock");
-                    if !guard.apply_hub_events(&batch) {
-                        None
-                    } else {
-                        let catalog = load_catalog(providers_dir.as_deref());
-                        Some(guard.snapshot(&catalog, now_unix_ms()))
-                    }
+                    let changed =
+                        guard.apply_hub_events_with_catalog(&batch, &catalog, now_unix_ms() / 1000);
+                    let dirty = guard.take_saved_sessions_if_dirty();
+                    let snapshot = changed.then(|| guard.snapshot(&catalog, now_unix_ms()));
+                    (snapshot, dirty)
                 };
+                persist_saved_sessions_if_dirty(&client, dirty);
                 if let Some(snapshot) = snapshot {
                     let _ = client.publish_service_event_json(
                         AI_AGENTS_SERVICE_ID,
@@ -267,6 +318,15 @@ pub fn run_with_client_and_hub(
 
     stop.store(true, Ordering::Release);
     Ok(())
+}
+
+fn persist_saved_sessions_if_dirty(client: &HostClient, dirty: Option<Vec<u8>>) {
+    let Some(bytes) = dirty else {
+        return;
+    };
+    if let Err(err) = client.storage_set(sessions::SAVED_SESSIONS_STORAGE_KEY, &bytes) {
+        eprintln!("corvid-ai-agents: failed to persist saved sessions: {err}");
+    }
 }
 
 fn load_catalog(providers_dir: Option<&Path>) -> ProviderCatalog {
@@ -421,8 +481,83 @@ fn handle_service_call(
                 let sessions = engine
                     .lock()
                     .expect("agent state engine lock")
-                    .resumable_sessions();
+                    .resumable_sessions(catalog);
                 respond_json(client, &call.call_id, &sessions)
+            }
+            "list_saved_sessions" => {
+                let host_id = if call.payload_json.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_slice::<Option<ListSavedSessionsRequest>>(
+                        &call.payload_json,
+                    ) {
+                        Ok(req) => req.and_then(|r| r.host_id),
+                        Err(err) => {
+                            client.respond_service_error(
+                                &call.call_id,
+                                "InvalidArgument",
+                                &format!("invalid request payload: {err}"),
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                };
+                let sessions = engine
+                    .lock()
+                    .expect("agent state engine lock")
+                    .saved_sessions(host_id);
+                respond_json(client, &call.call_id, &sessions)
+            }
+            "resolve_pane_resume" => {
+                match serde_json::from_slice::<PaneTargetRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let resolved = engine
+                            .lock()
+                            .expect("agent state engine lock")
+                            .resolve_pane_resume(req.host_id, req.pane_id, catalog);
+                        match resolved {
+                            Ok(spec) => respond_json(client, &call.call_id, &spec),
+                            Err((code, msg)) => {
+                                client.respond_service_error(&call.call_id, code, &msg)?;
+                                Ok(())
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            "forget_saved_session" => {
+                match serde_json::from_slice::<PaneTargetRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let (removed, dirty) = {
+                            let mut guard = engine.lock().expect("agent state engine lock");
+                            let removed = guard.forget_saved_session(req.host_id, req.pane_id);
+                            let dirty = guard.take_saved_sessions_if_dirty();
+                            (removed, dirty)
+                        };
+                        persist_saved_sessions_if_dirty(client, dirty);
+                        respond_json(
+                            client,
+                            &call.call_id,
+                            &serde_json::json!({ "removed": removed }),
+                        )
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
             }
             "resolve_resume_spec" => {
                 match serde_json::from_slice::<ResolveResumeSpecRequest>(&call.payload_json) {

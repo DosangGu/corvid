@@ -400,40 +400,31 @@ applying a persisted crash-loop circuit breaker: if a pane is auto-restored
 more than twice within 60 seconds, further automatic launches pause with
 `AutoRestorePaused` until fresh session metadata is observed or you run an
 explicit retry (`corvid restore --retry` or Desktop **Retry**). Configure
-startup behavior with `CORVID_AUTO_RESTORE=all|osc7577|off` (default `all`) or
-disable it with `--no-auto-restore`.
+Configure startup behavior with `CORVID_AUTO_RESTORE=osc7577|off` (default
+`osc7577`, with `all`, `1`, `true`, `on` accepted as aliases) or disable it with
+`--no-auto-restore`.
 
-Ordinary TUI startup and Desktop workspace or window recovery also resume a verified
-saved conversation in the selected empty pane. The daemon returns the exact pane
-and its status through `attach.recovery.v1` before allocating a terminal. The
-client requests resume for that pane. If recovery fails or is unavailable, the
-client shows the reason and lets the user open a shell.
+Ordinary TUI startup and Desktop workspace or window recovery also offer native
+recovery for empty panes holding authenticated `OSC 7577` metadata. The daemon
+returns the exact pane and its status through `attach.recovery.v1` before
+allocating a terminal. The client requests resume for that pane. If recovery fails
+or is unavailable, the client shows the reason and lets the user open a shell.
 
 Run these commands on the daemon host. Desktop provides the same action over its
 Local, SSH, or WSL interactive connection. The protocol capability is
 `workspace.restore_agents.v1`; the read-only control and external presentation
 roles cannot start restoration. Inspection never launches a process.
 
-The daemon retains the last verified top-level conversation for each pane, including
-correlated conversation changes, independently of the bounded run archive. Two panes
-in the same directory remain distinct. Deleting a pane deletes its saved association.
-Agent content, prompts, credentials, environment variables, and launch options are
-not saved for resume. Current provider configuration and authentication still apply.
-
 Live terminals are reused, including terminal hosts recovered through planned daemon
-replacement. Empty panes restore in priority order:
-
-1. **Authenticated `OSC 7577` (`program_resume.v1`)**: Programs that registered
-   a token-authenticated resume command via `OSC 7577` launch `argv[0]` with
-   `argv[1..]` directly (shell-free) after verifying the same owner UID,
-   non-root execution, and required working directory (`need=cwd`). An
-   authenticated `clear=1` leaving no remaining 7577 records on the pane clears
-   both the `OSC 7577` record and any Tier 1 `SavedSession` fallback. See
-   [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
-2. **Tier 1 `SavedSession` fallback**: Empty panes with verified provider
-   session metadata (`OSC 7501 session=` or `SetUserVar=corvid_session_id`)
-   launch `codex resume SESSION_ID` or `claude --resume SESSION_ID` directly in
-   the saved directory.
+replacement. Empty panes with authenticated **`OSC 7577` (`program_resume.v1`)**
+metadata launch `argv[0]` with `argv[1..]` directly (shell-free) after verifying
+the same owner UID, non-root execution, and required working directory (`need=cwd`).
+An authenticated `clear=1` leaving no remaining 7577 records on the pane clears
+the daemon's persisted resume metadata (and its crash-loop guard). AI-agent-specific
+`OSC 7501 session=` and `SetUserVar` `SavedSession` tracking plus provider
+`resume_args` resolution live in the bundled `corvid.ai-agents` plugin
+(`ai.sessions.v1`), keeping `corvidd` program-agnostic. See
+[Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
 Missing directories produce a pane error (`ResumeDirectoryUnavailable`) instead
 of falling back to another directory. Empty shell-only panes remain empty. A new
@@ -441,19 +432,10 @@ terminal gets new terminal/run IDs and input routes; old questions and approvals
 never become active in the new epoch.
 
 Pane reservations prevent concurrent clients from launching duplicate terminals.
-Accepted attempts continue if the requesting client disconnects. Each new provider
-must report the exact requested session through an authenticated hook within 30 seconds.
-An early exit, different session, or missing confirmation stops that attempt and leaves
-a pane-specific error. Other panes continue. A normal repeat does not retry failures;
-`--retry` explicitly retries them. An ordinary shell can still be opened in a failed
-pane. A running terminal is never replaced by restore or retry.
-
-Use the qualified provider versions and observation setup documented above. The
-current Linux Codex adapter cannot verify an in-process `/resume` boundary, and Windows
-cannot correlate every return to an earlier context. Those transitions invalidate
-automatic resume eligibility; use a shell to choose the conversation explicitly.
-Fresh native resume and correlated Claude boundaries have deterministic synthetic
-coverage; real-provider compatibility still follows the recorded qualification versions.
+Accepted attempts continue if the requesting client disconnects. A normal repeat
+does not retry failures; `--retry` explicitly retries them. An ordinary shell can
+still be opened in a failed pane. A running terminal is never replaced by restore or
+retry.
 
 ## Response Notifications over SSH
 

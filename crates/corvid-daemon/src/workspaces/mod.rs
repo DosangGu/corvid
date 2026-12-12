@@ -246,18 +246,13 @@ impl Workspaces {
         Self::new_with_providers(metadata, ProviderRegistry::load_default(), epoch)
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_providers(metadata: MetadataUpdates, providers: ProviderRegistry) -> Self {
-        Self::new_with_providers(metadata, providers, Uuid::new_v4())
-    }
-
     fn new_with_providers(
         metadata: MetadataUpdates,
         providers: ProviderRegistry,
         epoch: Uuid,
     ) -> Self {
         let providers = Arc::new(providers);
-        let initial_resumes = metadata.pane_resume_summaries(&providers);
+        let initial_resumes = metadata.pane_resume_summaries();
         let publication = Publication::seed(projection::named_layout_with_resumes(
             &metadata.layout(),
             &HashMap::new(),
@@ -1213,7 +1208,7 @@ impl Registry {
     }
 
     fn layout_projection_for(&self, layout: &Layout) -> Projection {
-        let resumes = self.metadata.pane_resume_summaries(self.agents.providers());
+        let resumes = self.metadata.pane_resume_summaries();
         projection::named_layout_with_resumes(layout, &self.titles, &resumes)
     }
 
@@ -1316,37 +1311,6 @@ impl Registry {
                 self.agents
                     .record_program_status(id, location, item.as_ref());
             }
-            self.sync_user_var_session(id, location, context.as_ref(), &user_vars);
-            for item in &obs.program_status_transitions {
-                if let Some(status_ref) = item.as_ref()
-                    && let Some(sid) = status_ref
-                        .session_id
-                        .as_deref()
-                        .filter(|sid| corvid_core::agent::valid_session_id(sid))
-                    && let Some(provider_id) = self
-                        .agents
-                        .provider_id_for_terminal(id)
-                        .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
-                {
-                    self.agents.record_session_id(
-                        id,
-                        location,
-                        Some(provider_id.clone()),
-                        Some(sid.to_owned()),
-                    );
-                    if self.can_persist_provider_session(
-                        context.as_ref(),
-                        &provider_id,
-                        Some(status_ref.osc_7501),
-                    ) {
-                        self.metadata.observe_provider_session(
-                            location,
-                            Some((provider_id, sid.to_owned())),
-                        );
-                        emit_layout = true;
-                    }
-                }
-            }
             status = obs.program_status_transitions.into_iter().last().flatten();
             self.metadata
                 .publish_program_status(location.pane, status.clone());
@@ -1362,9 +1326,6 @@ impl Registry {
 
         if let Some(vars) = obs.user_vars {
             self.metadata.publish_user_vars(location.pane, vars.clone());
-            if self.sync_user_var_session(id, location, context.as_ref(), &vars) {
-                emit_layout = true;
-            }
             user_vars = vars;
             emit_terminal = true;
         }
@@ -1418,7 +1379,7 @@ impl Registry {
             if let Some(updated) = next_resume {
                 let next_summary = updated.as_ref().map(|saved| saved.summary());
                 let meta_changed = if explicit_clear && updated.is_none() {
-                    self.metadata.clear_pane_resume_records(location.pane)
+                    self.metadata.clear_program_resume(location.pane)
                 } else {
                     self.metadata.observe_program_resume(location, updated)
                 };
@@ -1496,34 +1457,6 @@ impl Registry {
             self.agents
                 .record_program_status(id, location, status.as_ref());
         }
-        self.sync_user_var_session(id, location, context.as_ref(), &user_vars);
-        for status in &transitions {
-            if let Some(status_ref) = status.as_ref()
-                && let Some(sid) = status_ref
-                    .session_id
-                    .as_deref()
-                    .filter(|sid| corvid_core::agent::valid_session_id(sid))
-                && let Some(provider_id) = self
-                    .agents
-                    .provider_id_for_terminal(id)
-                    .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
-            {
-                self.agents.record_session_id(
-                    id,
-                    location,
-                    Some(provider_id.clone()),
-                    Some(sid.to_owned()),
-                );
-                if self.can_persist_provider_session(
-                    context.as_ref(),
-                    &provider_id,
-                    Some(status_ref.osc_7501),
-                ) {
-                    self.metadata
-                        .observe_provider_session(location, Some((provider_id, sid.to_owned())));
-                }
-            }
-        }
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
             .publish_program_status(location.pane, final_status.clone());
@@ -1550,41 +1483,6 @@ impl Registry {
     }
 
     #[cfg(test)]
-    pub(crate) fn record_execution_context(
-        &mut self,
-        id: Uuid,
-        context: Option<corvid_protocol::wire::ExecutionContext>,
-    ) {
-        let Some(&location) = self.terminals.get(&id) else {
-            return;
-        };
-        let display = self.metadata.display();
-        let status = display.program_statuses.get(&location.pane).cloned();
-        let program_resume = display.program_resumes.get(&location.pane).cloned();
-        let directory = display.reported_directories.get(&location.pane).cloned();
-        let user_vars = display
-            .user_vars
-            .get(&location.pane)
-            .cloned()
-            .unwrap_or_default();
-        self.metadata
-            .publish_execution_context(location.pane, context.clone());
-        let (host_version, host_outdated) =
-            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-        self.publish(vec![terminal_projection(
-            id,
-            location,
-            status,
-            program_resume,
-            directory,
-            context,
-            user_vars,
-            host_version,
-            host_outdated,
-        )]);
-    }
-
-    #[cfg(test)]
     pub(crate) fn record_user_vars(
         &mut self,
         id: Uuid,
@@ -1600,7 +1498,6 @@ impl Registry {
         let context = display.execution_contexts.get(&location.pane).cloned();
         self.metadata
             .publish_user_vars(location.pane, user_vars.clone());
-        self.sync_user_var_session(id, location, context.as_ref(), &user_vars);
         let (host_version, host_outdated) =
             self.terminal_hosts.get(&id).cloned().unwrap_or_default();
         self.publish(vec![terminal_projection(
@@ -1614,76 +1511,6 @@ impl Registry {
             host_version,
             host_outdated,
         )]);
-    }
-
-    fn can_persist_provider_session(
-        &self,
-        context: Option<&corvid_protocol::wire::ExecutionContext>,
-        provider_id: &corvid_core::agent::ProviderId,
-        osc_7501: Option<bool>,
-    ) -> bool {
-        if corvid_protocol::execution_context::is_nested_remote(
-            context,
-            workspaces_local_hostname(),
-        ) {
-            return false;
-        }
-        if osc_7501 == Some(false) {
-            return false;
-        }
-        self.agents.providers().contains_id(provider_id)
-    }
-
-    fn sync_user_var_session(
-        &mut self,
-        id: Uuid,
-        location: Location,
-        context: Option<&corvid_protocol::wire::ExecutionContext>,
-        user_vars: &[corvid_protocol::wire::UserVar],
-    ) -> bool {
-        let Some((session_id, explicit_provider)) = extract_session_user_vars(user_vars) else {
-            return false;
-        };
-        match session_id {
-            None => {
-                self.agents.record_session_id(id, location, None, None);
-                if !corvid_protocol::execution_context::is_nested_remote(
-                    context,
-                    workspaces_local_hostname(),
-                ) {
-                    self.metadata.observe_provider_session(location, None);
-                    return true;
-                }
-                false
-            }
-            Some(session_id) => {
-                if !corvid_core::agent::valid_session_id(session_id) {
-                    return false;
-                }
-                let provider_id = explicit_provider
-                    .filter(|raw| !raw.trim().is_empty())
-                    .and_then(|raw| self.agents.providers().resolve_osc_app(raw).1)
-                    .filter(|pid| pid.as_str() != corvid_core::agent::ProviderId::TERMINAL)
-                    .or_else(|| self.agents.provider_id_for_terminal(id));
-                let Some(provider_id) = provider_id else {
-                    return false;
-                };
-                self.agents.record_session_id(
-                    id,
-                    location,
-                    Some(provider_id.clone()),
-                    Some(session_id.to_owned()),
-                );
-                if self.can_persist_provider_session(context, &provider_id, None) {
-                    self.metadata.observe_provider_session(
-                        location,
-                        Some((provider_id, session_id.to_owned())),
-                    );
-                    return true;
-                }
-                false
-            }
-        }
     }
 
     pub(crate) fn record_cwd(&self, terminal: Uuid, cwd: &Path, source: CwdSource) {
@@ -1708,12 +1535,10 @@ impl Registry {
             source,
         };
         if Arc::make_mut(&mut layout)
-            .record_cwd(location, observation.clone())
+            .record_cwd(location, observation)
             .is_ok()
         {
             self.metadata.update(Some(layout), std::iter::empty());
-            self.metadata
-                .refresh_saved_session_cwd(location, observation);
             self.metadata.publish_display(&self.titles);
         }
     }
@@ -2053,26 +1878,6 @@ fn invalid_layout() -> ProtocolFault {
         "InvalidMessage",
         "invalid workspace label, tab label, or layout size",
     )
-}
-
-fn extract_session_user_vars(
-    vars: &[corvid_protocol::wire::UserVar],
-) -> Option<(Option<&str>, Option<&str>)> {
-    let mut primary_session = None;
-    let mut fallback_session = None;
-    let mut provider = None;
-    for var in vars {
-        if var.key.eq_ignore_ascii_case("corvid_session_id") {
-            primary_session = Some(var.value.trim());
-        } else if var.key.eq_ignore_ascii_case("agent_session_id") {
-            fallback_session = Some(var.value.trim());
-        } else if var.key.eq_ignore_ascii_case("corvid_provider_id") {
-            provider = Some(var.value.trim());
-        }
-    }
-    let session = primary_session.or(fallback_session)?;
-    let session = (!session.is_empty()).then_some(session);
-    Some((session, provider))
 }
 
 async fn shutdown_workers(workers: Vec<Task>, limit: Duration) -> Result<()> {

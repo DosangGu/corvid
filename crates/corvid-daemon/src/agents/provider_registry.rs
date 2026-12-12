@@ -1,13 +1,9 @@
-use std::ffi::OsString;
 #[cfg(test)]
 use std::path::Path;
 
 #[cfg(test)]
-use corvid_core::agent::ProviderDescriptor;
-#[cfg(test)]
 use corvid_core::agent::catalog::MAX_MANIFEST_BYTES;
-use corvid_core::agent::{Provider, ProviderCatalog, ProviderId, ResumeSpecError};
-use corvid_protocol::ProtocolFault;
+use corvid_core::agent::{Provider, ProviderCatalog, ProviderId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchableProvider {
@@ -76,38 +72,7 @@ impl ProviderRegistry {
         self.0.display_name(id)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn supports_resume(&self, id: &ProviderId) -> bool {
-        self.0.supports_resume(id)
-    }
-
-    pub(crate) fn resume_argv(
-        &self,
-        id: &ProviderId,
-        session_id: &str,
-    ) -> Result<(String, Vec<OsString>, String), ProtocolFault> {
-        match self.0.resolve_resume_spec(id, session_id) {
-            Ok(spec) => Ok((
-                spec.program,
-                spec.argv.into_iter().map(OsString::from).collect(),
-                spec.display_name,
-            )),
-            Err(ResumeSpecError::InvalidSessionId) => Err(ProtocolFault::new(
-                "SessionUnverified",
-                "invalid saved session identifier",
-            )),
-            Err(ResumeSpecError::UnsupportedProvider) => Err(ProtocolFault::new(
-                "ResumeUnsupported",
-                "provider does not support native resume; open a shell to continue",
-            )),
-        }
-    }
-
     #[cfg(test)]
-    pub(crate) fn with_extra_descriptors(extra: Vec<ProviderDescriptor>) -> Self {
-        Self(ProviderCatalog::with_extra_descriptors(extra))
-    }
-
     pub(crate) fn contains_id(&self, id: &ProviderId) -> bool {
         self.0.contains_id(id)
     }
@@ -222,41 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_resume_argv_and_rejects_unsafe_specs() {
-        let registry = ProviderRegistry::builtin();
-        assert!(registry.supports_resume(&ProviderId::parse("claude").unwrap()));
-        assert!(registry.supports_resume(&ProviderId::parse("codex").unwrap()));
-        assert!(!registry.supports_resume(&ProviderId::parse("antigravity").unwrap()));
-
-        let (prog, argv, label) = registry
-            .resume_argv(&ProviderId::parse("claude").unwrap(), "ses_123")
-            .unwrap();
-        assert_eq!(prog, "claude");
-        assert_eq!(label, "Claude Code");
-        assert_eq!(
-            argv,
-            vec![OsString::from("--resume"), OsString::from("ses_123")]
-        );
-
-        let (prog, argv, _) = registry
-            .resume_argv(&ProviderId::parse("codex").unwrap(), "ses_456")
-            .unwrap();
-        assert_eq!(prog, "codex");
-        assert_eq!(
-            argv,
-            vec![OsString::from("resume"), OsString::from("ses_456")]
-        );
-
-        let err = registry
-            .resume_argv(&ProviderId::parse("antigravity").unwrap(), "agy_1")
-            .unwrap_err();
-        assert_eq!(err.code, "ResumeUnsupported");
-
-        let err = registry
-            .resume_argv(&ProviderId::parse("claude").unwrap(), "--flag-injection")
-            .unwrap_err();
-        assert_eq!(err.code, "SessionUnverified");
-
+    fn rejects_shell_wrappers_and_matches_osc_app_delimiters() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("01-custom.json"),
@@ -265,8 +196,7 @@ mod tests {
                 "display_name": "Custom Agent",
                 "osc_app_names": ["custom"],
                 "command_names": ["custom-cli"],
-                "launchable": true,
-                "resume_args": ["chat", "--id", "{session_id}"]
+                "launchable": true
             }"#,
         )
         .unwrap();
@@ -277,43 +207,13 @@ mod tests {
                 "display_name": "Bad Shell",
                 "osc_app_names": ["bad-shell"],
                 "command_names": ["sh"],
-                "launchable": true,
-                "resume_args": ["-c", "{session_id}"]
+                "launchable": true
             }"#,
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("03-missing-placeholder.json"),
-            r#"{
-                "id": "bad-args",
-                "display_name": "Bad Args",
-                "osc_app_names": ["bad-args"],
-                "command_names": ["custom-cli"],
-                "launchable": true,
-                "resume_args": ["--resume"]
-            }"#,
-        )
-        .unwrap();
-
-        let custom = ProviderRegistry::load_from_dir(dir.path());
-        let (prog, argv, _) = custom
-            .resume_argv(&ProviderId::parse("custom-agent").unwrap(), "abc")
-            .unwrap();
-        assert_eq!(prog, "custom-cli");
-        assert_eq!(
-            argv,
-            vec![
-                OsString::from("chat"),
-                OsString::from("--id"),
-                OsString::from("abc"),
-            ]
-        );
-        assert!(!custom.supports_resume(&ProviderId::parse("bad-shell").unwrap()));
-        assert!(!custom.supports_resume(&ProviderId::parse("bad-args").unwrap()));
-
         // S-11: shell wrappers rejected unconditionally even with empty resume_args, and delimiter-anchored OSC matching.
         std::fs::write(
-            dir.path().join("04-empty-resume-shell.json"),
+            dir.path().join("03-empty-resume-shell.json"),
             r#"{
                 "id": "bad-pwsh",
                 "display_name": "Bad Pwsh",
@@ -324,6 +224,8 @@ mod tests {
         )
         .unwrap();
         let reloaded = ProviderRegistry::load_from_dir(dir.path());
+        assert!(reloaded.contains_id(&ProviderId::parse("custom-agent").unwrap()));
+        assert!(!reloaded.contains_id(&ProviderId::parse("bad-shell").unwrap()));
         assert!(!reloaded.contains_id(&ProviderId::parse("bad-pwsh").unwrap()));
 
         assert_eq!(

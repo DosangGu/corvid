@@ -51,11 +51,9 @@ pub use runtime::windows::{run, run_with_options};
 /// the daemon starts without retaining live terminals (e.g. after a crash or OS reboot).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AutoRestorePolicy {
-    /// Auto-restore all eligible empty panes (authenticated OSC 7577 first, then verified SavedSession).
+    /// Auto-restore eligible empty panes with authenticated OSC 7577 records at daemon startup.
     #[default]
-    All,
-    /// Auto-restore only authenticated OSC 7577 panes at daemon startup.
-    Osc7577Only,
+    Osc7577,
     /// Do not auto-restore panes on daemon startup (clients still offer on-demand attach recovery).
     Off,
 }
@@ -65,13 +63,12 @@ impl AutoRestorePolicy {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "false" | "off" => Some(Self::Off),
-            "osc7577" => Some(Self::Osc7577Only),
-            "1" | "true" | "all" => Some(Self::All),
+            "1" | "true" | "on" | "all" | "osc7577" => Some(Self::Osc7577),
             _ => None,
         }
     }
 
-    /// Reads the startup auto-restore policy from `CORVID_AUTO_RESTORE`, defaulting to [`Self::All`].
+    /// Reads the startup auto-restore policy from `CORVID_AUTO_RESTORE`, defaulting to [`Self::Osc7577`].
     pub fn from_env() -> Self {
         std::env::var("CORVID_AUTO_RESTORE")
             .ok()

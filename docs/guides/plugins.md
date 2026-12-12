@@ -41,7 +41,8 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 - **Native OSC terminal state permissions**:
   - `read.terminals`: Grants `list_terminals` / `HubTopic::Terminals`, exposing normalized per-pane native OSC state (`program_status`, sanitized `program_resume`, `reported_directory`, `execution_context`) for both live terminals and empty rebooted panes carrying persisted resume metadata (`is_live = false`, `terminal_id = null`).
   - `read.user_vars`: Required *in addition to* `read.terminals` to receive `OSC 1337;SetUserVar` entries; otherwise `ExtensionServer` strips `user_vars` on both queries and event streams.
-  - Bundled `corvid.ai-agents` exposes `list_resumable_sessions` on `ai.sessions.v1` backed by `HubTopic::Terminals`.
+  - `storage.private`: Grants isolated per-plugin private persistence via `HostClient::storage_get` / `storage_set` / `storage_delete`.
+  - Bundled `corvid.ai-agents` uses `read.terminals`, `read.user_vars`, and `storage.private` to track/persist AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar`) and expose unified `list_resumable_sessions`, `list_saved_sessions`, `resolve_pane_resume`, and `forget_saved_session` on `ai.sessions.v1`.
 
 ## Installing & Managing Plugins (Desktop & CLI)
 

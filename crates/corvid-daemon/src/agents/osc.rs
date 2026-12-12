@@ -152,6 +152,14 @@ impl OscAgents {
                 run.provider_id = detected_provider_id;
             }
         }
+        if status.osc_7501
+            && let Some(sid) = status
+                .session_id
+                .as_deref()
+                .filter(|sid| corvid_core::agent::valid_session_id(sid))
+        {
+            run.run.identity.provider_session = Some(sid.to_owned());
+        }
         Self::apply_phase_to_run(state, &mut run.run, phase, status, evidence);
         self.dirty.insert(terminal_id);
     }
@@ -329,66 +337,6 @@ impl OscAgents {
                 (run.run.identity.provider != Provider::Terminal)
                     .then(|| ProviderId::from_provider(run.run.identity.provider))
             })
-    }
-
-    pub(crate) fn record_session_id(
-        &mut self,
-        terminal_id: Uuid,
-        location: Location,
-        provider_id: Option<ProviderId>,
-        session_id: Option<String>,
-    ) -> bool {
-        match (provider_id, session_id) {
-            (Some(provider_id), Some(session_id)) => {
-                let known = provider_id
-                    .into_known_provider()
-                    .unwrap_or(Provider::Terminal);
-                let evidence = osc_evidence();
-                let run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
-                    run: AgentRun::new_osc(
-                        RunIdentity {
-                            id: terminal_id,
-                            terminal_id,
-                            provider: known,
-                            provider_session: None,
-                        },
-                        evidence,
-                    ),
-                    provider_id: Some(provider_id.clone()),
-                    location,
-                    terminal_available: true,
-                });
-                let mut changed = false;
-                if run.location != location {
-                    run.location = location;
-                    changed = true;
-                }
-                if run.run.identity.provider_session.as_deref() != Some(session_id.as_str()) {
-                    run.run.identity.provider_session = Some(session_id);
-                    changed = true;
-                }
-                if run.provider_id.as_ref() != Some(&provider_id) {
-                    run.provider_id = Some(provider_id);
-                    run.run.identity.provider = known;
-                    changed = true;
-                }
-                if changed {
-                    self.dirty.insert(terminal_id);
-                }
-                changed
-            }
-            _ => {
-                let Some(run) = self.runs.get_mut(&terminal_id) else {
-                    return false;
-                };
-                if run.run.identity.provider_session.take().is_some() {
-                    self.dirty.insert(terminal_id);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
     }
 
     pub(crate) fn take_projections(&mut self) -> impl Iterator<Item = Projection> + '_ {
@@ -853,5 +801,61 @@ mod tests {
             corvid_protocol::wire::AgentProvider::Claude as i32
         );
         assert_eq!(claude_info.provider_id.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn osc_7501_observes_valid_session_id_on_agent_info_and_historical_run() {
+        let mut osc = OscAgents::default();
+        let location = Location {
+            workspace: Uuid::new_v4(),
+            tab: Uuid::new_v4(),
+            pane: Uuid::new_v4(),
+        };
+        let term = Uuid::new_v4();
+        osc.record_program_status(
+            term,
+            location,
+            Some(&ProgramStatus {
+                session_id: Some("ses_native_7501".into()),
+                ..status(
+                    ProgramPhase::Working,
+                    ProgramWaitKind::Unspecified,
+                    "claude",
+                    true,
+                )
+            }),
+        );
+        assert_eq!(
+            osc.runs[&term].info().provider_session_id.as_deref(),
+            Some("ses_native_7501")
+        );
+
+        // Non-7501 status or invalid session ID must not overwrite provider_session_id.
+        osc.record_program_status(
+            term,
+            location,
+            Some(&ProgramStatus {
+                session_id: Some("--bad-flag".into()),
+                ..status(
+                    ProgramPhase::Working,
+                    ProgramWaitKind::Unspecified,
+                    "claude",
+                    true,
+                )
+            }),
+        );
+        assert_eq!(
+            osc.runs[&term].info().provider_session_id.as_deref(),
+            Some("ses_native_7501")
+        );
+
+        let record = osc.retire_terminal(term, Uuid::new_v4()).unwrap();
+        let mut history = crate::agents::history::History::default();
+        assert!(history.record(record));
+        let wire = history.wire();
+        assert_eq!(
+            wire[0].provider_session_id.as_deref(),
+            Some("ses_native_7501")
+        );
     }
 }
