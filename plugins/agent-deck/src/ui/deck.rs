@@ -209,6 +209,7 @@ impl DeckView {
             header = header.child(colors.muted(format!("Connection issue ({code})")));
         }
         if let Some(snapshot) = &self.view.snapshot
+            && !self.session.catalog.current_host.is_nil()
             && !self.session.background.desktop.connected()
         {
             header = header.child(colors.muted("Target terminal")).child(

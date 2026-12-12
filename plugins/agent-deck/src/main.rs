@@ -52,7 +52,14 @@ fn main() -> Result<()> {
     let options = Options::parse();
     let extension_runtime_dir = options
         .extension_runtime_dir
+        .clone()
         .or_else(|| std::env::var_os("CORVID_EXTENSION_RUNTIME_DIR").map(PathBuf::from));
+    if let Some(ext_dir) = extension_runtime_dir
+        .clone()
+        .filter(|_| is_sdk_hosted_mode(&options, extension_runtime_dir.as_deref()))
+    {
+        return run_sdk_hosted(ext_dir, options.background);
+    }
     let extension_auth_token = std::env::var("CORVID_PLUGIN_AUTH_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
@@ -200,11 +207,90 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+impl Options {
+    fn has_standalone_override(&self) -> bool {
+        let platform_override = {
+            #[cfg(target_os = "linux")]
+            {
+                self.socket_dir.is_some()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.socket_dir.is_some() || self.socket_name.is_some()
+            }
+            #[cfg(windows)]
+            {
+                self.pipe_instance.is_some()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            {
+                false
+            }
+        };
+        self.state_dir.is_some()
+            || self.managed_start
+            || self.companion_service
+            || self.refresh_running
+            || platform_override
+    }
+}
+
+fn is_sdk_hosted_mode(options: &Options, extension_runtime_dir: Option<&std::path::Path>) -> bool {
+    extension_runtime_dir.is_some() && !options.has_standalone_override()
+}
+
+fn run_sdk_hosted(ext_dir: PathBuf, background_start: bool) -> Result<()> {
+    let data_dir = match std::env::var_os("CORVID_PLUGIN_DATA_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => corvid_protocol::paths::state_directory(
+            corvid_protocol::paths::StateRole::AgentDeck,
+            None,
+        )?,
+    };
+    std::fs::create_dir_all(&data_dir)?;
+    #[cfg(windows)]
+    if let Err(err) = platform::identify(uuid::Uuid::new_v4()) {
+        eprintln!("corvid-agent-deck: could not register AppUserModelId: {err:#}");
+    }
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        gpui::GraphicalEnvironment::detect()
+            .x11_display
+            .is_some_and(|display| !display.is_empty()),
+        "Agent Deck requires an X11 or XWayland display"
+    );
+    let signal = ui_signal::UiSignal::default();
+    let (ai_agents, snapshots) =
+        ai_agents_client::AiAgentsBridge::connect_sdk(ext_dir, signal.clone());
+    let preferences = shell::Window::load(&data_dir, background_start)?;
+    let (updates, update_rx) = corvid_async::mpsc::channel(16);
+    let background = background::Background::start_sdk(
+        data_dir.clone(),
+        update_rx,
+        signal.clone(),
+        ai_agents.clone(),
+        platform::start,
+    )?;
+    let catalog =
+        catalog::Catalog::start_sdk(ai_agents.clone(), snapshots, signal.clone(), updates)?;
+    app::run(
+        app::Session {
+            state_dir: data_dir,
+            background,
+            signal,
+            catalog,
+            ai_agents,
+        },
+        preferences,
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
-    use super::Options;
+    use super::{Options, is_sdk_hosted_mode};
 
     #[test]
     fn version_output_uses_binary_name_and_parses() {
@@ -215,5 +301,22 @@ mod tests {
         );
         let parsed = corvid_agent_deck::parse_version_response(&rendered).unwrap();
         assert_eq!(parsed.to_string(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn sdk_hosted_mode_requires_extension_dir_and_no_standalone_flags() {
+        let ext = std::path::Path::new("/tmp/ext");
+        let base = Options::parse_from(["corvid-agent-deck"]);
+        assert!(is_sdk_hosted_mode(&base, Some(ext)));
+        assert!(!is_sdk_hosted_mode(&base, None));
+
+        let with_state = Options::parse_from(["corvid-agent-deck", "--state-dir", "/tmp/state"]);
+        assert!(!is_sdk_hosted_mode(&with_state, Some(ext)));
+
+        let with_managed = Options::parse_from(["corvid-agent-deck", "--managed-start"]);
+        assert!(!is_sdk_hosted_mode(&with_managed, Some(ext)));
+
+        let with_refresh = Options::parse_from(["corvid-agent-deck", "--refresh-running"]);
+        assert!(!is_sdk_hosted_mode(&with_refresh, Some(ext)));
     }
 }

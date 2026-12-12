@@ -199,8 +199,20 @@ impl DeckView {
         } else if let Some(text) = connection_text(&self.view) {
             Some(text.into())
         } else {
+            let current = self.session.catalog.current_host;
+            let primary_host = self
+                .catalog_view
+                .hosts
+                .contains_key(&current)
+                .then_some(current)
+                .or_else(|| {
+                    current
+                        .is_nil()
+                        .then(|| self.catalog_view.hosts.keys().next().copied())
+                        .flatten()
+                });
             let mut issues = self.catalog_view.hosts.iter().filter_map(|(&id, host)| {
-                if id == self.session.catalog.current_host {
+                if Some(id) == primary_host {
                     return None;
                 }
                 let display = Display {

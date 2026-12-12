@@ -162,7 +162,7 @@ pub fn resolve_entrypoint(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Opt
     is_confined_file(root_dir, &candidate).then_some(candidate)
 }
 
-fn resolve_macos_app_executable(
+pub(crate) fn resolve_macos_app_executable(
     root_dir: &Path,
     macos_app: &str,
     unix_fallback: Option<&str>,

@@ -83,6 +83,10 @@ def app_bundle(stage, version):
         copy(plugin, helper / "Contents/MacOS/corvid-agent-deck", True)
         plist(helper, "Corvid Agent Deck", "corvid-agent-deck", "org.corvid.agent-deck", version, True)
         copy(app / "Contents/Resources/corvid.icns", helper / "Contents/Resources/corvid.icns")
+        deck_manifest = stage / "plugins/agent-deck/plugin.json"
+        if deck_manifest.exists():
+            deck_dest = app / "Contents/Resources/plugins/agent-deck"
+            copy(deck_manifest, deck_dest / "plugin.json")
         sign(helper)
     ai_agents = stage / "plugins/ai-agents/corvid-ai-agents"
     if ai_agents.exists():
