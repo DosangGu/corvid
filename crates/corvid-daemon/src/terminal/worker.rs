@@ -480,12 +480,12 @@ impl Worker {
                 ));
             }
             (None, Some(launch)) => {
-                let provider = launch.provider;
+                let display_label = launch.display_label.clone();
                 self.terminal = Some(Running::spawn(launch, content, &self.scope).map_err(
                     |error| {
                         ProtocolFault::new(
                             "TerminalStartFailed",
-                            &spawn_error_message(provider, &error),
+                            &spawn_error_message(display_label.as_deref(), &error),
                         )
                     },
                 )?);
@@ -1295,7 +1295,7 @@ impl Running {
         };
         #[cfg(windows)]
         let (session, shell) = {
-            let shell = launch.provider.is_none() && launch.argv.is_empty();
+            let shell = launch.argv.is_empty();
             (Self::start_native(launch, viewport, scope, id)?, shell)
         };
         Ok(Self {

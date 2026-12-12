@@ -30,7 +30,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use uuid::Uuid;
 
 use crate::agents::Agents;
-use crate::agents::provider_registry::ProviderRegistry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{self, ProbeBudget};
 use crate::sync::metadata::MetadataUpdates;
@@ -145,7 +144,6 @@ struct ReservedSwitch {
 pub(crate) struct Workspaces {
     registry: RegistryActor,
     metadata: MetadataUpdates,
-    providers: Arc<ProviderRegistry>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     boot_id: Option<Uuid>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -243,15 +241,6 @@ impl Workspaces {
     }
 
     pub(crate) fn new_with_epoch(metadata: MetadataUpdates, epoch: Uuid) -> Self {
-        Self::new_with_providers(metadata, ProviderRegistry::load_default(), epoch)
-    }
-
-    fn new_with_providers(
-        metadata: MetadataUpdates,
-        providers: ProviderRegistry,
-        epoch: Uuid,
-    ) -> Self {
-        let providers = Arc::new(providers);
         let initial_resumes = metadata.pane_resume_summaries();
         let publication = Publication::seed(projection::named_layout_with_resumes(
             &metadata.layout(),
@@ -260,7 +249,7 @@ impl Workspaces {
         ));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::with_providers(Arc::clone(&providers)),
+                agents: Agents::default(),
                 metadata: metadata.clone(),
                 publication,
                 epoch,
@@ -279,7 +268,6 @@ impl Workspaces {
                 program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
             }),
             metadata,
-            providers,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             boot_id: process::boot_id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -287,10 +275,6 @@ impl Workspaces {
             host: None,
             plugins: crate::plugins::PluginBridge::default(),
         }
-    }
-
-    pub(crate) fn providers(&self) -> &Arc<ProviderRegistry> {
-        &self.providers
     }
 
     pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
@@ -1353,7 +1337,6 @@ impl Registry {
                     is_nested_remote,
                     fallback_cwd.as_ref(),
                     terminal_provider.as_ref(),
-                    self.agents.providers(),
                     now,
                 ) {
                     if is_clear && updated.is_none() {

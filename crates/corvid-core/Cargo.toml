@@ -12,12 +12,8 @@ categories.workspace = true
 description = "Domain types for the Corvid terminal multiplexer"
 publish = ["crates-io"]
 
-[features]
-test-provider = []
-
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

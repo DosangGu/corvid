@@ -8,7 +8,6 @@ use corvid_core::agent::ProviderId;
 use corvid_vt::{ProgramResumeEvent, ProgramResumeRecord};
 use uuid::Uuid;
 
-use crate::agents::provider_registry::ProviderRegistry;
 use crate::sync::metadata::SavedProgramResume;
 
 /// Grace period before clearing an OSC 7577 record after its owning PID exits
@@ -74,7 +73,6 @@ impl ProgramResumeTracker {
         is_nested_remote: bool,
         fallback_cwd: Option<&PathBuf>,
         terminal_provider_id: Option<&ProviderId>,
-        providers: &ProviderRegistry,
         now: Instant,
     ) -> Option<Option<SavedProgramResume>> {
         let state = self.terminals.entry(terminal_id).or_default();
@@ -114,7 +112,9 @@ impl ProgramResumeTracker {
                 };
 
                 let resolved_os_cwd = os_cwd.or_else(|| fallback_cwd.cloned());
-                let provider_id = infer_provider_id(&record.argv, terminal_provider_id, providers);
+                let provider_id = terminal_provider_id
+                    .filter(|pid| pid.as_str() != ProviderId::TERMINAL)
+                    .cloned();
                 self.next_order = self.next_order.wrapping_add(1).max(1);
                 let order = self.next_order;
 
@@ -252,30 +252,6 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
     })
 }
 
-fn infer_provider_id(
-    argv: &[String],
-    terminal_provider_id: Option<&ProviderId>,
-    providers: &ProviderRegistry,
-) -> Option<ProviderId> {
-    if let Some(first) = argv.first() {
-        let base = first
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|part| !part.is_empty())
-            .unwrap_or(first);
-        let stem = base.strip_suffix(".exe").unwrap_or(base);
-        let (_, matched) = providers.resolve_osc_app(stem);
-        if let Some(pid) = matched
-            && pid.as_str() != ProviderId::TERMINAL
-        {
-            return Some(pid);
-        }
-    }
-    terminal_provider_id
-        .filter(|pid| pid.as_str() != ProviderId::TERMINAL)
-        .cloned()
-}
-
 fn current_user_uid() -> Option<u32> {
     #[cfg(unix)]
     {
@@ -292,9 +268,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_persists_clears_infers_provider_and_ignores_nested_remote() {
+    fn tracker_persists_clears_preserves_provider_and_ignores_nested_remote() {
         let mut tracker = ProgramResumeTracker::default();
-        let providers = ProviderRegistry::builtin();
+        let claude_id = ProviderId::parse("claude").unwrap();
         let term = Uuid::new_v4();
         let now = Instant::now();
 
@@ -309,13 +285,12 @@ mod tests {
             }),
             true,
             None,
-            None,
-            &providers,
+            Some(&claude_id),
             now,
         );
         assert!(ignored.is_none());
 
-        // Local report infers provider_id="claude" and marks cwd_required=true.
+        // Local report preserves explicit terminal_provider_id="claude" and marks cwd_required=true.
         let saved = tracker
             .apply_event(
                 term,
@@ -331,8 +306,7 @@ mod tests {
                 }),
                 false,
                 None,
-                None,
-                &providers,
+                Some(&claude_id),
                 now,
             )
             .flatten()
@@ -354,7 +328,6 @@ mod tests {
             false,
             None,
             None,
-            &providers,
             now,
         );
         assert_eq!(cleared, Some(None));
@@ -364,7 +337,6 @@ mod tests {
     #[test]
     fn sweeps_gone_owner_only_after_grace_window() {
         let mut tracker = ProgramResumeTracker::default();
-        let providers = ProviderRegistry::builtin();
         let term = Uuid::new_v4();
         let t0 = Instant::now();
 
@@ -384,7 +356,6 @@ mod tests {
                 false,
                 Some(&PathBuf::from("/tmp")),
                 None,
-                &providers,
                 t0,
             )
             .flatten()

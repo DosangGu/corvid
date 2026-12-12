@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_core::agent::{
     AgentRun, Badge, Collection, Confidence, Evidence, Lifecycle, OscPhase, ProcessLiveness,
-    Provider, ProviderId, RunIdentity, Source,
+    ProviderId, RunIdentity, Source,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{
@@ -13,7 +12,6 @@ use corvid_protocol::wire::{
 };
 use uuid::Uuid;
 
-use crate::agents::provider_registry::ProviderRegistry;
 use crate::sync::projection;
 use crate::sync::publication::{Group, Projection};
 
@@ -21,7 +19,6 @@ const RETAINED_OSC_RUNS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct OscAgents {
-    providers: Arc<ProviderRegistry>,
     states: BTreeMap<Uuid, OscTerminalState>,
     runs: BTreeMap<Uuid, OscRun>,
     retired: VecDeque<Uuid>,
@@ -39,7 +36,6 @@ struct OscTerminalState {
 
 struct OscRun {
     run: AgentRun,
-    provider_id: Option<ProviderId>,
     location: Location,
     terminal_available: bool,
 }
@@ -59,7 +55,7 @@ impl OscRun {
             agent_run_id: self.run.identity.id.to_string(),
             terminal_id: self.run.identity.terminal_id.to_string(),
             location: Some(projection::selection(self.location)),
-            provider: projection::provider(self.run.identity.provider) as i32,
+            provider: projection::wire_provider(self.run.identity.provider_id.as_ref()) as i32,
             process: process as i32,
             process_identity: None,
             process_observed_unix_ms: self.run.process.evidence.observed_unix_ms,
@@ -86,29 +82,17 @@ impl OscRun {
             actor_id: None,
             child_coverage_gap: false,
             provider_id: self
+                .run
+                .identity
                 .provider_id
                 .as_ref()
-                .map(|id| id.as_str().to_owned())
-                .or_else(|| {
-                    (self.run.identity.provider != Provider::Terminal).then(|| {
-                        ProviderId::from_provider(self.run.identity.provider)
-                            .as_str()
-                            .to_owned()
-                    })
-                }),
+                .filter(|id| id.as_str() != ProviderId::TERMINAL)
+                .map(|id| id.as_str().to_owned()),
         }
     }
 }
 
 impl OscAgents {
-    #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn with_providers(providers: Arc<ProviderRegistry>) -> Self {
-        Self {
-            providers,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn record_program_status(
         &mut self,
         terminal_id: Uuid,
@@ -126,31 +110,32 @@ impl OscAgents {
         let state = self.states.entry(terminal_id).or_default();
         state.uses_osc_7501 |= status.osc_7501;
 
-        let (detected_provider, detected_provider_id) = self.providers.resolve_osc_app(&status.app);
+        let detected_provider_id = ProviderId::parse(&status.app);
         let run = self.runs.entry(terminal_id).or_insert_with(|| OscRun {
             run: AgentRun::new_osc(
                 RunIdentity {
                     id: terminal_id,
                     terminal_id,
-                    provider: detected_provider,
+                    provider_id: detected_provider_id.clone(),
                     provider_session: None,
                 },
                 evidence.clone(),
             ),
-            provider_id: detected_provider_id.clone(),
             location,
             terminal_available: true,
         });
         run.location = location;
         run.terminal_available = true;
-        if !status.app.trim().is_empty()
-            && (detected_provider != Provider::Terminal
-                || run.run.identity.provider == Provider::Terminal)
+        if let Some(detected) = detected_provider_id
+            && (detected.as_str() != ProviderId::TERMINAL
+                || run
+                    .run
+                    .identity
+                    .provider_id
+                    .as_ref()
+                    .is_none_or(|id| id.as_str() == ProviderId::TERMINAL))
         {
-            run.run.identity.provider = detected_provider;
-            if detected_provider_id.is_some() {
-                run.provider_id = detected_provider_id;
-            }
+            run.run.identity.provider_id = Some(detected);
         }
         if status.osc_7501
             && let Some(sid) = status
@@ -251,12 +236,11 @@ impl OscAgents {
                             RunIdentity {
                                 id: terminal_id,
                                 terminal_id,
-                                provider: Provider::Terminal,
+                                provider_id: None,
                                 provider_session: None,
                             },
                             evidence.clone(),
                         ),
-                        provider_id: None,
                         location,
                         terminal_available: true,
                     });
@@ -324,19 +308,14 @@ impl OscAgents {
         Some(record)
     }
 
-    pub(crate) fn providers(&self) -> &ProviderRegistry {
-        &self.providers
-    }
-
     pub(crate) fn provider_id_for_terminal(&self, terminal_id: Uuid) -> Option<ProviderId> {
-        let run = self.runs.get(&terminal_id)?;
-        run.provider_id
+        self.runs
+            .get(&terminal_id)?
+            .run
+            .identity
+            .provider_id
             .clone()
             .filter(|id| id.as_str() != ProviderId::TERMINAL)
-            .or_else(|| {
-                (run.run.identity.provider != Provider::Terminal)
-                    .then(|| ProviderId::from_provider(run.run.identity.provider))
-            })
     }
 
     pub(crate) fn take_projections(&mut self) -> impl Iterator<Item = Projection> + '_ {
@@ -489,7 +468,7 @@ mod tests {
             )),
         );
         let run = &osc.runs[&term].run;
-        assert_eq!(run.identity.provider, Provider::Claude);
+        assert_eq!(run.identity.provider_id, ProviderId::parse("claude"));
         assert_eq!(run.badge(), Badge::Working);
         assert!(run.attention.is_empty());
 
@@ -580,7 +559,7 @@ mod tests {
             action: TerminalNotificationAction::Show as i32,
         };
         assert!(osc.record_terminal_notifications(term, location, std::slice::from_ref(&show),));
-        assert_eq!(osc.runs[&term].run.identity.provider, Provider::Terminal);
+        assert_eq!(osc.runs[&term].run.identity.provider_id, None);
         assert_eq!(osc.runs[&term].run.badge(), Badge::ResponseObserved);
         assert_eq!(osc.runs[&term].run.attention.len(), 1);
         assert!(

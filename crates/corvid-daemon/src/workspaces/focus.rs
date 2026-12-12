@@ -437,7 +437,6 @@ mod tests {
             launch: agent_run.is_none().then(|| Launch {
                 argv: ["/bin/sleep", "30"].map(OsString::from).to_vec(),
                 cwd: None,
-                provider: None,
                 if_empty: false,
                 ..Default::default()
             }),

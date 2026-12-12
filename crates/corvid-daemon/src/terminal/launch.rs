@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use corvid_core::Viewport;
-use corvid_core::agent::Provider;
 use corvid_core::layout::Location;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
@@ -14,12 +13,12 @@ use uuid::Uuid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::backend::Backend;
 use super::host::HostConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::shell_env;
 use super::ui::composition::Composition;
 use super::ui::keys::Keymap;
 use super::ui::status::TuiViewport;
 use super::ui::tabs::TabPicker;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::agents::provider;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{Probe, ProbeBudget};
 use crate::sync::metadata::MetadataUpdates;
@@ -29,11 +28,8 @@ use crate::workspaces::WeakRegistry;
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
-    pub(crate) provider: Option<Provider>,
-    pub(crate) provider_program: Option<String>,
-    pub(crate) provider_label: Option<String>,
+    pub(crate) display_label: Option<String>,
     pub(crate) if_empty: bool,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) use_shell_env: bool,
 }
 
@@ -142,23 +138,8 @@ impl TerminalProcess {
         scope: &LaunchScope,
         id: Uuid,
     ) -> Result<(Backend, Self, bool)> {
-        let shell = launch.provider.is_none()
-            && launch.provider_program.is_none()
-            && launch.argv.is_empty();
-        let launcher = if let Some(program) = launch.provider_program.as_deref() {
-            let label = launch.provider_label.as_deref().unwrap_or(program);
-            Some(provider::installed_program_by_name(program).ok_or_else(|| {
-                anyhow::anyhow!("{label} ({program}) is not installed or not on the daemon PATH")
-            })?)
-        } else if let Some(provider) = launch.provider {
-            Some(provider::installed_program(provider).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{} ({}) is not installed or not on the daemon PATH",
-                    provider.label(),
-                    provider::program(provider),
-                )
-            })?)
-        } else if let Some(first) = launch.argv.first() {
+        let shell = launch.argv.is_empty();
+        let launcher = if let Some(first) = launch.argv.first() {
             let path = std::path::Path::new(first);
             if path.is_absolute() {
                 if !path.is_file() {
@@ -169,8 +150,14 @@ impl TerminalProcess {
                 }
                 None
             } else if let Some(name) = first.to_str() {
-                Some(provider::installed_program_by_name(name).ok_or_else(|| {
-                    anyhow::anyhow!("{name} is not installed or not on the daemon PATH")
+                Some(shell_env::installed_program_by_name(name).ok_or_else(|| {
+                    if let Some(label) = launch.display_label.as_deref() {
+                        anyhow::anyhow!(
+                            "{label} ({name}) is not installed or not on the daemon PATH"
+                        )
+                    } else {
+                        anyhow::anyhow!("{name} is not installed or not on the daemon PATH")
+                    }
                 })?)
             } else {
                 None
@@ -210,26 +197,16 @@ impl TerminalProcess {
 impl Launch {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn into_command(self, program: Option<PathBuf>) -> CommandBuilder {
-        let has_provider = self.provider.is_some() || self.provider_program.is_some();
-        let use_shell_env = has_provider || self.use_shell_env;
+        let use_shell_env = self.use_shell_env;
         let mut argv = self.argv.into_iter();
-        let program = if has_provider {
-            program
-                .map(PathBuf::into_os_string)
-                .or_else(|| self.provider_program.map(OsString::from))
-                .or_else(|| {
-                    self.provider
-                        .map(|provider| OsString::from(provider::program(provider)))
-                })
-                .or_else(|| argv.next())
-        } else {
+        let program = {
             let raw_first = argv.next();
             program.map(PathBuf::into_os_string).or(raw_first)
         };
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
             if use_shell_env {
-                for (key, value) in provider::agent_environment() {
+                for (key, value) in shell_env::agent_environment() {
                     command.env(key, value);
                 }
                 corvid_vt::shell::configure_shell(&mut command);
@@ -256,46 +233,34 @@ impl Launch {
     #[cfg(windows)]
     pub(super) fn into_command(self) -> Result<CommandBuilder> {
         let mut argv = self.argv.into_iter();
-        let program = match (
-            self.provider_program.as_deref(),
-            self.provider,
-            argv.as_slice().is_empty(),
-        ) {
-            (Some(name), _, _) => resolve_windows_program(name)?.into_os_string(),
-            (None, Some(provider), _) => {
-                let name = crate::agents::provider::program(provider);
-                resolve_windows_program(name)?.into_os_string()
-            }
-            (None, None, false) => {
-                let first = argv.next().expect("first argument");
-                let path = std::path::Path::new(&first);
-                if path.is_absolute() {
-                    if !path.is_file() {
-                        anyhow::bail!(
-                            "program ({}) is not installed on the daemon host",
-                            path.display()
-                        );
-                    }
-                    first
-                } else if let Some(name) = first.to_str() {
-                    resolve_windows_program(name)?.into_os_string()
-                } else {
-                    first
+        let program = if argv.as_slice().is_empty() {
+            let root = std::env::var_os("SystemRoot")
+                .ok_or_else(|| anyhow::anyhow!("SystemRoot is unavailable"))?;
+            PathBuf::from(root)
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe")
+                .into_os_string()
+        } else {
+            let first = argv.next().expect("first argument");
+            let path = std::path::Path::new(&first);
+            if path.is_absolute() {
+                if !path.is_file() {
+                    anyhow::bail!(
+                        "program ({}) is not installed on the daemon host",
+                        path.display()
+                    );
                 }
-            }
-            (None, None, true) => {
-                let root = std::env::var_os("SystemRoot")
-                    .ok_or_else(|| anyhow::anyhow!("SystemRoot is unavailable"))?;
-                PathBuf::from(root)
-                    .join("System32/WindowsPowerShell/v1.0/powershell.exe")
-                    .into_os_string()
+                first
+            } else if let Some(name) = first.to_str() {
+                resolve_windows_program(name)?.into_os_string()
+            } else {
+                first
             }
         };
         let is_exe = std::path::Path::new(&program)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
         let mut command = CommandBuilder::new(program);
-        if self.provider.is_some() && is_exe {
+        if self.use_shell_env && is_exe {
             // The child handle must identify the native executable. Do not
             // fall back to a shell script through PATHEXT.
             command.env("PATHEXT", ".EXE");
@@ -355,7 +320,7 @@ fn resolve_windows_program(name: &str) -> Result<PathBuf> {
     anyhow::bail!("{name} is not on the daemon PATH")
 }
 
-pub(super) fn spawn_error_message(provider: Option<Provider>, error: &anyhow::Error) -> String {
+pub(super) fn spawn_error_message(display_label: Option<&str>, error: &anyhow::Error) -> String {
     let raw = error.to_string();
     let detail: String = raw
         .chars()
@@ -363,9 +328,9 @@ pub(super) fn spawn_error_message(provider: Option<Provider>, error: &anyhow::Er
         .take(160)
         .collect();
     let detail = detail.trim();
-    match (provider, detail.is_empty()) {
-        (Some(provider), false) => format!("could not start {}: {detail}", provider.label()),
-        (Some(provider), true) => format!("could not start {}", provider.label()),
+    match (display_label, detail.is_empty()) {
+        (Some(label), false) => format!("could not start {label}: {detail}"),
+        (Some(label), true) => format!("could not start {label}"),
         (None, false) => format!("unable to start the requested terminal: {detail}"),
         (None, true) => "unable to start the requested terminal".into(),
     }

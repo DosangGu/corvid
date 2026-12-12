@@ -1328,7 +1328,6 @@ name = "corvid-core"
 version = "0.17.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]

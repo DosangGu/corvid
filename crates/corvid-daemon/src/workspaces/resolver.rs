@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(test)]
-use corvid_core::agent::Provider;
 use corvid_core::layout::{Axis, Layout, Location};
 use corvid_protocol::ProtocolFault;
 use uuid::Uuid;
@@ -157,9 +155,8 @@ pub(super) fn resolve_switch(
                             .find(|item| item.id == old.location.workspace)
                             .map_or(0, |workspace| workspace.tabs.len());
                         let fallback = launch
-                            .provider_label
+                            .display_label
                             .clone()
-                            .or_else(|| launch.provider.map(|provider| provider.label().to_owned()))
                             .or_else(|| {
                                 launch
                                     .argv
@@ -201,13 +198,13 @@ pub(super) fn resolve_switch(
 }
 
 #[cfg(test)]
-fn new_launch(provider: Option<Provider>) -> Launch {
+fn new_launch(program: &str, label: Option<&str>) -> Launch {
     Launch {
-        argv: Vec::new(),
+        argv: vec![program.into()],
         cwd: None,
-        provider,
+        display_label: label.map(str::to_owned),
         if_empty: false,
-        ..Default::default()
+        use_shell_env: true,
     }
 }
 
@@ -539,8 +536,6 @@ mod title_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    #[cfg(test)]
-    use corvid_core::agent::Provider;
     use corvid_core::layout::Layout;
     use corvid_core::{InputRoute, Viewport};
     use uuid::Uuid;
@@ -599,7 +594,7 @@ mod title_tests {
             &mut layout,
             &old,
             Destination::Tab(TabCommand::Launch {
-                launch: new_launch(Some(Provider::Claude)),
+                launch: new_launch("claude", Some("Claude Code")),
                 axis: None,
             }),
             None,
@@ -608,8 +603,8 @@ mod title_tests {
         };
 
         assert_eq!(
-            launch.and_then(|item| item.provider),
-            Some(Provider::Claude)
+            launch.and_then(|item| item.argv.into_iter().next()),
+            Some(std::ffi::OsString::from("claude"))
         );
         let tab = layout.workspaces[0]
             .tabs
@@ -665,9 +660,7 @@ mod title_tests {
             },
         };
 
-        let mut launch = new_launch(Some(Provider::Claude));
-        launch.provider_program = Some("claude".into());
-        launch.provider_label = Some("Claude Code".into());
+        let launch = new_launch("claude", Some("Claude Code"));
         let Ok(Some((location, _))) = resolve_switch(
             &registry,
             &mut layout,
@@ -731,9 +724,7 @@ mod title_tests {
             },
         };
 
-        let mut launch = new_launch(Some(Provider::Claude));
-        launch.provider_program = Some("claude".into());
-        launch.provider_label = Some("Claude Code".into());
+        let launch = new_launch("claude", Some("Claude Code"));
         let Ok(Some((location, _))) = resolve_switch(
             &registry,
             &mut layout,

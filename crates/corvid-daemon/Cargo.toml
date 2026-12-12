@@ -57,7 +57,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 vt100.workspace = true
-corvid-core = { workspace = true, features = ["test-provider"] }
+corvid-core.workspace = true
 
 [lints]
 workspace = true

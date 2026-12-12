@@ -1,14 +1,14 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::runtime::platform::decode_os_string;
-use corvid_core::agent::Provider;
 use corvid_core::layout::{Axis, CloseTarget, Location};
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attach, AttachRole, CloseView, CreateView, LaunchCommand, RouteToken, SplitAxis,
+    AgentProvider, Attach, AttachRole, CloseView, CreateView, LaunchCommand, RouteToken, SplitAxis,
     Viewport as WireViewport,
 };
 use corvid_protocol::{
@@ -18,7 +18,6 @@ use corvid_protocol::{
 };
 use uuid::Uuid;
 
-use crate::agents::provider_registry::ProviderRegistry;
 use crate::terminal::{Action, Keymap, Launch, TuiViewport};
 use crate::workspaces::{AttachTarget, Destination};
 
@@ -36,45 +35,42 @@ pub(super) fn exact_destination(
     }))
 }
 
-fn legacy_agent_launch(
-    view: &CreateView,
-    providers: &ProviderRegistry,
-) -> Result<Option<Launch>, ProtocolFault> {
+fn legacy_wire_agent(raw: i32) -> Result<(&'static str, &'static str), ProtocolFault> {
+    match AgentProvider::try_from(raw) {
+        Ok(AgentProvider::Claude) => Ok(("claude", "Claude Code")),
+        Ok(AgentProvider::Codex) => Ok(("codex", "Codex")),
+        Ok(AgentProvider::Antigravity) => Ok(("agy", "Antigravity")),
+        _ => Err(invalid("unsupported managed agent provider")),
+    }
+}
+
+fn legacy_wire_agent_id(id: &str) -> Result<(&'static str, &'static str), ProtocolFault> {
+    match id {
+        "claude" => Ok(("claude", "Claude Code")),
+        "codex" => Ok(("codex", "Codex")),
+        "antigravity" => Ok(("agy", "Antigravity")),
+        _ => Err(invalid("unknown or non-launchable agent_provider_id")),
+    }
+}
+
+fn legacy_agent_launch(view: &CreateView) -> Result<Option<Launch>, ProtocolFault> {
     if let Some(raw) = view.agent_provider_id.as_deref() {
         let id = corvid_core::agent::ProviderId::parse(raw)
             .ok_or_else(|| invalid("invalid agent_provider_id"))?;
-        let program = providers
-            .launch_program(&id)
-            .ok_or_else(|| invalid("unknown or non-launchable agent_provider_id"))?
-            .to_owned();
-        let label = providers
-            .display_name(&id)
-            .unwrap_or_else(|| id.as_str())
-            .to_owned();
-        let provider = id.into_known_provider().unwrap_or(Provider::Terminal);
+        let (program, label) = legacy_wire_agent_id(id.as_str())?;
         return Ok(Some(Launch {
-            argv: Vec::new(),
+            argv: vec![OsString::from(program)],
             cwd: None,
-            provider: Some(provider),
-            provider_program: Some(program),
-            provider_label: Some(label),
+            display_label: Some(label.to_owned()),
             if_empty: false,
             use_shell_env: true,
         }));
     }
-    let provider = view
-        .agent_provider
-        .map(|id| {
-            crate::agents::provider::from_wire(id)
-                .ok_or_else(|| invalid("unsupported managed agent provider"))
-        })
-        .transpose()?;
-    Ok(provider.map(|provider| Launch {
-        argv: Vec::new(),
+    let legacy = view.agent_provider.map(legacy_wire_agent).transpose()?;
+    Ok(legacy.map(|(program, label)| Launch {
+        argv: vec![OsString::from(program)],
         cwd: None,
-        provider: Some(provider),
-        provider_program: None,
-        provider_label: Some(provider.label().to_owned()),
+        display_label: Some(label.to_owned()),
         if_empty: false,
         use_shell_env: true,
     }))
@@ -83,7 +79,6 @@ fn legacy_agent_launch(
 pub(super) async fn create_destination(
     view: &CreateView,
     revision: u64,
-    providers: &ProviderRegistry,
 ) -> Result<Destination, ProtocolFault> {
     use corvid_protocol::wire::create_view::Target;
 
@@ -96,13 +91,13 @@ pub(super) async fn create_destination(
     }
     let launch_spec = if let Some(command) = &view.launch {
         let mut decoded = launch(command, false)?;
-        if decoded.argv.is_empty() && decoded.provider.is_none() {
+        if decoded.argv.is_empty() {
             return Err(invalid("launch command requires argv"));
         }
         decoded.use_shell_env = true;
         Some(decoded)
     } else {
-        legacy_agent_launch(view, providers)?
+        legacy_agent_launch(view)?
     };
     match view
         .target
@@ -504,17 +499,11 @@ pub(super) fn viewport(value: Option<&WireViewport>) -> Result<Viewport, Protoco
 }
 
 pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, ProtocolFault> {
-    let provider = command
-        .agent_provider
-        .map(|id| {
-            crate::agents::provider::from_wire(id)
-                .ok_or_else(|| invalid("unsupported managed agent provider"))
-        })
-        .transpose()?;
+    let legacy = command.agent_provider.map(legacy_wire_agent).transpose()?;
     let total: usize = command.argv.iter().map(Vec::len).sum();
     if command.argv.len() > 128
         || total > 64 * 1024
-        || (provider.is_none() && command.argv.first().is_some_and(Vec::is_empty))
+        || (legacy.is_none() && command.argv.first().is_some_and(Vec::is_empty))
         || command.argv.iter().any(|arg| arg.contains(&0))
     {
         return Err(invalid("invalid launch arguments"));
@@ -537,18 +526,25 @@ pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, 
     {
         return Err(invalid("invalid launch working directory"));
     }
+    let mut argv = Vec::with_capacity(usize::from(legacy.is_some()) + command.argv.len());
+    if let Some((program, _)) = legacy {
+        argv.push(OsString::from(program));
+    }
+    for bytes in &command.argv {
+        argv.push(
+            decode_os_string(bytes).ok_or_else(|| invalid("invalid launch argument encoding"))?,
+        );
+    }
+    let bare_command = argv
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\'));
     Ok(Launch {
-        argv: command
-            .argv
-            .iter()
-            .map(|bytes| {
-                decode_os_string(bytes).ok_or_else(|| invalid("invalid launch argument encoding"))
-            })
-            .collect::<Result<_, _>>()?,
+        argv,
         cwd,
-        provider,
+        display_label: legacy.map(|(_, label)| label.to_owned()),
         if_empty,
-        ..Default::default()
+        use_shell_env: legacy.is_some() || bare_command,
     })
 }
 
@@ -585,7 +581,6 @@ pub(super) fn paste_id(id: &str) -> Result<Uuid, ProtocolFault> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_core::agent::Provider;
     use corvid_protocol::wire::create_view::Target;
     use corvid_protocol::wire::{AgentProvider, SplitPane, ViewSelection};
 
@@ -603,9 +598,11 @@ mod tests {
             launch: None,
         };
         assert!(matches!(
-            create_destination(&new_tab, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&new_tab, 2).await,
             Ok(Destination::CreateTab(ref label, Some(ref launch)))
-                if label.is_empty() && launch.provider == Some(Provider::Claude)
+                if label.is_empty()
+                    && launch.argv == vec![OsString::from("claude")]
+                    && launch.display_label.as_deref() == Some("Claude Code")
         ));
 
         let split = CreateView {
@@ -616,9 +613,10 @@ mod tests {
             launch: None,
         };
         assert!(matches!(
-            create_destination(&split, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&split, 2).await,
             Ok(Destination::Split(Axis::Horizontal, Some(ref launch)))
-                if launch.provider == Some(Provider::Codex)
+                if launch.argv == vec![OsString::from("codex")]
+                    && launch.display_label.as_deref() == Some("Codex")
         ));
 
         let split_pane = CreateView {
@@ -632,9 +630,11 @@ mod tests {
             launch: None,
         };
         assert!(matches!(
-            create_destination(&split_pane, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&split_pane, 2).await,
             Ok(Destination::SplitPane(id, Axis::Vertical, Some(ref launch)))
-                if id == pane_id && launch.provider == Some(Provider::Antigravity)
+                if id == pane_id
+                    && launch.argv == vec![OsString::from("agy")]
+                    && launch.display_label.as_deref() == Some("Antigravity")
         ));
 
         let open_pane = CreateView {
@@ -649,9 +649,9 @@ mod tests {
             launch: None,
         };
         assert!(matches!(
-            create_destination(&open_pane, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&open_pane, 2).await,
             Ok(Destination::Open(_, Some(ref launch)))
-                if launch.provider == Some(Provider::Claude)
+                if launch.argv == vec![OsString::from("claude")]
         ));
 
         let workspace_target = CreateView {
@@ -661,11 +661,7 @@ mod tests {
             agent_provider_id: None,
             launch: None,
         };
-        assert!(
-            create_destination(&workspace_target, 2, &ProviderRegistry::builtin())
-                .await
-                .is_err()
-        );
+        assert!(create_destination(&workspace_target, 2).await.is_err());
 
         let custom_ok = CreateView {
             expected_view_revision: Some(2),
@@ -675,9 +671,9 @@ mod tests {
             launch: None,
         };
         assert!(matches!(
-            create_destination(&custom_ok, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&custom_ok, 2).await,
             Ok(Destination::CreateTab(ref label, Some(ref launch)))
-                if label.is_empty() && launch.provider_program.as_deref() == Some("claude")
+                if label.is_empty() && launch.argv == vec![OsString::from("claude")]
         ));
 
         let custom_bad = CreateView {
@@ -687,11 +683,7 @@ mod tests {
             agent_provider_id: Some("nonexistent-provider".into()),
             launch: None,
         };
-        assert!(
-            create_destination(&custom_bad, 2, &ProviderRegistry::builtin())
-                .await
-                .is_err()
-        );
+        assert!(create_destination(&custom_bad, 2).await.is_err());
 
         let generic_tab = CreateView {
             expected_view_revision: Some(2),
@@ -705,12 +697,12 @@ mod tests {
             }),
         };
         assert!(matches!(
-            create_destination(&generic_tab, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&generic_tab, 2).await,
             Ok(Destination::CreateTab(ref label, Some(ref launch)))
                 if label.is_empty()
                     && launch.use_shell_env
-                    && launch.provider.is_none()
-                    && launch.argv == vec![std::ffi::OsString::from("claude"), "--resume".into(), "abc".into()]
+                    && launch.argv
+                        == vec![OsString::from("claude"), "--resume".into(), "abc".into()]
                     && launch.cwd.as_deref() == Some(std::path::Path::new("/tmp"))
         ));
 
@@ -724,9 +716,9 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            create_destination(&generic_split, 2, &ProviderRegistry::builtin()).await,
+            create_destination(&generic_split, 2).await,
             Ok(Destination::Split(Axis::Vertical, Some(ref launch)))
-                if launch.use_shell_env && launch.argv == vec![std::ffi::OsString::from("codex")]
+                if launch.use_shell_env && launch.argv == vec![OsString::from("codex")]
         ));
 
         let generic_empty = CreateView {
@@ -735,11 +727,7 @@ mod tests {
             launch: Some(LaunchCommand::default()),
             ..Default::default()
         };
-        assert!(
-            create_destination(&generic_empty, 2, &ProviderRegistry::builtin())
-                .await
-                .is_err()
-        );
+        assert!(create_destination(&generic_empty, 2).await.is_err());
 
         let generic_combined = CreateView {
             expected_view_revision: Some(2),
@@ -751,11 +739,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(
-            create_destination(&generic_combined, 2, &ProviderRegistry::builtin())
-                .await
-                .is_err()
-        );
+        assert!(create_destination(&generic_combined, 2).await.is_err());
 
         let generic_workspace = CreateView {
             expected_view_revision: Some(2),
@@ -766,10 +750,6 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(
-            create_destination(&generic_workspace, 2, &ProviderRegistry::builtin())
-                .await
-                .is_err()
-        );
+        assert!(create_destination(&generic_workspace, 2).await.is_err());
     }
 }

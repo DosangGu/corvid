@@ -7,8 +7,6 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use corvid_core::agent::Provider;
-
 const INTERACTIVE_ENV_TIMEOUT: Duration = Duration::from_millis(2000);
 const LOGIN_ENV_TIMEOUT: Duration = Duration::from_millis(500);
 const PROBE_OUTPUT_LIMIT: usize = 128 * 1024;
@@ -25,11 +23,6 @@ pub(crate) fn installed_program_by_name(name: &str) -> Option<PathBuf> {
         return None;
     }
     find_on_path(name)
-}
-
-pub(crate) fn installed_program(provider: Provider) -> Option<PathBuf> {
-    let name = super::program(provider);
-    installed_program_by_name(name)
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
