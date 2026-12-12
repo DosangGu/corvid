@@ -158,7 +158,7 @@ def verify(args, root, test_binary):
             verify_default_and_capture(root, environment, args.screenshot.resolve())
         subprocess.run(
             [str(root / "test-runner"), "--ignored", "--exact", "--nocapture",
-             "remote_bootstrap::tests::connected_managed_installations_offer_updates"],
+             "connection::remote_bootstrap::tests::connected_managed_installations_offer_updates"],
             env=environment, check=True, timeout=120,
         )
     finally:

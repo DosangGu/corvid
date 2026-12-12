@@ -8,7 +8,7 @@ Corvid's agent observation and attention pipeline is verified end-to-end across
 unit tests, Rust integration tests, and live TTY/SSH suites without external
 provider hooks:
 
-1. **Daemon OSC State Machine (`crates/corvid-daemon/src/osc_agents.rs`)**:
+1. **Daemon OSC State Machine (`crates/corvid-daemon/src/agents/osc.rs`)**:
    - `OSC 7501` lifecycle transitions (`Working` → `Blocked` → `Done` → `Idle`,
      `Error`) and `app` → `Provider` mapping (`Claude`, `Codex`, `Antigravity`,
      `Terminal`).
