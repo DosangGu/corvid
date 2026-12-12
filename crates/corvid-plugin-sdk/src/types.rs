@@ -77,6 +77,7 @@ pub enum HubTopic {
     Hosts,
     Agents,
     Attention,
+    Terminals,
 }
 
 impl From<HubTopic> for corvid_protocol::wire::HubTopic {
@@ -85,6 +86,230 @@ impl From<HubTopic> for corvid_protocol::wire::HubTopic {
             HubTopic::Hosts => Self::Hosts,
             HubTopic::Agents => Self::Agents,
             HubTopic::Attention => Self::Attention,
+            HubTopic::Terminals => Self::Terminals,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramPhase {
+    Unspecified,
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl ProgramPhase {
+    fn from_wire_i32(value: i32) -> Self {
+        match value {
+            1 => Self::Idle,
+            2 => Self::Working,
+            3 => Self::Blocked,
+            4 => Self::Done,
+            5 => Self::Error,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramWaitKind {
+    Unspecified,
+    Permission,
+    Question,
+    Auth,
+}
+
+impl ProgramWaitKind {
+    fn from_wire_i32(value: i32) -> Self {
+        match value {
+            1 => Self::Permission,
+            2 => Self::Question,
+            3 => Self::Auth,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusSummary {
+    pub phase: ProgramPhase,
+    pub wait_kind: ProgramWaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u32>,
+    pub app: String,
+    pub title: String,
+    pub message: String,
+    pub osc_7501: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl From<corvid_protocol::wire::ProgramStatus> for ProgramStatusSummary {
+    fn from(value: corvid_protocol::wire::ProgramStatus) -> Self {
+        Self {
+            phase: ProgramPhase::from_wire_i32(value.phase),
+            wait_kind: ProgramWaitKind::from_wire_i32(value.wait_kind),
+            progress: value.progress,
+            app: value.app,
+            title: value.title,
+            message: value.message,
+            osc_7501: value.osc_7501,
+            session_id: value.session_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramResumeSummary {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub reported_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub arg_count: u32,
+    pub osc_7577: bool,
+}
+
+impl From<corvid_protocol::wire::ProgramResumeInfo> for ProgramResumeSummary {
+    fn from(value: corvid_protocol::wire::ProgramResumeInfo) -> Self {
+        Self {
+            program: value.program,
+            cwd: value.cwd,
+            reported_unix_secs: value.reported_unix_secs,
+            provider_id: value.provider_id,
+            arg_count: value.arg_count,
+            osc_7577: value.osc_7577,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedDirectorySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path: String,
+}
+
+impl From<corvid_protocol::wire::ReportedDirectory> for ReportedDirectorySummary {
+    fn from(value: corvid_protocol::wire::ReportedDirectory) -> Self {
+        Self {
+            host: value.host,
+            path: value.path,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionContextEntrySummary {
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+impl From<corvid_protocol::wire::ExecutionContextEntry> for ExecutionContextEntrySummary {
+    fn from(value: corvid_protocol::wire::ExecutionContextEntry) -> Self {
+        Self {
+            id: value.id,
+            kind: value.kind,
+            user: value.user,
+            host: value.host,
+            container: value.container,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserVarSummary {
+    pub key: String,
+    pub value: String,
+}
+
+impl From<corvid_protocol::wire::UserVar> for UserVarSummary {
+    fn from(value: corvid_protocol::wire::UserVar) -> Self {
+        Self {
+            key: value.key,
+            value: value.value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalKey {
+    pub host_id: Uuid,
+    pub epoch: Uuid,
+    pub pane_id: Uuid,
+}
+
+impl From<corvid_hub::HubTerminalKey> for TerminalKey {
+    fn from(value: corvid_hub::HubTerminalKey) -> Self {
+        Self {
+            host_id: value.host_id,
+            epoch: value.epoch,
+            pane_id: value.pane_id,
+        }
+    }
+}
+
+impl From<TerminalKey> for corvid_hub::HubTerminalKey {
+    fn from(value: TerminalKey) -> Self {
+        Self {
+            host_id: value.host_id,
+            epoch: value.epoch,
+            pane_id: value.pane_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInfo {
+    pub key: TerminalKey,
+    pub workspace_id: Uuid,
+    pub tab_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_title: Option<String>,
+    pub is_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<ProgramStatusSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<ProgramResumeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_directory: Option<ReportedDirectorySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_context: Vec<ExecutionContextEntrySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_vars: Vec<UserVarSummary>,
+}
+
+impl From<corvid_hub::HubTerminalRecord> for TerminalInfo {
+    fn from(value: corvid_hub::HubTerminalRecord) -> Self {
+        Self {
+            key: value.key.into(),
+            workspace_id: value.workspace_id,
+            tab_id: value.tab_id,
+            terminal_id: value.terminal_id,
+            pane_title: value.pane_title,
+            is_live: value.is_live,
+            program_status: value.program_status.map(Into::into),
+            program_resume: value.program_resume.map(Into::into),
+            reported_directory: value.reported_directory.map(Into::into),
+            execution_context: value
+                .execution_context
+                .map(|ctx| ctx.entries.into_iter().map(Into::into).collect())
+                .unwrap_or_default(),
+            user_vars: value.user_vars.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -162,6 +387,8 @@ pub struct AgentInfo {
     pub unverified_requests: u32,
     pub terminal_available: bool,
     pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<ProgramResumeSummary>,
     pub last_observed_unix_ms: Option<u64>,
     pub response_observed_unix_ms: Option<u64>,
 }
@@ -180,6 +407,7 @@ impl From<corvid_hub::HubAgentRecord> for AgentInfo {
             unverified_requests: value.unverified_requests,
             terminal_available: value.terminal_available,
             session_title: value.session_title,
+            program_resume: value.program_resume.map(Into::into),
             last_observed_unix_ms: value.last_observed_unix_ms,
             response_observed_unix_ms: value.response_observed_unix_ms,
         }
@@ -247,6 +475,8 @@ pub enum HubEvent {
     AgentRemoved { key: AgentKey },
     AttentionAdded(AttentionInfo),
     AttentionRemoved { key: AttentionKey },
+    TerminalUpserted(TerminalInfo),
+    TerminalRemoved { key: TerminalKey },
 }
 
 impl From<corvid_hub::HubEvent> for HubEvent {
@@ -259,6 +489,8 @@ impl From<corvid_hub::HubEvent> for HubEvent {
             corvid_hub::HubEvent::AttentionRemoved(key) => {
                 Self::AttentionRemoved { key: key.into() }
             }
+            corvid_hub::HubEvent::TerminalUpserted(term) => Self::TerminalUpserted(term.into()),
+            corvid_hub::HubEvent::TerminalRemoved(key) => Self::TerminalRemoved { key: key.into() },
         }
     }
 }

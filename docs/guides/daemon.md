@@ -412,11 +412,24 @@ Agent content, prompts, credentials, environment variables, and launch options a
 not saved for resume. Current provider configuration and authentication still apply.
 
 Live terminals are reused, including terminal hosts recovered through planned daemon
-replacement. Empty panes with verified metadata launch `codex resume SESSION_ID` or
-`claude --resume SESSION_ID` directly in the saved directory. Missing directories
-produce a pane error instead of falling back to another directory. Empty shell-only
-panes remain empty. A new terminal gets new terminal/run IDs and input routes; old
-questions and approvals never become active in the new epoch.
+replacement. Empty panes restore in priority order:
+
+1. **Authenticated `OSC 7577` (`program_resume.v1`)**: Programs that registered
+   a token-authenticated resume command via `OSC 7577` launch `argv[0]` with
+   `argv[1..]` directly (shell-free) after verifying the same owner UID,
+   non-root execution, and required working directory (`need=cwd`). An
+   authenticated `clear=1` leaving no remaining 7577 records on the pane clears
+   both the `OSC 7577` record and any Tier 1 `SavedSession` fallback. See
+   [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
+2. **Tier 1 `SavedSession` fallback**: Empty panes with verified provider
+   session metadata (`OSC 7501 session=` or `SetUserVar=corvid_session_id`)
+   launch `codex resume SESSION_ID` or `claude --resume SESSION_ID` directly in
+   the saved directory.
+
+Missing directories produce a pane error (`ResumeDirectoryUnavailable`) instead
+of falling back to another directory. Empty shell-only panes remain empty. A new
+terminal gets new terminal/run IDs and input routes; old questions and approvals
+never become active in the new epoch.
 
 Pane reservations prevent concurrent clients from launching duplicate terminals.
 Accepted attempts continue if the requesting client disconnects. Each new provider

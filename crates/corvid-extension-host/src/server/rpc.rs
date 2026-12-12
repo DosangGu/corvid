@@ -11,8 +11,8 @@ use corvid_hub::{
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AgentRestoreMode, HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList,
-    HubTopic, PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
-    ServiceProviderChanged, ServiceRegistered,
+    HubTerminalList, HubTopic, PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch,
+    ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
@@ -1052,6 +1052,44 @@ pub(super) async fn handle_rpc(
             let attention = hub_wire::budget_attention_list(raw_attention, 1024);
             Some(Body::HubAttentionList(HubAttentionList { attention }))
         }
+        Body::ListHubTerminals(query) => {
+            let Some((hub, _)) =
+                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadTerminals)
+            else {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks read.terminals permission",
+                    )
+                    .into_wire(),
+                ));
+            };
+            let filter = match query.host_id.as_deref() {
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let allow_user_vars =
+                has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadUserVars);
+            let raw_terminals: Vec<_> = hub
+                .terminals(filter)
+                .into_iter()
+                .map(|mut term| {
+                    if !allow_user_vars {
+                        term.user_vars.clear();
+                    }
+                    hub_wire::terminal_to_wire(&term)
+                })
+                .collect();
+            let terminals = hub_wire::budget_terminal_list(raw_terminals, 1024);
+            Some(Body::HubTerminalList(HubTerminalList { terminals }))
+        }
         Body::HubFocusAgent(req) => {
             let Some((_, actions)) =
                 authorize_hub(handle, plugin_id, granted, PluginPermission::ActionFocus)
@@ -1148,11 +1186,14 @@ pub(super) async fn handle_rpc(
                 if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAttention) {
                     allowed.push(HubTopic::Attention as i32);
                 }
+                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadTerminals) {
+                    allowed.push(HubTopic::Terminals as i32);
+                }
                 if allowed.is_empty() {
                     return Some(Body::Error(
                         ProtocolFault::new(
                             "PermissionDenied",
-                            "plugin lacks read.hosts, read.agents, or read.attention permission",
+                            "plugin lacks read.hosts, read.agents, read.attention, or read.terminals permission",
                         )
                         .into_wire(),
                     ));
@@ -1164,6 +1205,7 @@ pub(super) async fn handle_rpc(
                         Ok(HubTopic::Hosts) => PluginPermission::ReadHosts,
                         Ok(HubTopic::Agents) => PluginPermission::ReadAgents,
                         Ok(HubTopic::Attention) => PluginPermission::ReadAttention,
+                        Ok(HubTopic::Terminals) => PluginPermission::ReadTerminals,
                         _ => {
                             return Some(Body::Error(
                                 ProtocolFault::new("InvalidArgument", "invalid HubTopic")
@@ -1183,6 +1225,8 @@ pub(super) async fn handle_rpc(
                 }
                 sub.topics
             };
+            let allow_user_vars =
+                has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadUserVars);
 
             if let Some((old_hub, old_id, old_task)) = hub_sub.take() {
                 old_hub.unsubscribe(old_id.load(std::sync::atomic::Ordering::Acquire));
@@ -1190,6 +1234,7 @@ pub(super) async fn handle_rpc(
             }
 
             let (sub_id, mut rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
+            let initial = redact_hub_events(initial, allow_user_vars);
             let sub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(sub_id));
             let mut initial_batches =
                 hub_wire::chunk_hub_event_batches(&initial, MAX_HUB_EVENTS_PER_BATCH).into_iter();
@@ -1212,6 +1257,7 @@ pub(super) async fn handle_rpc(
                 while let Some(ev) = rx.recv().await {
                     match ev {
                         SubscriberEvent::Batch(batch) => {
+                            let batch = redact_hub_events(batch, allow_user_vars);
                             for wire_batch in
                                 hub_wire::chunk_hub_event_batches(&batch, MAX_HUB_EVENTS_PER_BATCH)
                             {
@@ -1229,6 +1275,7 @@ pub(super) async fn handle_rpc(
                             forward_hub.unsubscribe(old_id);
                             let (new_id, new_rx, resync_initial) =
                                 forward_hub.subscribe(&forward_topics, true);
+                            let resync_initial = redact_hub_events(resync_initial, allow_user_vars);
                             forward_sub_id.store(new_id, std::sync::atomic::Ordering::Release);
                             rx = new_rx;
                             for wire_batch in hub_wire::chunk_hub_event_batches(
@@ -1255,6 +1302,25 @@ pub(super) async fn handle_rpc(
                 .into_wire(),
         )),
     }
+}
+
+fn redact_hub_events(
+    events: Vec<corvid_hub::HubEvent>,
+    allow_user_vars: bool,
+) -> Vec<corvid_hub::HubEvent> {
+    if allow_user_vars {
+        return events;
+    }
+    events
+        .into_iter()
+        .map(|event| match event {
+            corvid_hub::HubEvent::TerminalUpserted(mut term) => {
+                term.user_vars.clear();
+                corvid_hub::HubEvent::TerminalUpserted(term)
+            }
+            other => other,
+        })
+        .collect()
 }
 
 pub(super) async fn send_reply<W: compio::io::AsyncWrite>(

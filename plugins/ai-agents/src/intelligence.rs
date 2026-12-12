@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_plugin_sdk::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionReason, HostConnection, HostInfo,
-    HubEvent,
+    HubEvent, ProgramResumeSummary, TerminalInfo,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -70,8 +70,25 @@ pub struct NormalizedAgent {
     pub session_title: Option<String>,
     pub last_observed_unix_ms: Option<u64>,
     pub response_observed_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<ProgramResumeSummary>,
     pub pinned: bool,
     pub priority_score: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableSessionEntry {
+    pub host_id: Uuid,
+    pub epoch: Uuid,
+    pub workspace_id: Uuid,
+    pub tab_id: Uuid,
+    pub pane_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_title: Option<String>,
+    pub is_live: bool,
+    pub resume: ProgramResumeSummary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +265,7 @@ pub struct AgentStateEngine {
     hosts: BTreeMap<Uuid, HostInfo>,
     agents: BTreeMap<(Uuid, Uuid, Uuid), AgentInfo>,
     attention: BTreeMap<(Uuid, Uuid, Uuid, String), AttentionInfo>,
+    terminals: BTreeMap<(Uuid, Uuid, Uuid), TerminalInfo>,
     pinned: Vec<AgentKey>,
     claims: NotificationClaimStore,
 }
@@ -272,6 +290,7 @@ impl AgentStateEngine {
         self.hosts.clear();
         self.agents.clear();
         self.attention.clear();
+        self.terminals.clear();
         self.pinned.clear();
     }
 
@@ -326,9 +345,54 @@ impl AgentStateEngine {
                         changed = true;
                     }
                 }
+                HubEvent::TerminalUpserted(term) => {
+                    let k = (term.key.host_id, term.key.epoch, term.key.pane_id);
+                    if self.terminals.get(&k) != Some(term) {
+                        self.terminals.insert(k, term.clone());
+                        changed = true;
+                    }
+                }
+                HubEvent::TerminalRemoved { key } => {
+                    let k = (key.host_id, key.epoch, key.pane_id);
+                    if self.terminals.remove(&k).is_some() {
+                        changed = true;
+                    }
+                }
             }
         }
         changed
+    }
+
+    pub fn resumable_sessions(&self) -> Vec<ResumableSessionEntry> {
+        let mut sessions: Vec<ResumableSessionEntry> = self
+            .terminals
+            .values()
+            .filter_map(|term| {
+                let resume = term.program_resume.clone()?;
+                Some(ResumableSessionEntry {
+                    host_id: term.key.host_id,
+                    epoch: term.key.epoch,
+                    workspace_id: term.workspace_id,
+                    tab_id: term.tab_id,
+                    pane_id: term.key.pane_id,
+                    terminal_id: term.terminal_id,
+                    pane_title: term
+                        .pane_title
+                        .as_deref()
+                        .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
+                    is_live: term.is_live,
+                    resume,
+                })
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.host_id
+                .cmp(&b.host_id)
+                .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+                .then_with(|| a.tab_id.cmp(&b.tab_id))
+                .then_with(|| a.pane_id.cmp(&b.pane_id))
+        });
+        sessions
     }
 
     pub fn pin(&mut self, key: AgentKey) -> bool {
@@ -411,6 +475,11 @@ impl AgentStateEngine {
                 let urgent = agent.pending_requests.saturating_add(unseen_attention);
                 let recency = agent.last_observed_unix_ms.unwrap_or(0);
 
+                let program_resume = agent.program_resume.clone().or_else(|| {
+                    self.terminals
+                        .get(&(agent.key.host_id, agent.key.epoch, agent.pane_id))
+                        .and_then(|term| term.program_resume.clone())
+                });
                 let normalized = NormalizedAgent {
                     key: agent.key,
                     terminal_id: agent.terminal_id,
@@ -434,6 +503,7 @@ impl AgentStateEngine {
                         .map(|t| truncate_utf8_bytes(t, MAX_SESSION_TITLE_BYTES)),
                     last_observed_unix_ms: agent.last_observed_unix_ms,
                     response_observed_unix_ms: agent.response_observed_unix_ms,
+                    program_resume,
                     pinned: pin_index.is_some(),
                     priority_score,
                 };
@@ -549,6 +619,7 @@ mod tests {
                 session_title: Some(format!("session-{i}-{}", "x".repeat(512))),
                 last_observed_unix_ms: Some(1000 + i as u64),
                 response_observed_unix_ms: None,
+                program_resume: None,
             }));
         }
         engine.apply_hub_events(&events);
@@ -668,6 +739,7 @@ mod tests {
                 session_title: Some("Aider session".into()),
                 last_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
                 response_observed_unix_ms: None,
+                program_resume: None,
             }),
             HubEvent::AgentUpserted(AgentInfo {
                 key: key_b,
@@ -683,6 +755,7 @@ mod tests {
                 session_title: Some("Claude session".into()),
                 last_observed_unix_ms: Some(NOW),
                 response_observed_unix_ms: None,
+                program_resume: None,
             }),
             HubEvent::AttentionAdded(AttentionInfo {
                 key: att_key.clone(),
@@ -729,5 +802,84 @@ mod tests {
         assert_eq!(snap.agents.len(), 1);
         assert_eq!(snap.agents[0].key, key_a);
         assert!(snap.attention.is_empty());
+    }
+
+    #[test]
+    fn resumable_sessions_surfaces_live_and_empty_rebooted_panes() {
+        let mut engine = AgentStateEngine::default();
+        let host = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let ws = Uuid::new_v4();
+        let tab = Uuid::new_v4();
+        let live_pane = Uuid::new_v4();
+        let empty_pane = Uuid::new_v4();
+
+        assert!(engine.apply_hub_events(&[
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: live_pane,
+                },
+                terminal_id: Some(Uuid::new_v4()),
+                workspace_id: ws,
+                tab_id: tab,
+                pane_title: Some("Live Claude".into()),
+                is_live: true,
+                program_status: None,
+                program_resume: Some(ProgramResumeSummary {
+                    program: "claude".into(),
+                    cwd: Some("/work/repo".into()),
+                    reported_unix_secs: 1_700_000_000,
+                    provider_id: Some("claude".into()),
+                    arg_count: 2,
+                    osc_7577: true,
+                }),
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+            }),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: empty_pane,
+                },
+                terminal_id: None,
+                workspace_id: ws,
+                tab_id: tab,
+                pane_title: Some("Rebooted Codex".into()),
+                is_live: false,
+                program_status: None,
+                program_resume: Some(ProgramResumeSummary {
+                    program: "codex".into(),
+                    cwd: None,
+                    reported_unix_secs: 1_700_000_001,
+                    provider_id: Some("codex".into()),
+                    arg_count: 1,
+                    osc_7577: true,
+                }),
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+            }),
+        ]));
+
+        let sessions = engine.resumable_sessions();
+        assert_eq!(sessions.len(), 2);
+        let empty = sessions.iter().find(|s| s.pane_id == empty_pane).unwrap();
+        assert!(!empty.is_live);
+        assert!(empty.terminal_id.is_none());
+        assert_eq!(empty.resume.program, "codex");
+        assert!(empty.resume.osc_7577);
+
+        assert!(engine.apply_hub_events(&[HubEvent::TerminalRemoved {
+            key: corvid_plugin_sdk::TerminalKey {
+                host_id: host,
+                epoch,
+                pane_id: empty_pane,
+            },
+        }]));
+        assert_eq!(engine.resumable_sessions().len(), 1);
     }
 }

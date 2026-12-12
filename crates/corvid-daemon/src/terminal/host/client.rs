@@ -562,6 +562,7 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
         .map(OsString::from),
     );
     keys.into_iter()
+        .filter(|key| key != corvid_vt::PROGRAM_RESUME_TOKEN_ENV)
         .filter_map(|key| {
             command
                 .get_env(&key)

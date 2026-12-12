@@ -223,12 +223,32 @@ impl WorkspaceView {
                     })
                     .when(!active && preview_session.is_none(), |region| {
                         let restore_target = target.clone();
-                        let restore_error = ui
+                        let restore_result = ui
                             .restore_results
                             .iter()
-                            .find(|result| result.location.as_ref() == Some(&target))
+                            .find(|result| result.location.as_ref() == Some(&target));
+                        let restore_error = restore_result
                             .and_then(|result| result.error.as_ref())
                             .map(|error| error.message.clone());
+                        let restore_label = tab
+                            .nodes
+                            .get(index)
+                            .and_then(|node| node.resume_info.as_ref())
+                            .or_else(|| {
+                                restore_result.and_then(|result| result.resume_info.as_ref())
+                            })
+                            .map(|info| corvid_core::layout::clean_title(&info.program))
+                            .filter(|program| !program.is_empty())
+                            .map_or_else(
+                                || SharedString::from("Restore / retry agent session"),
+                                |program| {
+                                    if restore_error.is_some() {
+                                        SharedString::from(format!("Retry {program}"))
+                                    } else {
+                                        SharedString::from(format!("Restore {program}"))
+                                    }
+                                },
+                            );
                         region.child(
                             div()
                                 .flex()
@@ -250,7 +270,7 @@ impl WorkspaceView {
                                     panel.child(
                                         button(
                                             SharedString::from(format!("resume-{pane}")),
-                                            "Restore / retry agent session",
+                                            restore_label,
                                             false,
                                             cx.global::<crate::appearance::Appearance>().palette(),
                                         )

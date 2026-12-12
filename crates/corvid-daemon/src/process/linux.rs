@@ -104,7 +104,9 @@ impl ProcessObservation for ProcessDirectory {
         if bytes.len() > 4096 {
             return Err(ObservationError::TooLarge);
         }
-        parse_stat(&bytes, self.pid).ok_or(ObservationError::Invalid)
+        let mut parsed = parse_stat(&bytes, self.pid).ok_or(ObservationError::Invalid)?;
+        parsed.uid = self.directory.metadata().ok().map(|meta| meta.uid());
+        Ok(parsed)
     }
 
     fn executable(&self) -> Observation<Executable> {
@@ -152,5 +154,6 @@ pub(super) fn parse_stat(bytes: &[u8], pid: u32) -> Option<Stat> {
         birth,
         foreground_group,
         exited: matches!(state, "Z" | "X" | "x"),
+        uid: None,
     })
 }

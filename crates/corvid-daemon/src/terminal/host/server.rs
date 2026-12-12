@@ -18,8 +18,8 @@ use uuid::Uuid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::scm_rights;
 use super::wire::{
-    Operation, ProgramStatusTransition, Request, Response, host_capabilities, read_message,
-    viewport, write_message,
+    Operation, ProgramResumeEventWire, ProgramStatusTransition, Request, Response,
+    host_capabilities, read_message, viewport, write_message,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::wire::{handoff_to_wire, wire_to_handoff};
@@ -448,6 +448,11 @@ impl Host {
                         }
                         corvid_vt::VtEvent::Notification(notification) => {
                             response.notifications.push(notification);
+                        }
+                        corvid_vt::VtEvent::ProgramResume(resume) => {
+                            response
+                                .program_resume_events
+                                .push(ProgramResumeEventWire::from_vt(resume));
                         }
                     }
                 }

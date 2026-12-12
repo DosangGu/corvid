@@ -38,6 +38,7 @@ const CAPABILITIES: &[&str] = &[
     WATCH_CAPABILITY,
     HISTORY_CAPABILITY,
     PROVIDER_REGISTRY_CAPABILITY,
+    corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     PAIR_CAPABILITY,

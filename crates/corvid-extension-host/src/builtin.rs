@@ -88,6 +88,7 @@ pub fn builtin_ai_agents_manifest() -> PluginManifest {
         sandbox: SandboxConfig::default(),
         permissions: BTreeSet::from([
             PluginPermission::ReadHosts,
+            PluginPermission::ReadTerminals,
             PluginPermission::ReadAgents,
             PluginPermission::ReadAttention,
             PluginPermission::ServiceProvide,

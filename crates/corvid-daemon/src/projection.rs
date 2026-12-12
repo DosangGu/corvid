@@ -20,13 +20,23 @@ pub(crate) fn entry(body: Body) -> SnapshotEntity {
     SnapshotEntity { body: Some(body) }
 }
 
+#[cfg(test)]
 pub(crate) fn layout(layout: &Layout) -> Projection {
     named_layout(layout, &std::collections::HashMap::new())
 }
 
+#[cfg(test)]
 pub(crate) fn named_layout(
     layout: &Layout,
     titles: &std::collections::HashMap<uuid::Uuid, String>,
+) -> Projection {
+    named_layout_with_resumes(layout, titles, &std::collections::HashMap::new())
+}
+
+pub(crate) fn named_layout_with_resumes(
+    layout: &Layout,
+    titles: &std::collections::HashMap<uuid::Uuid, String>,
+    resumes: &std::collections::HashMap<uuid::Uuid, corvid_protocol::wire::ProgramResumeInfo>,
 ) -> Projection {
     let workspaces = layout
         .workspaces
@@ -38,7 +48,7 @@ pub(crate) fn named_layout(
                 .enumerate()
                 .map(|(index, tab)| {
                     let mut nodes = Vec::new();
-                    flatten(&tab.root, &mut nodes, titles, &mut 0);
+                    flatten(&tab.root, &mut nodes, titles, resumes, &mut 0);
                     TabState {
                         tab_id: tab.id.to_string(),
                         label: tab.display_name(index, titles),
@@ -61,6 +71,7 @@ fn flatten(
     node: &Node,
     nodes: &mut Vec<LayoutNodeState>,
     titles: &std::collections::HashMap<uuid::Uuid, String>,
+    resumes: &std::collections::HashMap<uuid::Uuid, corvid_protocol::wire::ProgramResumeInfo>,
     ordinal: &mut usize,
 ) -> u32 {
     let index = nodes.len();
@@ -68,6 +79,7 @@ fn flatten(
     let body = match node {
         Node::Pane { id, .. } => {
             nodes[index].title = corvid_core::layout::pane_name(*id, *ordinal, titles);
+            nodes[index].resume_info = resumes.get(id).cloned();
             *ordinal += 1;
             NodeBody::PaneId(id.to_string())
         }
@@ -78,7 +90,7 @@ fn flatten(
             };
             let children = children
                 .iter()
-                .map(|child| flatten(child, nodes, titles, ordinal))
+                .map(|child| flatten(child, nodes, titles, resumes, ordinal))
                 .collect();
             NodeBody::Split(SplitState {
                 axis: axis as i32,

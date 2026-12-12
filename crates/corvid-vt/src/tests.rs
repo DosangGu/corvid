@@ -1475,7 +1475,7 @@ fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
             crate::VtEvent::ProgramStatusChanged(status) => {
                 Some(status.map(|item| (item.phase, item.wait_kind)))
             }
-            crate::VtEvent::Notification(_) => None,
+            crate::VtEvent::Notification(_) | crate::VtEvent::ProgramResume(_) => None,
         })
         .collect();
     assert_eq!(
@@ -1513,7 +1513,7 @@ fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
             crate::VtEvent::ProgramStatusChanged(status) => {
                 Some(status.map(|item| (item.phase, item.wait_kind)))
             }
-            crate::VtEvent::Notification(_) => None,
+            crate::VtEvent::Notification(_) | crate::VtEvent::ProgramResume(_) => None,
         })
         .collect();
     assert_eq!(
@@ -1549,7 +1549,7 @@ fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
         .into_iter()
         .filter_map(|event| match event {
             crate::VtEvent::ProgramStatusChanged(status) => status.map(|item| item.phase),
-            crate::VtEvent::Notification(_) => None,
+            crate::VtEvent::Notification(_) | crate::VtEvent::ProgramResume(_) => None,
         })
         .collect();
     assert!(events.len() <= 64);
@@ -2039,5 +2039,86 @@ fn osc3008_nested_remote_synchronously_downgrades_kitty_file_transfer_in_same_bu
         screen
             .effective_kitty_graphics_policy_for_test()
             .allow_file_transfer
+    );
+}
+
+#[test]
+fn osc7577_terminal_screen_handles_chunking_limits_resets_and_handoff() {
+    use base64::Engine as _;
+
+    const TOKEN: &str = "dummy-token-replace-me";
+    const NOW: u64 = 1_795_543_200;
+
+    let viewport = Viewport::new(40, 10).unwrap();
+    let mut screen = TerminalScreen::new(viewport).unwrap();
+    screen.set_program_resume_token(Some(TOKEN.to_owned()));
+    screen.set_program_resume_clock_for_test(Some(NOW));
+
+    // Query `OSC 7577;?` is reserved and ignored with no reply.
+    assert!(screen.process(b"\x1b]7577;?\x1b\\").unwrap().is_empty());
+    assert!(screen.take_vt_events().is_empty());
+
+    // 2048-byte portable report split across arbitrary small chunks (exceeds vte's 1 KiB buffer).
+    let long_arg = "a".repeat(1400);
+    let encoded_prog = base64::engine::general_purpose::STANDARD.encode("claude");
+    let encoded_arg = base64::engine::general_purpose::STANDARD.encode(&long_arg);
+    let head = format!("pid=4242:time={NOW}:argv={encoded_prog},{encoded_arg}");
+    let seq = crate::sgr::program_resume::sign_for_test(&head, TOKEN);
+    assert!(seq.len() > 1500 && seq.len() <= 2048);
+    for chunk in seq.as_bytes().chunks(7) {
+        assert!(screen.process(chunk).unwrap().is_empty());
+    }
+    assert_eq!(screen.program_resume_records().len(), 1);
+    assert_eq!(
+        screen.program_resume_records()[0].argv,
+        vec!["claude".to_owned(), long_arg]
+    );
+    assert_eq!(
+        screen.take_vt_events(),
+        vec![crate::VtEvent::ProgramResume(
+            crate::ProgramResumeEvent::Reported(screen.program_resume_records()[0].clone())
+        )]
+    );
+
+    // Oversized (>4096 bytes) report is ignored without affecting the existing record.
+    let huge_arg = base64::engine::general_purpose::STANDARD.encode("z".repeat(3200));
+    let huge_head = format!("pid=4242:time={}:argv={encoded_prog},{huge_arg}", NOW + 1);
+    let huge_seq = crate::sgr::program_resume::sign_for_test(&huge_head, TOKEN);
+    assert!(huge_seq.len() > 4096);
+    screen.process(huge_seq.as_bytes()).unwrap();
+    assert_eq!(screen.program_resume_records().len(), 1);
+    assert!(screen.take_vt_events().is_empty());
+
+    // Untrusted RIS (\x1bc) and OSC 133;A MUST NOT clear accepted OSC 7577 records.
+    screen.process(b"\x1bc\x1b]133;A\x07").unwrap();
+    assert_eq!(screen.program_resume_records().len(), 1);
+
+    // Live handoff preserves token, records, and monotonic last_time.
+    let mut snap = Vec::new();
+    let handoff = screen.export_handoff(&mut snap).unwrap();
+    assert_eq!(handoff.sidecar.program_resume.token.as_deref(), Some(TOKEN));
+    let mut restored = TerminalScreen::from_handoff(snap.as_slice(), handoff).unwrap();
+    restored.set_program_resume_clock_for_test(Some(NOW + 2));
+    assert_eq!(restored.program_resume_records().len(), 1);
+
+    // Earlier timestamp than preserved last_time (NOW) is still ignored after handoff.
+    let stale_head = format!("pid=4242:time={}:clear=1", NOW - 1);
+    let stale_seq = crate::sgr::program_resume::sign_for_test(&stale_head, TOKEN);
+    restored.process(stale_seq.as_bytes()).unwrap();
+    assert_eq!(restored.program_resume_records().len(), 1);
+
+    // Valid clear=1 after handoff clears the record using the preserved token.
+    let clear_head = format!("pid=4242:time={}:clear=1", NOW + 2);
+    let clear_seq = crate::sgr::program_resume::sign_for_test(&clear_head, TOKEN);
+    restored.process(clear_seq.as_bytes()).unwrap();
+    assert!(restored.program_resume_records().is_empty());
+    assert_eq!(
+        restored.take_vt_events(),
+        vec![crate::VtEvent::ProgramResume(
+            crate::ProgramResumeEvent::Cleared {
+                pid: 4242,
+                reported_unix_secs: NOW + 2,
+            }
+        )]
     );
 }

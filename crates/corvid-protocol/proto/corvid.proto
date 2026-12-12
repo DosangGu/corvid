@@ -130,6 +130,8 @@ message Envelope {
     HubFocusAgent hub_focus_agent = 208;
     HubAcknowledgeAttention hub_acknowledge_attention = 209;
     HubActionResult hub_action_result = 210;
+    ListHubTerminals list_hub_terminals = 211;
+    HubTerminalList hub_terminal_list = 212;
 
     // Extension host (tags 240..=279)
     RegisterPlugin register_plugin = 240;
@@ -200,6 +202,7 @@ message PaneRestoreResult {
   PaneRestoreStatus status = 2;
   optional string terminal_id = 3;
   RpcError error = 4;
+  ProgramResumeInfo resume_info = 5;
 }
 
 enum PaneRestoreStatus {
@@ -800,6 +803,8 @@ message LayoutNodeState {
   string title = 3;
   // Legacy pane override, omitted by daemons that synchronize all pane titles.
   optional string manual_name = 4;
+  // Sanitized summary of a persisted resumable program/session for this pane.
+  ProgramResumeInfo resume_info = 5;
   oneof body {
     string pane_id = 1;
     SplitState split = 2;
@@ -828,6 +833,19 @@ message TerminalState {
   optional string host_version = 7;
   // True when the backing terminal-host is older than the running daemon.
   bool host_outdated = 8;
+  // Active authenticated OSC 7577 program resume summary for this live PTY.
+  ProgramResumeInfo program_resume = 9;
+}
+
+// Sanitized summary of an authenticated OSC 7577 program resume hint or
+// verified saved provider session. Never includes OSC7577_TOKEN or raw argv secrets.
+message ProgramResumeInfo {
+  string program = 1;
+  optional string cwd = 2;
+  uint64 reported_unix_secs = 3;
+  optional string provider_id = 4;
+  uint32 arg_count = 5;
+  bool osc_7577 = 6;
 }
 
 message UserVar {
@@ -1656,6 +1674,7 @@ enum HubTopic {
   HUB_TOPIC_HOSTS = 1;
   HUB_TOPIC_AGENTS = 2;
   HUB_TOPIC_ATTENTION = 3;
+  HUB_TOPIC_TERMINALS = 4;
 }
 
 message SubscribeHubEvents {
@@ -1693,6 +1712,27 @@ message HubAgentRecord {
   ProgramStatus program_status = 13;
   optional uint64 last_observed_unix_ms = 14;
   optional uint64 response_observed_unix_ms = 15;
+  ProgramResumeInfo program_resume = 16;
+}
+
+message HubTerminalKey {
+  string host_id = 1;
+  string epoch = 2;
+  string pane_id = 3;
+}
+
+message HubTerminalRecord {
+  HubTerminalKey key = 1;
+  string workspace_id = 2;
+  string tab_id = 3;
+  optional string terminal_id = 4;
+  optional string pane_title = 5;
+  bool is_live = 6;
+  ProgramStatus program_status = 7;
+  ProgramResumeInfo program_resume = 8;
+  ReportedDirectory reported_directory = 9;
+  ExecutionContext execution_context = 10;
+  repeated UserVar user_vars = 11;
 }
 
 message HubAttentionKey {
@@ -1719,6 +1759,8 @@ message HubEventItem {
     HubAgentKey agent_removed = 3;
     HubAttentionRecord attention_added = 4;
     HubAttentionKey attention_removed = 5;
+    HubTerminalRecord terminal_upserted = 6;
+    HubTerminalKey terminal_removed = 7;
   }
 }
 
@@ -1746,6 +1788,14 @@ message ListHubAttention {
 
 message HubAttentionList {
   repeated HubAttentionRecord attention = 1;
+}
+
+message ListHubTerminals {
+  optional string host_id = 1;
+}
+
+message HubTerminalList {
+  repeated HubTerminalRecord terminals = 1;
 }
 
 message HubFocusAgent {

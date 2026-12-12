@@ -8,6 +8,7 @@ use crate::extract::HostSnapshot;
 pub const MAX_HOSTS: usize = 32;
 pub const MAX_RUNS_PER_HOST: usize = 256;
 pub const MAX_ATTENTION_PER_HOST: usize = 256;
+pub const MAX_TERMINALS_PER_HOST: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,7 +35,7 @@ pub struct HubAgentKey {
     pub agent_run_id: Uuid,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HubAgentRecord {
     pub key: HubAgentKey,
     pub terminal_id: Uuid,
@@ -49,8 +50,31 @@ pub struct HubAgentRecord {
     pub terminal_available: bool,
     pub session_title: Option<String>,
     pub program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    pub program_resume: Option<corvid_protocol::wire::ProgramResumeInfo>,
     pub last_observed_unix_ms: Option<u64>,
     pub response_observed_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HubTerminalKey {
+    pub host_id: Uuid,
+    pub epoch: Uuid,
+    pub pane_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HubTerminalRecord {
+    pub key: HubTerminalKey,
+    pub workspace_id: Uuid,
+    pub tab_id: Uuid,
+    pub terminal_id: Option<Uuid>,
+    pub pane_title: Option<String>,
+    pub is_live: bool,
+    pub program_status: Option<corvid_protocol::wire::ProgramStatus>,
+    pub program_resume: Option<corvid_protocol::wire::ProgramResumeInfo>,
+    pub reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
+    pub execution_context: Option<corvid_protocol::wire::ExecutionContext>,
+    pub user_vars: Vec<corvid_protocol::wire::UserVar>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -72,13 +96,15 @@ pub struct HubAttentionRecord {
     pub acknowledged: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HubEvent {
     HostStateChanged(HostRecord),
     AgentUpserted(HubAgentRecord),
     AgentRemoved(HubAgentKey),
     AttentionAdded(HubAttentionRecord),
     AttentionRemoved(HubAttentionKey),
+    TerminalUpserted(HubTerminalRecord),
+    TerminalRemoved(HubTerminalKey),
 }
 
 #[derive(Default)]
@@ -86,6 +112,7 @@ pub struct HubState {
     hosts: BTreeMap<Uuid, HostRecord>,
     agents: BTreeMap<HubAgentKey, HubAgentRecord>,
     attention: BTreeMap<HubAttentionKey, HubAttentionRecord>,
+    terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
 
 impl HubState {
@@ -145,6 +172,24 @@ impl HubState {
             if self.attention.get(&key) != Some(&record) {
                 self.attention.insert(key, record.clone());
                 events.push(HubEvent::AttentionAdded(record));
+            }
+        }
+
+        let removed_terminals: Vec<HubTerminalKey> = self
+            .terminals
+            .keys()
+            .filter(|key| key.host_id == host_id && !snapshot.terminals.contains_key(key))
+            .copied()
+            .collect();
+        for key in removed_terminals {
+            self.terminals.remove(&key);
+            events.push(HubEvent::TerminalRemoved(key));
+        }
+
+        for (key, record) in snapshot.terminals.into_iter().take(MAX_TERMINALS_PER_HOST) {
+            if self.terminals.get(&key) != Some(&record) {
+                self.terminals.insert(key, record.clone());
+                events.push(HubEvent::TerminalUpserted(record));
             }
         }
 
@@ -209,6 +254,16 @@ impl HubState {
             self.attention.remove(&key);
             events.push(HubEvent::AttentionRemoved(key));
         }
+        let removed_terminals: Vec<HubTerminalKey> = self
+            .terminals
+            .keys()
+            .filter(|key| key.host_id == host_id)
+            .copied()
+            .collect();
+        for key in removed_terminals {
+            self.terminals.remove(&key);
+            events.push(HubEvent::TerminalRemoved(key));
+        }
         events
     }
 
@@ -226,6 +281,14 @@ impl HubState {
 
     pub fn attention(&self, host_filter: Option<Uuid>) -> Vec<HubAttentionRecord> {
         self.attention
+            .values()
+            .filter(|record| host_filter.is_none_or(|host| record.key.host_id == host))
+            .cloned()
+            .collect()
+    }
+
+    pub fn terminals(&self, host_filter: Option<Uuid>) -> Vec<HubTerminalRecord> {
+        self.terminals
             .values()
             .filter(|record| host_filter.is_none_or(|host| record.key.host_id == host))
             .cloned()
@@ -262,6 +325,7 @@ mod tests {
             terminal_available: true,
             session_title: Some("demo".to_owned()),
             program_status: None,
+            program_resume: None,
             last_observed_unix_ms: Some(100),
             response_observed_unix_ms: None,
         }
@@ -309,6 +373,7 @@ mod tests {
                 sequence: 10,
                 agents: BTreeMap::from([(a_rec.key, a_rec.clone())]),
                 attention: BTreeMap::from([(a_att.key.clone(), a_att.clone())]),
+                terminals: BTreeMap::new(),
             },
         );
         assert_eq!(events.len(), 3);
@@ -325,6 +390,7 @@ mod tests {
                 sequence: 10,
                 agents: BTreeMap::from([(a_rec.key, a_rec.clone())]),
                 attention: BTreeMap::from([(a_att.key.clone(), a_att.clone())]),
+                terminals: BTreeMap::new(),
             },
         );
         assert!(empty.is_empty());
@@ -339,6 +405,7 @@ mod tests {
                 sequence: 3,
                 agents: BTreeMap::from([(b_rec.key, b_rec.clone())]),
                 attention: BTreeMap::new(),
+                terminals: BTreeMap::new(),
             },
         );
         assert_eq!(hub.hosts().len(), 2);
@@ -357,6 +424,7 @@ mod tests {
                 sequence: 1,
                 agents: BTreeMap::from([(a_rec_v2.key, a_rec_v2.clone())]),
                 attention: BTreeMap::new(),
+                terminals: BTreeMap::new(),
             },
         );
         assert!(events.contains(&HubEvent::AgentRemoved(a_rec.key)));

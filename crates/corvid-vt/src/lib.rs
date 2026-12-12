@@ -20,6 +20,12 @@ mod snapshot;
 pub use corvid_protocol::ansi_screen::Width as CellWidth;
 pub use ghostty::GhosttyHandoffMeta;
 pub use sgr::NormalizerHandoff;
+pub use sgr::program_resume::{
+    MAX_PROGRAM_RESUME_ARGV, PROGRAM_RESUME_TOKEN_ENV, ProgramResumeEvent, ProgramResumeHandoff,
+    ProgramResumeRecord, format_program_resume_osc,
+    is_absolute_path as is_program_resume_absolute_path, valid_program_resume_argv0,
+    valid_program_resume_token,
+};
 pub use snapshot::ScreenSnapshot;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +79,7 @@ pub struct EncodedTerminalImage {
 pub enum VtEvent {
     ProgramStatusChanged(Option<corvid_protocol::wire::ProgramStatus>),
     Notification(corvid_protocol::wire::TerminalNotification),
+    ProgramResume(ProgramResumeEvent),
 }
 
 pub struct TerminalScreen {
@@ -208,6 +215,19 @@ impl TerminalScreen {
         self.sgr.program_status()
     }
 
+    pub fn set_program_resume_token(&mut self, token: Option<String>) {
+        self.sgr.set_program_resume_token(token);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_program_resume_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
+        self.sgr.set_program_resume_clock_for_test(now_unix_secs);
+    }
+
+    pub fn program_resume_records(&self) -> Vec<ProgramResumeRecord> {
+        self.sgr.program_resume_records()
+    }
+
     pub fn take_vt_events(&mut self) -> Vec<VtEvent> {
         let transitions = self
             .sgr
@@ -219,7 +239,12 @@ impl TerminalScreen {
             .take_notifications()
             .into_iter()
             .map(VtEvent::Notification);
-        transitions.chain(notifications).collect()
+        let resumes = self
+            .sgr
+            .take_program_resume_events()
+            .into_iter()
+            .map(VtEvent::ProgramResume);
+        transitions.chain(notifications).chain(resumes).collect()
     }
 
     pub fn expire_program_status(&mut self) {

@@ -1631,3 +1631,248 @@ async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
     ext_task.await.unwrap().unwrap();
     hub_task.await.unwrap().unwrap();
 }
+
+#[compio::test]
+async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_permission() {
+    use std::collections::BTreeMap;
+
+    use corvid_hub::{HostSnapshot, HubTerminalKey, HubTerminalRecord};
+    use corvid_protocol::wire::{
+        HubTopic, ListHubTerminals, ProgramResumeInfo, SubscribeHubEvents, UserVar,
+    };
+
+    #[derive(Default)]
+    struct NoopActions;
+    impl corvid_hub::HubActionHandler for NoopActions {
+        fn focus_agent(
+            &self,
+            _key: corvid_hub::HubAgentKey,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+        fn acknowledge_attention(
+            &self,
+            _key: corvid_hub::HubAttentionKey,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    for (id, perms) in [
+        ("corvid.no-terms", r#"["read.hosts"]"#),
+        ("corvid.terms-only", r#"["read.terminals"]"#),
+        (
+            "corvid.terms-and-vars",
+            r#"["read.terminals", "read.user_vars"]"#,
+        ),
+    ] {
+        let p_dir = plugins_dir.join(id);
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(
+            p_dir.join("plugin.json"),
+            format!(
+                r#"{{
+                    "schema_version": 1,
+                    "id": "{id}",
+                    "name": "{id}",
+                    "version": "0.1.0",
+                    "publisher": "corvid",
+                    "trust": "user",
+                    "kind": ["background-service"],
+                    "min_corvid_version": "0.15.0",
+                    "entrypoint": {{ "unix": "bin" }},
+                    "permissions": {perms}
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let actions = Arc::new(NoopActions);
+    let (hub_server, hub_handle) =
+        corvid_hub::HubServer::new(&hub_dir, Uuid::new_v4(), Uuid::new_v4(), actions.clone())
+            .unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_task = spawn(async move { hub_server.run(hub_stop_rx, Some(hub_ready_tx)).await });
+    hub_ready_rx.recv().await.unwrap();
+
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let pane_id = Uuid::new_v4();
+    let term_key = HubTerminalKey {
+        host_id,
+        epoch,
+        pane_id,
+    };
+    hub_handle.upsert_host_snapshot(
+        host_id,
+        "local".into(),
+        HostSnapshot {
+            epoch,
+            sequence: 1,
+            agents: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            terminals: BTreeMap::from([(
+                term_key,
+                HubTerminalRecord {
+                    key: term_key,
+                    terminal_id: Some(Uuid::new_v4()),
+                    workspace_id: Uuid::new_v4(),
+                    tab_id: Uuid::new_v4(),
+                    pane_title: Some("Claude".into()),
+                    is_live: true,
+                    program_status: None,
+                    program_resume: Some(ProgramResumeInfo {
+                        program: "claude".into(),
+                        cwd: Some("/work/repo".into()),
+                        reported_unix_secs: 1_700_000_000,
+                        provider_id: Some("claude".into()),
+                        arg_count: 2,
+                        osc_7577: true,
+                    }),
+                    reported_directory: None,
+                    execution_context: None,
+                    user_vars: vec![UserVar {
+                        key: "corvid_session_id".into(),
+                        value: "secret-sess".into(),
+                    }],
+                },
+            )]),
+        },
+    );
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, ext_handle, _events) =
+        ExtensionServer::new(&ext_dir, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    ext_handle.set_hub(hub_handle, actions);
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_task = spawn(async move { ext_server.run(ext_stop_rx, Some(ext_ready_tx)).await });
+    ext_ready_rx.recv().await.unwrap();
+
+    let connect_and_register = |plugin_id: &'static str, perms: Vec<&'static str>| {
+        let ext_dir = ext_dir.clone();
+        async move {
+            let stream = connect_extension(&ext_dir).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                "hello".into(),
+                Some(plugin_id.into()),
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id: plugin_id.into(),
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: perms.into_iter().map(str::to_owned).collect(),
+                        auth_token: None,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+            assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+            (session, writer, reader)
+        }
+    };
+
+    // 1. Plugin without read.terminals is rejected.
+    let (s_no, mut w_no, mut r_no) =
+        connect_and_register("corvid.no-terms", vec!["read.hosts"]).await;
+    w_no.envelope(&s_no.envelope(
+        Some("list".into()),
+        Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_no.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    // 2. Plugin with read.terminals ONLY sees program_resume but has user_vars redacted on both list & subscribe.
+    let (s_ro, mut w_ro, mut r_ro) =
+        connect_and_register("corvid.terms-only", vec!["read.terminals"]).await;
+    w_ro.envelope(&s_ro.envelope(
+        Some("list".into()),
+        Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+    ))
+    .await
+    .unwrap();
+    match r_ro.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubTerminalList(list)) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert_eq!(
+                list.terminals[0].program_resume.as_ref().unwrap().program,
+                "claude"
+            );
+            assert!(list.terminals[0].user_vars.is_empty());
+        }
+        other => panic!("unexpected list reply: {other:?}"),
+    }
+    w_ro.envelope(&s_ro.envelope(
+        Some("sub".into()),
+        Body::SubscribeHubEvents(SubscribeHubEvents {
+            topics: vec![HubTopic::Terminals as i32],
+            replay_initial: true,
+        }),
+    ))
+    .await
+    .unwrap();
+    match r_ro.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubEventBatch(batch)) => {
+            assert_eq!(batch.events.len(), 1);
+            match &batch.events[0].event {
+                Some(corvid_protocol::wire::hub_event_item::Event::TerminalUpserted(t)) => {
+                    assert!(t.user_vars.is_empty());
+                }
+                other => panic!("unexpected replay event: {other:?}"),
+            }
+        }
+        other => panic!("unexpected subscribe reply: {other:?}"),
+    }
+
+    // 3. Plugin with read.terminals + read.user_vars sees user_vars intact.
+    let (s_full, mut w_full, mut r_full) = connect_and_register(
+        "corvid.terms-and-vars",
+        vec!["read.terminals", "read.user_vars"],
+    )
+    .await;
+    w_full
+        .envelope(&s_full.envelope(
+            Some("list".into()),
+            Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+        ))
+        .await
+        .unwrap();
+    match r_full.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubTerminalList(list)) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert_eq!(list.terminals[0].user_vars.len(), 1);
+            assert_eq!(list.terminals[0].user_vars[0].key, "corvid_session_id");
+        }
+        other => panic!("unexpected full list reply: {other:?}"),
+    }
+
+    drop((w_no, r_no, w_ro, r_ro, w_full, r_full));
+    drop(ext_stop_tx);
+    drop(hub_stop_tx);
+    ext_task.await.unwrap().unwrap();
+    hub_task.await.unwrap().unwrap();
+}

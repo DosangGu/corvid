@@ -324,6 +324,7 @@ impl Session {
                 | Body::ListHubHosts(_)
                 | Body::ListHubAgents(_)
                 | Body::ListHubAttention(_)
+                | Body::ListHubTerminals(_)
                 | Body::HubFocusAgent(_)
                 | Body::HubAcknowledgeAttention(_),
             )
@@ -333,6 +334,7 @@ impl Session {
                 | Body::ListHubHosts(_)
                 | Body::ListHubAgents(_)
                 | Body::ListHubAttention(_)
+                | Body::ListHubTerminals(_)
                 | Body::HubFocusAgent(_)
                 | Body::HubAcknowledgeAttention(_),
             )

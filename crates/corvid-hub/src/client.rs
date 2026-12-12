@@ -6,7 +6,7 @@ use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubAcknowledgeAttention, HubFocusAgent, HubTopic, ListHubAgents, ListHubAttention,
-    ListHubHosts, SubscribeHubEvents,
+    ListHubHosts, ListHubTerminals, SubscribeHubEvents,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, HUB_ACTIONS_CAPABILITY,
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::state::{
     HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubEvent,
+    HubTerminalRecord,
 };
 use crate::transport::{self, ClientStream};
 use crate::wire;
@@ -91,6 +92,25 @@ impl HubClient {
                 .attention
                 .iter()
                 .map(wire::attention_from_wire)
+                .collect(),
+            other => anyhow::bail!("unexpected Hub reply: {other:?}"),
+        }
+    }
+
+    pub async fn list_terminals(
+        &mut self,
+        host_id: Option<Uuid>,
+    ) -> Result<Vec<HubTerminalRecord>> {
+        match self
+            .call(Body::ListHubTerminals(ListHubTerminals {
+                host_id: host_id.map(|id| id.to_string()),
+            }))
+            .await?
+        {
+            Body::HubTerminalList(list) => list
+                .terminals
+                .iter()
+                .map(wire::terminal_from_wire)
                 .collect(),
             other => anyhow::bail!("unexpected Hub reply: {other:?}"),
         }

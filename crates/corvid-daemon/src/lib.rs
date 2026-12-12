@@ -19,6 +19,7 @@ mod platform;
 mod plugins;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;
+mod program_resume;
 mod projection;
 mod provider;
 mod provider_registry;

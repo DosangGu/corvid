@@ -62,6 +62,21 @@ struct Stat {
     birth: BirthIdentity,
     foreground_group: Option<i32>,
     exited: bool,
+    uid: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramOwnerInfo {
+    pub(crate) uid: Option<u32>,
+    pub(crate) parent_pid: u32,
+    pub(crate) birth: BirthIdentity,
+    pub(crate) cwd: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerLookupError {
+    Gone,
+    Unavailable,
 }
 
 #[allow(dead_code)]
@@ -243,4 +258,50 @@ pub(crate) fn is_same_live_process(pid: u32, expected_birth: Option<u64>) -> boo
         return false;
     }
     expected_birth.is_none_or(|birth| stat.birth.wire_value() == birth)
+}
+
+pub(crate) fn inspect_program_owner(pid: u32) -> Result<ProgramOwnerInfo, OwnerLookupError> {
+    let map_err = |err: inspection::ObservationError| match err {
+        inspection::ObservationError::Gone => OwnerLookupError::Gone,
+        _ => OwnerLookupError::Unavailable,
+    };
+    let process = NativeInspector.open(pid).map_err(map_err)?;
+    let stat = process.stat().map_err(map_err)?;
+    if stat.exited {
+        return Err(OwnerLookupError::Gone);
+    }
+    let cwd = process.cwd().ok().filter(|path| path.is_absolute());
+    Ok(ProgramOwnerInfo {
+        uid: stat.uid,
+        parent_pid: stat.parent_pid,
+        birth: stat.birth,
+        cwd,
+    })
+}
+
+/// Returns true when `ancestor_pid` is a strict process-tree ancestor of `descendant_pid`.
+pub(crate) fn is_ancestor(ancestor_pid: u32, descendant_pid: u32) -> bool {
+    if ancestor_pid == 0 || descendant_pid == 0 || ancestor_pid == descendant_pid {
+        return false;
+    }
+    let mut current = descendant_pid;
+    let mut visited = [0u32; 32];
+    for i in 0..visited.len() {
+        visited[i] = current;
+        let Ok(process) = NativeInspector.open(current) else {
+            return false;
+        };
+        let Ok(stat) = process.stat() else {
+            return false;
+        };
+        let parent = stat.parent_pid;
+        if parent == ancestor_pid {
+            return true;
+        }
+        if parent == 0 || parent == current || visited[..=i].contains(&parent) {
+            return false;
+        }
+        current = parent;
+    }
+    false
 }

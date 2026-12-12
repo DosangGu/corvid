@@ -22,6 +22,7 @@
     "read.hosts",
     "read.agents",
     "read.attention",
+    "read.terminals",
     "service.provide",
     "action.launch_pane",
     "action.restore_session",

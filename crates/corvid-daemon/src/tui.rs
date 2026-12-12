@@ -36,6 +36,7 @@ use crate::workspaces::{
 const CAPABILITIES: &[&str] = &[
     corvid_protocol::RESTORE_AGENTS_CAPABILITY,
     corvid_protocol::ATTACH_RECOVERY_CAPABILITY,
+    corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     corvid_protocol::VIEW_TITLES_CAPABILITY,
     "attach.v1",
     corvid_protocol::PANE_WRITERS_CAPABILITY,

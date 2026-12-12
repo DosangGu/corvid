@@ -16,6 +16,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Architecture Overview](architecture/overview.md) — Product boundary, locked decisions, state ownership, identity, slots, persistence, and roadmap
 - [IPC, Protocol, and Snapshot Consistency](architecture/protocol.md) — Discovery, SSH transport, Public Protocol v1, framing, schema evolution, and atomic barriers
 - [Terminal Runtime, Rendering, and Input](architecture/terminal-runtime.md) — PTY/screen pipeline, writer ownership, input protocols, and overload bounds
+- [Native OSC Policy & OSC 7577](architecture/osc-policy.md) — Four-tier OSC trust model, native-vs-plugin boundary, `HubTopic::Terminals`, and Program Resume Protocol (`OSC 7577`)
 - [Provider Adapters and Exact Focus](architecture/providers-and-focus.md) — Adapter contracts, observation-only hooks, foreground detection, and FocusAgent/WezTerm registration
 
 ## Contributors & AI Agents

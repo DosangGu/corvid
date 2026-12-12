@@ -6,12 +6,13 @@ use corvid_extension_host::{
 };
 use corvid_hub::{
     HostConnectionState, HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord,
-    HubAttentionKey, HubAttentionRecord, HubServer,
+    HubAttentionKey, HubAttentionRecord, HubServer, HubTerminalKey, HubTerminalRecord,
 };
 use corvid_plugin_sdk::{
     AgentBadge, AgentKey, AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection,
     HostEvent, HubClient, HubEvent, HubTopic, PluginPermission, SdkError, ToolbarItem,
 };
+use corvid_protocol::wire::ProgramResumeInfo;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -54,6 +55,7 @@ fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid) -> HubAgentRecord {
         terminal_available: true,
         session_title: Some("Aider".to_owned()),
         program_status: None,
+        program_resume: None,
         last_observed_unix_ms: Some(1000),
         response_observed_unix_ms: None,
     }
@@ -100,6 +102,32 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
         session_title: Some("Aider".into()),
         acknowledged: false,
     };
+    let term_pane = Uuid::new_v4();
+    let term_key = HubTerminalKey {
+        host_id,
+        epoch,
+        pane_id: term_pane,
+    };
+    let term_record = HubTerminalRecord {
+        key: term_key,
+        terminal_id: None,
+        workspace_id: Uuid::new_v4(),
+        tab_id: Uuid::new_v4(),
+        pane_title: Some("Saved Claude".into()),
+        is_live: false,
+        program_status: None,
+        program_resume: Some(ProgramResumeInfo {
+            program: "claude".into(),
+            cwd: Some("/work/repo".into()),
+            reported_unix_secs: 1_700_000_000,
+            provider_id: Some("claude".into()),
+            arg_count: 2,
+            osc_7577: true,
+        }),
+        reported_directory: None,
+        execution_context: None,
+        user_vars: Vec::new(),
+    };
     handle.upsert_host_snapshot(
         host_id,
         "devbox".into(),
@@ -108,6 +136,7 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
             sequence: 1,
             agents: BTreeMap::from([(agent.key, agent)]),
             attention: BTreeMap::from([(att.key.clone(), att)]),
+            terminals: BTreeMap::from([(term_key, term_record)]),
         },
     );
 
@@ -117,18 +146,25 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     // Subscribe while continuing to issue RPCs on the same HubClient!
     let mut sub = client
         .subscribe(
-            &[HubTopic::Hosts, HubTopic::Agents, HubTopic::Attention],
+            &[
+                HubTopic::Hosts,
+                HubTopic::Agents,
+                HubTopic::Attention,
+                HubTopic::Terminals,
+            ],
             true,
         )
         .unwrap();
-    assert_eq!(sub.initial_events().len(), 3);
+    assert_eq!(sub.initial_events().len(), 4);
     assert!(matches!(
         &sub.initial_events()[0],
         HubEvent::HostStateChanged(h) if h.connection == HostConnection::Ready
     ));
-    let json = serde_json::to_string(&sub.initial_events()[1]).unwrap();
-    let round_tripped: HubEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(round_tripped, sub.initial_events()[1]);
+    for ev in &sub.initial_events()[1..] {
+        let json = serde_json::to_string(ev).unwrap();
+        let round_tripped: HubEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(&round_tripped, ev);
+    }
 
     // Sync queries & safe actions while subscribed.
     let hosts = client.list_hosts().unwrap();
@@ -137,6 +173,15 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].provider_id, "aider");
     assert_eq!(agents[0].badge, AgentBadge::NeedsInput);
+
+    let terminals = client.list_terminals(Some(host_id)).unwrap();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].key.pane_id, term_pane);
+    assert!(!terminals[0].is_live);
+    assert_eq!(
+        terminals[0].program_resume.as_ref().unwrap().program,
+        "claude"
+    );
 
     let attention = client.list_attention(None).unwrap();
     assert_eq!(attention.len(), 1);
@@ -536,6 +581,7 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
             sequence: 1,
             agents: BTreeMap::from([(agent.key, agent)]),
             attention: BTreeMap::new(),
+            terminals: BTreeMap::new(),
         },
     );
 

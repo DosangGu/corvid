@@ -20,6 +20,7 @@ corvid-protocol = { workspace = true, features = ["ansi-screen"] }
 ghostty-vt = { workspace = true, features = ["kitty-graphics", "png"] }
 image = { workspace = true, features = ["png"] }
 portable-pty.workspace = true
+sha2.workspace = true
 unicode-width.workspace = true
 vte.workspace = true
 

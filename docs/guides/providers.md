@@ -1,6 +1,7 @@
 # Terminal OSC Agent Integration
 
-> For architecture details, see [Providers and Exact Focus](../architecture/providers-and-focus.md).
+> For architecture details, see [Providers and Exact Focus](../architecture/providers-and-focus.md)
+> and [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 > For verification coverage, see [Provider Qualification](../qualification/providers.md).
 
 ## Overview
@@ -63,6 +64,28 @@ that PTY:
   input to that PTY or an `OSC 99` close event.
 - Suppressed when `OSC 7501` is already active on the same PTY to avoid
   duplicate alerts.
+
+### 4. Program Resume: `OSC 7577` (Program Resume Protocol, rev 0.6)
+
+Daemon-managed PTYs inject a per-PTY 256-bit `OSC7577_TOKEN` (never issued for
+root or Direct Mode) so any AI coding agent or CLI/TUI program can register an
+authenticated shell-free resume command (`argv` + optional `cwd`) that survives
+daemon restarts and OS reboots:
+
+```text
+ESC ] 7577 ; pid=<pid>:time=<unix>:argv=<b64_arg0>,<b64_arg1>:cwd=<b64_cwd>:mac=<sha256_hex> ST
+```
+
+- Verified natively in `corvid-vt` (`SHA-256(head + ":" + token)`, ±60 s and
+  per-PID monotonic `time`) and checked in `corvid-daemon` (same UID, local
+  non-remote `OSC 3008` context, process-tree ancestor ownership).
+- Takes priority over Tier 1 `OSC 7501 session=` / `SetUserVar=corvid_session_id`
+  template resume; an authenticated `clear=1` leaving no active 7577 records on
+  the pane clears both `OSC 7577` and `SavedSession` metadata.
+- Raw `argv` and `OSC7577_TOKEN` never cross into snapshots, Hub, or plugins;
+  only sanitized `ProgramResumeInfo` summaries are projected. See
+  [Native OSC Policy & OSC 7577](../architecture/osc-policy.md) for the full
+  contract.
 
 ## Direct Agent Launchers
 

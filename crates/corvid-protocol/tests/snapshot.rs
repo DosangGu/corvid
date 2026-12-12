@@ -60,6 +60,7 @@ fn workspace() -> SnapshotEntity {
                 nodes: vec![LayoutNodeState {
                     title: String::new(),
                     manual_name: None,
+                    resume_info: None,
                     body: Some(NodeBody::PaneId("pane".into())),
                 }],
             }],

@@ -6,16 +6,17 @@ use corvid_protocol::wire::SnapshotEntity;
 use uuid::Uuid;
 
 use crate::state::{
-    HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, MAX_ATTENTION_PER_HOST,
-    MAX_RUNS_PER_HOST,
+    HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubTerminalKey,
+    HubTerminalRecord, MAX_ATTENTION_PER_HOST, MAX_RUNS_PER_HOST, MAX_TERMINALS_PER_HOST,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostSnapshot {
     pub epoch: Uuid,
     pub sequence: u64,
     pub agents: BTreeMap<HubAgentKey, HubAgentRecord>,
     pub attention: BTreeMap<HubAttentionKey, HubAttentionRecord>,
+    pub terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
 
 pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapshot, ProtocolFault> {
@@ -59,6 +60,7 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 terminal_available: projected_agent.summary.terminal_available,
                 session_title: projected_agent.session_title,
                 program_status: projected_agent.program_status,
+                program_resume: projected_agent.program_resume,
                 last_observed_unix_ms: projected_agent.activity_observed_unix_ms,
                 response_observed_unix_ms: projected_agent.summary.response_observed_unix_ms,
             },
@@ -101,11 +103,40 @@ pub fn extract_host_snapshot_from_entities<'a>(
         );
     }
 
+    let mut terminals = BTreeMap::new();
+    for (pane_id, projected_terminal) in projected.terminals {
+        if terminals.len() >= MAX_TERMINALS_PER_HOST {
+            break;
+        }
+        let key = HubTerminalKey {
+            host_id,
+            epoch,
+            pane_id,
+        };
+        terminals.insert(
+            key,
+            HubTerminalRecord {
+                key,
+                workspace_id: projected_terminal.location.workspace_id,
+                tab_id: projected_terminal.location.tab_id,
+                terminal_id: projected_terminal.terminal_id,
+                pane_title: projected_terminal.pane_title,
+                is_live: projected_terminal.is_live,
+                program_status: projected_terminal.program_status,
+                program_resume: projected_terminal.program_resume,
+                reported_directory: projected_terminal.reported_directory,
+                execution_context: projected_terminal.execution_context,
+                user_vars: projected_terminal.user_vars,
+            },
+        );
+    }
+
     Ok(HostSnapshot {
         epoch,
         sequence,
         agents,
         attention,
+        terminals,
     })
 }
 
@@ -187,6 +218,7 @@ mod tests {
                             title: "Inner".into(),
                             manual_name: None,
                             body: Some(NodeBody::PaneId(pane_id.to_string())),
+                            resume_info: None,
                         }],
                     }],
                 })),

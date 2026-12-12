@@ -162,6 +162,79 @@ pub(in crate::terminal) struct Response {
     pub(super) handoff_meta: Vec<u8>,
     #[prost(uint32, optional, tag = "42")]
     pub(in crate::terminal) host_pid: Option<u32>,
+    #[prost(message, repeated, tag = "43")]
+    pub(in crate::terminal) program_resume_events: Vec<ProgramResumeEventWire>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(in crate::terminal) struct ProgramResumeEventWire {
+    /// 1 = Reported, 2 = Cleared, 3 = Rejected
+    #[prost(uint32, tag = "1")]
+    pub(in crate::terminal) kind: u32,
+    #[prost(uint32, tag = "2")]
+    pub(in crate::terminal) pid: u32,
+    #[prost(uint64, tag = "3")]
+    pub(in crate::terminal) reported_unix_secs: u64,
+    #[prost(string, repeated, tag = "4")]
+    pub(in crate::terminal) argv: Vec<String>,
+    #[prost(string, optional, tag = "5")]
+    pub(in crate::terminal) cwd: Option<String>,
+}
+
+impl ProgramResumeEventWire {
+    pub(in crate::terminal) fn from_vt(event: corvid_vt::ProgramResumeEvent) -> Self {
+        match event {
+            corvid_vt::ProgramResumeEvent::Reported(record) => Self {
+                kind: 1,
+                pid: record.pid,
+                reported_unix_secs: record.reported_unix_secs,
+                argv: record.argv,
+                cwd: record.cwd,
+            },
+            corvid_vt::ProgramResumeEvent::Cleared {
+                pid,
+                reported_unix_secs,
+            } => Self {
+                kind: 2,
+                pid,
+                reported_unix_secs,
+                argv: Vec::new(),
+                cwd: None,
+            },
+            corvid_vt::ProgramResumeEvent::Rejected {
+                pid,
+                reported_unix_secs,
+            } => Self {
+                kind: 3,
+                pid,
+                reported_unix_secs,
+                argv: Vec::new(),
+                cwd: None,
+            },
+        }
+    }
+
+    pub(in crate::terminal) fn into_vt(self) -> Option<corvid_vt::ProgramResumeEvent> {
+        match self.kind {
+            1 => Some(corvid_vt::ProgramResumeEvent::Reported(
+                corvid_vt::ProgramResumeRecord {
+                    pid: self.pid,
+                    reported_unix_secs: self.reported_unix_secs,
+                    argv: self.argv,
+                    cwd: self.cwd,
+                },
+            )),
+            2 => Some(corvid_vt::ProgramResumeEvent::Cleared {
+                pid: self.pid,
+                reported_unix_secs: self.reported_unix_secs,
+            }),
+            3 => Some(corvid_vt::ProgramResumeEvent::Rejected {
+                pid: self.pid,
+                reported_unix_secs: self.reported_unix_secs,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -244,6 +317,34 @@ struct TerminalHandoffWire {
     has_pidfd: bool,
     #[prost(uint64, tag = "21")]
     snapshot_len: u64,
+    #[prost(string, optional, tag = "22")]
+    program_resume_token: Option<String>,
+    #[prost(message, repeated, tag = "23")]
+    program_resume_records: Vec<ProgramResumeRecordWire>,
+    #[prost(message, repeated, tag = "24")]
+    program_resume_last_times: Vec<ProgramResumeLastTimeWire>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Message)]
+struct ProgramResumeRecordWire {
+    #[prost(uint32, tag = "1")]
+    pid: u32,
+    #[prost(uint64, tag = "2")]
+    reported_unix_secs: u64,
+    #[prost(string, repeated, tag = "3")]
+    argv: Vec<String>,
+    #[prost(string, optional, tag = "4")]
+    cwd: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Message)]
+struct ProgramResumeLastTimeWire {
+    #[prost(uint32, tag = "1")]
+    pid: u32,
+    #[prost(uint64, tag = "2")]
+    reported_unix_secs: u64,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -276,6 +377,29 @@ pub(super) fn handoff_to_wire(
         child_birth,
         has_pidfd,
         snapshot_len,
+        program_resume_token: handoff.sidecar.program_resume.token.clone(),
+        program_resume_records: handoff
+            .sidecar
+            .program_resume
+            .records
+            .iter()
+            .map(|record| ProgramResumeRecordWire {
+                pid: record.pid,
+                reported_unix_secs: record.reported_unix_secs,
+                argv: record.argv.clone(),
+                cwd: record.cwd.clone(),
+            })
+            .collect(),
+        program_resume_last_times: handoff
+            .sidecar
+            .program_resume
+            .last_times
+            .iter()
+            .map(|&(pid, reported_unix_secs)| ProgramResumeLastTimeWire {
+                pid,
+                reported_unix_secs,
+            })
+            .collect(),
     }
     .encode_to_vec()
 }
@@ -311,6 +435,24 @@ pub(super) fn wire_to_handoff(
             pointer_shape,
             user_vars: wire.user_vars,
             dnd_accept_mimes: wire.dnd_accept_mimes,
+            program_resume: corvid_vt::ProgramResumeHandoff {
+                token: wire.program_resume_token,
+                records: wire
+                    .program_resume_records
+                    .into_iter()
+                    .map(|record| corvid_vt::ProgramResumeRecord {
+                        pid: record.pid,
+                        reported_unix_secs: record.reported_unix_secs,
+                        argv: record.argv,
+                        cwd: record.cwd,
+                    })
+                    .collect(),
+                last_times: wire
+                    .program_resume_last_times
+                    .into_iter()
+                    .map(|entry| (entry.pid, entry.reported_unix_secs))
+                    .collect(),
+            },
         },
     };
     Ok((

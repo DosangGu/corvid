@@ -7,6 +7,7 @@ mod dnd;
 mod framer;
 mod notifications;
 mod pointer;
+pub(crate) mod program_resume;
 mod program_status;
 mod shell_markers;
 mod user_vars;
@@ -16,6 +17,7 @@ use context::{ContextStack, Event as ContextEvent};
 use dnd::{DndState, Event as DndEvent};
 use notifications::{Event as NotificationEvent, Notifications};
 use pointer::{Event as PointerEvent, PointerStack};
+use program_resume::{Event as ProgramResumeEventKind, ProgramResumeHandoff, ProgramResumes};
 use program_status::{Event, Programs};
 pub(super) use shell_markers::ShellMarker;
 use user_vars::{Event as UserVarEvent, UserVars};
@@ -29,6 +31,7 @@ pub struct NormalizerHandoff {
     pub pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub user_vars: Vec<corvid_protocol::wire::UserVar>,
     pub dnd_accept_mimes: Vec<String>,
+    pub program_resume: ProgramResumeHandoff,
 }
 
 #[derive(Default)]
@@ -36,6 +39,7 @@ pub(super) struct Normalizer {
     parser: vte::Parser,
     clipboard: Option<Clipboard>,
     programs: Programs,
+    program_resumes: ProgramResumes,
     notifications: Notifications,
     context: ContextStack,
     colors: DynamicColors,
@@ -134,6 +138,8 @@ impl Normalizer {
         self.pointer.advance(chunk, sgr.pointer_event.take());
         self.user_vars.advance(chunk, sgr.user_var_event.take());
         self.dnd.advance(chunk, sgr.dnd_event.take());
+        self.program_resumes
+            .advance(chunk, sgr.program_resume_event.take());
         if let Some(replacement) = sgr.replacement.take() {
             // Feed the prefix without the final 'm'. The replacement's ESC
             // cancels the pending CSI, even when it began in an earlier chunk.
@@ -215,6 +221,23 @@ impl Normalizer {
         self.dnd.take_requests()
     }
 
+    pub(super) fn set_program_resume_token(&mut self, token: Option<String>) {
+        self.program_resumes.set_token(token);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_program_resume_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
+        self.program_resumes.set_clock_for_test(now_unix_secs);
+    }
+
+    pub(super) fn program_resume_records(&self) -> Vec<program_resume::ProgramResumeRecord> {
+        self.program_resumes.records()
+    }
+
+    pub(super) fn take_program_resume_events(&mut self) -> Vec<program_resume::ProgramResumeEvent> {
+        self.program_resumes.take_events()
+    }
+
     pub(super) fn export_handoff(&self) -> NormalizerHandoff {
         NormalizerHandoff {
             program_status: self.programs.summary(),
@@ -224,12 +247,14 @@ impl Normalizer {
             pointer_shape: self.pointer.current(),
             user_vars: self.user_vars.snapshot(),
             dnd_accept_mimes: self.dnd.accept_mimes(),
+            program_resume: self.program_resumes.export_handoff(),
         }
     }
 
     pub(super) fn from_handoff(handoff: NormalizerHandoff) -> Self {
         Self {
             programs: Programs::from_summary(handoff.program_status),
+            program_resumes: ProgramResumes::from_handoff(handoff.program_resume),
             context: ContextStack::from_snapshot(handoff.execution_context),
             colors: DynamicColors::from_handoff(handoff.base_colors, handoff.effective_colors),
             pointer: PointerStack::from_current(handoff.pointer_shape),
@@ -252,6 +277,7 @@ struct Sgr {
     pointer_event: Option<PointerEvent>,
     user_var_event: Option<UserVarEvent>,
     dnd_event: Option<DndEvent>,
+    program_resume_event: Option<ProgramResumeEventKind>,
     shell_marker: Option<(ShellMarker, bool)>,
     reported_directory: Option<(corvid_protocol::wire::ReportedDirectory, bool)>,
 }
@@ -311,6 +337,8 @@ impl vte::Perform for Sgr {
             matches!(params, [b"1337", rest, ..] if rest.starts_with(b"SetUserVar="))
                 .then_some(UserVarEvent::Osc);
         self.dnd_event = matches!(params, [b"72", ..]).then_some(DndEvent::Osc);
+        self.program_resume_event =
+            matches!(params, [b"7577", ..]).then_some(ProgramResumeEventKind::Osc);
         if let Some(dir) = shell_markers::cwd_from_osc(params) {
             self.reported_directory = Some((dir, !bell_terminated));
         } else if let Some(marker) = ShellMarker::from_osc(params) {
@@ -327,6 +355,7 @@ impl vte::Perform for Sgr {
             self.pointer_event = Some(PointerEvent::Reset);
             self.user_var_event = Some(UserVarEvent::Reset);
             self.dnd_event = Some(DndEvent::Reset);
+            self.program_resume_event = Some(ProgramResumeEventKind::Reset);
             self.shell_marker = Some((ShellMarker::Reset, false));
         }
     }
@@ -341,6 +370,7 @@ impl vte::Perform for Sgr {
             || self.pointer_event.is_some()
             || self.user_var_event.is_some()
             || self.dnd_event.is_some()
+            || self.program_resume_event.is_some()
             || self.shell_marker.is_some()
             || self.reported_directory.is_some()
     }

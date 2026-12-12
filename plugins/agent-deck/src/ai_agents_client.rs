@@ -585,6 +585,7 @@ mod tests {
             terminal_available: true,
             session_title: Some("Aider".to_owned()),
             program_status: None,
+            program_resume: None,
             last_observed_unix_ms: Some(1_000_000),
             response_observed_unix_ms: None,
         };
@@ -610,6 +611,7 @@ mod tests {
                 sequence: 1,
                 agents: BTreeMap::from([(key_a, agent_a)]),
                 attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
+                terminals: BTreeMap::new(),
             },
         );
 
@@ -695,11 +697,13 @@ mod tests {
                         terminal_available: true,
                         session_title: Some("Claude".to_owned()),
                         program_status: None,
+                        program_resume: None,
                         last_observed_unix_ms: Some(1_000_000),
                         response_observed_unix_ms: None,
                     },
                 )]),
                 attention: BTreeMap::new(),
+                terminals: BTreeMap::new(),
             },
         );
         while session.snapshot().hosts.len() < 2 || session.snapshot().agents.len() < 2 {
