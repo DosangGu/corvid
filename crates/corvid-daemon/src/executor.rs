@@ -45,6 +45,7 @@ mod native {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) async fn run(
         runtime_path: &Path,
         state_path: &Path,
