@@ -4,21 +4,21 @@ use std::sync::Arc;
 use corvid_core::Viewport;
 use corvid_core::layout::{Axis, CloseTarget, Layout, Location, Node, TabPlacement};
 use corvid_core::navigation::{
-    Direction, Rect, WorkspaceCommand, agent_launcher_hint, pane_mode_hint, tab_mode_hint,
+    Direction, Rect, WorkspaceCommand, launcher_hint, pane_mode_hint, tab_mode_hint,
 };
+use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::WheelEncoding;
 use uuid::Uuid;
 
 use super::keys::{KeyCommand, Keymap, TabCommand, shortcut_keys};
 use super::title_motion::{TitleMotion, TitleTarget, window};
-use crate::agents::provider_registry::LaunchableProvider;
+use crate::plugins::LeaderCommand;
 
 #[derive(Clone, Copy)]
 pub(in crate::terminal) enum Kind {
     Workspaces,
     Tabs,
     Panes,
-    Agents,
     Commands,
 }
 
@@ -31,9 +31,10 @@ pub(in crate::terminal) enum Overlay {
     },
     Tabs(Uuid),
     Panes(Uuid),
-    Agents {
+    Launcher {
+        title: String,
         index: usize,
-        items: Vec<LaunchableProvider>,
+        items: Vec<PluginLauncherItemState>,
     },
     ConfirmWorkspace(Uuid),
 }
@@ -48,6 +49,7 @@ pub(in crate::terminal) enum ListKind {
 enum Choice {
     Workspace(Uuid),
     Command(u8),
+    PluginLeader(char),
     PreviousCommand,
     CopyLastOutput,
     EndWorkspace,
@@ -63,21 +65,10 @@ impl Choice {
 }
 
 impl Overlay {
-    pub(in crate::terminal) fn open(
-        kind: Kind,
-        layout: &Layout,
-        location: Location,
-        launchable_providers: Vec<LaunchableProvider>,
-    ) -> Self {
+    pub(in crate::terminal) fn open(kind: Kind, layout: &Layout, location: Location) -> Self {
         let (kind, index, selected) = match kind {
             Kind::Tabs => return Self::Tabs(location.tab),
             Kind::Panes => return Self::Panes(location.pane),
-            Kind::Agents => {
-                return Self::Agents {
-                    index: 0,
-                    items: launchable_providers,
-                };
-            }
             Kind::Commands => (ListKind::Commands, 0, None),
             Kind::Workspaces => (
                 ListKind::Workspaces,
@@ -103,6 +94,7 @@ impl Overlay {
         layout: &Layout,
         location: Location,
         keymap: Keymap,
+        plugin_commands: &[LeaderCommand],
         reorder: impl FnMut(Uuid, TabPlacement) -> Option<Arc<Layout>>,
     ) -> (Option<Self>, Option<KeyCommand>) {
         if matches!(bytes, b"\x1b" | b"\x03") {
@@ -114,7 +106,11 @@ impl Overlay {
                 tab_keys(shortcut_keys(bytes), layout, location, keymap, tab, reorder)
             }
             Self::Panes(pane) => pane_keys(shortcut_keys(bytes), layout, location, keymap, pane),
-            Self::Agents { index, items } => agent_keys(bytes, keymap, index, items),
+            Self::Launcher {
+                title,
+                index,
+                items,
+            } => launcher_keys(bytes, keymap, title, index, items),
             Self::ConfirmWorkspace(workspace) if matches!(bytes, b"\r" | b"\n") => {
                 unfocused(KeyCommand::End(CloseTarget::Workspace(workspace)))
             }
@@ -125,7 +121,7 @@ impl Overlay {
                 mut query,
                 mut selected,
             } => {
-                let items = choices(kind, &query, layout, keymap);
+                let items = choices(kind, &query, layout, keymap, plugin_commands);
                 index = selected
                     .and_then(|id| items.iter().position(|(_, choice)| choice.id() == Some(id)))
                     .unwrap_or_else(|| index.min(items.len().saturating_sub(1)));
@@ -140,7 +136,18 @@ impl Overlay {
                                 Choice::Workspace(id) => {
                                     return unfocused(KeyCommand::Tab(TabCommand::Workspace(id)));
                                 }
-                                Choice::Command(key) => return (None, keymap.command(&[key])),
+                                Choice::Command(key) => {
+                                    return (
+                                        None,
+                                        keymap.command_with_plugins(&[key], plugin_commands),
+                                    );
+                                }
+                                Choice::PluginLeader(key) => {
+                                    return (
+                                        None,
+                                        keymap.command_with_plugins(&[key as u8], plugin_commands),
+                                    );
+                                }
                                 Choice::PreviousCommand => {
                                     return (None, Some(KeyCommand::PreviousCommand));
                                 }
@@ -180,7 +187,7 @@ impl Overlay {
                     }
                 }
                 if original_query != query {
-                    selected = choices(kind, &query, layout, keymap)
+                    selected = choices(kind, &query, layout, keymap, plugin_commands)
                         .first()
                         .and_then(|(_, choice)| choice.id());
                 } else if moved {
@@ -237,6 +244,7 @@ impl Overlay {
         layout: &Layout,
         location: Location,
         keymap: Keymap,
+        plugin_commands: &[LeaderCommand],
         outer: Viewport,
         motion: &TitleMotion,
     ) -> String {
@@ -256,7 +264,7 @@ impl Overlay {
                 };
                 lines.push(format!("{title} · {hints}"));
                 lines.push(format!("Search: {query}"));
-                let items = choices(*kind, query, layout, keymap);
+                let items = choices(*kind, query, layout, keymap, plugin_commands);
                 let index = selected
                     .and_then(|id| items.iter().position(|(_, choice)| choice.id() == Some(id)))
                     .unwrap_or(*index);
@@ -283,20 +291,27 @@ impl Overlay {
                     .map_or_else(|| "Panes".into(), |index| format!("Pane {}", index + 1));
                 lines.push(format!("{label} · {}", pane_mode_hint(keymap.close)));
             }
-            Self::Agents { index, items } => {
-                lines.push(format!(
-                    "Launch agent · {}",
-                    agent_launcher_hint(keymap.panes)
-                ));
+            Self::Launcher {
+                title,
+                index,
+                items,
+            } => {
+                lines.push(format!("{title} · {}", launcher_hint(keymap.panes)));
                 if items.is_empty() {
-                    lines.push("  (No launchable providers configured)".into());
+                    lines.push("  (No launchable items provided)".into());
                 } else {
-                    lines.extend(items.iter().enumerate().map(|(row, provider)| {
-                        format!(
-                            "{} {}",
-                            if row == *index { '>' } else { ' ' },
-                            provider.label
-                        )
+                    lines.extend(items.iter().enumerate().map(|(row, item)| {
+                        let preview = item
+                            .detail
+                            .clone()
+                            .or_else(|| (!item.argv.is_empty()).then(|| item.argv.join(" ")));
+                        let prefix = if row == *index { '>' } else { ' ' };
+                        match preview {
+                            Some(cmd) if cmd != item.label => {
+                                format!("{prefix} {} ({cmd})", item.label)
+                            }
+                            _ => format!("{prefix} {}", item.label),
+                        }
                     }));
                 }
             }
@@ -309,11 +324,12 @@ impl Overlay {
     }
 }
 
-fn agent_keys(
+fn launcher_keys(
     bytes: &[u8],
     keymap: Keymap,
+    title: String,
     mut index: usize,
-    items: Vec<LaunchableProvider>,
+    items: Vec<PluginLauncherItemState>,
 ) -> (Option<Overlay>, Option<KeyCommand>) {
     let count = items.len();
     if count == 0 {
@@ -322,20 +338,21 @@ fn agent_keys(
     index = index.min(count - 1);
     let selected = &items[index];
     let make_command = |axis| {
-        if let Some(known) = selected.known {
-            KeyCommand::Tab(TabCommand::LaunchAgent(known, axis))
-        } else {
-            KeyCommand::Tab(TabCommand::LaunchAgentId {
-                provider_id: selected.id.clone(),
-                provider: None,
-                program: selected.program.clone(),
-                label: selected.label.clone(),
-                axis,
-            })
+        if !corvid_protocol::valid_launcher_argv(&selected.argv) {
+            return None;
         }
+        Some(KeyCommand::Tab(TabCommand::Launch {
+            launch: crate::terminal::Launch {
+                argv: selected.argv.iter().map(std::ffi::OsString::from).collect(),
+                provider_label: Some(selected.label.clone()),
+                use_shell_env: true,
+                ..Default::default()
+            },
+            axis,
+        }))
     };
     if matches!(bytes, b"\r" | b"\n") {
-        return (None, Some(make_command(None)));
+        return (None, make_command(None));
     }
     match bytes {
         b"\x1b[A" | b"\x1bOA" => index = index.saturating_sub(1),
@@ -346,17 +363,24 @@ fn agent_keys(
                     b'k' => index = index.saturating_sub(1),
                     b'j' => index = (index + 1).min(count - 1),
                     b'r' if keymap.panes => {
-                        return (None, Some(make_command(Some(Axis::Horizontal))));
+                        return (None, make_command(Some(Axis::Horizontal)));
                     }
                     b'd' if keymap.panes => {
-                        return (None, Some(make_command(Some(Axis::Vertical))));
+                        return (None, make_command(Some(Axis::Vertical)));
                     }
                     _ => {}
                 }
             }
         }
     }
-    (Some(Overlay::Agents { index, items }), None)
+    (
+        Some(Overlay::Launcher {
+            title,
+            index,
+            items,
+        }),
+        None,
+    )
 }
 
 fn pane_keys(
@@ -485,7 +509,13 @@ fn step_tab(layout: &Layout, location: Location, selected: Uuid, previous: bool)
     workspace.tabs[next].id
 }
 
-fn choices(kind: ListKind, query: &str, layout: &Layout, keymap: Keymap) -> Vec<(String, Choice)> {
+fn choices(
+    kind: ListKind,
+    query: &str,
+    layout: &Layout,
+    keymap: Keymap,
+    plugin_commands: &[LeaderCommand],
+) -> Vec<(String, Choice)> {
     let mut items = match kind {
         ListKind::Workspaces => layout
             .workspaces
@@ -505,6 +535,14 @@ fn choices(kind: ListKind, query: &str, layout: &Layout, keymap: Keymap) -> Vec<
                     })
                 })
                 .collect();
+            if keymap.workspace_ui && keymap.tabs {
+                for cmd in plugin_commands {
+                    commands.push((
+                        format!("{}  {}", cmd.leader_key, cmd.title),
+                        Choice::PluginLeader(cmd.leader_key),
+                    ));
+                }
+            }
             if keymap.panes {
                 commands.extend([
                     ("Split right".into(), Choice::Command(b'%')),
@@ -694,103 +732,115 @@ mod tests {
             workspace_ui: true,
             tabs: true,
             panes: true,
-            agent_launcher: true,
             ..Default::default()
         }
     }
 
     #[test]
-    fn keymap_opens_agent_launcher_for_ascii_and_dubeolsik() {
+    fn keymap_dispatches_plugin_leader_for_ascii_and_dubeolsik_with_core_precedence() {
         let keymap = workspace_keymap();
+        let plugin_commands = vec![
+            LeaderCommand {
+                plugin_id: "corvid.ai-agents".into(),
+                action_id: "launch_agent".into(),
+                title: "Launch agent".into(),
+                leader_key: 'a',
+            },
+            LeaderCommand {
+                plugin_id: "corvid.conflict".into(),
+                action_id: "conflict".into(),
+                title: "Should not override core d".into(),
+                leader_key: 'd',
+            },
+        ];
         assert!(matches!(
-            keymap.command(b"a"),
-            Some(KeyCommand::Browse(Kind::Agents))
+            keymap.command_with_plugins(b"a", &plugin_commands),
+            Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, ref action_id })
+                if plugin_id == "corvid.ai-agents" && action_id == "launch_agent"
         ));
         assert!(matches!(
-            keymap.command("ㅁ".as_bytes()),
-            Some(KeyCommand::Browse(Kind::Agents))
+            keymap.command_with_plugins("ㅁ".as_bytes(), &plugin_commands),
+            Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, .. })
+                if plugin_id == "corvid.ai-agents"
         ));
+        assert!(matches!(
+            keymap.command_with_plugins(b"d", &plugin_commands),
+            Some(KeyCommand::Detach)
+        ));
+        assert!(keymap.command_with_plugins(b"a", &[]).is_none());
     }
 
     #[test]
-    fn agent_launcher_overlay_navigates_and_launches() {
-        use corvid_core::agent::Provider;
+    fn plugin_launcher_overlay_navigates_and_launches() {
         let (layout, location) = test_layout();
         let keymap = workspace_keymap();
         let reorder = |_, _| None;
-        let providers =
-            crate::agents::provider_registry::ProviderRegistry::builtin().launchable_providers();
+        let items = vec![
+            PluginLauncherItemState {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                detail: Some("claude".into()),
+                argv: vec!["claude".into()],
+                provider_id: "claude".into(),
+            },
+            PluginLauncherItemState {
+                id: "aider".into(),
+                label: "Aider".into(),
+                detail: Some("aider --yes".into()),
+                argv: vec!["aider".into(), "--yes".into()],
+                provider_id: String::new(),
+            },
+        ];
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
-        let (next, cmd) = overlay.key(b"\x1b[B", &layout, location, keymap, reorder);
+        let make_overlay = || Overlay::Launcher {
+            title: "Launch agent".into(),
+            index: 0,
+            items: items.clone(),
+        };
+
+        let (next, cmd) = make_overlay().key(b"\x1b[B", &layout, location, keymap, &[], reorder);
         assert!(cmd.is_none());
         let overlay = next.expect("overlay remains open");
 
-        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, reorder);
+        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, &[], reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
-            Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Claude,
-                None
-            )))
+            Some(KeyCommand::Tab(TabCommand::Launch { ref launch, axis: None }))
+                if launch.argv == vec![std::ffi::OsString::from("aider"), "--yes".into()]
+                    && launch.use_shell_env
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
-        let (next, cmd) = overlay.key(b"r", &layout, location, keymap, reorder);
+        let (next, cmd) = make_overlay().key(b"r", &layout, location, keymap, &[], reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
-            Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Antigravity,
-                Some(Axis::Horizontal)
-            )))
+            Some(KeyCommand::Tab(TabCommand::Launch {
+                ref launch,
+                axis: Some(Axis::Horizontal)
+            })) if launch.argv == vec![std::ffi::OsString::from("claude")]
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location, providers.clone());
-        let (next, cmd) = overlay.key(b"d", &layout, location, keymap, reorder);
+        let (next, cmd) = make_overlay().key(b"d", &layout, location, keymap, &[], reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
-            Some(KeyCommand::Tab(TabCommand::LaunchAgent(
-                Provider::Antigravity,
-                Some(Axis::Vertical)
-            )))
+            Some(KeyCommand::Tab(TabCommand::Launch {
+                ref launch,
+                axis: Some(Axis::Vertical)
+            })) if launch.argv == vec![std::ffi::OsString::from("claude")]
         ));
 
-        let overlay = Overlay::open(Kind::Agents, &layout, location, providers);
-        let (next, cmd) = overlay.key(b"\x1b", &layout, location, keymap, reorder);
+        let (next, cmd) = make_overlay().key(b"\x1b", &layout, location, keymap, &[], reorder);
         assert!(next.is_none());
         assert!(cmd.is_none());
-    }
 
-    #[test]
-    fn agent_launcher_overlay_supports_custom_providers_and_empty_list() {
-        let (layout, location) = test_layout();
-        let keymap = workspace_keymap();
-        let reorder = |_, _| None;
-        let custom = vec![LaunchableProvider {
-            id: corvid_core::agent::ProviderId::parse("aider").unwrap(),
-            label: "Aider".to_owned(),
-            program: "aider".to_owned(),
-            known: None,
-        }];
-
-        let overlay = Overlay::open(Kind::Agents, &layout, location, custom);
-        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, reorder);
-        assert!(next.is_none());
-        assert!(matches!(
-            cmd,
-            Some(KeyCommand::Tab(TabCommand::LaunchAgentId {
-                ref program,
-                ref label,
-                axis: None,
-                ..
-            })) if program == "aider" && label == "Aider"
-        ));
-
-        let empty = Overlay::open(Kind::Agents, &layout, location, Vec::new());
-        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, reorder);
+        let empty = Overlay::Launcher {
+            title: "Empty".into(),
+            index: 0,
+            items: Vec::new(),
+        };
+        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, &[], reorder);
         assert!(next.is_none());
         assert!(cmd.is_none());
     }

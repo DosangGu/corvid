@@ -458,7 +458,6 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == CLOSE_VIEW_CAPABILITY),
-            agent_launcher: true,
         },
         viewport: TuiViewport {
             outer: viewport(attach.viewport.as_ref())?,

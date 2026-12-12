@@ -151,7 +151,7 @@ pub(crate) struct Workspaces {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
-    agent_launcher_enabled: Arc<std::sync::atomic::AtomicBool>,
+    plugins: crate::plugins::PluginBridge,
 }
 
 pub(crate) struct Registry {
@@ -285,7 +285,7 @@ impl Workspaces {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
-            agent_launcher_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            plugins: crate::plugins::PluginBridge::default(),
         }
     }
 
@@ -293,14 +293,8 @@ impl Workspaces {
         &self.providers
     }
 
-    pub(crate) fn agent_launcher_enabled(&self) -> bool {
-        self.agent_launcher_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_agent_launcher_enabled(&self, enabled: bool) {
-        self.agent_launcher_enabled
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
+        &self.plugins
     }
 
     pub(crate) fn enable_terminal_hosts(mut self, runtime: &Path) -> Result<Self> {
@@ -404,6 +398,7 @@ impl Workspaces {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::clone(&self.probes),
             host: self.host.clone(),
+            plugins: self.plugins.clone(),
         }
     }
 
@@ -473,8 +468,6 @@ impl Workspaces {
         focuses: mpsc::Sender<FocusDispatch>,
         disconnect: Option<oneshot::Sender<()>>,
     ) -> Result<Active, AttachFailure> {
-        target.keymap.agent_launcher =
-            target.keymap.agent_launcher && self.agent_launcher_enabled();
         let mut checked = None;
         let ReservedAttach {
             location,

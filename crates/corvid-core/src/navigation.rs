@@ -20,16 +20,7 @@ impl KeyHint {
     }
 }
 
-const LEADER_HINTS_WITH_AGENTS: &[KeyHint] = &[
-    KeyHint::new("w", "Workspaces"),
-    KeyHint::new("t", "Tabs"),
-    KeyHint::new("p", "Panes"),
-    KeyHint::new("a", "Agents"),
-    KeyHint::new("?", "Search"),
-    KeyHint::new("Esc", "Cancel"),
-];
-
-const LEADER_HINTS_NO_AGENTS: &[KeyHint] = &[
+const LEADER_HINTS: &[KeyHint] = &[
     KeyHint::new("w", "Workspaces"),
     KeyHint::new("t", "Tabs"),
     KeyHint::new("p", "Panes"),
@@ -86,7 +77,7 @@ const PANE_HINTS_BASIC: &[KeyHint] = &[
     KeyHint::new("Esc", "Cancel"),
 ];
 
-const AGENT_HINTS_SPLIT: &[KeyHint] = &[
+const LAUNCHER_HINTS_SPLIT: &[KeyHint] = &[
     KeyHint::new("↑/↓", "Choose"),
     KeyHint::new("Enter", "New tab"),
     KeyHint::new("r", "Split right"),
@@ -94,18 +85,14 @@ const AGENT_HINTS_SPLIT: &[KeyHint] = &[
     KeyHint::new("Esc", "Cancel"),
 ];
 
-const AGENT_HINTS_BASIC: &[KeyHint] = &[
+const LAUNCHER_HINTS_BASIC: &[KeyHint] = &[
     KeyHint::new("↑/↓", "Choose"),
     KeyHint::new("Enter", "New tab"),
     KeyHint::new("Esc", "Cancel"),
 ];
 
-pub const fn leader_summary_hints(can_launch_agent: bool) -> &'static [KeyHint] {
-    if can_launch_agent {
-        LEADER_HINTS_WITH_AGENTS
-    } else {
-        LEADER_HINTS_NO_AGENTS
-    }
+pub const fn leader_summary_hints() -> &'static [KeyHint] {
+    LEADER_HINTS
 }
 
 pub const fn tab_mode_hints(can_close: bool, can_reorder: bool) -> &'static [KeyHint] {
@@ -125,11 +112,11 @@ pub const fn pane_mode_hints(can_close: bool) -> &'static [KeyHint] {
     }
 }
 
-pub const fn agent_launcher_hints(can_split: bool) -> &'static [KeyHint] {
+pub const fn launcher_hints(can_split: bool) -> &'static [KeyHint] {
     if can_split {
-        AGENT_HINTS_SPLIT
+        LAUNCHER_HINTS_SPLIT
     } else {
-        AGENT_HINTS_BASIC
+        LAUNCHER_HINTS_BASIC
     }
 }
 
@@ -160,7 +147,7 @@ pub const fn pane_mode_hint(can_close: bool) -> &'static str {
     }
 }
 
-pub const fn agent_launcher_hint(can_split: bool) -> &'static str {
+pub const fn launcher_hint(can_split: bool) -> &'static str {
     if can_split {
         "↑/↓ Choose · Enter New tab · r Split right · d Split down · Esc Cancel"
     } else {
@@ -173,7 +160,6 @@ pub enum WorkspaceCommand {
     Workspaces,
     Tabs,
     Panes,
-    LaunchAgent,
     PreviousTab,
     NextTab,
     RenameTab,
@@ -182,11 +168,10 @@ pub enum WorkspaceCommand {
 }
 
 impl WorkspaceCommand {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Workspaces,
         Self::Tabs,
         Self::Panes,
-        Self::LaunchAgent,
         Self::PreviousTab,
         Self::NextTab,
         Self::RenameTab,
@@ -199,7 +184,6 @@ impl WorkspaceCommand {
             Self::Workspaces => 'w',
             Self::Tabs => 't',
             Self::Panes => 'p',
-            Self::LaunchAgent => 'a',
             Self::PreviousTab => '[',
             Self::NextTab => ']',
             Self::RenameTab => '.',
@@ -213,7 +197,6 @@ impl WorkspaceCommand {
             Self::Workspaces => "Switch workspace",
             Self::Tabs => "Tabs",
             Self::Panes => "Panes",
-            Self::LaunchAgent => "Launch agent",
             Self::PreviousTab => "Previous tab",
             Self::NextTab => "Next tab",
             Self::RenameTab => "Rename tab",
@@ -330,11 +313,7 @@ mod tests {
     #[test]
     fn structured_hints_format_consistently() {
         assert_eq!(
-            format_hints(leader_summary_hints(true)),
-            "w Workspaces · t Tabs · p Panes · a Agents · ? Search · Esc Cancel"
-        );
-        assert_eq!(
-            format_hints(leader_summary_hints(false)),
+            format_hints(leader_summary_hints()),
             "w Workspaces · t Tabs · p Panes · ? Search · Esc Cancel"
         );
         assert_eq!(
@@ -362,11 +341,11 @@ mod tests {
             "←↓↑→ h/j/k/l Select · Enter Focus · r Right · d Down · Esc Cancel"
         );
         assert_eq!(
-            format_hints(agent_launcher_hints(true)),
+            format_hints(launcher_hints(true)),
             "↑/↓ Choose · Enter New tab · r Split right · d Split down · Esc Cancel"
         );
         assert_eq!(
-            format_hints(agent_launcher_hints(false)),
+            format_hints(launcher_hints(false)),
             "↑/↓ Choose · Enter New tab · Esc Cancel"
         );
     }

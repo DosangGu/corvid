@@ -3497,14 +3497,13 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         .await;
         assert_eq!(launched.location, Some(tui.selection.clone()));
 
-        // 2. TUI Ctrl+] a + Down + Enter path focuses a new agent tab.
+        // 2. TUI Ctrl+] a + Enter path focuses a new agent tab through corvid.ai-agents.
         let after_create = tui.selection.clone();
         output.clear();
         tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER])
             .await;
         tui.input(tui.route.clone(), 2, b"a").await;
-        tui.input(tui.route.clone(), 3, b"\x1b[B").await;
-        tui.input(tui.route.clone(), 4, b"\r").await;
+        tui.input(tui.route.clone(), 3, b"\r").await;
         let Body::ViewChanged(modal_view) = tui.next_body(&mut output).await else {
             panic!("expected ViewChanged from TUI Ctrl+] a");
         };
@@ -3653,8 +3652,7 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
         tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER])
             .await;
         tui.input(tui.route.clone(), 2, b"a").await;
-        tui.input(tui.route.clone(), 3, b"\x1b[B").await;
-        tui.input(tui.route.clone(), 4, b"\r").await;
+        tui.input(tui.route.clone(), 3, b"\r").await;
         let Body::ViewChanged(modal_view) = tui.next_body(&mut output).await else {
             panic!("expected ViewChanged from TUI Ctrl+] a");
         };
