@@ -45,7 +45,7 @@ class PackageTests(unittest.TestCase):
         self.build = self.root / "build"
         self.build.mkdir()
         for name in ("corvid-desktop", "corvid-agent-deck", "corvid-ai-agents", "corvid-launch",
-                     "corvid-desktop-launch", "corvid-agent-deck-launch"):
+                     "corvid-desktop-launch"):
             for suffix in ("", ".exe"):
                 (self.build / (name + suffix)).write_bytes(b"synthetic executable")
         self.output = self.root / "dist"

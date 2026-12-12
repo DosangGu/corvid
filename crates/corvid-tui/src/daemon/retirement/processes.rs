@@ -193,37 +193,6 @@ pub(crate) async fn monitor(process: &Running, executable: &Path) -> Result<()> 
     Ok(())
 }
 
-pub(crate) async fn deck(process: &Running, executable: &Path) -> Result<()> {
-    if process
-        .args
-        .iter()
-        .any(|a| a == "--companion-service" || a == "--refresh-running")
-    {
-        return Ok(());
-    }
-    let binary = corvid_update::layout::agent_deck_executable(executable)?;
-    let mut command = async_process::Command::new(binary);
-    command.arg("--refresh-running");
-    for option in [
-        "--state-dir",
-        "--pipe-instance",
-        "--socket-dir",
-        "--socket-name",
-    ] {
-        if let Some(value) = process.option(option) {
-            command.arg(option).arg(value);
-        }
-    }
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
-    let status = command.status().await?;
-    ensure!(
-        status.success(),
-        "running Agent Deck could not be refreshed"
-    );
-    Ok(())
-}
-
 #[cfg(windows)]
 pub(crate) async fn legacy_desktop(
     process: &Running,

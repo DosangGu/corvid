@@ -1,6 +1,7 @@
 """Desktop and Deck scenarios driven through native window and keyboard events."""
 from contextlib import ExitStack, contextmanager
 import os
+import signal
 import subprocess
 import time
 from uuid import uuid4
@@ -23,7 +24,8 @@ def wait_for(description, probe, process, timeout=25):
 def running(command, env, root, log, *, children=False):
     # Detached Windows subprocesses pin their current directory until they exit.
     cwd = root.parent if os.name == "nt" else root
-    process = subprocess.Popen(command, env=env, cwd=cwd, stdout=log, stderr=log)
+    extra = {"start_new_session": True} if children and os.name != "nt" else {}
+    process = subprocess.Popen(command, env=env, cwd=cwd, stdout=log, stderr=log, **extra)
     try:
         yield process
     finally:
@@ -32,11 +34,23 @@ def running(command, env, root, log, *, children=False):
                 subprocess.run(["taskkill.exe", "/t", "/f", "/pid", str(process.pid)],
                                capture_output=True, timeout=10)
             if process.poll() is None:
-                process.terminate()
+                if children and os.name != "nt":
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                if children and os.name != "nt":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
                 process.wait(timeout=10)
 
 
@@ -72,13 +86,29 @@ def competing_desktop(ui, cli, desktop, root, env, log):
             [cli, "control", "ping"], env=env, capture_output=True, timeout=5
         ).returncode == 0, daemon)
         processes.callback(monitor_fixture.stop, cli, state, env)
-        other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log))
+        other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log, children=True))
         wait_for("competing Desktop window", lambda: ui.window(other.pid), other)
         yield other
 
 
+def open_deck_from_desktop(ui, app, window):
+    for _ in range(25):
+        if app.poll() is not None:
+            raise AssertionError(f"Desktop exited with status {app.returncode}")
+        ui.run_command(window, "Agents")
+        for _ in range(10):
+            if app.poll() is not None:
+                raise AssertionError(f"Desktop exited with status {app.returncode}")
+            if deck := ui.deck_window():
+                return deck
+            time.sleep(0.1)
+        ui.keys(window, "escape")
+        time.sleep(0.1)
+    raise AssertionError("Agent Deck did not open from Desktop")
+
+
 def run_case(case, root, artifacts, paths, ui, verify_paste):
-    cli, desktop, deck = paths
+    cli, desktop, _ = paths
     artifacts.mkdir(parents=True, exist_ok=True)
     state = root / "c"
     local = root / "local"
@@ -112,27 +142,24 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                 command = [desktop, "--state-dir", state]
                 if os.name == "nt":
                     command += ["--pipe-instance", uuid4().hex]
-                app = processes.enter_context(running(command, env, root, log))
+                app = processes.enter_context(running(command, env, root, log, children=True))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 reader, epoch = monitor_fixture.ready(cli, state, env)
                 if case == "desktop-paste":
                     verify_paste(ui, app, window, root, cli=cli, env=env)
                 elif case == "deck-focus":
-                    deck_command = [deck, "--state-dir", state]
-                    panel = processes.enter_context(running(
-                        [*deck_command, "--background"], env, root, log))
-                    verify_focus(ui, app, window, panel, deck_command, root,
+                    deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
+                    verify_focus(ui, app, window, deck_pid, root,
                                  cli=cli, env=env, reader=reader, names=names)
                     with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
-                        verify_focus(ui, app, window, panel, deck_command, root,
+                        verify_focus(ui, app, window, deck_pid, root,
                                      cli=cli, env=env, reader=reader, names=names, other=other)
                 elif case == "deck-window":
-                    if os.name == "nt":
-                        for shortcut in ui.fixture_shortcuts(state):
-                            processes.callback(shortcut.unlink, missing_ok=True)
-                    panel = processes.enter_context(running([deck, "--state-dir", state], env, root, log))
-                    window = wait_for("Agent Deck window", lambda: ui.window(panel.pid), panel)
+                    shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
+                    window = open_deck_from_desktop(ui, app, window)
                     monitor_fixture.assert_same(reader, epoch, env)
+                    if os.name == "nt":
+                        assert ui.agent_deck_shortcuts() == shortcuts
             except Exception:
                 if window:
                     try:

@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::ptr::null;
@@ -7,7 +8,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use corvid_companion::{HostEndpoint, initialize};
+use corvid_extension_host::{ExtensionRegistry, ExtensionServer, discover_in_dirs};
 use uuid::Uuid;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -19,25 +20,37 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[test]
 fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let state = directory.path().join("state");
-    let controller = initialize(
-        &state,
-        Uuid::new_v4(),
-        HostEndpoint::Ssh {
-            alias: "fixture".into(),
-        },
-        8,
+    let ext_dir = directory.path().join("ext");
+    let data_dir = directory.path().join("data");
+    let plugins_dir = directory.path().join("plugins");
+    std::fs::create_dir_all(&data_dir)?;
+    std::fs::create_dir_all(plugins_dir.join("agent-deck"))?;
+    std::fs::write(
+        plugins_dir.join("agent-deck/plugin.json"),
+        include_str!("../../plugin.json"),
     )?;
-    let shortcut = fixture_shortcut(controller)?;
-    ensure!(!shortcut.exists(), "fixture shortcut already exists");
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, _ext_handle, _ext_events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4())?;
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+    });
+    ext_ready_rx
+        .recv_blocking()
+        .context("ExtensionServer failed to become ready")?;
+
+    let shortcuts_before = agent_deck_shortcuts()?;
     let executable = std::env::var_os("CORVID_UI_DECK_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_corvid-agent-deck").into());
     let child = Command::new(executable)
-        .arg("--managed-start")
-        .arg("--state-dir")
-        .arg(&state)
+        .env("CORVID_EXTENSION_RUNTIME_DIR", &ext_dir)
+        .env("CORVID_PLUGIN_DATA_DIR", &data_dir)
         .spawn()?;
-    let mut deck = DeckProcess { child, shortcut };
+    let mut deck = DeckProcess { child };
 
     let tray = until("Deck tray window", || {
         find_window(deck.child.id(), Some("CorvidAgentDeckTray"), None)
@@ -47,6 +60,10 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
         let window = find_window(deck.child.id(), None, Some("Corvid Agent Deck"))?;
         visible(window).then_some(window)
     })?;
+    ensure!(
+        agent_deck_shortcuts()? == shortcuts_before,
+        "Desktop-hosted Agent Deck created unexpected Start Menu shortcuts"
+    );
 
     let mini = window_state(window)?;
     assert!(!mini.resizable && !mini.pinned);
@@ -103,36 +120,44 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
         deck.child.try_wait().ok().flatten()
     })?;
     ensure!(exit.success(), "Deck exited with {exit}");
+    ensure!(
+        agent_deck_shortcuts()? == shortcuts_before,
+        "Desktop-hosted Agent Deck left unexpected Start Menu shortcuts"
+    );
+    drop(ext_stop_tx);
+    let _ = ext_thread.join();
     Ok(())
 }
 
-fn fixture_shortcut(controller: Uuid) -> Result<PathBuf> {
+fn agent_deck_shortcuts() -> Result<BTreeSet<PathBuf>> {
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)? };
     let programs = unsafe { path.to_string() };
     unsafe { CoTaskMemFree(Some(path.0.cast())) };
-    Ok(PathBuf::from(programs?).join(format!(
-        "Corvid Agent Deck {}.lnk",
-        &controller.simple().to_string()[..8]
-    )))
+    let programs = PathBuf::from(programs?);
+    let mut found = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(&programs) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("Corvid Agent Deck") && n.ends_with(".lnk"))
+            {
+                found.insert(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 struct DeckProcess {
     child: Child,
-    shortcut: PathBuf,
 }
 
 impl Drop for DeckProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Err(error) = std::fs::remove_file(&self.shortcut)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "Could not remove fixture shortcut {}: {error}",
-                self.shortcut.display()
-            );
-        }
     }
 }
 

@@ -165,10 +165,6 @@ impl DeckView {
         } else {
             content = content.child(colors.muted("Connecting to companion…"));
         }
-        #[cfg(windows)]
-        if self.pairing.is_open() {
-            content = column().p(px(16.)).child(self.pair_form(cx));
-        }
         column()
             .size_full()
             .gap_0()
@@ -207,52 +203,6 @@ impl DeckView {
             && let Some(code) = self.connection_issue()
         {
             header = header.child(colors.muted(format!("Connection issue ({code})")));
-        }
-        if let Some(snapshot) = &self.view.snapshot
-            && !self.session.catalog.current_host.is_nil()
-            && !self.session.background.desktop.connected()
-        {
-            header = header.child(colors.muted("Target terminal")).child(
-                row().flex_wrap().children(
-                    snapshot
-                        .data
-                        .bindings
-                        .iter()
-                        .filter(|binding| snapshot.contains_binding(binding))
-                        .enumerate()
-                        .map(|(index, binding)| {
-                            let binding = binding.clone();
-                            let selected = self.binding.as_ref() == Some(&binding);
-                            colors
-                                .button(
-                                    ("binding", index),
-                                    binding_label(&binding),
-                                    self.ready(snapshot),
-                                )
-                                .when(selected, |button| button.text_color(colors.accent))
-                                .when(self.ready(snapshot), |button| {
-                                    button.on_click(cx.listener(move |view, _, _, cx| {
-                                        view.binding = Some(binding.clone());
-                                        view.held.cancel();
-                                        cx.notify();
-                                    }))
-                                })
-                        }),
-                ),
-            );
-            #[cfg(windows)]
-            if snapshot.can_pair_wezterm {
-                header = header.child(
-                    colors
-                        .button("pair", "Pair WezTerm…", self.ready(snapshot))
-                        .when(self.ready(snapshot), |button| {
-                            button.on_click(cx.listener(|view, _, _, cx| {
-                                view.pairing.open(&view.session.signal);
-                                cx.notify();
-                            }))
-                        }),
-                );
-            }
         }
         header.child(self.layout_controls(cx))
     }

@@ -1,6 +1,5 @@
 //! Filesystem paths used by Corvid packages, launchers, and source builds.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -16,10 +15,6 @@ pub trait PackageLayout {
     fn package_directory(&self) -> &Path;
     fn resource_directory(&self) -> PathBuf;
     fn executable_suffix(&self) -> &'static str;
-
-    fn plugin_helper(&self, _app_bundle_name: &str, _executable_name: &str) -> Option<PathBuf> {
-        None
-    }
 
     fn package_metadata(&self) -> PathBuf {
         self.resource_directory().join("package.json")
@@ -38,39 +33,11 @@ pub trait PackageLayout {
     fn remote_runtime(&self, target: &str) -> PathBuf {
         self.resource_directory().join("daemon").join(target)
     }
-
-    fn plugin_candidates(
-        &self,
-        folder: &str,
-        binary_stem: &str,
-        macos_app_bundle: Option<&str>,
-    ) -> Vec<PathBuf> {
-        let directory = self.binary_directory();
-        let binary = format!("{binary_stem}{}", self.executable_suffix());
-        macos_app_bundle
-            .and_then(|app| self.plugin_helper(app, &binary))
-            .into_iter()
-            .chain([
-                directory.join("plugins").join(folder).join(&binary),
-                directory.join(binary),
-            ])
-            .collect()
-    }
-
-    /// Launch candidates for the standalone Agent Deck GUI launcher shim (`corvid-agent-deck-launch`).
-    fn agent_deck_candidates(&self) -> Vec<PathBuf> {
-        self.plugin_candidates(
-            "agent-deck",
-            "corvid-agent-deck",
-            Some("Corvid Agent Deck.app"),
-        )
-    }
 }
 
 struct FlatPackage<'a> {
     directory: &'a Path,
     suffix: &'static str,
-    macos: bool,
 }
 
 impl PackageLayout for FlatPackage<'_> {
@@ -88,11 +55,6 @@ impl PackageLayout for FlatPackage<'_> {
 
     fn executable_suffix(&self) -> &'static str {
         self.suffix
-    }
-
-    fn plugin_helper(&self, app_bundle_name: &str, executable_name: &str) -> Option<PathBuf> {
-        self.macos
-            .then(|| macos_helper(&self.directory.join(".."), app_bundle_name, executable_name))
     }
 }
 
@@ -119,22 +81,6 @@ impl PackageLayout for MacAppBundle<'_> {
     fn executable_suffix(&self) -> &'static str {
         ""
     }
-
-    fn plugin_helper(&self, app_bundle_name: &str, executable_name: &str) -> Option<PathBuf> {
-        Some(macos_helper(
-            self.contents,
-            app_bundle_name,
-            executable_name,
-        ))
-    }
-}
-
-fn macos_helper(contents: &Path, app_bundle_name: &str, executable_name: &str) -> PathBuf {
-    contents
-        .join("Helpers")
-        .join(app_bundle_name)
-        .join("Contents/MacOS")
-        .join(executable_name)
 }
 
 pub fn for_executable(executable: &Path) -> Result<Box<dyn PackageLayout + '_>> {
@@ -176,22 +122,6 @@ fn local_daemon_for_platform(executable: &Path, os: &str) -> Result<PathBuf> {
     Ok(runtime)
 }
 
-pub fn agent_deck_executable(executable: &Path) -> Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let versioned = crate::macos::versioned_runtime(executable);
-    #[cfg(target_os = "macos")]
-    let executable = versioned.as_deref().unwrap_or(executable);
-    agent_deck_for_platform(executable, std::env::consts::OS)
-}
-
-fn agent_deck_for_platform(executable: &Path, os: &str) -> Result<PathBuf> {
-    for_platform(executable, os)?
-        .agent_deck_candidates()
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .context("The Agents window is missing from this installation. Reinstall Corvid Desktop to restore it.")
-}
-
 fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLayout + 'a>> {
     let directory = executable
         .parent()
@@ -209,11 +139,7 @@ fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLay
     }
 
     let suffix = if os == "windows" { ".exe" } else { "" };
-    Ok(Box::new(FlatPackage {
-        directory,
-        suffix,
-        macos: os == "macos",
-    }))
+    Ok(Box::new(FlatPackage { directory, suffix }))
 }
 
 pub(crate) struct VersionedPackage<'a> {
@@ -300,22 +226,4 @@ pub fn observer_executable(executable: &Path) -> PathBuf {
     } else {
         unix_startup_executable(executable)
     }
-}
-
-/// Locate the Windows Setup launcher for a packaged Agent Deck shortcut.
-pub fn windows_setup_deck_launcher(executable: &Path) -> Option<PathBuf> {
-    let binary_dir = executable.parent()?;
-    if !binary_dir.ends_with("plugins/agent-deck") {
-        return None;
-    }
-    let directory = binary_dir.ancestors().nth(2)?;
-    let package = VersionedPackage::at(directory)?;
-    let marker = fs::read_to_string(WindowsInstall::marker(directory)).ok()?;
-    if marker.trim() != "windows-setup" {
-        return None;
-    }
-    let launcher = WindowsInstall { root: package.root }
-        .bin()
-        .join("corvid-agent-deck.exe");
-    launcher.is_file().then_some(launcher)
 }

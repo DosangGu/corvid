@@ -63,18 +63,9 @@ fn provider_cache_key(provider_id: Option<&str>, wire_provider: i32) -> String {
 }
 
 impl AiAgentsBridge {
+    #[cfg(test)]
     pub(crate) fn disconnected() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn connect_background(
-        extension_runtime_dir: Option<PathBuf>,
-        signal: UiSignal,
-    ) -> Self {
-        let Some(dir) = extension_runtime_dir else {
-            return Self::disconnected();
-        };
-        Self::spawn_worker(dir, signal, false, None)
     }
 
     pub(crate) fn connect_sdk(
@@ -82,21 +73,20 @@ impl AiAgentsBridge {
         signal: UiSignal,
     ) -> (Self, watch::Receiver<Option<AgentSnapshot>>) {
         let (snapshot_tx, snapshot_rx) = watch::channel(None);
-        let bridge = Self::spawn_worker(extension_runtime_dir, signal, true, Some(snapshot_tx));
+        let bridge = Self::spawn_worker(extension_runtime_dir, signal, snapshot_tx);
         (bridge, snapshot_rx)
     }
 
     fn spawn_worker(
         extension_runtime_dir: PathBuf,
         signal: UiSignal,
-        quit_on_retire: bool,
-        snapshot_tx: Option<watch::Sender<Option<AgentSnapshot>>>,
+        snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
     ) -> Self {
         let (resolve_tx, resolve_rx) = mpsc::sync_channel::<(Option<String>, i32)>(64);
         let bridge = Self {
             state: Arc::new(Mutex::new(AiAgentsBridgeState::default())),
             resolve_tx: Some(resolve_tx),
-            snapshot_tx: snapshot_tx.clone(),
+            snapshot_tx: Some(snapshot_tx.clone()),
         };
         let state = Arc::clone(&bridge.state);
         let resolver_state = Arc::clone(&bridge.state);
@@ -104,13 +94,7 @@ impl AiAgentsBridge {
         if let Err(err) = std::thread::Builder::new()
             .name("corvid-agent-deck-ai-agents".into())
             .spawn(move || {
-                run_bridge_loop(
-                    &extension_runtime_dir,
-                    state,
-                    signal,
-                    quit_on_retire,
-                    snapshot_tx,
-                );
+                run_bridge_loop(&extension_runtime_dir, state, signal, snapshot_tx);
             })
         {
             eprintln!("corvid-agent-deck: failed to start ai.agents.v1 bridge thread: {err}");
@@ -149,6 +133,11 @@ impl AiAgentsBridge {
             .client
             .clone()
             .context("ExtensionHost connection is unavailable")
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn host_pid(&self) -> Option<u32> {
+        self.client().ok().and_then(|client| client.host_pid())
     }
 
     pub(crate) fn focus_target(&self, target: FocusTarget) -> Result<()> {
@@ -324,8 +313,7 @@ fn run_bridge_loop(
     extension_runtime_dir: &Path,
     state: Arc<Mutex<AiAgentsBridgeState>>,
     signal: UiSignal,
-    quit_on_retire: bool,
-    snapshot_tx: Option<watch::Sender<Option<AgentSnapshot>>>,
+    snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
 ) {
     let mut backoff = Duration::from_millis(200);
     while !signal.quitting() {
@@ -342,10 +330,8 @@ fn run_bridge_loop(
                         cache_snapshot_providers(&mut guard, snapshot);
                     }
                 }
-                if let Some(snapshot) = initial_snapshot
-                    && let Some(tx) = &snapshot_tx
-                {
-                    tx.send_replace(Some(snapshot));
+                if let Some(snapshot) = initial_snapshot {
+                    snapshot_tx.send_replace(Some(snapshot));
                 }
                 signal.notify();
 
@@ -356,16 +342,12 @@ fn run_bridge_loop(
                                 let mut guard = state.lock().expect("ai_agents bridge lock");
                                 cache_snapshot_providers(&mut guard, &snapshot);
                             }
-                            if let Some(tx) = &snapshot_tx {
-                                tx.send_replace(Some(snapshot));
-                            }
+                            snapshot_tx.send_replace(Some(snapshot));
                             signal.notify();
                         }
                         Ok(BridgeEventOutcome::Disconnected) => break,
                         Ok(BridgeEventOutcome::Retired) => {
-                            if quit_on_retire {
-                                signal.quit();
-                            }
+                            signal.quit();
                             retired = true;
                             break;
                         }
@@ -386,7 +368,7 @@ fn run_bridge_loop(
                 );
             }
         }
-        if retired && quit_on_retire {
+        if retired {
             break;
         }
         if sleep_until_quit(&signal, backoff) {
@@ -1029,7 +1011,7 @@ mod tests {
         }
 
         let signal = UiSignal::default();
-        let bridge = AiAgentsBridge::connect_background(Some(ext_dir), signal.clone());
+        let (bridge, _rx) = AiAgentsBridge::connect_sdk(ext_dir, signal.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !bridge.is_connected() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1247,7 +1229,7 @@ mod tests {
         let signal = UiSignal::default();
         let (ai_agents, snapshots) = AiAgentsBridge::connect_sdk(ext_dir, signal.clone());
         let (updates, _update_rx) = corvid_async::mpsc::channel(32);
-        let catalog = crate::runtime::catalog::Catalog::start_sdk(
+        let catalog = crate::runtime::catalog::Catalog::start(
             ai_agents.clone(),
             snapshots,
             signal.clone(),
@@ -1302,6 +1284,7 @@ mod tests {
                 remote_epoch,
                 agent_run_id,
                 pane_id,
+                peer_pid: _,
             }) = ext_events.try_recv()
             {
                 assert_eq!(plugin_id, "corvid.agent-deck");

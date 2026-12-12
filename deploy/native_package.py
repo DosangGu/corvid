@@ -88,7 +88,7 @@ def windows_package(payload, version, output, compiler, target):
         compiler = shutil.which("ISCC.exe")
     if compiler is None:
         raise ValueError("Specify --iscc with the path to the Inno Setup compiler")
-    for file in ("corvid-launch.exe", "corvid-desktop-launch.exe", "corvid-agent-deck-launch.exe",
+    for file in ("corvid-launch.exe", "corvid-desktop-launch.exe",
                  "plugins/agent-deck/corvid-agent-deck.exe", "plugins/agent-deck/plugin.json",
                  "plugins/ai-agents/corvid-ai-agents.exe", "plugins/ai-agents/plugin.json"):
         if not (payload / file).is_file():

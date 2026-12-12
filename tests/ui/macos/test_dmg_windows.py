@@ -6,15 +6,17 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-import uuid
 
 UI_TESTS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(UI_TESTS), str(UI_TESTS.parents[1] / "deploy")]
+from macos.driver import Desktop
 from package import MACOS, RUNTIME_TARGETS, WINDOWS_TARGETS, digest
+from scenario import open_deck_from_desktop, wait_for
 import monitor_fixture
 
 
@@ -41,55 +43,26 @@ def attach_dmg(dmg, mount):
 
 @contextmanager
 def running(arguments, environment, log):
-    process = subprocess.Popen(arguments, stdout=log, stderr=log, env=environment)
+    process = subprocess.Popen(arguments, stdout=log, stderr=log, env=environment,
+                               start_new_session=True)
     try:
         yield process
     finally:
-        process.terminate()
-        process.wait(timeout=15)
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=15)
 
 
-def check_window(binaries, deck, directory, environment, log):
-    runtime = directory / "r"
-    # Own the daemon explicitly so unmounting cannot leave a running DMG executable.
-    with running([binaries / "corvid", "--runtime-dir", runtime, "daemon",
-                  "--state-dir", directory / "daemon"], environment, log) as daemon:
-        for _ in range(80):
-            ping = subprocess.run([binaries / "corvid", "--runtime-dir", runtime, "control", "ping"],
-                                  capture_output=True, timeout=10, env=environment)
-            if ping.returncode == 0:
-                break
-            if daemon.poll() is not None:
-                log.seek(0)
-                raise AssertionError(log.read())
-            time.sleep(0.1)
-        else:
-            raise AssertionError("Packaged daemon did not answer ping")
-        with running([binaries / "corvid-desktop", "--state-dir", directory / "state"],
-                     environment, log) as desktop:
-            time.sleep(5)
-            log.seek(0)
-            assert desktop.poll() is None, log.read()
-            # Quartz window enumeration needs no Accessibility permission.
-            query = '''import CoreGraphics
-let pid = Int(CommandLine.arguments[1])!
-let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
-let window = windows.first { ($0[kCGWindowOwnerPID as String] as? Int) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
-print(window![kCGWindowNumber as String] as! Int)
-'''
-            source = directory / "window.swift"
-            source.write_text(query)
-            window = run("swift", source, desktop.pid).strip()
-            if screenshot := os.environ.get("CORVID_DESKTOP_MACOS_SCREENSHOT"):
-                subprocess.run(["screencapture", "-x", "-l", window, screenshot],
-                               timeout=10, check=False)
-            reader, epoch = monitor_fixture.ready(binaries / "corvid", directory / "state", environment)
-        monitor_fixture.assert_same(reader, epoch, environment)
-        check_deck(binaries / "corvid", deck, directory, environment, log)
-        monitor_fixture.assert_same(reader, epoch, environment)
-
-
-def check_deck(cli, binary, directory, environment, log):
+def compile_panel_query(directory):
     source = directory / "panel.swift"
     source.write_text('''import AppKit
 import CoreGraphics
@@ -110,58 +83,44 @@ for window in windows where (window[kCGWindowOwnerPID as String] as? Int) == pid
 ''')
     query = directory / "panel"
     run("swiftc", source, "-o", query)
-    arguments = [binary, "--state-dir", directory / "state"]
-    with running([*arguments, "--background"], environment, log) as deck:
-        sockets = Path(environment["CORVID_RUNTIME_DIR"])
-        wait_for_deck(deck, sockets, log)
-        check_duplicate_deck(cli, binary, deck, directory / "state", sockets, environment, log)
-
-        assert not run(query, deck.pid).strip(), "Background Deck showed a panel"
-        # The second invocation sends the same activation request as Desktop.
-        subprocess.run(arguments, env=environment, check=True, timeout=10)
-        window = check_panel_placement(query, deck.pid)
-        if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
-            subprocess.run(["screencapture", "-x", "-l", window, screenshot],
-                           timeout=10, check=False)
-            preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
-            subprocess.run(["screencapture", "-x", "-D", "1", preview],
-                           timeout=10, check=False)
-
-    with running(arguments, environment, log) as deck:
-        check_panel_placement(query, deck.pid)
+    return query
 
 
-def wait_for_deck(process, sockets, log, previous=()):
-    deadline = time.monotonic() + 10
-    while True:
-        ready = set(sockets.glob("d-*/companion.sock")).difference(previous)
-        if ready:
-            assert len(ready) == 1, ready
-            return ready.pop()
-        if process.poll() is not None:
-            log.seek(0)
-            raise AssertionError(log.read())
-        assert time.monotonic() < deadline, "Agent Deck did not start its listener"
-        time.sleep(0.1)
-
-
-def check_duplicate_deck(cli, binary, owner, profile, sockets, environment, log):
-    host = uuid.uuid4()
-    second = profile / "slot-board" / host.hex
-    subprocess.run([cli, "companion", "--state-dir", second, "init", "--host-id", str(host)],
-                   env=environment, check=True, timeout=10)
-    existing = set(sockets.glob("d-*/companion.sock"))
-    # Simulate a Deck left running for another host by a pre-shared-Deck release.
-    with running([binary, "--state-dir", second, "--managed-start", "--background"],
-                 environment, log) as duplicate:
-        duplicate_socket = wait_for_deck(duplicate, sockets, log, existing)
-        subprocess.run([binary, "--state-dir", second, "--refresh-running"],
-                       env=environment, check=True, timeout=30)
-        assert duplicate.wait(timeout=15) == 0
-        assert not duplicate_socket.exists(), "Duplicate Deck was restarted"
-        assert owner.poll() is None, "The shared Deck should be reused"
-        assert set(sockets.glob("d-*/companion.sock")) == existing
-    print("PASS macOS: refreshing a profile retired its duplicate Agent Deck")
+def check_window(binaries, directory, environment, log):
+    query = compile_panel_query(directory)
+    ui = Desktop(directory)
+    runtime = directory / "r"
+    # Own the daemon explicitly so unmounting cannot leave a running DMG executable.
+    with running([binaries / "corvid", "--runtime-dir", runtime, "daemon",
+                  "--state-dir", directory / "daemon"], environment, log) as daemon:
+        for _ in range(80):
+            ping = subprocess.run([binaries / "corvid", "--runtime-dir", runtime, "control", "ping"],
+                                  capture_output=True, timeout=10, env=environment)
+            if ping.returncode == 0:
+                break
+            if daemon.poll() is not None:
+                log.seek(0)
+                raise AssertionError(log.read())
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Packaged daemon did not answer ping")
+        with running([binaries / "corvid-desktop", "--state-dir", directory / "state"],
+                     environment, log) as desktop:
+            window = wait_for("Desktop window", lambda: ui.window(desktop.pid), desktop)
+            if screenshot := os.environ.get("CORVID_DESKTOP_MACOS_SCREENSHOT"):
+                subprocess.run(["screencapture", "-x", "-l", window[1], screenshot],
+                               timeout=10, check=False)
+            reader, epoch = monitor_fixture.ready(binaries / "corvid", directory / "state", environment)
+            deck_window = open_deck_from_desktop(ui, desktop, window)
+            panel_id = check_panel_placement(query, int(deck_window[0]))
+            if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
+                subprocess.run(["screencapture", "-x", "-l", panel_id, screenshot],
+                               timeout=10, check=False)
+                preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
+                subprocess.run(["screencapture", "-x", "-D", "1", preview],
+                               timeout=10, check=False)
+            monitor_fixture.assert_same(reader, epoch, environment)
+        monitor_fixture.assert_same(reader, epoch, environment)
 
 
 def check_panel_placement(query, pid):
@@ -213,12 +172,12 @@ def check(assets):
                                CORVID_VIEW_STATE_DIR=str(directory / "views"))
             with (directory / "desktop.log").open("w+") as log:
                 try:
-                    check_window(binaries, deck, directory, environment, log)
+                    check_window(binaries, directory, environment, log)
                 finally:
                     monitor_fixture.stop(binaries / "corvid", directory / "state", environment)
         finally:
             run("hdiutil", "detach", mount)
-    print("PASS macOS: DMG, signatures, architecture, bundled runtimes, Desktop window, Agent Deck background activation")
+    print("PASS macOS: DMG, signatures, architecture, bundled runtimes, Desktop window, hosted Agent Deck")
 
 
 if __name__ == "__main__":

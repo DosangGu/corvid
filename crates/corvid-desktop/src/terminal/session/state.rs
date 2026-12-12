@@ -2,8 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as blocking};
 
+use super::focus::FocusRequest;
 use corvid_async::{mpsc, oneshot, watch};
-use corvid_presentation::desktop_focus::FocusRequest;
 use corvid_protocol::ansi_screen::{Decoder, Screen};
 use corvid_protocol::wire::{CloseView, ReorderTab, ViewSelection, WheelEncoding};
 

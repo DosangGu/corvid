@@ -22,21 +22,15 @@ async-process.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 corvid-ai-agents.workspace = true
-corvid-client.workspace = true
 corvid-companion.workspace = true
 corvid-core.workspace = true
 corvid-hub.workspace = true
 corvid-plugin-sdk.workspace = true
 corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
-corvid-update.workspace = true
-semver.workspace = true
 uuid.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-nix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { workspace = true, features = ["png"] }
@@ -49,8 +43,8 @@ x11rb = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 raw-window-handle = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading"] }
-windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader"] }
+windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_UI_Shell", "Win32_System_WinRT"] }
 
 [build-dependencies]
 cc.workspace = true
@@ -61,6 +55,9 @@ async-channel.workspace = true
 corvid-extension-host.workspace = true
 tempfile.workspace = true
 resvg.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_Com"] }
 
 [[example]]
 name = "render-icons"
@@ -76,15 +73,10 @@ name = "linux_deck"
 path = "tests/ui/linux_deck.rs"
 required-features = ["ui-tests"]
 
-[[test]]
-name = "windows_update"
-harness = false
-
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile.workspace = true
 gpui = { workspace = true }
 gpui_platform = { workspace = true, features = ["font-kit"] }
 raw-window-handle = { workspace = true }

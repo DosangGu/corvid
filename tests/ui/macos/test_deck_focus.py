@@ -1,5 +1,6 @@
 """Verify that an Agent Deck card click transfers macOS keyboard focus."""
 import subprocess
+import time
 
 from deck_focus_fixture import launch_agent
 from .test_desktop_paste import wait_for_route
@@ -24,10 +25,12 @@ def launch_agents(cli, env, root, daemon):
         if len(new) == 1:
             return new.pop()
 
-    for name in ("first", "second"):
+    for name in ("second", "first"):
         launch_agent(cli, env, root, name)
         terminal = wait_for(f"{name} fixture terminal", new_terminal, daemon)
         names[terminal] = name
+        if name == "second":
+            time.sleep(0.05)
     return names
 
 
@@ -44,15 +47,17 @@ def occupied_cards(cli, env, reader):
         return [by_run[run] for run in runs]
 
 
-def open_deck(ui, panel, command, root, env, expanded):
-    subprocess.run(command, cwd=root, env=env, check=True, timeout=15)
-    deck = wait_for("the Deck menu bar panel", lambda: ui.window(panel.pid), panel)
+def open_deck(ui, desktop, deck_pid, expanded):
+    deck = ui.window(deck_pid)
+    if not deck:
+        ui.click_status(deck_pid)
+        deck = wait_for("the Deck menu bar panel", lambda: ui.window(deck_pid), desktop)
     width, _ = ui.window_size(deck)
     if (width > 600) != expanded:
         # The 30pt expand control sits to the left of the 30pt close control.
         ui.click(deck, width - 57, 18)
         wait_for("the requested Deck layout", lambda: (ui.window_size(deck)[0] > 600) == expanded,
-                 panel)
+                 desktop)
     return deck
 
 
@@ -62,16 +67,18 @@ def activate_finder(ui, desktop):
              lambda: ui.frontmost()[1] == "com.apple.finder", desktop)
 
 
-def verify_focus(ui, desktop, window, panel, deck_command, root, *, cli, env, reader, names,
+def verify_focus(ui, desktop, window, deck_pid, root, *, cli, env, reader, names,
                  other=None):
     layouts = ((False, False), (True, False), (True, True), (False, True))
     numbered_layouts = enumerate(layouts) if other is None else [(len(layouts), layouts[0])]
     for scenario, (expanded, minimized) in numbered_layouts:
-        cards = wait_for("two occupied Agent Deck slots",
-                         lambda: occupied_cards(cli, env, reader), panel)
+        wait_for("two occupied Agent Deck slots",
+                 lambda: occupied_cards(cli, env, reader), desktop)
+        by_name = {name: terminal for terminal, name in names.items()}
+        ordered = [by_name["first"], by_name["second"]]
         initial = wait_for_route(cli, env, desktop, "initial Desktop writer", lambda route: True)
-        index = 1 if initial[1] == cards[0]["terminal"] else 0
-        terminal = cards[index]["terminal"]
+        index = 1 if initial[1] == ordered[0] else 0
+        terminal = ordered[index]
         name = names[terminal]
         layout = "expanded" if expanded else "compact"
         state = "minimized" if minimized else "behind Finder"
@@ -86,7 +93,7 @@ def verify_focus(ui, desktop, window, panel, deck_command, root, *, cli, env, re
         # Switch away from Desktop as setup. The test driver never switches
         # back to Desktop after a slot click.
         activate_finder(ui, desktop)
-        deck = open_deck(ui, panel, deck_command, root, env, expanded)
+        deck = open_deck(ui, desktop, deck_pid, expanded)
         assert ui.frontmost()[0] != window[0], "Opening the Deck activated Desktop before the click"
         # Toggling the layout is itself a click on the Deck panel.
         if ui.frontmost()[1] != "com.apple.finder":

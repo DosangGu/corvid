@@ -20,11 +20,5 @@ corvid-companion.workspace = true
 corvid-protocol = { workspace = true, features = ["compio"] }
 uuid.workspace = true
 
-[dev-dependencies]
-compio = { workspace = true, features = ["net"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Pipes", "Win32_UI_WindowsAndMessaging"] }
-
 [lints]
 workspace = true

@@ -25,7 +25,7 @@ def launch_agent(cli, env, root, name):
     if pid == 0:
         os.chdir(root)
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        os.execve(cli, [str(cli), "attach", "--new-tab", title, "--agent", "claude", "--", name], env)
+        os.execve(cli, [str(cli), "attach", "--new-tab", title, "--", "claude", name], env)
     os.set_blocking(master, False)
     output = bytearray()
     deadline = time.monotonic() + 15

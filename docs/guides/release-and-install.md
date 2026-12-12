@@ -195,10 +195,8 @@ Launch Services registration. It retries a failed open for up to five seconds.
 After launch, it checks that the new Desktop restored its windows
 and reports a launch or restore failure. On Linux and Windows, the previous
 Desktop waits for the replacement to restore its windows and reclaims them if
-startup fails. Managed Desktops also follow an
-external installation change. Existing Agent Deck instances refresh in their
-original scopes, including Decks hidden in the tray.
-Stopped Decks remain stopped. See [Deck lifetime](../guides/agent-deck.md#launch-and-lifetime).
+startup fails. Managed Desktops also follow an external installation change and
+restart their hosted plugins with the updated bundle.
 
 ![Available update in Settings](../images/release-update-available.png)
 ![Loading indicator during an update check](../images/release-update-loading.jpg)
@@ -358,12 +356,10 @@ unused versions and schedules cleanup for images that still serve active session
 ![Windows Setup update available in Desktop](../images/release-setup-update-available.jpg)
 ![Windows Setup update ready for Desktop restart](../images/release-setup-update-ready.jpg)
 
-Agent Deck registers its notification shortcut when started
-and offers an opt-in login startup setting. Those shortcuts follow the selected
-version. Use **Settings → Apps → Installed
+Use **Settings → Apps → Installed
 apps** to uninstall Corvid Desktop. The uninstaller removes Setup's shortcuts
-and Agent Deck shortcuts that target this installation. Setup preserves per-user
-settings and daemon state.
+and any legacy Corvid-owned Agent Deck shortcuts from earlier installations.
+Setup preserves per-user settings and daemon state.
 
 Run `python deploy/native_package.py --archive PATH --output DIRECTORY` with
 the Windows Desktop ZIP and adjacent SHA-256 file. Pass `--iscc PATH` with

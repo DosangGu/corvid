@@ -1,38 +1,20 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
-use corvid_async::{mpsc, oneshot};
+use corvid_async::oneshot;
 use corvid_client::ControlEndpoint;
 use corvid_client::view_state::windows::WindowRegistry;
-use corvid_companion::monitor::Scope;
-use corvid_presentation::desktop_focus::{FocusRequest, serve_routed};
 use gpui::App;
 use uuid::Uuid;
 
 use super::DesktopWindows;
+use crate::terminal::session::focus::{FocusFailure, FocusReply, FocusRequest};
 
 impl DesktopWindows {
-    pub fn listen_for_deck(&self, cx: &mut App) -> Result<()> {
-        let (requests, mut incoming) = mpsc::channel(8);
-        let state = self.0.settings.state_dir().to_path_buf();
-        corvid_async::task::worker("corvid-desktop-focus", move |runtime| {
-            runtime.block_on(listen_for_deck(state, requests));
-        })?;
-        let windows = self.clone();
-        cx.spawn(async move |cx| {
-            while let Some((endpoint, request)) = incoming.recv().await {
-                cx.update(|cx| windows.route_deck_focus(endpoint, request, cx));
-            }
-        })
-        .detach();
-        Ok(())
-    }
-
     pub(crate) fn route_plugin_focus(
         &self,
         host_id: Uuid,
         remote_epoch: Uuid,
         agent_run_id: Uuid,
+        peer_pid: Option<u32>,
         cx: &mut App,
     ) {
         let endpoint = self.0.plugins.borrow().as_ref().and_then(|services| {
@@ -46,7 +28,8 @@ impl DesktopWindows {
         let Some(endpoint) = endpoint else {
             return;
         };
-        let (request, done) = build_plugin_focus_request(host_id, remote_epoch, agent_run_id);
+        let (request, done) =
+            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, peer_pid);
         cx.background_executor()
             .spawn(async move {
                 let _ = done.await;
@@ -113,10 +96,8 @@ fn build_plugin_focus_request(
     host_id: Uuid,
     remote_epoch: Uuid,
     agent_run_id: Uuid,
-) -> (
-    FocusRequest,
-    oneshot::Receiver<Result<(), corvid_presentation::desktop_focus::FocusFailure>>,
-) {
+    peer_pid: Option<u32>,
+) -> (FocusRequest, oneshot::Receiver<Result<(), FocusFailure>>) {
     let (result, done) = oneshot::channel();
     (
         FocusRequest {
@@ -125,71 +106,10 @@ fn build_plugin_focus_request(
                 remote_epoch: remote_epoch.to_string(),
                 agent_run_id: agent_run_id.to_string(),
             },
-            result: result.into(),
+            result: FocusReply::with_peer_pid(result, peer_pid),
         },
         done,
     )
-}
-
-async fn listen_for_deck(
-    state: std::path::PathBuf,
-    requests: mpsc::Sender<(ControlEndpoint, FocusRequest)>,
-) {
-    let mut listeners = HashMap::new();
-    loop {
-        if let Ok(scopes) = corvid_companion::monitor::discover(&state) {
-            let mut current = HashMap::new();
-            for scope in scopes {
-                let controller = scope.config.controller_id;
-                if current.contains_key(&controller) {
-                    continue;
-                }
-                let listener = match listeners.remove(&controller) {
-                    Some(listener)
-                        if !corvid_async::task::JoinHandle::<()>::is_finished(&listener) =>
-                    {
-                        listener
-                    }
-                    _ => corvid_async::task::spawn(serve_deck_scope(scope, requests.clone())),
-                };
-                current.insert(controller, listener);
-            }
-            for listener in listeners.into_values() {
-                listener.abort();
-            }
-            listeners = current;
-        }
-        corvid_async::select! {
-            _ = requests.closed() => break,
-            _ = corvid_async::time::sleep(std::time::Duration::from_secs(1)) => {}
-        }
-    }
-}
-
-async fn serve_deck_scope(scope: Scope, requests: mpsc::Sender<(ControlEndpoint, FocusRequest)>) {
-    let (focus, mut incoming) = mpsc::channel::<FocusRequest>(1);
-    let listener = serve_routed(scope.config.host_id, scope.config.controller_id, focus);
-    corvid_async::pin!(listener);
-    loop {
-        corvid_async::select! {
-            _ = &mut listener => break,
-            _ = requests.closed() => break,
-            request = incoming.recv() => {
-                let Some(request) = request else { break };
-                match scope.control_endpoint() {
-                    Ok(endpoint) => {
-                        if let Err(error) = requests.try_send((endpoint, request)) {
-                            let (_, request) = error.into_inner();
-                            let _ = request.result.send(Err("Desktop is busy. Try again.".into()));
-                        }
-                    }
-                    Err(_) => {
-                        let _ = request.result.send(Err("Could not read the agent host connection.".into()));
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -201,9 +121,11 @@ mod tests {
         let host_id = Uuid::new_v4();
         let remote_epoch = Uuid::new_v4();
         let agent_run_id = Uuid::new_v4();
-        let (request, done) = build_plugin_focus_request(host_id, remote_epoch, agent_run_id);
+        let (request, done) =
+            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, Some(42));
 
         assert!(!request.result.is_closed());
+        assert_eq!(request.result.peer_pid(), Some(42));
         assert_eq!(request.run.host_id, host_id.to_string());
         assert_eq!(request.run.remote_epoch, remote_epoch.to_string());
         assert_eq!(request.run.agent_run_id, agent_run_id.to_string());

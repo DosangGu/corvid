@@ -3,13 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::focus::{FocusFailure, FocusReply, FocusRequest};
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{Instant, timeout};
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_client::view_state::{Recorder, Target as SavedTarget, ViewStore};
 use corvid_client::{ControlEndpoint, InteractiveConnection, RemoteHost, SshRetry};
-use corvid_presentation::desktop_focus::FocusRequest;
-use corvid_presentation::desktop_focus::{FocusFailure, FocusReply};
 use corvid_protocol::ansi_screen::Decoder;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
@@ -277,36 +276,13 @@ pub(super) async fn run(
     let monitor_host = Uuid::parse_str(&host)?;
     let wake_monitor = std::mem::take(wake_monitor) || reconnect_attempt;
     let mut monitor_reconnect = shared.ssh_control_reconnect.subscribe();
-    let (focus_scope, mut focus_controller) = mpsc::channel(1);
     let mut monitor_tasks = corvid_async::task::JoinSet::new();
     monitor_tasks.spawn(refresh_agent_monitor(
         monitor.clone(),
         endpoint.clone(),
         monitor_host,
         wake_monitor,
-        focus_scope.clone(),
     ));
-    let (deck_requests, mut deck_focus) = mpsc::channel(1);
-    let focus_epoch = Uuid::parse_str(&epoch)?;
-    let focus_requests = deck_requests.clone();
-    let mut focus_service = corvid_async::task::JoinSet::new();
-    focus_service.spawn(async move {
-        if let Some(controller) = focus_controller.recv().await {
-            drop(focus_controller);
-            // Another window may already own the host's private listener.
-            // If it closes, a remaining attached window can take over.
-            while !focus_requests.is_closed() {
-                let _ = corvid_presentation::desktop_focus::serve(
-                    monitor_host,
-                    controller,
-                    focus_epoch,
-                    focus_requests.clone(),
-                )
-                .await;
-                corvid_async::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    });
     let mut client = Client {
         recorder: recorder.as_ref(),
         record_navigation,
@@ -347,7 +323,6 @@ pub(super) async fn run(
                     endpoint.clone(),
                     monitor_host,
                     true,
-                    focus_scope.clone(),
                 ));
             }
             Some(result) = monitor_tasks.join_next() if !monitor_tasks.is_empty() => {
@@ -424,7 +399,6 @@ pub(super) async fn run(
                 let tab_id = preview_tabs.borrow_and_update().clone();
                 client.set_preview_tab(tab_id).await?;
             }
-            Some(request) = deck_focus.recv() => client.focus_from_deck(request).await?,
             _ = tick.tick() => {
                 let size = *sizes.borrow();
                 client.tick(size).await?;
@@ -456,11 +430,9 @@ async fn refresh_agent_monitor(
     endpoint: ControlEndpoint,
     host: Uuid,
     reconnect: bool,
-    focus_scope: mpsc::Sender<Uuid>,
 ) -> Result<()> {
     let scope = settings.scope(&endpoint, host)?;
     scope.configure(&endpoint)?;
-    let _ = focus_scope.try_send(scope.config.controller_id);
     scope
         .ensure_running(&corvid_tui::monitor_executable()?)
         .await?;

@@ -2,13 +2,9 @@
 from ctypes import POINTER, Structure, Union, WinDLL, WINFUNCTYPE, WinError, byref, create_unicode_buffer, memmove, sizeof
 from ctypes import c_size_t
 from ctypes import wintypes as W
-import json
 from pathlib import Path
 import subprocess
 import time
-from uuid import UUID
-
-import monitor_fixture
 
 user = WinDLL("user32", use_last_error=True)
 kernel = WinDLL("kernel32", use_last_error=True)
@@ -36,6 +32,7 @@ class Input(Structure):
 
 user.EnumWindows.argtypes = [window_callback, W.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [W.HWND, W.LPDWORD]
+user.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, W.INT]
 user.IsWindowVisible.argtypes = [W.HWND]
 user.SetForegroundWindow.argtypes = [W.HWND]
 user.GetForegroundWindow.restype = W.HWND
@@ -70,9 +67,12 @@ KEYS = {
     "t": (ord("T"),),
     "n": (ord("N"),),
     "h": (ord("H"),),
+    "question": (SHIFT, 0xBF),
+    "paste_input": (CONTROL, ord("V")),
     "paste": (CONTROL, SHIFT, ord("V")),
     "return": (0x0D,),
     "clear": (0x1B,),
+    "escape": (0x1B,),
 }
 
 
@@ -168,6 +168,22 @@ class Desktop:
             raise WinError()
         return next(iter(windows), None)
 
+    def deck_window(self):
+        windows = []
+
+        @window_callback
+        def find(handle, _):
+            if user.IsWindowVisible(handle):
+                buffer = create_unicode_buffer(256)
+                user.GetWindowTextW(handle, buffer, len(buffer))
+                if buffer.value == "Corvid Agent Deck":
+                    windows.append(handle)
+            return True
+
+        if not user.EnumWindows(find, 0):
+            raise WinError()
+        return next(iter(windows), None)
+
     def keys(self, window, *names):
         focus(window)
         for name in names:
@@ -181,18 +197,17 @@ class Desktop:
         keys = ("clear", "paste", "return") if clear else ("paste", "return")
         self.keys(window, *keys)
 
-    def fixture_shortcuts(self, state):
+    def run_command(self, window, query):
+        clipboard(query)
+        self.keys(window, "leader", "question", "paste_input", "return")
+
+    def agent_deck_shortcuts(self):
         csidl_programs = 2
         buffer = create_unicode_buffer(260)
         if shell.SHGetFolderPathW(None, csidl_programs, None, 0, buffer) != 0:
             raise RuntimeError("Could not locate the Windows Start Menu Programs folder")
         programs = Path(buffer.value)
-        for record in monitor_fixture.records(state):
-            controller = UUID(json.loads(record.read_text(encoding="utf-8"))["controller"])
-            path = programs / f"Corvid Agent Deck {controller.hex[:8]}.lnk"
-            if path.exists():
-                raise FileExistsError(f"Fixture shortcut already exists: {path}")
-            yield path
+        return tuple(sorted(programs.glob("Corvid Agent Deck*.lnk")))
 
     def screenshot(self, window, destination):
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",

@@ -18,6 +18,21 @@ if command == "frontmost" {
     exit(0)
 }
 
+if command == "deck-window" {
+    for window in visibleWindows() {
+        guard let pid = window[kCGWindowOwnerPID as String] as? Int,
+              let app = NSRunningApplication(processIdentifier: pid_t(pid)),
+              app.executableURL?.lastPathComponent == "corvid-agent-deck",
+              let layer = window[kCGWindowLayer as String] as? Int,
+              layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue else {
+            continue
+        }
+        print("\(pid) \(window[kCGWindowNumber as String] as! Int)")
+        break
+    }
+    exit(0)
+}
+
 let pid = Int(arguments[2])!
 
 func visibleWindows() -> [[String: Any]] {
@@ -38,6 +53,26 @@ if command == "window" {
 
 guard CGPreflightPostEventAccess() else {
     fail("macOS denied synthetic input. Enable Accessibility for the test launcher.")
+}
+
+if command == "click-status" {
+    guard let window = visibleWindows().first(where: {
+        ($0[kCGWindowOwnerPID as String] as? Int) == pid
+            && ($0[kCGWindowLayer as String] as? Int) == NSWindow.Level.status.rawValue
+    }), let bounds = window[kCGWindowBounds as String] as? [String: Any],
+       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        fail("Fixture Agent Deck status item is not visible")
+    }
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                  mouseCursorPosition: point, mouseButton: .left) else {
+            fail("Could not create macOS mouse event")
+        }
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.post(tap: .cghidEventTap)
+    }
+    exit(0)
 }
 
 if command == "click" || command == "size" {
@@ -103,8 +138,9 @@ if command == "submit" {
 
 let keys: [String: (CGKeyCode, CGEventFlags)] = [
     "leader": (30, .maskControl), "t": (17, []), "n": (45, []), "h": (4, []),
+    "question": (44, .maskShift),
     "paste": (9, .maskCommand), "return": (36, []),
-    "clear": (32, .maskControl),
+    "clear": (32, .maskControl), "escape": (53, []),
     "0": (29, []), "1": (18, []), "2": (19, []), "3": (20, []),
     "4": (21, []), "5": (23, []), "6": (22, []), "7": (26, []),
     "8": (28, []), "9": (25, []),

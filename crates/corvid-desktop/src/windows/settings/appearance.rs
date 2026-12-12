@@ -43,7 +43,7 @@ impl SettingsView {
             .gap(ui_px(6.))
             .child(div().text_size(ui_px(14.)).child("Color theme"))
             .child(description(
-                "Applies to the workspace, Agent Deck, and terminal colors.",
+                "Applies to the workspace and terminal colors.",
                 palette,
             ))
             .child(

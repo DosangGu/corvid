@@ -31,6 +31,7 @@ pub(super) async fn serve_peer(
     epoch: &str,
     handle: ExtensionServerHandle,
 ) -> Result<()> {
+    let peer_pid = corvid_protocol::local::server_peer_pid(&stream).ok();
     let accepted = match accept_session(
         stream,
         AcceptOptions::new(
@@ -337,6 +338,7 @@ pub(super) async fn serve_peer(
                     &mut hub_sub,
                     &plugin_id,
                     generation,
+                    peer_pid,
                     &granted_set,
                     request_id.clone(),
                     body.clone(),

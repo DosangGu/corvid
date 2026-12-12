@@ -430,8 +430,7 @@ jobs:
             'corvid-agent-deck.exe',
             'corvid-ai-agents.exe',
             'corvid-launch.exe',
-            'corvid-desktop-launch.exe',
-            'corvid-agent-deck-launch.exe'
+            'corvid-desktop-launch.exe'
           )
           foreach ($binary in $binaries) {
             Copy-Item -LiteralPath "target/${{ matrix.desktop }}/release/$binary" -Destination target/desktop-binaries

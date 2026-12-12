@@ -1,5 +1,5 @@
+use crate::terminal::session::focus::{FocusReply, FocusRequest};
 use corvid_client::ControlEndpoint;
-use corvid_presentation::desktop_focus::{FocusReply, FocusRequest};
 use corvid_protocol::wire::{PresentedRunKey, ViewSelection};
 use gpui::{Context, Window};
 

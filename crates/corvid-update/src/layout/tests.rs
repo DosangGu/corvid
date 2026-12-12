@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 fn write_file(path: &Path, contents: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -96,44 +97,6 @@ fn selects_packaged_daemon_without_requiring_it_in_source_builds() {
 }
 
 #[test]
-fn deck_selects_nested_helper_then_packaged_plugin_then_source_binary() {
-    let temp = tempfile::tempdir().unwrap();
-    let contents = temp.path().join("Corvid.app/Contents");
-    let desktop = contents.join("MacOS/corvid-desktop");
-    let development = contents.join("MacOS/corvid-agent-deck");
-    let packaged = contents.join("MacOS/plugins/agent-deck/corvid-agent-deck");
-    let helper = contents.join("Helpers/Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck");
-    assert!(agent_deck_for_platform(&desktop, "macos").is_err());
-    write_file(&development, "");
-    assert_eq!(
-        agent_deck_for_platform(&desktop, "macos").unwrap(),
-        development
-    );
-    write_file(&packaged, "");
-    assert_eq!(
-        agent_deck_for_platform(&desktop, "macos").unwrap(),
-        packaged
-    );
-    write_file(&helper, "");
-    assert_eq!(agent_deck_for_platform(&desktop, "macos").unwrap(), helper);
-
-    let flat = temp.path().join("Corvid Portable");
-    let desktop = flat.join("corvid-desktop.exe");
-    let development = flat.join("corvid-agent-deck.exe");
-    let packaged = flat.join("plugins/agent-deck/corvid-agent-deck.exe");
-    write_file(&development, "");
-    assert_eq!(
-        agent_deck_for_platform(&desktop, "windows").unwrap(),
-        development
-    );
-    write_file(&packaged, "");
-    assert_eq!(
-        agent_deck_for_platform(&desktop, "windows").unwrap(),
-        packaged
-    );
-}
-
-#[test]
 fn macos_startup_keeps_the_nested_helper_path_relative_to_the_version() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Managed Corvid");
@@ -169,24 +132,4 @@ fn macos_startup_keeps_the_nested_helper_path_relative_to_the_version() {
             updated.canonicalize().unwrap()
         );
     }
-}
-
-#[test]
-fn windows_toast_uses_a_stable_launcher_only_for_windows_setup() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let directory = root.join("versions/0.2.0");
-    let plugin = directory.join("plugins/agent-deck/corvid-agent-deck.exe");
-    let launcher = root.join("bin/corvid-agent-deck.exe");
-    write_file(&plugin, "");
-    write_file(&launcher, "");
-    assert_eq!(windows_setup_deck_launcher(&plugin), None);
-    write_file(&directory.join("native-package"), "windows-setup\r\n");
-    assert_eq!(windows_setup_deck_launcher(&plugin), Some(launcher.clone()));
-    assert_eq!(
-        windows_setup_deck_launcher(&root.join("corvid-agent-deck.exe")),
-        None
-    );
-    fs::remove_file(launcher).unwrap();
-    assert_eq!(windows_setup_deck_launcher(&plugin), None);
 }

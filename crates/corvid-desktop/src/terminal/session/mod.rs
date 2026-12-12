@@ -9,17 +9,18 @@ use std::time::Duration;
 use anyhow::Result;
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_client::view_state::ViewStore;
-use corvid_presentation::desktop_focus::FocusRequest;
 use corvid_protocol::ansi_screen::Screen;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{CloseView, ReorderTab, ViewSelection};
+use focus::FocusRequest;
 
 use crate::connection::daemon_prompt::Prompt;
 
 mod daemon;
 mod direct;
 mod driver;
+pub(crate) mod focus;
 mod image_cache;
 mod model;
 mod parked;

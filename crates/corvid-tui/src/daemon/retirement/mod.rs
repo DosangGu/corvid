@@ -178,8 +178,6 @@ async fn reconcile(
             processes::handoff(process, runtime).await
         } else if process.monitor() {
             processes::monitor(process, executable).await
-        } else if process.image.file_stem() == Some(std::ffi::OsStr::new("corvid-agent-deck")) {
-            processes::deck(process, executable).await
         } else {
             #[cfg(windows)]
             if let Some(dir) = package

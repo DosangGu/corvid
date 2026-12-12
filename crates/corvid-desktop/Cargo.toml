@@ -30,7 +30,6 @@ corvid-companion.workspace = true
 corvid-core.workspace = true
 corvid-extension-host.workspace = true
 corvid-hub.workspace = true
-corvid-presentation.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
 corvid-tui.workspace = true
 corvid-update.workspace = true

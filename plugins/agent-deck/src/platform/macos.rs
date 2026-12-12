@@ -1,5 +1,5 @@
 use super::Callbacks;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, Event, NativeError, NativeServices, Status,
 };
@@ -8,7 +8,6 @@ use corvid_async::oneshot;
 use corvid_async::time::timeout;
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
@@ -83,7 +82,7 @@ extern "C" fn corvid_native_ready(status_icon: bool, notifications: bool) {
         notifications: availability(notifications),
         activation: availability(notifications),
         sound: availability(notifications),
-        login_startup: Availability::Ready,
+        login_startup: Availability::Unavailable,
     });
     if !status_icon {
         bridge.callbacks.issue(NativeError::Rejected(
@@ -150,28 +149,15 @@ extern "C" fn corvid_native_event(kind: u32, high: u64, low: u64) {
     let _ = callbacks.event(event);
 }
 
-pub(crate) struct Macos {
-    login: LoginRegistration,
-}
+pub(crate) struct Macos;
 
-struct LoginRegistration {
-    controller: Uuid,
-    state: PathBuf,
-    address: PathBuf,
-}
-
-pub(crate) fn start(
-    callbacks: Callbacks,
-    controller: Uuid,
-    state: &Path,
-    address: &Path,
-) -> Result<Macos> {
+pub(crate) fn start(callbacks: Callbacks) -> Result<Macos> {
     callbacks.capabilities.send_replace(Capabilities {
         status_icon: Availability::Starting,
         notifications: Availability::Starting,
         activation: Availability::Starting,
         sound: Availability::Starting,
-        login_startup: Availability::Ready,
+        login_startup: Availability::Unavailable,
     });
     let mut bridge = BRIDGE
         .lock()
@@ -185,61 +171,7 @@ pub(crate) fn start(
     // GPUI starts its event loop after the background worker acknowledges
     // startup. Report native readiness from the queued AppKit setup.
     unsafe { corvid_native_start() };
-    Ok(Macos {
-        login: LoginRegistration {
-            controller,
-            state: state.into(),
-            address: address.into(),
-        },
-    })
-}
-
-impl LoginRegistration {
-    fn startup(&self, enabled: bool) -> Result<()> {
-        let home = std::env::var_os("HOME").context("HOME is unavailable")?;
-        self.startup_in(enabled, &PathBuf::from(home).join("Library/LaunchAgents"))
-    }
-
-    fn startup_in(&self, enabled: bool, directory: &Path) -> Result<()> {
-        let label = format!("org.corvid.agent-deck.{}", self.controller.simple());
-        let path = directory.join(format!("{label}.plist"));
-        if !enabled {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            return Ok(());
-        }
-        let executable = corvid_update::layout::unix_startup_executable(&std::env::current_exe()?);
-        let (socket_flag, socket) =
-            match corvid_protocol::paths::macos_startup_socket_name(&self.address)? {
-                Some(name) => ("--socket-name", name),
-                None => ("--socket-dir", self.address.as_os_str()),
-            };
-        let arguments = [
-            executable.to_string_lossy().into_owned(),
-            "--background".into(),
-            "--state-dir".into(),
-            self.state.to_string_lossy().into_owned(),
-            socket_flag.into(),
-            socket.to_string_lossy().into_owned(),
-        ];
-        let arguments = arguments
-            .iter()
-            .map(|value| format!("<string>{}</string>", xml(value)))
-            .collect::<String>();
-        let contents = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{arguments}</array><key>RunAtLoad</key><true/><key>ProcessType</key><string>Interactive</string></dict></plist>\n"
-        );
-        std::fs::create_dir_all(directory)?;
-        use std::io::Write;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(contents.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
-        Ok(())
-    }
+    Ok(Macos)
 }
 
 impl NativeServices for Macos {
@@ -253,10 +185,8 @@ impl NativeServices for Macos {
         Ok(())
     }
 
-    async fn set_login_startup(&mut self, enabled: bool) -> Result<(), NativeError> {
-        self.login
-            .startup(enabled)
-            .map_err(|error| NativeError::Rejected(error.to_string()))
+    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
+        Err(NativeError::Unsupported)
     }
 
     async fn notify(&mut self, notice: Notice, sound: bool) -> Result<(), NativeError> {
@@ -315,48 +245,5 @@ pub(crate) fn shutdown_on_main() {
 impl Drop for Macos {
     fn drop(&mut self) {
         stop();
-    }
-}
-
-fn xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn login_startup_writes_and_removes_a_launch_agent() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let directory = root.path().join("LaunchAgents");
-        let registration = LoginRegistration {
-            controller: Uuid::new_v4(),
-            state: root.path().join("State & Data"),
-            address: root.path().join("companion"),
-        };
-        registration.startup_in(true, &directory)?;
-        let path = directory.join(format!(
-            "org.corvid.agent-deck.{}.plist",
-            registration.controller.simple()
-        ));
-        let plist = std::fs::read_to_string(&path)?;
-        assert!(plist.contains("--background"));
-        assert!(plist.contains("State &amp; Data"));
-        assert!(
-            std::process::Command::new("plutil")
-                .arg("-lint")
-                .arg(&path)
-                .status()?
-                .success()
-        );
-        registration.startup_in(false, &directory)?;
-        assert!(!path.exists());
-        Ok(())
     }
 }

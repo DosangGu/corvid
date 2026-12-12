@@ -6,27 +6,37 @@ import subprocess
 from macos_package import plist, sign
 
 
-def bundle_desktop(cli, desktop, root):
+def bundle_desktop(cli, desktop, deck, root):
     app = root / "Corvid.app"
-    binaries = app / "Contents/MacOS"
+    contents = app / "Contents"
+    binaries = contents / "MacOS"
     binaries.mkdir(parents=True)
     for source in (cli, desktop, cli.with_name("corvidd")):
         shutil.copy2(source, binaries / source.name)
     plist(app, "Corvid", desktop.name, "org.corvid.desktop.ui-test", "0.0.0")
+    helper = contents / "Helpers/Corvid Agent Deck.app"
+    helper_binary = helper / "Contents/MacOS/corvid-agent-deck"
+    helper_binary.parent.mkdir(parents=True)
+    shutil.copy2(deck, helper_binary)
+    plist(helper, "Corvid Agent Deck", helper_binary.name,
+          "org.corvid.agent-deck.ui-test", "0.0.0", background=True)
+    resources = contents / "Resources/plugins"
+    repo_plugins = Path(__file__).resolve().parents[3] / "plugins"
+    deck_dir = resources / "agent-deck"
+    deck_dir.mkdir(parents=True)
+    shutil.copy2(repo_plugins / "agent-deck/plugin.json", deck_dir / "plugin.json")
+    ai_agents = cli.with_name("corvid-ai-agents")
+    if ai_agents.exists():
+        ai_dir = resources / "ai-agents"
+        ai_dir.mkdir(parents=True)
+        shutil.copy2(ai_agents, ai_dir / "corvid-ai-agents")
+        shutil.copy2(repo_plugins / "ai-agents/plugin.json", ai_dir / "plugin.json")
+        sign(ai_dir / "corvid-ai-agents")
+    for binary in ("corvid", "corvidd"):
+        sign(binaries / binary)
+    sign(helper)
     sign(app)
-    return binaries / cli.name, binaries / desktop.name
-
-
-def bundle_deck(source, root):
-    # UserNotifications requires a bundle even when testing a local Cargo build.
-    app = root / "Corvid Agent Deck.app"
-    binary = app / "Contents/MacOS/corvid-agent-deck"
-    binary.parent.mkdir(parents=True)
-    shutil.copy2(source, binary)
-    plist(app, "Corvid Agent Deck", binary.name, "org.corvid.agent-deck.ui-test",
-          "0.0.0", background=True)
-    sign(app)
-    return binary
+    return binaries / cli.name, binaries / desktop.name, helper_binary
 
 
 class Desktop:
@@ -39,6 +49,15 @@ class Desktop:
         window = subprocess.check_output([self.helper, "window", str(pid)], timeout=5).strip()
         if window:
             return str(pid), window.decode("ascii")
+
+    def deck_window(self):
+        output = subprocess.check_output([self.helper, "deck-window"], text=True, timeout=5).strip()
+        if output:
+            pid, _, number = output.partition(" ")
+            return pid, number
+
+    def click_status(self, pid):
+        subprocess.run([self.helper, "click-status", str(pid)], check=True, timeout=5)
 
     def frontmost(self):
         app = subprocess.check_output([self.helper, "frontmost"], text=True, timeout=5).strip()
@@ -59,6 +78,10 @@ class Desktop:
         keys = ("clear", "paste", "return") if clear else ("paste", "return")
         subprocess.run([self.helper, "submit", window[0], *keys], input=text.encode("utf-8"),
                        check=True, timeout=10)
+
+    def run_command(self, window, query):
+        subprocess.run([self.helper, "submit", window[0], "leader", "question", "paste", "return"],
+                       input=query.encode("utf-8"), check=True, timeout=10)
 
     def keys_focused(self, window, *keys):
         subprocess.run([self.helper, "keys-focused", window[0], *keys], check=True, timeout=10)
