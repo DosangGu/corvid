@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::executor::time::timeout;
+use crate::runtime::executor::time::timeout;
 use corvid_async::watch;
 use corvid_protocol::controller::PAIRING_SECONDS;
 use corvid_protocol::wire::envelope::Body;

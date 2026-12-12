@@ -1,3 +1,6 @@
+pub mod http_proxy;
+pub mod storage;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +25,7 @@ use uuid::Uuid;
 
 use crate::host::{ExtensionRegistry, ToolbarItemState};
 use crate::permissions::PluginPermission;
-use crate::storage::PluginStorageStore;
+use crate::server::storage::PluginStorageStore;
 
 const MAX_PEERS: usize = 32;
 pub(super) const OUTBOUND_QUEUE_LIMIT: usize = 32;

@@ -1,0 +1,972 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use anyhow::Result;
+use corvid_async::{mpsc, oneshot, watch};
+use corvid_protocol::ansi_screen::Screen;
+use corvid_protocol::wire::create_view::Target;
+use corvid_protocol::wire::reorder_tab::Placement;
+use corvid_protocol::wire::{
+    SplitAxis, TabState, TerminalHistory, TerminalState, ViewSelection, WorkspaceState,
+};
+use uuid::Uuid;
+
+use super::super::driver::{DriverCapabilities, DriverExit, DriverSink, SessionDriver};
+use super::super::model::{AttachTarget, Destination, Grid, Inventory};
+use super::super::state::{Action, Shared, Snapshot};
+use super::layout::{DirectLayout, DirectTab, reorder_tabs};
+use super::pty::{DirectPane, PtyEvent};
+
+pub(super) struct DirectWorkspace {
+    destination: Destination,
+    directory: Option<String>,
+    workspace_id: String,
+    workspace_label: String,
+    tabs: Vec<DirectTab>,
+    pub(super) panes: HashMap<String, DirectPane>,
+    selected: ViewSelection,
+    events_tx: mpsc::Sender<PtyEvent>,
+    grid: Grid,
+    pub(super) terminal_colors: Option<corvid_protocol::wire::TerminalColors>,
+}
+
+impl DirectWorkspace {
+    pub(super) fn new(
+        destination: Destination,
+        target: &AttachTarget,
+        grid: Grid,
+        events_tx: mpsc::Sender<PtyEvent>,
+    ) -> Result<Self> {
+        let (requested_workspace_id, workspace_label, directory) = match target {
+            AttachTarget::Direct {
+                workspace_id,
+                label,
+                directory,
+            } => (
+                workspace_id.clone(),
+                label
+                    .clone()
+                    .unwrap_or_else(|| destination.label().to_owned()),
+                directory.clone(),
+            ),
+            AttachTarget::NewWorkspace {
+                label, directory, ..
+            } => (None, label.clone(), directory.clone()),
+            _ => (None, destination.label().to_owned(), None),
+        };
+        let workspace_id = requested_workspace_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let mut workspace = Self {
+            destination,
+            directory,
+            workspace_id: workspace_id.clone(),
+            workspace_label,
+            tabs: Vec::new(),
+            panes: HashMap::new(),
+            selected: ViewSelection {
+                workspace_id,
+                tab_id: tab_id.clone(),
+                pane_id: pane_id.clone(),
+            },
+            events_tx,
+            grid,
+            terminal_colors: None,
+        };
+        let pane = workspace.spawn_pane(&pane_id, grid)?;
+        workspace.panes.insert(pane_id.clone(), pane);
+        workspace.tabs.push(DirectTab {
+            tab_id,
+            label: "Shell 1".into(),
+            manual_name: None,
+            layout: DirectLayout::Leaf { pane_id },
+        });
+        Ok(workspace)
+    }
+
+    fn spawn_pane(&self, pane_id: &str, grid: Grid) -> Result<DirectPane> {
+        DirectPane::spawn(
+            pane_id,
+            grid,
+            &self.destination,
+            self.directory.as_deref(),
+            self.terminal_colors.as_ref(),
+            &self.events_tx,
+        )
+    }
+
+    fn active_pane(&self) -> Option<&DirectPane> {
+        self.panes.get(&self.selected.pane_id)
+    }
+
+    pub(super) fn active_pane_mut(&mut self) -> Option<&mut DirectPane> {
+        self.panes.get_mut(&self.selected.pane_id)
+    }
+
+    fn resize_active(&mut self, grid: Grid) -> Result<()> {
+        self.grid = grid;
+        let Some(pane) = self.active_pane_mut() else {
+            return Ok(());
+        };
+        pane.resize(grid)
+    }
+
+    pub(super) fn create(&mut self, target: Target) -> Result<()> {
+        match target {
+            Target::TabLabel(label) => {
+                let tab_id = Uuid::new_v4().to_string();
+                let pane_id = Uuid::new_v4().to_string();
+                let pane = self.spawn_pane(&pane_id, self.grid)?;
+                self.panes.insert(pane_id.clone(), pane);
+                let cleaned = corvid_core::layout::clean_title(&label);
+                let label = if cleaned.trim().is_empty() {
+                    format!("Shell {}", self.tabs.len() + 1)
+                } else {
+                    cleaned.trim().to_owned()
+                };
+                self.tabs.push(DirectTab {
+                    tab_id: tab_id.clone(),
+                    label,
+                    manual_name: None,
+                    layout: DirectLayout::Leaf {
+                        pane_id: pane_id.clone(),
+                    },
+                });
+                self.selected = ViewSelection {
+                    workspace_id: self.workspace_id.clone(),
+                    tab_id,
+                    pane_id,
+                };
+            }
+            Target::SplitAxis(raw_axis) => {
+                let target_pane = self.selected.pane_id.clone();
+                self.split_pane(&target_pane, raw_axis)?;
+            }
+            Target::SplitPane(split) => {
+                self.split_pane(&split.pane_id, split.axis)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn split_pane(&mut self, target_pane: &str, raw_axis: i32) -> Result<()> {
+        let axis = match SplitAxis::try_from(raw_axis) {
+            Ok(SplitAxis::Horizontal) => SplitAxis::Horizontal,
+            Ok(SplitAxis::Vertical) => SplitAxis::Vertical,
+            _ => SplitAxis::Horizontal,
+        };
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.layout.contains(target_pane))
+        else {
+            return Ok(());
+        };
+        let new_pane_id = Uuid::new_v4().to_string();
+        let pane = self.spawn_pane(&new_pane_id, self.grid)?;
+        let tab = &mut self.tabs[tab_index];
+        if tab
+            .layout
+            .split_pane(target_pane, axis, new_pane_id.clone())
+        {
+            let tab_id = tab.tab_id.clone();
+            self.panes.insert(new_pane_id.clone(), pane);
+            self.selected = ViewSelection {
+                workspace_id: self.workspace_id.clone(),
+                tab_id,
+                pane_id: new_pane_id,
+            };
+        }
+        Ok(())
+    }
+
+    fn close_pane(&mut self, pane_id: &str, reap_exited: bool) -> (bool, Vec<String>) {
+        let mut removed = Vec::new();
+        if let Some(mut pane) = self.panes.remove(pane_id) {
+            if reap_exited {
+                pane.reap_exited();
+            } else {
+                pane.kill();
+            }
+            removed.push(pane_id.to_owned());
+        }
+        let mut closed_tab_index = None;
+        let mut tab_index = 0;
+        while tab_index < self.tabs.len() {
+            if self.tabs[tab_index].layout.contains(pane_id) {
+                closed_tab_index = Some(tab_index);
+                let empty = self.tabs[tab_index].layout.remove_pane(pane_id);
+                if empty {
+                    self.tabs.remove(tab_index);
+                }
+                break;
+            }
+            tab_index += 1;
+        }
+        if self.tabs.is_empty() {
+            return (true, removed);
+        }
+        if self.selected.pane_id == pane_id
+            || !self.tabs.iter().any(|tab| {
+                tab.tab_id == self.selected.tab_id && tab.layout.contains(&self.selected.pane_id)
+            })
+        {
+            let next_idx = closed_tab_index.unwrap_or(0).min(self.tabs.len() - 1);
+            let tab = &self.tabs[next_idx];
+            if let Some(next_pane) = tab.layout.first_pane() {
+                self.selected = ViewSelection {
+                    workspace_id: self.workspace_id.clone(),
+                    tab_id: tab.tab_id.clone(),
+                    pane_id: next_pane.to_owned(),
+                };
+            }
+        }
+        (false, removed)
+    }
+
+    fn close_tab(&mut self, tab_id: &str) -> (bool, Vec<String>) {
+        let Some(pos) = self.tabs.iter().position(|tab| tab.tab_id == tab_id) else {
+            return (self.tabs.is_empty(), Vec::new());
+        };
+        let tab = self.tabs.remove(pos);
+        let doomed: Vec<String> = self
+            .panes
+            .keys()
+            .filter(|id| tab.layout.contains(id))
+            .cloned()
+            .collect();
+        for id in &doomed {
+            if let Some(mut pane) = self.panes.remove(id) {
+                pane.kill();
+            }
+        }
+        if self.tabs.is_empty() {
+            return (true, doomed);
+        }
+        if self.selected.tab_id == tab_id {
+            let next_idx = pos.min(self.tabs.len() - 1);
+            let next_tab = &self.tabs[next_idx];
+            if let Some(next_pane) = next_tab.layout.first_pane() {
+                self.selected = ViewSelection {
+                    workspace_id: self.workspace_id.clone(),
+                    tab_id: next_tab.tab_id.clone(),
+                    pane_id: next_pane.to_owned(),
+                };
+            }
+        }
+        (false, doomed)
+    }
+
+    fn reorder_tab(&mut self, tab_id: &str, placement: Option<Placement>) -> bool {
+        reorder_tabs(&mut self.tabs, tab_id, placement)
+    }
+
+    fn shutdown(&mut self) {
+        for (_, mut pane) in self.panes.drain() {
+            pane.kill();
+        }
+    }
+
+    pub(super) fn inventory(&self) -> Arc<Inventory> {
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut terminals = Vec::with_capacity(self.panes.len());
+        for tab in &self.tabs {
+            let mut nodes = Vec::new();
+            tab.layout.to_wire(&self.panes, &mut nodes);
+            tabs.push(TabState {
+                tab_id: tab.tab_id.clone(),
+                label: tab.label.clone(),
+                manual_name: tab.manual_name.clone(),
+                nodes,
+            });
+        }
+        for pane in self.panes.values() {
+            let tab_id = self
+                .tabs
+                .iter()
+                .find(|tab| tab.layout.contains(&pane.pane_id))
+                .map_or_else(|| self.selected.tab_id.clone(), |tab| tab.tab_id.clone());
+            terminals.push(TerminalState {
+                terminal_id: pane.terminal_id.clone(),
+                location: Some(ViewSelection {
+                    workspace_id: self.workspace_id.clone(),
+                    tab_id,
+                    pane_id: pane.pane_id.clone(),
+                }),
+                program_status: pane.screen.program_status(),
+                program_resume: None,
+                reported_directory: pane.screen.reported_directory(),
+                execution_context: pane.screen.execution_context(),
+                user_vars: pane.screen.user_vars(),
+                host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                host_outdated: false,
+            });
+        }
+        Arc::new(Inventory {
+            workspaces: vec![WorkspaceState {
+                workspace_id: self.workspace_id.clone(),
+                label: self.workspace_label.clone(),
+                tabs,
+            }],
+            terminals,
+            agents: Vec::new(),
+            clients: Vec::new(),
+            attention: Vec::new(),
+            hub_snapshot: None,
+        })
+    }
+
+    fn publish_active_screen(&self, shared: &Arc<Shared>) {
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let meta = pane.screen.frame_meta();
+        cache_pane_images(shared, &self.selected.pane_id, pane, &meta.image_placements);
+        let cell_size = (pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+            .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
+        if let Ok(snap) = pane.screen.snapshot() {
+            shared.publish_active_screen_with_cell_size(
+                self.selected.pane_id.clone(),
+                Arc::new(snap.into_screen()),
+                meta,
+                cell_size,
+            );
+        }
+    }
+
+    fn publish_view(&self, shared: &Arc<Shared>, active_screen_ready: bool) {
+        let inventory = self.inventory();
+        let selected = self.selected.clone();
+        let active = self.active_pane();
+        let terminal_id = active.map(|pane| pane.terminal_id.clone());
+        let meta = active.map_or_else(corvid_protocol::TerminalFrameMeta::default, |pane| {
+            pane.screen.frame_meta()
+        });
+        let pane_screens: HashMap<String, Arc<Screen>> = self
+            .panes
+            .iter()
+            .filter_map(|(id, pane)| {
+                pane.screen
+                    .snapshot()
+                    .ok()
+                    .map(|snap| (id.clone(), Arc::new(snap.into_screen())))
+            })
+            .collect();
+        let pane_images: HashMap<String, Vec<corvid_protocol::wire::TerminalImagePlacement>> = self
+            .panes
+            .iter()
+            .map(|(id, pane)| {
+                let placements = pane.screen.image_placements().unwrap_or_default();
+                cache_pane_images(shared, id, pane, &placements);
+                (id.clone(), placements)
+            })
+            .collect();
+        let pane_cell_sizes: HashMap<String, (u32, u32)> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+            .map(|(id, pane)| {
+                (
+                    id.clone(),
+                    (pane.grid.cell_width_px, pane.grid.cell_height_px),
+                )
+            })
+            .collect();
+        let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
+
+        shared.publish_view(move |state: &mut Snapshot| {
+            let ui = Arc::make_mut(&mut state.ui);
+            ui.direct_mode = true;
+            ui.connected = true;
+            ui.changing = false;
+            ui.inventory_ready = true;
+            ui.inventory = Some(inventory);
+            ui.selected = Some(selected);
+            ui.terminal_id = terminal_id;
+            DirectDriver::direct_capabilities().apply_to(ui);
+            ui.daemon_upgrade_available = None;
+            ui.message.clear();
+
+            state.pane_screens = Arc::new(pane_screens);
+            state.pane_images = Arc::new(pane_images);
+            state.pane_cell_sizes = Arc::new(pane_cell_sizes);
+            state.pane_order = pane_order;
+            state.active_screen_ready = active_screen_ready;
+            state.meta = meta;
+        });
+    }
+}
+
+impl Drop for DirectWorkspace {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub(in crate::terminal::session) struct DirectDriver {
+    destination: Destination,
+    target: AttachTarget,
+    actions: Option<mpsc::Receiver<Action>>,
+    sizes: Option<watch::Receiver<(u64, u64, Grid)>>,
+}
+
+impl DirectDriver {
+    pub(in crate::terminal::session) fn new(
+        destination: Destination,
+        target: AttachTarget,
+        actions: mpsc::Receiver<Action>,
+        sizes: watch::Receiver<(u64, u64, Grid)>,
+    ) -> Self {
+        Self {
+            destination,
+            target,
+            actions: Some(actions),
+            sizes: Some(sizes),
+        }
+    }
+
+    fn direct_capabilities() -> DriverCapabilities {
+        DriverCapabilities {
+            close_supported: true,
+            naming_supported: true,
+            reorder_supported: true,
+            split_target_supported: true,
+            command_history_supported: true,
+            tab_preview_supported: true,
+            ..Default::default()
+        }
+    }
+}
+
+impl SessionDriver for DirectDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        Self::direct_capabilities()
+    }
+
+    async fn run(
+        &mut self,
+        sink: &DriverSink,
+        mut stopped: oneshot::Receiver<bool>,
+    ) -> Result<String> {
+        let actions = self
+            .actions
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("direct driver started more than once"))?;
+        let sizes = self
+            .sizes
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("direct driver started more than once"))?;
+        let client = run(
+            self.destination.clone(),
+            self.target.clone(),
+            actions,
+            sizes,
+            sink,
+        );
+        corvid_async::pin!(client);
+        corvid_async::select! {
+            result = &mut client => result,
+            _ = &mut stopped => Ok("Closed direct terminal.".into()),
+        }
+    }
+
+    fn exit_state(&self, result: Result<String>) -> DriverExit {
+        let message = match result {
+            Ok(message) => message,
+            Err(error) => format!("{error:#}"),
+        };
+        DriverExit {
+            closed_view: true,
+            ssh_offline: false,
+            restore_unavailable: false,
+            message,
+        }
+    }
+}
+
+fn cache_pane_images(
+    shared: &Arc<Shared>,
+    pane_id: &str,
+    pane: &DirectPane,
+    placements: &[corvid_protocol::wire::TerminalImagePlacement],
+) {
+    for placement in placements {
+        if !shared.has_cached_image(pane_id, placement.image_id, placement.image_generation)
+            && let Ok(Some(encoded)) = pane.screen.encode_image_png(placement.image_id)
+        {
+            shared.cache_png_image(
+                pane_id,
+                placement.image_id,
+                encoded.generation,
+                &encoded.png_bytes,
+            );
+        }
+    }
+}
+
+fn refresh_active_animation(
+    workspace: &mut DirectWorkspace,
+    anim_epoch: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let now = std::time::Instant::now();
+    let now_ms = now.saturating_duration_since(anim_epoch).as_millis() as u64;
+    let delay_ms = workspace
+        .active_pane_mut()
+        .and_then(|pane| pane.screen.tick_kitty_animations(now_ms).ok().flatten())?;
+    Some(now + std::time::Duration::from_millis(delay_ms.clamp(16, 1000)))
+}
+
+async fn run(
+    destination: Destination,
+    target: AttachTarget,
+    mut actions: mpsc::Receiver<Action>,
+    mut sizes: watch::Receiver<(u64, u64, Grid)>,
+    sink: &DriverSink,
+) -> Result<String> {
+    let shared = &sink.0;
+    let (_, _, initial_grid) = *sizes.borrow();
+    let (events_tx, mut events_rx) = mpsc::channel(64);
+    let mut deferred_event: Option<PtyEvent> = None;
+    let mut workspace = DirectWorkspace::new(destination, &target, initial_grid, events_tx)?;
+    workspace.publish_view(shared, true);
+    let anim_epoch = std::time::Instant::now();
+    let mut next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
+
+    loop {
+        let anim_sleep = async {
+            if let Some(deadline) = next_animation_due {
+                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let hold_deadline = workspace
+            .active_pane()
+            .and_then(|pane| pane.screen.render_hold_deadline());
+        let hold_sleep = async {
+            if let Some(deadline) = hold_deadline {
+                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let next_pty_event = async {
+            if let Some(ev) = deferred_event.take() {
+                Some(ev)
+            } else {
+                events_rx.recv().await
+            }
+        };
+        corvid_async::select! {
+            _ = anim_sleep => {
+                next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
+                if workspace
+                    .active_pane_mut()
+                    .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+                {
+                    workspace.publish_active_screen(shared);
+                }
+            },
+            _ = hold_sleep => {
+                if workspace
+                    .active_pane_mut()
+                    .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+                {
+                    workspace.publish_active_screen(shared);
+                }
+            },
+            event = next_pty_event => match event {
+                Some(PtyEvent::Output(pane_id, mut bytes)) => {
+                    for _ in 0..32 {
+                        match events_rx.try_recv() {
+                            Ok(PtyEvent::Output(next_id, next_bytes)) if next_id == pane_id => {
+                                bytes.extend_from_slice(&next_bytes);
+                            }
+                            Ok(other) => {
+                                deferred_event = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let is_active = pane_id == workspace.selected.pane_id;
+                    let mut metadata_changed = false;
+                    let mut screen_update = None;
+                    let mut clipboard = None;
+                    let mut notifications = Vec::new();
+                    let mut dnd_requests = Vec::new();
+                    let mut has_active_images = false;
+                    if let Some(pane) = workspace.panes.get_mut(&pane_id) {
+                        let prev_title = pane.title.clone();
+                        let prev_status = pane.screen.program_status();
+                        let prev_dir = pane.screen.reported_directory();
+                        let prev_ctx = pane.screen.execution_context();
+                        let prev_vars = pane.screen.user_vars();
+
+                        let replies = match pane.screen.process(&bytes) {
+                            Ok(replies) => replies,
+                            Err(error) => {
+                                eprintln!("corvid: direct pane {pane_id} process error: {error:#}");
+                                Vec::new()
+                            }
+                        };
+                        if !replies.is_empty() {
+                            pane.write_bytes(replies);
+                        }
+                        clipboard = pane.screen.take_clipboard();
+                        notifications = pane.screen.take_notifications();
+                        dnd_requests = pane.screen.take_dnd_requests();
+                        let title = corvid_core::layout::clean_title(pane.screen.title());
+                        let title = title.trim();
+                        if !title.is_empty() {
+                            pane.title = title.to_owned();
+                        }
+                        metadata_changed = pane.title != prev_title
+                            || pane.screen.program_status() != prev_status
+                            || pane.screen.reported_directory() != prev_dir
+                            || pane.screen.execution_context() != prev_ctx
+                            || pane.screen.user_vars() != prev_vars;
+                        if is_active {
+                            has_active_images = pane
+                                .screen
+                                .image_placements()
+                                .is_ok_and(|placements| !placements.is_empty());
+                        } else if !pane.screen.is_render_held(std::time::Instant::now())
+                            && let Ok(snap) = pane.screen.snapshot()
+                        {
+                            let placements = pane.screen.image_placements().unwrap_or_default();
+                            cache_pane_images(shared, &pane_id, pane, &placements);
+                            let cell_size =
+                                (pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+                                    .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
+                            screen_update = Some((
+                                Arc::new(snap.into_screen()),
+                                placements,
+                                cell_size,
+                            ));
+                        }
+                    }
+                    if is_active {
+                        if let Some(text) = clipboard {
+                            shared.publish_clipboard(text);
+                        }
+                        for notification in notifications {
+                            shared.publish_notification(notification);
+                        }
+                        for mut req in dnd_requests {
+                            req.pane_id = pane_id.clone();
+                            shared.publish_dnd_request(req);
+                        }
+                        if metadata_changed {
+                            shared.update_inventory(workspace.inventory(), Vec::new());
+                        }
+                        if has_active_images {
+                            next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
+                        }
+                        if workspace
+                            .active_pane_mut()
+                            .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+                        {
+                            workspace.publish_active_screen(shared);
+                        }
+                    } else {
+                        if metadata_changed {
+                            shared.update_inventory(workspace.inventory(), Vec::new());
+                        }
+                        if let Some((screen, placements, cell_size)) = screen_update {
+                            shared.publish_pane_preview_with_images(
+                                pane_id,
+                                screen,
+                                placements,
+                                cell_size,
+                            );
+                        }
+                    }
+                }
+                Some(PtyEvent::Exited(pane_id)) => {
+                    let prev_selected = workspace.selected.clone();
+                    let (done, removed) = workspace.close_pane(&pane_id, true);
+                    if done {
+                        workspace.shutdown();
+                        return Ok("Direct terminal closed.".into());
+                    }
+                    if workspace.selected != prev_selected {
+                        if let Err(error) = workspace.resize_active(workspace.grid) {
+                            eprintln!("corvid: direct pane resize failed: {error:#}");
+                        }
+                        sink.evict_panes(&removed);
+                        workspace.publish_view(shared, true);
+                        next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
+                    } else if !removed.is_empty() {
+                        shared.update_inventory(workspace.inventory(), removed);
+                    }
+                }
+                None => {
+                    workspace.shutdown();
+                    return Ok("Direct terminal closed.".into());
+                }
+            },
+            action = actions.recv() => match action {
+                Some(action) => {
+                    let (action, _reservation) = match action {
+                        Action::Change {
+                            action,
+                            view_epoch,
+                            reservation,
+                        } => {
+                            if view_epoch != shared.snapshot().view_epoch {
+                                continue;
+                            }
+                            (*action, Some(reservation))
+                        }
+                        other => (other, None),
+                    };
+                    match action {
+                        Action::Input {
+                            view_epoch,
+                            bytes,
+                            paste,
+                            ..
+                        } => {
+                            if view_epoch == shared.snapshot().view_epoch
+                                && let Some(pane) = workspace.active_pane_mut()
+                            {
+                                let data = corvid_vt::input::format_paste(
+                                    bytes,
+                                    paste && pane.screen.bracketed_paste(),
+                                );
+                                pane.write_bytes(data);
+                            }
+                        }
+                        Action::Create(target, _, _) => {
+                            if let Err(error) = workspace.create(target) {
+                                shared.update_ui(move |ui| ui.message = format!("{error:#}"));
+                            } else {
+                                workspace.publish_view(shared, true);
+                                next_animation_due =
+                                    refresh_active_animation(&mut workspace, anim_epoch);
+                            }
+                        }
+                        Action::Select(selection, _) => {
+                            if let Some(tab) = workspace.tabs.iter().find(|tab| tab.tab_id == selection.tab_id) {
+                                let pane_id = if tab.layout.contains(&selection.pane_id) {
+                                    selection.pane_id
+                                } else {
+                                    tab.layout.first_pane().unwrap_or(&workspace.selected.pane_id).to_owned()
+                                };
+                                let next_selected = ViewSelection {
+                                    workspace_id: workspace.workspace_id.clone(),
+                                    tab_id: selection.tab_id,
+                                    pane_id,
+                                };
+                                if next_selected != workspace.selected {
+                                    workspace.selected = next_selected;
+                                    if let Err(error) = workspace.resize_active(workspace.grid) {
+                                        eprintln!("corvid: direct pane resize failed: {error:#}");
+                                    }
+                                    workspace.publish_view(shared, true);
+                                    next_animation_due =
+                                        refresh_active_animation(&mut workspace, anim_epoch);
+                                }
+                            }
+                        }
+                        Action::Rename(rename) => {
+                            if !rename.pane
+                                && let Some((index, tab)) = workspace
+                                    .tabs
+                                    .iter_mut()
+                                    .enumerate()
+                                    .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
+                            {
+                                let cleaned = corvid_core::layout::clean_title(&rename.name);
+                                let trimmed = cleaned.trim();
+                                if trimmed.is_empty() {
+                                    tab.manual_name = None;
+                                    tab.label = format!("Shell {}", index + 1);
+                                } else {
+                                    tab.label = trimmed.to_owned();
+                                    tab.manual_name = Some(trimmed.to_owned());
+                                }
+                                shared.update_inventory(workspace.inventory(), Vec::new());
+                            }
+                        }
+                        Action::ReorderTab {
+                            view_epoch,
+                            command,
+                        } => {
+                            if view_epoch == shared.snapshot().view_epoch
+                                && command.workspace_id == workspace.workspace_id
+                                && workspace.reorder_tab(&command.tab_id, command.placement)
+                            {
+                                shared.update_inventory(workspace.inventory(), Vec::new());
+                            }
+                        }
+                        Action::Close(close) => {
+                            let prev_selected = workspace.selected.clone();
+                            let (done, removed) = if let Some(pane_id) = close.pane_id.as_deref() {
+                                workspace.close_pane(pane_id, false)
+                            } else if let Some(tab_id) = close.tab_id.as_deref() {
+                                workspace.close_tab(tab_id)
+                            } else {
+                                (true, Vec::new())
+                            };
+                            if done {
+                                workspace.shutdown();
+                                return Ok("Direct terminal closed.".into());
+                            }
+                            if workspace.selected != prev_selected {
+                                if let Err(error) = workspace.resize_active(workspace.grid) {
+                                    eprintln!("corvid: direct pane resize failed: {error:#}");
+                                }
+                                sink.evict_panes(&removed);
+                                workspace.publish_view(shared, true);
+                                next_animation_due =
+                                    refresh_active_animation(&mut workspace, anim_epoch);
+                            } else if !removed.is_empty() {
+                                shared.update_inventory(workspace.inventory(), removed);
+                            }
+                        }
+                        Action::ReadHistory(read) => {
+                            let pane_id = workspace.selected.pane_id.clone();
+                            let result = workspace.panes.get_mut(&pane_id).map_or_else(
+                                || Ok(TerminalHistory::default()),
+                                |pane| {
+                                    let shell_foreground = pane.screen.allows_shell_history();
+                                    if read.shell_only && !shell_foreground {
+                                        return Ok(TerminalHistory {
+                                            shell_foreground: false,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    let mut history =
+                                        pane.screen.history().map_err(|err| err.to_string())?;
+                                    history.shell_foreground = shell_foreground;
+                                    Ok(history)
+                                },
+                            );
+                            let _ = read.reply.send(result);
+                        }
+                        Action::FocusAgent(request) => {
+                            let _ = request
+                                .result
+                                .send(Err("Agent focus is unavailable in Direct mode.".into()));
+                        }
+                        Action::UpdateTerminalColors(colors) => {
+                            workspace.terminal_colors = Some(colors.clone());
+                            for pane in workspace.panes.values_mut() {
+                                if let Ok(replies) = pane.screen.set_colors(&colors)
+                                    && !replies.is_empty()
+                                {
+                                    pane.write_bytes(replies);
+                                }
+                            }
+                            workspace.publish_active_screen(shared);
+                        }
+                        Action::Change { .. }
+                        | Action::DisconnectOthers(_)
+                        | Action::OpenPluginSurface { .. }
+                        | Action::CommitNavigation
+                        | Action::RestartTerminal(_)
+                        | Action::UpgradeDaemon => {}
+                    }
+                }
+                None => {
+                    workspace.shutdown();
+                    return Ok("Direct terminal closed.".into());
+                }
+            },
+            Ok(()) = sizes.changed() => {
+                let (_, _, grid) = *sizes.borrow_and_update();
+                if let Err(error) = workspace.resize_active(grid) {
+                    eprintln!("corvid: direct pane resize failed: {error:#}");
+                }
+                workspace.publish_active_screen(shared);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_pane_preserves_same_tab_or_adjacent_tab_focus() {
+        let (events_tx, _) = mpsc::channel(4);
+        let grid = Grid::new(10, 20);
+        let mut workspace = DirectWorkspace {
+            destination: Destination::DirectLocal,
+            directory: None,
+            workspace_id: "w1".into(),
+            workspace_label: "Local".into(),
+            tabs: vec![
+                DirectTab {
+                    tab_id: "t1".into(),
+                    label: "Shell 1".into(),
+                    manual_name: None,
+                    layout: DirectLayout::Leaf {
+                        pane_id: "p1".into(),
+                    },
+                },
+                DirectTab {
+                    tab_id: "t2".into(),
+                    label: "Shell 2".into(),
+                    manual_name: None,
+                    layout: DirectLayout::Split {
+                        axis: SplitAxis::Horizontal,
+                        children: vec![
+                            DirectLayout::Leaf {
+                                pane_id: "p2".into(),
+                            },
+                            DirectLayout::Leaf {
+                                pane_id: "p3".into(),
+                            },
+                        ],
+                    },
+                },
+                DirectTab {
+                    tab_id: "t3".into(),
+                    label: "Shell 3".into(),
+                    manual_name: None,
+                    layout: DirectLayout::Leaf {
+                        pane_id: "p4".into(),
+                    },
+                },
+            ],
+            panes: HashMap::new(),
+            selected: ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t2".into(),
+                pane_id: "p2".into(),
+            },
+            events_tx,
+            grid,
+            terminal_colors: None,
+        };
+
+        // Closing p2 in t2 should keep focus on p3 in t2 (not jump to t1/p1).
+        let (done, _) = workspace.close_pane("p2", false);
+        assert!(!done);
+        assert_eq!(workspace.selected.tab_id, "t2");
+        assert_eq!(workspace.selected.pane_id, "p3");
+
+        // Closing the last pane p3 in t2 should move focus to adjacent t3/p4 (not t1/p1).
+        let (done, _) = workspace.close_pane("p3", false);
+        assert!(!done);
+        assert_eq!(workspace.selected.tab_id, "t3");
+        assert_eq!(workspace.selected.pane_id, "p4");
+
+        // Closing t3/p4 (at the end) should fall back to remaining t1/p1.
+        let (done, _) = workspace.close_pane("p4", false);
+        assert!(!done);
+        assert_eq!(workspace.selected.tab_id, "t1");
+        assert_eq!(workspace.selected.pane_id, "p1");
+
+        // Closing the final pane ends the workspace.
+        let (done, _) = workspace.close_pane("p1", false);
+        assert!(done);
+    }
+}

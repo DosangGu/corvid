@@ -86,9 +86,9 @@ jobs:
         # Real-daemon terminal, relaunch and recovery scenarios run in release qualification.
         run: >
           cargo test --locked -p corvid-desktop --bin corvid-desktop --
-          --skip terminal_session::inventory_watch::terminal_tests
-          --skip terminal_session::restore_test::desktop_relaunch_restores_the_same_terminal
-          --skip terminal_session::restore_test::desktop_startup_attempts_recovery_and_leaves_failed_panes_empty
+          --skip terminal::session::daemon::inventory_watch::terminal_tests
+          --skip terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal
+          --skip terminal::session::tests::restore::desktop_startup_attempts_recovery_and_leaves_failed_panes_empty
       - name: Desktop font fallback and emoji presentation
         run: xvfb-run -a cargo test --locked -p corvid-desktop --test desktop_symbols
 

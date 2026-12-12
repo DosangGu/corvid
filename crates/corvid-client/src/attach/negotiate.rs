@@ -17,7 +17,7 @@ use corvid_protocol::{
 use super::tty_ui::{ResponseNotification, clipboard_write_enabled};
 use super::{AttachOptions, LEGACY_MAX_COLS, LEGACY_MAX_ROWS};
 use crate::AttachRecovery;
-use crate::endpoint::TuiConnection;
+use crate::transport::endpoint::TuiConnection;
 use uuid::Uuid;
 
 pub(super) fn workspace_ui(connection: &TuiConnection, pane_writer: bool) -> bool {
@@ -35,7 +35,7 @@ pub(super) async fn request_attach(
     mut connection: TuiConnection,
     viewport: Viewport,
     cell_size: (u32, u32),
-    probe: &crate::tty_colors::TtyProbe,
+    probe: &crate::attach::tty::colors::TtyProbe,
     options: AttachOptions,
     pane_writer: bool,
     offer_recovery: bool,

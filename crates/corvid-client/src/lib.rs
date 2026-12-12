@@ -1,64 +1,43 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod compio_relay;
+mod attach;
+mod control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod daemon_control;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use compio_relay::{compio_relay, compio_relay_tui};
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod compio_connection;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use compio_connection::{compio_host, compio_ping};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod attach;
-mod connection;
-mod control;
-mod endpoint;
-pub mod endpoint_time;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod keys;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod kitty_dnd;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod kitty_graphics;
-mod restore;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod runtime;
-mod snapshot;
-mod ssh_retry;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod tty;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod tty_colors;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod upgrade;
+mod transport;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod view_state;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use attach::{AttachOptions, attach, check_tty};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use compio_connection::{compio_host, compio_ping};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use compio_relay::{compio_relay, compio_relay_tui};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use compio_relay::{compio_relay as relay, compio_relay_tui as relay_tui};
+pub use control::restore::AttachRecovery;
+pub use control::snapshot::SnapshotWatch;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use control::snapshot::{snapshot, watch_snapshot};
+#[cfg(windows)]
+pub use control::upgrade::UpgradeTarget;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use control::upgrade::{UpgradeTarget, prepare_upgrade, prepare_upgrade_for};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use control::upgrade::{prepare_daemon_handoff, prepare_daemon_upgrade};
 pub use control::{ControllerRequest, ControllerScope};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use control::{agents, clients, controller, host, ping, status, workspaces};
-pub use endpoint::CompioPresentation;
+pub use transport::endpoint::CompioPresentation;
 #[cfg(windows)]
-pub use endpoint::check_system_openssh;
-pub use endpoint::{
+pub use transport::endpoint::check_system_openssh;
+pub use transport::endpoint::{
     ControlEndpoint, DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost, SshAlias,
     WslDistribution,
 };
-pub use restore::AttachRecovery;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use runtime::{daemon_missing, runtime_path, tui_runtime};
-pub use snapshot::SnapshotWatch;
+pub use transport::runtime::{daemon_missing, runtime_path, tui_runtime};
+pub use transport::ssh_retry::SshRetry;
+pub use transport::time as endpoint_time;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use snapshot::{snapshot, watch_snapshot};
-pub use ssh_retry::SshRetry;
-#[cfg(windows)]
-pub use upgrade::UpgradeTarget;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use upgrade::{UpgradeTarget, prepare_upgrade, prepare_upgrade_for};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use upgrade::{prepare_daemon_handoff, prepare_daemon_upgrade};
+use transport::{compio_connection, compio_relay};

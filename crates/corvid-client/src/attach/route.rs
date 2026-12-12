@@ -15,8 +15,8 @@ use super::INPUT_CHUNK;
 use super::negotiate::{check_viewport_support, wire_viewport};
 use super::pump::Interactive;
 use super::tty_ui::{PairingDisplay, PendingResize};
-use crate::keys::Input;
-use crate::tty::Tty;
+use crate::attach::keys::Input;
+use crate::attach::tty::Tty;
 
 impl Interactive {
     pub(super) async fn forward(&mut self, tty: &Tty, events: Vec<Input>) -> Result<()> {

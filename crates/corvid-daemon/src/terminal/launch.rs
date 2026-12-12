@@ -13,16 +13,16 @@ use uuid::Uuid;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::backend::Backend;
-use super::composition::Composition;
 use super::host::HostConfig;
-use super::keys::Keymap;
-use super::status::TuiViewport;
-use super::tabs::TabPicker;
-use crate::metadata::MetadataUpdates;
+use super::ui::composition::Composition;
+use super::ui::keys::Keymap;
+use super::ui::status::TuiViewport;
+use super::ui::tabs::TabPicker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::agents::provider;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{Probe, ProbeBudget};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::provider;
+use crate::sync::metadata::MetadataUpdates;
 use crate::workspaces::WeakRegistry;
 
 #[derive(Debug, Default)]
@@ -93,11 +93,13 @@ impl LaunchScope {
             .flatten()
     }
 
-    pub(super) fn launchable_providers(&self) -> Vec<crate::provider_registry::LaunchableProvider> {
+    pub(super) fn launchable_providers(
+        &self,
+    ) -> Vec<crate::agents::provider_registry::LaunchableProvider> {
         self.registry
             .request(|registry| registry.agents.providers().launchable_providers())
             .unwrap_or_else(|| {
-                crate::provider_registry::ProviderRegistry::builtin().launchable_providers()
+                crate::agents::provider_registry::ProviderRegistry::builtin().launchable_providers()
             })
     }
 }
@@ -257,7 +259,7 @@ impl Launch {
         ) {
             (Some(name), _, _) => resolve_windows_program(name)?.into_os_string(),
             (None, Some(provider), _) => {
-                let name = crate::provider::program(provider);
+                let name = crate::agents::provider::program(provider);
                 resolve_windows_program(name)?.into_os_string()
             }
             (None, None, false) => {

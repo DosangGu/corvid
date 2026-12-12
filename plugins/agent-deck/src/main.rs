@@ -1,16 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod ai_agents_client;
 mod app;
-mod background;
-mod catalog;
-mod delivery;
-mod hosts;
-mod parent;
 mod platform;
+mod runtime;
 mod shell;
 mod ui;
-mod ui_signal;
+
+use app::signal as ui_signal;
+use runtime::{ai_agents_client, background, catalog};
 
 use anyhow::{Context, Result};
 use clap::Parser;

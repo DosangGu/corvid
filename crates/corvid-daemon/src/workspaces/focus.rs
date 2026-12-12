@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::controllers::{Sender, no_client};
 use super::{Active, Registry, Reply, ReservedSwitch, Workspaces, open_pane, target_gone};
-use crate::projection::selection;
+use crate::sync::projection::selection;
 use crate::terminal::InputMode;
 
 #[derive(Clone)]
@@ -394,7 +394,7 @@ mod tests {
     use std::ffi::OsString;
     use std::time::Instant;
 
-    use crate::executor::time::timeout;
+    use crate::runtime::executor::time::timeout;
     use corvid_async::mpsc;
     use corvid_core::layout::Layout;
     use corvid_core::{KEY_LEADER, Viewport};
@@ -402,7 +402,7 @@ mod tests {
     use corvid_protocol::wire::TuiInputMode;
 
     use super::*;
-    use crate::metadata::MetadataUpdates;
+    use crate::sync::metadata::MetadataUpdates;
     use crate::terminal::{Action, Event, Keymap, Launch, TuiViewport};
     use crate::workspaces::{AttachTarget, ControllerCommand};
 

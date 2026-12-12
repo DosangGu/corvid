@@ -1,39 +1,49 @@
+mod framing;
+mod schema;
+pub mod snapshot;
+mod terminal;
+mod transport;
+
 #[cfg(feature = "ansi-screen")]
-pub mod ansi_screen;
+pub use terminal::ansi_screen;
 
 #[cfg(feature = "compio")]
-pub use frame::compio::{CompioFrameReader, CompioFrameWriter};
+pub use framing::compio::{CompioFrameReader, CompioFrameWriter};
 
-pub mod dnd;
-pub mod execution_context;
-pub mod extension;
-mod frame;
-pub mod history;
+pub use framing::session::{
+    CAPABILITY_QUERY, CLIENT_UPGRADE_REQUIRED_CODE, COMMAND_TIMEOUT, CompatibilityDetail,
+    CompatibilityStatus, MIN_COMPATIBLE_CLIENT_VERSION, MIN_COMPATIBLE_DAEMON_VERSION,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, accept_hello,
+    accept_hello_with_compatibility, accept_hello_with_profiles, check_hello_result,
+    evaluate_compatibility, hello, hello_with_version,
+};
+pub use framing::{
+    CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER_LIMIT, RenderFrame,
+    decode_envelope,
+};
+#[cfg(feature = "borrowed-io")]
+pub use framing::{FrameReader, FrameWriter};
+pub use schema::controller;
+pub use schema::extension;
+pub use schema::upgrade;
+pub use terminal::{
+    dnd, execution_context, history, program_status, reported_directory, user_vars,
+};
 #[cfg(all(
     feature = "compio",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-pub mod local;
+pub use transport::local;
 #[cfg(target_os = "macos")]
-pub mod macos;
+pub use transport::macos;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod paths;
-mod preflight;
-pub mod program_status;
-mod provider;
-pub mod reported_directory;
-mod session;
-pub mod snapshot;
+pub use transport::paths;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod subprocess;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod upgrade;
-pub mod user_vars;
-
+pub use transport::subprocess;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod unix;
+pub use transport::unix;
 #[cfg(windows)]
-pub mod windows;
+pub use transport::windows;
 
 #[allow(clippy::large_enum_variant)]
 pub mod wire {
@@ -48,21 +58,6 @@ impl wire::PromptObservation {
         )
     }
 }
-
-pub use frame::{
-    CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER_LIMIT, RenderFrame,
-    decode_envelope,
-};
-#[cfg(feature = "borrowed-io")]
-pub use frame::{FrameReader, FrameWriter};
-pub use session::{
-    CAPABILITY_QUERY, CLIENT_UPGRADE_REQUIRED_CODE, COMMAND_TIMEOUT, CompatibilityDetail,
-    CompatibilityStatus, MIN_COMPATIBLE_CLIENT_VERSION, MIN_COMPATIBLE_DAEMON_VERSION,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, accept_hello,
-    accept_hello_with_compatibility, accept_hello_with_profiles, check_hello_result,
-    evaluate_compatibility, hello, hello_with_version,
-};
-pub mod controller;
 
 pub const CLAIM_WORKSPACE_CAPABILITY: &str = "claim_workspace.v1";
 pub const CREATE_VIEW_CAPABILITY: &str = "create_view.v1";
@@ -126,7 +121,7 @@ pub use extension::{
     valid_service_method, valid_service_topic, valid_storage_key, valid_toolbar_item,
     valid_workspace_relative_path,
 };
-pub use provider::{valid_provider_descriptors, valid_provider_id};
+pub use schema::provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;

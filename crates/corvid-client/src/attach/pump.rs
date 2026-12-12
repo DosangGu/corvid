@@ -21,9 +21,9 @@ use super::tty_ui::{
     format_tty_notification, wrap_synchronized_frame,
 };
 use super::{INPUT_CHUNK, RESIZE_INTERVAL};
-use crate::endpoint::TuiConnection;
-use crate::keys::Decoder;
-use crate::tty::Tty;
+use crate::attach::keys::Decoder;
+use crate::attach::tty::Tty;
+use crate::transport::endpoint::TuiConnection;
 use crate::view_state::{Recorder, Target};
 
 pub(super) struct Interactive {
@@ -41,8 +41,8 @@ pub(super) struct Interactive {
     pub(super) notification: Option<ResponseNotification>,
     pub(super) clipboard_write: bool,
     pub(super) command_history: bool,
-    pub(super) kitty_graphics: Option<crate::kitty_graphics::TuiKittyGraphics>,
-    pub(super) kitty_dnd: Option<crate::kitty_dnd::TuiKittyDnd>,
+    pub(super) kitty_graphics: Option<crate::attach::kitty_graphics::TuiKittyGraphics>,
+    pub(super) kitty_dnd: Option<crate::attach::kitty_dnd::TuiKittyDnd>,
     pub(super) terminal_modes: TuiTerminalModes,
     pub(super) current_pane: String,
     pub(super) fallback_cell_size: (u32, u32),
@@ -84,11 +84,11 @@ impl Interactive {
             clipboard_write,
             command_history,
             kitty_graphics: kitty_graphics.then(|| {
-                let mut kg = crate::kitty_graphics::TuiKittyGraphics::default();
+                let mut kg = crate::attach::kitty_graphics::TuiKittyGraphics::default();
                 kg.set_cell_size(fallback_cell_size.0, fallback_cell_size.1);
                 kg
             }),
-            kitty_dnd: kitty_dnd.then(crate::kitty_dnd::TuiKittyDnd::default),
+            kitty_dnd: kitty_dnd.then(crate::attach::kitty_dnd::TuiKittyDnd::default),
             terminal_modes: TuiTerminalModes::new(kitty_keyboard),
             current_pane,
             fallback_cell_size,

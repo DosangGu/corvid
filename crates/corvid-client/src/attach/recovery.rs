@@ -5,7 +5,7 @@ use corvid_protocol::wire::{AgentRestoreMode, PaneRestoreResult, RestoreWorkspac
 use corvid_protocol::{ProtocolFault, Session};
 
 use super::AttachOptions;
-use crate::tty::Tty;
+use crate::attach::tty::Tty;
 use crate::{AttachRecovery, ControlEndpoint};
 pub(super) fn can_restore(options: &AttachOptions) -> bool {
     options.workspace.is_none() && !options.take_over && can_use_saved_focus(options)

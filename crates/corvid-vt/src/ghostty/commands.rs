@@ -6,8 +6,8 @@ use corvid_protocol::wire::{HistoryCommand, HistoryMark};
 use ghostty_vt::screen::TrackedGridRef;
 use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace, Terminal};
 
-use super::super::history::ColumnOffsets;
 use super::super::sgr::ShellMarker;
+use super::history::ColumnOffsets;
 
 const MAX_HISTORY_MARKS: usize = 256;
 

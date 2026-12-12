@@ -2,38 +2,14 @@
 mod agents;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod command;
-mod control;
-mod directories;
-mod executor;
-mod handoff;
-mod history;
-mod identity;
-mod incoming;
-mod metadata;
-#[cfg(windows)]
-mod native_process;
-mod osc_agents;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod platform;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod plugins;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod process;
-mod program_resume;
-mod projection;
-mod provider;
-mod provider_registry;
-mod publication;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod scm_pr;
-mod snapshot;
+mod runtime;
+mod server;
+mod sync;
 pub mod terminal;
-mod tui;
-mod upgrade;
-#[cfg(windows)]
-mod windows;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod workspace_io;
 mod workspaces;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -46,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::executor::PeerTasks;
+use crate::runtime::executor::PeerTasks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -55,17 +31,21 @@ use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::identity::Identity;
-use crate::publication::MAX_WATCHES;
+use crate::runtime::identity::Identity;
+#[cfg(windows)]
+use crate::runtime::windows::serve_daemon;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::runtime::{handoff, platform, upgrade};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::server::{control, tui};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::sync::metadata;
+use crate::sync::publication::MAX_WATCHES;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::workspaces::Workspaces;
 
 #[cfg(windows)]
-pub use windows::run;
-#[cfg(windows)]
-pub use windows::run_with_options;
-#[cfg(windows)]
-use windows::serve_daemon;
+pub use runtime::windows::{run, run_with_options};
 
 /// Startup policy controlling automatic restoration of saved empty panes when
 /// the daemon starts without retaining live terminals (e.g. after a crash or OS reboot).
@@ -152,7 +132,7 @@ pub async fn run(
     autostarted: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    return executor::run(runtime_path, state_path, autostarted, shutdown).await;
+    return runtime::executor::run(runtime_path, state_path, autostarted, shutdown).await;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -198,7 +178,7 @@ async fn serve_daemon(
     let mut auto_restore_task = (auto_restore != AutoRestorePolicy::Off).then(|| {
         let workspaces = Arc::clone(&workspaces);
         let metadata = metadata.clone();
-        crate::executor::spawn(async move {
+        crate::runtime::executor::spawn(async move {
             workspaces
                 .auto_restore_on_startup(auto_restore, metadata)
                 .await;
@@ -244,7 +224,7 @@ async fn serve_daemon(
                         controls.spawn(async move { control::serve(stream, &identity, &metadata, &workspaces).await });
                     }
                     Ok(_) => {}
-                    Err(_) => crate::executor::time::sleep(Duration::from_millis(25)).await,
+                    Err(_) => crate::runtime::executor::time::sleep(Duration::from_millis(25)).await,
                 }
             },
             peer = &mut incoming_client => {
@@ -256,7 +236,7 @@ async fn serve_daemon(
                         clients.spawn(async move { tui::serve(stream, &identity, &workspaces).await });
                     }
                     Ok(_) => {}
-                    Err(_) => crate::executor::time::sleep(Duration::from_millis(25)).await,
+                    Err(_) => crate::runtime::executor::time::sleep(Duration::from_millis(25)).await,
                 }
             }
         }
@@ -267,15 +247,15 @@ async fn serve_daemon(
     if let Some(plugins) = plugins {
         plugins.shutdown().await;
     }
-    crate::executor::time::timeout(COMMAND_TIMEOUT, controls.shutdown())
+    crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, controls.shutdown())
         .await
         .context("control peer shutdown timed out")?;
-    crate::executor::time::timeout(COMMAND_TIMEOUT, clients.shutdown())
+    crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, clients.shutdown())
         .await
         .context("client peer shutdown timed out")?;
     workspaces.shutdown().await?;
     drop(workspaces);
-    crate::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())
+    crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())
         .await
         .context("metadata save shutdown timed out")??;
     Ok(())

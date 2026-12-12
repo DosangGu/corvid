@@ -1,9 +1,9 @@
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[path = "../src/desktop_font.rs"]
+#[path = "../src/config/desktop_font.rs"]
 mod desktop_font;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[path = "../src/workspace_view/title.rs"]
+#[path = "../src/workspace/chrome/title.rs"]
 mod tab_title;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use super::EntityKey;
 use super::cache::{Entries, resync};
 use crate::ProtocolFault;
-use crate::provider::{valid_adapter, valid_provider_id};
-use crate::session::valid_id;
+use crate::framing::session::valid_id;
+use crate::schema::provider::{valid_adapter, valid_provider_id};
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{

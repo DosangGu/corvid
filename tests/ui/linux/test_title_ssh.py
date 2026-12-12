@@ -47,7 +47,7 @@ def verify(binary, root, cargo_options):
     (root / "home").mkdir(mode=0o700)
     (root / "bin").mkdir(mode=0o700)
     remote = root / "remote.py"
-    endpoint_dir = Path(__file__).resolve().parents[3] / "crates/corvid-client/src/endpoint"
+    endpoint_dir = Path(__file__).resolve().parents[3] / "crates/corvid-client/src/transport/endpoint"
     script_text = (
         (endpoint_dir / "bootstrap_linux.sh").read_bytes().decode()
         + (endpoint_dir / "bootstrap_common.sh").read_bytes().decode()
@@ -139,7 +139,7 @@ def verify(binary, root, cargo_options):
         run(
             "cargo", "test", "--locked", "--offline", *cargo_options,
             "-p", "corvid-desktop", "--bin", "corvid-desktop",
-            "terminal_session::inventory_watch::terminal_tests::ssh_",
+            "terminal::session::daemon::inventory_watch::terminal_tests::ssh_",
             "--", "--ignored", "--nocapture", "--test-threads=1",
             env=os.environ | {
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",

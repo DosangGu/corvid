@@ -3,7 +3,7 @@ use gpui::{
     Styled, div, px, rgb,
 };
 
-use crate::appearance::{ThemePalette, ui_px};
+use crate::config::appearance::{ThemePalette, ui_px};
 
 pub(crate) const BACKGROUND: u32 = 0x141416;
 pub(crate) const PANEL: u32 = 0x18181b;

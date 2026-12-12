@@ -268,7 +268,7 @@ to the redraw time and can extend the gap seen by the decoder.
 
 Recorded against historical `3d804e1` and two test clients with
 `PROTOCOL_MAJOR` and `PROTOCOL_MINOR` set to `1, 1` and `2, 0` in
-`crates/corvid-protocol/src/session.rs`.
+`crates/corvid-protocol/src/terminal/session.rs`.
 
 The qualification kept an old TUI attached to a live child while checking both
 the major mismatch and a required capability introduced after `3d804e1`.
