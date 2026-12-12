@@ -2,7 +2,7 @@ use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
-use crate::native_process::ProcessKey;
+use crate::process::ProcessKey;
 use anyhow::Result;
 use corvid_core::Viewport;
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, native_pty_system};
@@ -66,13 +66,13 @@ impl TerminalPty {
         ))
     }
 
-    pub(super) fn foreground_shell(&self, _marked_prompt: bool) -> bool {
+    pub(in crate::terminal) fn foreground_shell(&self, _marked_prompt: bool) -> bool {
         // Some prompts emit OSC 133;B without a matching execution marker.
         // A child may already own the console even if the last marker was a prompt.
         self.interactive_shell
             && self
                 .process_key()
-                .is_some_and(crate::native_process::shell_has_no_child)
+                .is_some_and(crate::process::shell_has_no_child)
     }
 
     pub(crate) fn process_key(&self) -> Option<ProcessKey> {

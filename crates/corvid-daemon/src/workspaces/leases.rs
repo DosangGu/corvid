@@ -11,7 +11,7 @@ use super::{
     Active, ClientView, EVENT_CAPACITY, MAX_PTY_WORKERS, Registry, Reply, ReservedSwitch, View,
     Workspaces, busy, disconnect_client, input_busy, limit, target_gone, writer_required,
 };
-use crate::executor::Task;
+use crate::runtime::executor::Task;
 use crate::terminal::{AttachSpec, Keymap, Launch, TerminalHandle};
 
 pub(super) struct SlotReservation {

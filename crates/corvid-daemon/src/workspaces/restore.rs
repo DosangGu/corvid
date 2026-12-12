@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 use super::{Launch, ProtocolFault, Registry, Reply, Workspaces};
 use crate::AutoRestorePolicy;
-use crate::executor::{blocking, spawn};
-use crate::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume, SavedSession};
-use crate::projection;
-use crate::provider_registry::ProviderRegistry;
+use crate::agents::provider_registry::ProviderRegistry;
+use crate::runtime::executor::{blocking, spawn};
+use crate::sync::metadata::{AutoRestoreGuard, MetadataView, SavedProgramResume, SavedSession};
+use crate::sync::projection;
 use crate::terminal::TerminalHandle;
 
 const AUTO_RESTORE_MAX_CONCURRENT: usize = 4;
@@ -306,7 +306,7 @@ impl Workspaces {
             .map(|(location, guard, _)| (location.pane, guard.clone()))
             .collect();
         self.metadata.record_auto_restore_attempts(&guard_pairs);
-        match crate::executor::time::timeout(
+        match crate::runtime::executor::time::timeout(
             corvid_protocol::COMMAND_TIMEOUT,
             metadata_view.wait_saved(),
         )
@@ -558,7 +558,7 @@ fn prepare_launch(saved: Option<SavedSession>, providers: &ProviderRegistry) -> 
     let cwd = saved
         .cwd
         .as_ref()
-        .and_then(|cwd| crate::platform::decode_os_string(&cwd.path))
+        .and_then(|cwd| crate::runtime::platform::decode_os_string(&cwd.path))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(resume_directory_unavailable)?;
@@ -621,12 +621,12 @@ mod tests {
 
     use super::*;
     #[cfg(unix)]
-    use crate::executor::time::{sleep, timeout};
+    use crate::runtime::executor::time::{sleep, timeout};
     #[cfg(unix)]
-    use crate::metadata;
-    use crate::metadata::MetadataUpdates;
+    use crate::runtime::platform::StateDirectory;
     #[cfg(unix)]
-    use crate::platform::StateDirectory;
+    use crate::sync::metadata;
+    use crate::sync::metadata::MetadataUpdates;
 
     #[test]
     fn prepare_launch_builds_shell_free_resume_argv_and_rejects_invalid_state() {

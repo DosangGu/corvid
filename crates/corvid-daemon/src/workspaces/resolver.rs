@@ -7,7 +7,7 @@ use corvid_protocol::ProtocolFault;
 use uuid::Uuid;
 
 use super::{AttachTarget, Registry, Reply, View, invalid_layout, target_gone};
-use crate::executor::blocking;
+use crate::runtime::executor::blocking;
 use crate::terminal::{Launch, TabCommand};
 
 #[derive(Clone)]
@@ -446,7 +446,7 @@ pub(super) fn resolve(
 pub(super) fn saved_directory(layout: &Layout, location: Location) -> Option<PathBuf> {
     layout
         .last_cwd(location)
-        .and_then(|cwd| crate::platform::decode_os_string(&cwd.path))
+        .and_then(|cwd| crate::runtime::platform::decode_os_string(&cwd.path))
         .map(PathBuf::from)
 }
 
@@ -578,7 +578,7 @@ impl CwdPaths {
                 {
                     Some(path.clone())
                 } else if let Some(path) = workspace {
-                    let path = crate::platform::decode_os_string(path)
+                    let path = crate::runtime::platform::decode_os_string(path)
                         .map(PathBuf::from)
                         .ok_or_else(|| {
                             ProtocolFault::new(
@@ -595,7 +595,7 @@ impl CwdPaths {
                     }
                 };
                 if let Some(path) = &directory {
-                    crate::directories::validate(path)?;
+                    crate::workspaces::directories::validate(path)?;
                 }
                 Ok(directory)
             }
@@ -643,9 +643,9 @@ mod title_tests {
 
     use super::{Destination, Registry, View, resolve_switch};
     use crate::agents::Agents;
-    use crate::metadata::MetadataUpdates;
-    use crate::projection;
-    use crate::publication::Publication;
+    use crate::sync::metadata::MetadataUpdates;
+    use crate::sync::projection;
+    use crate::sync::publication::Publication;
     use crate::terminal::{TabCommand, TuiViewport};
     use crate::workspaces::controllers::Controllers;
 
@@ -670,7 +670,7 @@ mod title_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::program_resume::ProgramResumeTracker::default(),
+            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
             epoch: Uuid::new_v4(),
         };
         let old = View {

@@ -17,16 +17,16 @@ use super::handle::{
     Action, AttachSpec, COMMAND_CAPACITY, Command, Event, Reply, input_busy, overloaded,
     stale_route, terminal_fault,
 };
-use super::history_view::HistoryView;
-use super::keys::{InputMode, KeyCommand};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::launch::TerminalProcess;
 use super::launch::{Launch, LaunchScope, RetainedTerminal, local_hostname, spawn_error_message};
 use super::lease::{Lease, encode_mouse_click};
-use super::navigation::Overlay;
-use super::paste::Paste;
 use super::screen::ScreenSnapshot;
-use super::status::TuiViewport;
+use super::ui::history_view::HistoryView;
+use super::ui::keys::{InputMode, KeyCommand};
+use super::ui::navigation::Overlay;
+use super::ui::paste::Paste;
+use super::ui::status::TuiViewport;
 use corvid_vt::input::{Kind, WriteFailure};
 
 const TICK: Duration = Duration::from_millis(8);
@@ -730,7 +730,7 @@ impl Worker {
                                     })
                             })
                             .unwrap_or_else(|| (String::new(), None));
-                        lease.naming = Some(super::rename::NameEditor::new(&label, manual));
+                        lease.naming = Some(super::ui::rename::NameEditor::new(&label, manual));
                     }
                     Some(KeyCommand::RenameTab(name)) => {
                         if lease
@@ -778,7 +778,7 @@ impl Worker {
                     }
                     Some(KeyCommand::Browse(kind)) => {
                         let display = display.expect("workspace navigation has a layout");
-                        let providers = if matches!(kind, super::navigation::Kind::Agents) {
+                        let providers = if matches!(kind, super::ui::navigation::Kind::Agents) {
                             self.scope.launchable_providers()
                         } else {
                             Vec::new()

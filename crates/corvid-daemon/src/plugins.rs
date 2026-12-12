@@ -18,8 +18,8 @@ use corvid_protocol::wire::{
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
-use crate::identity::Identity;
-use crate::metadata::MetadataView;
+use crate::runtime::identity::Identity;
+use crate::sync::metadata::MetadataView;
 use crate::workspaces::Workspaces;
 
 pub(crate) struct DaemonPlugins {
@@ -154,7 +154,7 @@ impl DaemonPlugins {
             }
         });
 
-        let ready_result = crate::executor::time::timeout(COMMAND_TIMEOUT, async {
+        let ready_result = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, async {
             hub_ready_rx
                 .recv()
                 .await
@@ -172,8 +172,8 @@ impl DaemonPlugins {
         {
             hub_stop.close();
             ext_stop.close();
-            let _ = crate::executor::time::timeout(COMMAND_TIMEOUT, hub_task).await;
-            let _ = crate::executor::time::timeout(COMMAND_TIMEOUT, ext_task).await;
+            let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, hub_task).await;
+            let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, ext_task).await;
             return Err(error);
         }
 
@@ -193,7 +193,7 @@ impl DaemonPlugins {
             let init_bundled = bundled_dirs.clone();
             let init_user = user_dirs.clone();
             let init_state = user_dir.clone();
-            let (init_errors, initial_fp) = crate::executor::blocking(move || {
+            let (init_errors, initial_fp) = crate::runtime::executor::blocking(move || {
                 let errors = init_supervisor
                     .lock()
                     .unwrap()
@@ -263,7 +263,7 @@ impl DaemonPlugins {
             }
             drop(reconcile_stop_tx);
             let _ = reconcile_task.await;
-            let _ = crate::executor::blocking(move || {
+            let _ = crate::runtime::executor::blocking(move || {
                 retire_and_shutdown(&ext_handle, &supervisor, DEFAULT_GRACEFUL_STOP_TIMEOUT);
             })
             .await;
@@ -282,7 +282,7 @@ impl DaemonPlugins {
         self.hub_stop.close();
         self.ext_stop.close();
         for task in self.tasks {
-            let _ = crate::executor::time::timeout(COMMAND_TIMEOUT, task).await;
+            let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, task).await;
         }
     }
 }
@@ -329,29 +329,33 @@ impl ExtensionHostMediator for DaemonMediator {
         &self,
         req: WorkspaceReadFileRequest,
     ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
-        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspace_io::read_workspace_file(&root, &req)
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::read_workspace_file(&root, &req)
     }
 
     fn workspace_list_dir(
         &self,
         req: WorkspaceListDirRequest,
     ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
-        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspace_io::list_workspace_dir(&root, &req)
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::list_workspace_dir(&root, &req)
     }
 
     fn workspace_git_query(
         &self,
         req: WorkspaceGitQueryRequest,
     ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
-        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspace_io::query_workspace_git(&root, &req)
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::query_workspace_git(&root, &req)
     }
 
     fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
-        let root = crate::workspace_io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::scm_pr::query_scm_pr(&root, &req)
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::scm_pr::query_scm_pr(&root, &req)
     }
 }
 
@@ -370,7 +374,7 @@ mod tests {
     use corvid_protocol::unix::RuntimeDir;
 
     use super::*;
-    use crate::metadata;
+    use crate::sync::metadata;
     use corvid_extension_host::PluginStoreState;
 
     #[compio::test]
@@ -471,7 +475,7 @@ mod tests {
                 initial_pid = Some(pid);
                 break;
             }
-            crate::executor::time::sleep(Duration::from_millis(25)).await;
+            crate::runtime::executor::time::sleep(Duration::from_millis(25)).await;
         }
         let first_pid = initial_pid.expect("remote plugin should spawn");
         assert!(!local_marker.exists(), "local-only plugin must not spawn");
@@ -494,7 +498,7 @@ mod tests {
                 stopped = true;
                 break;
             }
-            crate::executor::time::sleep(Duration::from_millis(40)).await;
+            crate::runtime::executor::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(stopped, "disabled remote plugin should be stopped");
 
@@ -511,7 +515,7 @@ mod tests {
                 second_pid = Some(pid);
                 break;
             }
-            crate::executor::time::sleep(Duration::from_millis(40)).await;
+            crate::runtime::executor::time::sleep(Duration::from_millis(40)).await;
         }
         let restarted_pid = second_pid.expect("re-enabled remote plugin should spawn");
         assert_ne!(restarted_pid, first_pid);
@@ -606,7 +610,7 @@ mod tests {
                 first_pid = Some(pid);
                 break;
             }
-            crate::executor::time::sleep(Duration::from_millis(25)).await;
+            crate::runtime::executor::time::sleep(Duration::from_millis(25)).await;
         }
         let first_pid = first_pid.expect("initial build-1 worker should spawn");
 
@@ -623,7 +627,7 @@ mod tests {
                 second_pid = Some(pid);
                 break;
             }
-            crate::executor::time::sleep(Duration::from_millis(30)).await;
+            crate::runtime::executor::time::sleep(Duration::from_millis(30)).await;
         }
         let second_pid = second_pid.expect("reconcile loop should restart worker with build-2");
         assert_ne!(second_pid, first_pid);

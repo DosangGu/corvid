@@ -24,7 +24,7 @@ pub(in crate::terminal) struct Client {
     pub(in crate::terminal) host_pid: Option<u32>,
     #[cfg(windows)]
     #[allow(dead_code)]
-    pub(in crate::terminal) process_key: Option<crate::native_process::ProcessKey>,
+    pub(in crate::terminal) process_key: Option<crate::process::ProcessKey>,
     pub(in crate::terminal) host_version: Option<String>,
     #[cfg_attr(windows, allow(dead_code))]
     host_capabilities: Vec<String>,
@@ -83,9 +83,9 @@ fn retire_host_copies(root: &Path) -> Result<()> {
     if !pending.is_empty() {
         // The daemon instance lock protects enumeration. Retry only these old UUIDs,
         // so newly created host images remain available for future pane creation.
-        crate::executor::spawn(async move {
+        crate::runtime::executor::spawn(async move {
             while !pending.is_empty() {
-                crate::executor::time::sleep(std::time::Duration::from_secs(15)).await;
+                crate::runtime::executor::time::sleep(std::time::Duration::from_secs(15)).await;
                 pending.retain(|path| match std::fs::remove_file(path) {
                     Ok(()) => false,
                     Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -259,7 +259,7 @@ impl Client {
         }
         #[cfg(windows)]
         if let Some((pid, created)) = response.pid.zip(response.process_created) {
-            client.process_key = Some(crate::native_process::ProcessKey { pid, created });
+            client.process_key = Some(crate::process::ProcessKey { pid, created });
         }
         client.host_version = (!response.host_version.is_empty()).then_some(response.host_version);
         client.host_capabilities = response.host_capabilities;

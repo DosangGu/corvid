@@ -159,7 +159,7 @@ pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> 
         let runtime = RuntimeDir::create(&path)?;
         let instance = runtime.lock_instance()?;
         dir_guard.arm();
-        let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
+        let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost).await?;
         bootstrap.write_all(b"READY")?;
         bootstrap.flush()?;
         drop(bootstrap);
@@ -176,7 +176,7 @@ async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -
     let runtime = RuntimeDir::create(path)?;
     let instance = runtime.lock_instance()?;
     dir_guard.arm();
-    let listener = crate::platform::bind(&instance, SocketRole::TerminalHost).await?;
+    let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost).await?;
     let mut host = Host::new(path, id, command, size)?;
     let result = serve_unix_loop(&listener, &mut host).await;
     dir_guard.set_armed(!host.retain && !host.commit_exit);
@@ -184,7 +184,10 @@ async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn serve_unix_loop(listener: &crate::platform::Listener<'_>, host: &mut Host) -> Result<()> {
+async fn serve_unix_loop(
+    listener: &crate::runtime::platform::Listener<'_>,
+    host: &mut Host,
+) -> Result<()> {
     loop {
         let stream = host
             .wait(async {
@@ -211,7 +214,7 @@ async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -
     let runtime = StateDirectory::create_all(path)?;
     let _instance = runtime.lock_instance()?;
     dir_guard.arm();
-    let listener = crate::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
+    let listener = crate::runtime::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
     let mut host = Host::new(path, id, command, size)?;
     let result = loop {
         let stream = match host.wait(listener.accept()).await {
@@ -313,7 +316,7 @@ impl Host {
         }
     }
 
-    async fn attached(&mut self, mut stream: crate::platform::Stream) -> Result<bool> {
+    async fn attached(&mut self, mut stream: crate::runtime::platform::Stream) -> Result<bool> {
         let greeting: Request = host_timeout(COMMAND_TIMEOUT, read_message(&mut stream)).await??;
         if !(greeting.operation == Operation::Hello as i32
             && greeting.version == VERSION

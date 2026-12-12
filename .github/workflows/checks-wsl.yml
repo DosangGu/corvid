@@ -9,7 +9,7 @@ on:
       - '.github/actions/rust-cache/**'
       - 'deploy/test_wsl.py'
       - 'crates/corvid-client/src/endpoint/**'
-      - 'crates/corvid-desktop/src/terminal_session/wsl_test.rs'
+      - 'crates/corvid-desktop/src/terminal/session/tests/wsl.rs'
   workflow_dispatch:
   workflow_call:
     inputs:

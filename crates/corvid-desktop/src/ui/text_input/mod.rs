@@ -9,7 +9,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgb, size,
 };
 
-use crate::appearance::{Appearance, ui_px};
+use crate::config::appearance::{Appearance, ui_px};
 
 pub mod buffer;
 
@@ -213,7 +213,7 @@ impl TextInput {
         if self.options.read_only || self.buffer.is_composing() {
             return;
         }
-        let key = crate::shortcuts::key(&event.keystroke);
+        let key = crate::config::shortcuts::key(&event.keystroke);
         let mods = &event.keystroke.modifiers;
         let primary = (mods.control || (cfg!(target_os = "macos") && mods.platform)) && !mods.alt;
 
