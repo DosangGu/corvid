@@ -110,12 +110,17 @@ def relay_exchange(ssh, command, schema, payloads, relay=("control", "--stdio"))
     return replies
 
 
+def client_version(command):
+    return subprocess.check_output([command[0], "--version"], text=True).strip().split()[-1]
+
+
 def check_control(ssh, command, schema):
     identity = subprocess.check_output([*command, "control", "host"], text=True)
     fields = dict(line.split("=", 1) for line in identity.splitlines())
+    version = json.dumps(client_version(command))
     greeting = (
         'protocol_major: 1 request_id: "hello" '
-        'hello { controller_id: "ssh-fixture" supported_major_versions: 1 }'
+        f'hello {{ controller_id: "ssh-fixture" supported_major_versions: 1 client_version: {version} }}'
     )
     scope = f'protocol_major: 1 host_id: "{fields["host_id"]}" server_epoch: "{fields["server_epoch"]}"'
     host = f'{scope} request_id: "host" get_host {{}}'
@@ -132,9 +137,10 @@ def check_workspace_directories(ssh, command, schema, directory):
     (directory / "project folder").mkdir()
     identity = subprocess.check_output([*command, "control", "host"], text=True)
     fields = dict(line.split("=", 1) for line in identity.splitlines())
+    version = json.dumps(client_version(command))
     greeting = (
         'protocol_major: 1 request_id: "hello" '
-        'hello { supported_major_versions: 1 required_capabilities: "workspace.directory.v1" }'
+        f'hello {{ supported_major_versions: 1 client_version: {version} }}'
     )
     prefix = json.dumps(str(directory / "project"))
     lookup = (
