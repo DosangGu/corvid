@@ -1,6 +1,5 @@
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, ensure};
 use corvid_protocol::ProtocolFault;
@@ -60,17 +59,6 @@ pub(super) fn validate_staged_binary(
     Ok(())
 }
 
-pub(super) fn validated_legacy_binary_in(
-    legacy_root: &Path,
-    file_name: &str,
-    open_private_dir: impl FnOnce(&Path) -> Result<()>,
-) -> Option<PathBuf> {
-    open_private_dir(legacy_root).ok()?;
-    let candidate = legacy_root.join(file_name);
-    let meta = fs::symlink_metadata(&candidate).ok()?;
-    (meta.is_file() && !meta.file_type().is_symlink()).then_some(candidate)
-}
-
 pub(super) trait ManagedUpgradeOps {
     fn stop_for_upgrade(
         &mut self,
@@ -114,14 +102,10 @@ pub(super) async fn run_managed_upgrade<O: ManagedUpgradeOps>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use anyhow::{Result, bail};
     use uuid::Uuid;
 
-    use super::{
-        ManagedUpgradeOps, run_managed_upgrade, validate_staged_binary, validated_legacy_binary_in,
-    };
+    use super::{ManagedUpgradeOps, run_managed_upgrade, validate_staged_binary};
     use crate::UpgradeTarget;
 
     #[derive(Default)]
@@ -236,23 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_staged_and_legacy_binary_checks_paths() {
+    fn validate_staged_binary_checks_paths() {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join(".corvidd.123");
         assert!(validate_staged_binary(&staged, dir.path(), ".corvidd.").is_ok());
         assert!(
             validate_staged_binary(&dir.path().join("corvidd"), dir.path(), ".corvidd.").is_err()
-        );
-
-        let legacy = dir.path().join("corvid");
-        std::fs::write(&legacy, b"bin").unwrap();
-        assert_eq!(
-            validated_legacy_binary_in(dir.path(), "corvid", |_| Ok(())),
-            Some(legacy)
-        );
-        assert_eq!(
-            validated_legacy_binary_in(dir.path(), "corvid", |_| bail!("bad perms")),
-            None::<PathBuf>
         );
     }
 }

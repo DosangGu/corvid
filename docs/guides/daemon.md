@@ -348,9 +348,8 @@ run history in `state.json`. It publishes changes to a separate writer and
 debounces disk writes by one second. The archive retains up to 128 runs and
 keeps current top-level running agents ahead of older records when evicting.
 The state directory lock allows one writer. A successful save retains the preceding
-valid state in `state.json.bak`. Startup upgrades validated schema 1 through 4 files
-to schema 5 and keeps the original as the backup. Schema 1 starts with an empty
-archive. Schema 3 adds a process-directory observation source. Schema 4 stores
+valid state in `state.json.bak`. Startup upgrades validated schema 4 files
+to schema 5 and keeps the original as the backup. Schema 4 stores
 optional manual tab names and accepts older files containing pane name overrides.
 Schema 5 adds a bounded pane-to-conversation map with the provider, exact session ID,
 verified directory, and eligibility for explicit resume. Older files start with an
@@ -467,7 +466,7 @@ service manager and provisions the private socket directory. Install the binary
 and unit on the execution host.
 
 ```sh
-cargo install --locked --path crates/corvid-tui --root "$HOME/.local"
+cargo install --locked --path crates/corvid-daemon --root "$HOME/.local"
 install -Dm644 deploy/systemd/corvid.service "$HOME/.config/systemd/user/corvid.service"
 systemctl --user daemon-reload
 systemctl --user enable --now corvid.service

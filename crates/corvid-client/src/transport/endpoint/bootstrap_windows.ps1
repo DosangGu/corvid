@@ -39,9 +39,7 @@ $v=[IO.Path]::GetFileName($d);if($v -cnotmatch $svRe){continue};Private $d $T
 $td=Join-Path $d $t;if(!(Exists $td)){continue};Private $td $T
 $e=Join-Path $td 'corvidd.exe';if(!(Exists $e)){continue};Private $e $F
 if(SemVerGt $v $bv){$bv=$v;$be=$e}}
-if($be){return $be}}
-$d=Join-Path $base 'Corvid-SSH';if(!(Exists $d)){return};Private $d $T
-$e=Join-Path $d 'corvid.exe';if(!(Exists $e)){return};Private $e $F;$e}
+if($be){return $be}}}
 function RunDaemon($exe,$arguments){
 if(!$exe){[Console]::Error.WriteLine('corvid: not found');exit 127}
 $s=[Diagnostics.ProcessStartInfo]::new($exe,$arguments);$s.UseShellExecute=$F

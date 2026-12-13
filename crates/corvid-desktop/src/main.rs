@@ -67,23 +67,9 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let options = Options::parse();
     #[cfg(target_os = "macos")]
-    let ready_directory = {
-        // Published updaters start the replacement executable directly. Become
-        // the background helper before initializing AppKit on that first upgrade.
-        if options.update_ready_directory.is_some()
-            && let Some(helper) = corvid_update::macos::relaunch_helper(&std::env::current_exe()?)
-        {
-            use anyhow::Context;
-            use std::os::unix::process::CommandExt;
-            let error = std::process::Command::new(helper)
-                .args(std::env::args_os().skip(1))
-                .exec();
-            return Err(error).context("starting the macOS relaunch helper");
-        }
-        options
-            .window_ready_directory
-            .or(options.update_ready_directory)
-    };
+    let ready_directory = options
+        .window_ready_directory
+        .or(options.update_ready_directory);
     #[cfg(not(target_os = "macos"))]
     let ready_directory = options.update_ready_directory;
 

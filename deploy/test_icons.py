@@ -72,7 +72,7 @@ def desktop_packages():
                     target.replace("-linux-gnu", "-linux-musl")
                 ], linux_runtime=runtimes[package.LINUX], windows_runtime=runtimes[package.WINDOWS],
                 linux_arm64_runtime=runtimes[package.LINUX_ARM64], windows_arm64_runtime=runtimes[package.WINDOWS_ARM64],
-                macos_runtime=runtimes[package.MACOS], build=build, output=output, without_agent_deck=False,
+                macos_runtime=runtimes[package.MACOS], build=build, output=output,
             )
             with patch.object(package, "identity", return_value=(version, revision)):
                 package.package(args)

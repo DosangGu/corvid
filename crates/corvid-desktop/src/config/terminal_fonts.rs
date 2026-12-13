@@ -85,62 +85,22 @@ impl TerminalFonts {
         &self.available
     }
 
-    #[allow(dead_code)]
-    pub fn select(&mut self, family: Option<SharedString>) -> Result<()> {
-        if self.selected == family {
-            return Ok(());
-        }
-        ensure!(
-            family
-                .as_ref()
-                .is_none_or(|name| self.available.contains(name)),
-            "The selected terminal font is unavailable."
-        );
-        let font_family = family.as_ref().map(ToString::to_string);
-        self.store.update(|preferences| {
-            preferences.font_family = font_family;
-        })?;
-        self.selected = family;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn allows_clipboard_write(&self) -> bool {
-        let allowed = self.store.allows_clipboard_write();
-        self.allow_clipboard_write.store(allowed, Ordering::Release);
-        allowed
-    }
-
-    #[allow(dead_code)]
-    pub fn set_clipboard_write(&mut self, allowed: bool) -> Result<()> {
-        self.store.update(|preferences| {
-            preferences.allow_clipboard_write = allowed;
-        })?;
-        self.allow_clipboard_write.store(allowed, Ordering::Release);
-        Ok(())
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn allows_clipboard_write_cached(&self) -> bool {
         self.allow_clipboard_write.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn store(&self) -> PreferencesStore {
         self.store.clone()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sync_clipboard_write_cache(&self, allowed: bool) {
         self.allow_clipboard_write.store(allowed, Ordering::Release);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn apply_clipboard_write_local(&mut self, allowed: bool) -> bool {
         self.allow_clipboard_write.swap(allowed, Ordering::AcqRel)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn apply_font_local(
         &mut self,
         family: Option<SharedString>,
@@ -154,7 +114,6 @@ impl TerminalFonts {
         Ok(std::mem::replace(&mut self.selected, family))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_font_async(family: Option<SharedString>, window: &mut Window, cx: &mut App) {
         let font_family = family.as_ref().map(ToString::to_string);
         let (prev, store, write_lock, generation) = {
@@ -222,7 +181,6 @@ impl TerminalFonts {
         .detach();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_clipboard_write_async(allowed: bool, window: &mut Window, cx: &mut App) {
         let (prev, store, write_lock, generation) = {
             let fonts = cx.global_mut::<Self>();
@@ -308,22 +266,30 @@ mod tests {
             font_generation: 0,
             clipboard_generation: 0,
         };
-        assert!(fonts.select(Some("Unavailable".into())).is_err());
+        assert!(fonts.apply_font_local(Some("Unavailable".into())).is_err());
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
 
-        assert!(store.load()?.allow_clipboard_write);
-        fonts.set_clipboard_write(false)?;
+        assert!(store.allows_clipboard_write());
+        store.update(|preferences| preferences.allow_clipboard_write = false)?;
+        fonts.sync_clipboard_write_cache(store.allows_clipboard_write());
+        assert!(!fonts.allows_clipboard_write_cached());
 
-        fonts.select(Some("Other Mono".into()))?;
+        assert!(fonts.apply_font_local(Some("Other Mono".into()))?.is_none());
+        store.update(|preferences| preferences.font_family = Some("Other Mono".into()))?;
         assert_eq!(fonts.current().as_str(), "Other Mono");
         assert_eq!(store.load()?.font_family.as_deref(), Some("Other Mono"));
 
-        fonts.select(None)?;
+        assert_eq!(
+            fonts.apply_font_local(None)?,
+            Some(SharedString::from("Other Mono"))
+        );
+        store.update(|preferences| preferences.font_family = None)?;
         assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
         let saved = store.load()?;
         assert!(saved.font_family.is_none());
         assert!(!saved.allow_clipboard_write);
-        fonts.set_clipboard_write(true)?;
+        fonts.apply_clipboard_write_local(true);
+        store.update(|preferences| preferences.allow_clipboard_write = true)?;
         assert!(store.load()?.allow_clipboard_write);
         Ok(())
     }
@@ -356,16 +322,25 @@ mod tests {
             clipboard_generation: 0,
         };
 
-        process_a.set_clipboard_write(false)?;
-        assert!(!process_b.allows_clipboard_write());
+        process_a.apply_clipboard_write_local(false);
+        process_a
+            .store()
+            .update(|preferences| preferences.allow_clipboard_write = false)?;
+        assert!(!process_b.store().allows_clipboard_write());
 
-        process_b.select(Some("Other Mono".into()))?;
+        process_b.apply_font_local(Some("Other Mono".into()))?;
+        process_b
+            .store()
+            .update(|preferences| preferences.font_family = Some("Other Mono".into()))?;
         let saved = store.load()?;
         assert_eq!(saved.font_family.as_deref(), Some("Other Mono"));
         assert!(!saved.allow_clipboard_write);
 
-        process_a.set_clipboard_write(true)?;
-        assert!(process_b.allows_clipboard_write());
+        process_a.apply_clipboard_write_local(true);
+        process_a
+            .store()
+            .update(|preferences| preferences.allow_clipboard_write = true)?;
+        assert!(process_b.store().allows_clipboard_write());
         Ok(())
     }
 

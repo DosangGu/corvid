@@ -684,11 +684,14 @@ async fn managed_upgrade_replaces_the_windows_image_after_terminal_handoff() -> 
         .join(env!("CARGO_PKG_VERSION"))
         .join(target);
     let installation = StateDirectory::create_all(&root)?;
-    let legacy_root = fixture.path().join("Corvid-SSH");
-    let legacy_dir = StateDirectory::create_all(&legacy_root)?;
+    let previous_root = fixture
+        .path()
+        .join("Corvid/daemon/daemon-bin/0.16.0")
+        .join(target);
+    let previous_dir = StateDirectory::create_all(&previous_root)?;
     let staged = root.join(".corvidd-update.exe");
     let mut image = std::fs::read(Path::new(CORVID).with_file_name("corvidd.exe"))?;
-    legacy_dir.replace_private_file("corvid.exe", &image)?;
+    previous_dir.replace_private_file("corvidd.exe", &image)?;
     image.extend_from_slice(b"staged release");
     installation.replace_private_file(".corvidd-update.exe", &image)?;
     let upgrade = || {
@@ -704,11 +707,11 @@ async fn managed_upgrade_replaces_the_windows_image_after_terminal_handoff() -> 
     let refused = upgrade()?;
     assert!(!refused.status.success());
     assert!(!root.join("corvidd.exe").exists());
-    assert!(legacy_root.join("corvid.exe").exists());
+    assert!(previous_root.join("corvidd.exe").exists());
 
     drop(instance);
     let state = fixture.path().join("custom-state");
-    let started = Command::new(legacy_root.join("corvid.exe"))
+    let started = Command::new(previous_root.join("corvidd.exe"))
         .env("LOCALAPPDATA", fixture.path())
         .arg("--runtime-dir")
         .arg(&runtime)
@@ -740,7 +743,6 @@ async fn managed_upgrade_replaces_the_windows_image_after_terminal_handoff() -> 
     drop(old_daemon);
     drop(first);
     assert_eq!(std::fs::read(root.join("corvidd.exe"))?, image);
-    assert!(!legacy_root.join("corvid.exe").exists());
     assert_eq!(terminal_id(&runtime).await?, original_terminal);
     let new_host = corvid_client::host(&runtime).await?;
     assert_eq!(new_host.host_id, old_host.host_id);

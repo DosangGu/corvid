@@ -1,10 +1,4 @@
 use super::*;
-use std::fs;
-
-fn write_file(path: &Path, contents: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, contents).unwrap();
-}
 
 #[test]
 fn derives_paths_from_the_layout_and_executable_platform() {
@@ -48,43 +42,5 @@ fn derives_paths_from_the_layout_and_executable_platform() {
                 root.join(resources).join("daemon").join(target)
             );
         }
-    }
-}
-
-#[test]
-fn macos_startup_keeps_the_nested_helper_path_relative_to_the_version() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("Managed Corvid");
-    let helper = Path::new(
-        "Corvid.app/Contents/Helpers/Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck",
-    );
-    let running = root.join("versions/0.2.0").join(helper);
-    write_file(&running, "");
-    assert_eq!(unix_startup_executable(&running), running);
-
-    write_file(
-        &root.join("install.json"),
-        r#"{"schema_version":1,"product":"desktop"}"#,
-    );
-    let active = root.join("current").join(helper);
-    assert_eq!(unix_startup_executable(&running), active);
-    assert_eq!(unix_startup_executable(&active), active);
-
-    #[cfg(unix)]
-    {
-        let pointer = root.join("current");
-        std::os::unix::fs::symlink("versions/0.2.0", &pointer).unwrap();
-        assert_eq!(
-            active.canonicalize().unwrap(),
-            running.canonicalize().unwrap()
-        );
-        let updated = root.join("versions/0.2.1").join(helper);
-        write_file(&updated, "");
-        fs::remove_file(&pointer).unwrap();
-        std::os::unix::fs::symlink("versions/0.2.1", &pointer).unwrap();
-        assert_eq!(
-            active.canonicalize().unwrap(),
-            updated.canonicalize().unwrap()
-        );
     }
 }

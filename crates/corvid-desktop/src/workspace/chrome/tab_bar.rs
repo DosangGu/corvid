@@ -7,7 +7,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use super::super::{MUTED, NAVIGATION_HIGHLIGHT, PANEL, TEXT, WorkspaceView, ui_px};
+use super::super::{Appearance, ThemePalette, WorkspaceView, ui_px};
 #[cfg(windows)]
 use super::window_controls::window_drag_region;
 #[cfg(target_os = "macos")]
@@ -62,15 +62,16 @@ pub(in crate::workspace) struct TabDrag {
 struct TabDragPreview(String);
 
 impl Render for TabDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Appearance>().palette();
         div().pt(ui_px(24.)).child(
             div()
                 .rounded_md()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme.panel))
                 .px(ui_px(8.))
                 .py(ui_px(3.))
                 .text_size(ui_px(12.))
-                .text_color(rgb(TEXT))
+                .text_color(rgb(theme.text))
                 .max_w(ui_px(240.))
                 .truncate()
                 .child(self.0.clone()),
@@ -95,6 +96,7 @@ pub(in crate::workspace) fn drop_zones(
     tab: &str,
     cx: &Context<WorkspaceView>,
 ) -> [Div; 2] {
+    let highlight = cx.global::<Appearance>().palette().navigation_highlight;
     [Direction::Left, Direction::Right].map(|side| {
         let workspace = workspace.to_owned();
         let target = tab.to_owned();
@@ -119,7 +121,7 @@ pub(in crate::workspace) fn drop_zones(
                         && drag.tab != target
                 })
             })
-            .drag_over::<TabDrag>(|style, _, _, _| style.border_color(rgb(NAVIGATION_HIGHLIGHT)))
+            .drag_over::<TabDrag>(move |style, _, _, _| style.border_color(rgb(highlight)))
             .on_drop(cx.listener(move |view, drag: &TabDrag, _, _| {
                 if let Some(session) = &view.session {
                     session.reorder_tab(
@@ -156,6 +158,7 @@ impl TabBar {
     pub(in crate::workspace) fn render<'a>(
         &self,
         tabs: impl Iterator<Item = (&'a str, Stateful<Div>)>,
+        theme: ThemePalette,
     ) -> Div {
         let mut reveal_index = None;
         let selected = self
@@ -236,15 +239,15 @@ impl TabBar {
                 }
             })
             .when_some(shown.buttons(), |row, (left, _)| {
-                row.child(self.arrow(Direction::Left, left))
+                row.child(self.arrow(Direction::Left, left, theme))
             })
             .child(strip)
             .when_some(shown.buttons(), |row, (_, right)| {
-                row.child(self.arrow(Direction::Right, right))
+                row.child(self.arrow(Direction::Right, right, theme))
             })
     }
 
-    fn arrow(&self, direction: Direction, enabled: bool) -> Stateful<Div> {
+    fn arrow(&self, direction: Direction, enabled: bool, theme: ThemePalette) -> Stateful<Div> {
         let (id, label) = match direction {
             Direction::Left => ("scroll-tabs-left", "‹"),
             Direction::Right => ("scroll-tabs-right", "›"),
@@ -257,8 +260,8 @@ impl TabBar {
             .w(ui_px(26.))
             .py(ui_px(5.))
             .rounded_md()
-            .bg(rgb(PANEL))
-            .text_color(rgb(MUTED))
+            .bg(rgb(theme.panel))
+            .text_color(rgb(theme.muted))
             .text_size(ui_px(17.))
             .text_center()
             .child(label)
@@ -266,7 +269,7 @@ impl TabBar {
             .when(enabled, |arrow| {
                 arrow
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .hover(move |style| style.text_color(rgb(theme.text)))
                     .on_click(move |_, window, _| {
                         let viewport = scroll.bounds();
                         let offset = scroll.offset().x;

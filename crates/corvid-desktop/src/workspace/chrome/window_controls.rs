@@ -3,7 +3,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use super::{BORDER, PANEL, TEXT};
+use super::ThemePalette;
 
 pub(in crate::workspace) fn caption_spacer() -> Div {
     window_drag_region(div().w(px(64.)).flex_none().h_full())
@@ -16,7 +16,7 @@ pub(in crate::workspace) fn window_drag_region(region: Div) -> Div {
         .block_mouse_except_scroll()
 }
 
-pub(in crate::workspace) fn render(window: &Window) -> Deferred {
+pub(in crate::workspace) fn render(window: &Window, theme: ThemePalette) -> Deferred {
     let maximize = if window.is_maximized() {
         CaptionButton::Restore
     } else {
@@ -28,11 +28,11 @@ pub(in crate::workspace) fn render(window: &Window) -> Deferred {
             .flex()
             .flex_none()
             .h_full()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .occlude()
-            .child(CaptionButton::Minimize.render())
-            .child(maximize.render())
-            .child(CaptionButton::Close.render()),
+            .child(CaptionButton::Minimize.render(theme))
+            .child(maximize.render(theme))
+            .child(CaptionButton::Close.render(theme)),
     )
 }
 
@@ -45,12 +45,20 @@ enum CaptionButton {
 }
 
 impl CaptionButton {
-    fn render(self) -> Stateful<Div> {
+    fn render(self, theme: ThemePalette) -> Stateful<Div> {
         let (id, area, hover, pressed) = match self {
-            Self::Minimize => ("minimize-window", WindowControlArea::Min, BORDER, 0x414754),
-            Self::Maximize | Self::Restore => {
-                ("maximize-window", WindowControlArea::Max, BORDER, 0x414754)
-            }
+            Self::Minimize => (
+                "minimize-window",
+                WindowControlArea::Min,
+                theme.border,
+                0x414754,
+            ),
+            Self::Maximize | Self::Restore => (
+                "maximize-window",
+                WindowControlArea::Max,
+                theme.border,
+                0x414754,
+            ),
             Self::Close => ("close-window", WindowControlArea::Close, 0xb83243, 0x962938),
         };
         // GPUI dispatches these non-client controls through Windows, including WM_CLOSE.
@@ -103,7 +111,7 @@ impl CaptionButton {
                             }
                         }
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, rgb(TEXT));
+                            window.paint_path(path, rgb(theme.text));
                         }
                     },
                 )

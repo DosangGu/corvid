@@ -557,8 +557,12 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         .join(env!("CARGO_PKG_VERSION"))
         .join(target);
     std::fs::create_dir_all(&install_dir).unwrap();
+    let previous_dir = state_root.join("daemon-bin").join("0.0.1").join(target);
+    std::fs::create_dir_all(&previous_dir).unwrap();
     for dir in [
         state_root.join("daemon-bin"),
+        state_root.join("daemon-bin").join("0.0.1"),
+        previous_dir.clone(),
         state_root
             .join("daemon-bin")
             .join(env!("CARGO_PKG_VERSION")),
@@ -566,13 +570,10 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     ] {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let legacy_dir = home.join(".corvid");
-    std::fs::create_dir(&legacy_dir).unwrap();
-    std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let legacy = legacy_dir.join("corvid");
+    let previous_bin = previous_dir.join("corvidd");
     let previous = b"#!/bin/sh\nprintf 'corvid 0.0.1\\n'\n";
-    std::fs::write(&legacy, previous).unwrap();
-    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&previous_bin, previous).unwrap();
+    std::fs::set_permissions(&previous_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let installed = install_dir.join("corvidd");
     let staged = install_dir.join(".corvidd.upgrade");
@@ -609,7 +610,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     };
     let output = upgrade(Uuid::new_v4().to_string()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("HostMismatch:"));
-    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert_eq!(std::fs::read(&previous_bin).unwrap(), previous);
     assert!(!installed.exists());
 
     let mut client = Tui::attach(&runtime, Some(vec![b"/bin/sh".to_vec()])).await;
@@ -664,7 +665,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     assert!(matches!(client.next_body(&mut output).await, Body::Pong(_)));
     let busy = upgrade(original.host_id.clone()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&busy.stderr).contains("InputBusy:"));
-    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert_eq!(std::fs::read(&previous_bin).unwrap(), previous);
     assert!(!installed.exists());
     end_paste(&mut client).await;
     client.send(Body::Ping(Ping {})).await;
@@ -678,7 +679,6 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         String::from_utf8_lossy(&updated.stderr)
     );
     assert!(installed.is_file());
-    assert!(!legacy.exists());
     drop(client);
     let mut client = Tui::attach(&runtime, None).await;
     assert_eq!(client.route.terminal_id, terminal_id);
@@ -1460,26 +1460,20 @@ async fn layout_recovery_preserves_evidence_and_future_schema() {
     first.kill().unwrap();
     first.status().await.unwrap();
 
-    let mut current: serde_json::Value =
+    let mut schema4: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
-    let legacy_layout = serde_json::json!({
-        "schema_version": 1,
-        "layout": current["layout"],
-    });
-    current["schema_version"] = serde_json::json!(2);
-    for legacy in [legacy_layout, current] {
-        let bytes = serde_json::to_vec(&legacy).unwrap();
-        std::fs::write(&primary, &bytes).unwrap();
-        let mut migrated = daemon(&runtime, &state).await;
-        assert_eq!(control(&runtime, "workspaces").await, original);
-        let updated: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
-        assert_eq!(updated["schema_version"], 5);
-        assert!(updated.get("history").is_none());
-        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-        migrated.kill().unwrap();
-        migrated.status().await.unwrap();
-    }
+    schema4["schema_version"] = serde_json::json!(4);
+    let bytes = serde_json::to_vec(&schema4).unwrap();
+    std::fs::write(&primary, &bytes).unwrap();
+    let mut migrated = daemon(&runtime, &state).await;
+    assert_eq!(control(&runtime, "workspaces").await, original);
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
+    assert_eq!(updated["schema_version"], 5);
+    assert!(updated.get("history").is_none());
+    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+    migrated.kill().unwrap();
+    migrated.status().await.unwrap();
 
     std::fs::copy(&primary, &backup).unwrap();
     std::fs::write(&primary, b"{damaged").unwrap();
@@ -2417,7 +2411,7 @@ impl PressureLayout {
             right_tabs.push(pressure_tab(&padding, &right.workspace_id).1);
         }
 
-        let layout = serde_json::json!({"schema_version": 1, "layout": {"workspaces": [
+        let layout = serde_json::json!({"schema_version": 5, "layout": {"workspaces": [
             {"id": left.workspace_id, "label": "Left", "tabs": left_tabs},
             {"id": right.workspace_id, "label": "Right", "tabs": right_tabs},
             {"id": flood.workspace_id, "label": "Flood", "tabs": [flood_tab]},
@@ -2543,7 +2537,7 @@ fn pressure_tab(label: &str, workspace: &str) -> (ViewSelection, serde_json::Val
         tab_id: Uuid::new_v4().to_string(),
         pane_id: Uuid::new_v4().to_string(),
     };
-    let tab = serde_json::json!({"id": location.tab_id, "label": label, "root": {
+    let tab = serde_json::json!({"id": location.tab_id, "label": label, "manual_name": label, "root": {
         "kind": "pane", "id": location.pane_id, "last_cwd": null,
     }});
     (location, tab)

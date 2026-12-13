@@ -2,6 +2,7 @@ use super::*;
 
 impl WorkspaceView {
     pub(super) fn terminal_placeholder(&self, ui: Option<&Ui>, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let destination = self.destination.clone().unwrap_or(Destination::Local);
         let changing = self.connecting(ui);
         let message = self
@@ -19,7 +20,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .text_size(ui_px(19.))
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(theme.text))
                     .child(format!("Terminal · {}", destination.label())),
             )
             .when_some(message, |panel, message| {
@@ -28,22 +29,17 @@ impl WorkspaceView {
                         .max_w(ui_px(540.))
                         .text_center()
                         .text_size(ui_px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(message.to_owned()),
                 )
             })
             .when(!changing && !ui.is_some_and(|ui| ui.ssh_offline), |panel| {
                 panel.child(
-                    button(
-                        "open-terminal",
-                        "Open Terminal",
-                        true,
-                        cx.global::<crate::config::appearance::Appearance>()
-                            .palette(),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.switch_to(destination.clone(), AttachTarget::Default, window, cx)
-                    })),
+                    button("open-terminal", "Open Terminal", true, theme).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            view.switch_to(destination.clone(), AttachTarget::Default, window, cx)
+                        },
+                    )),
                 )
             })
     }
@@ -142,6 +138,7 @@ impl WorkspaceView {
                                         header.children(program_status_line(
                                             inventory.program_status(&target),
                                             inventory.pending_input_at(&target),
+                                            theme,
                                         ))
                                     })
                             })
@@ -164,7 +161,7 @@ impl WorkspaceView {
                             }),
                     );
                 if preview_only {
-                    return region.child(self.read_only_pane(pane, ui, live));
+                    return region.child(self.read_only_pane(pane, ui, live, theme));
                 }
                 region
                     .when(active, |region| {
@@ -260,7 +257,7 @@ impl WorkspaceView {
                                     panel.child(
                                         div()
                                             .text_size(ui_px(12.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(theme.muted))
                                             .child(error),
                                     )
                                 })
@@ -307,17 +304,17 @@ impl WorkspaceView {
         }
     }
 
-    fn preview_status(&self, message: &'static str) -> Div {
+    fn preview_status(&self, message: &'static str, theme: ThemePalette) -> Div {
         div()
             .flex()
             .flex_1()
             .items_center()
             .justify_center()
-            .text_color(rgb(MUTED))
+            .text_color(rgb(theme.muted))
             .child(message)
     }
 
-    fn read_only_pane(&self, pane: &str, ui: &Ui, live: bool) -> Div {
+    fn read_only_pane(&self, pane: &str, ui: &Ui, live: bool, theme: ThemePalette) -> Div {
         if let Some(session) = self.session.clone().filter(|_| ui.connected && live) {
             div().flex_1().min_h_0().overflow_hidden().child(preview(
                 session,
@@ -325,7 +322,7 @@ impl WorkspaceView {
                 None,
             ))
         } else {
-            self.preview_status("No running terminal")
+            self.preview_status("No running terminal", theme)
         }
     }
 
@@ -362,6 +359,7 @@ impl WorkspaceView {
             if let [node] = tab.nodes.as_slice()
                 && let Some(Node::PaneId(pane)) = &node.body
             {
+                let theme = cx.global::<Appearance>().palette();
                 let target = ViewSelection {
                     tab_id: tab.tab_id.clone(),
                     pane_id: pane.clone(),
@@ -372,7 +370,7 @@ impl WorkspaceView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(self.read_only_pane(pane, ui, inventory.live(&target)));
+                    .child(self.read_only_pane(pane, ui, inventory.live(&target), theme));
             }
             return self.panes(tab, 0, ui, inventory, &mut 0, cx);
         }
@@ -414,6 +412,7 @@ impl WorkspaceView {
 fn program_status_line(
     status: Option<&corvid_protocol::wire::ProgramStatus>,
     pending_input: bool,
+    theme: ThemePalette,
 ) -> Option<Div> {
     let status = status?;
     let detail = corvid_core::layout::clean_title(&status.detail());
@@ -429,7 +428,7 @@ fn program_status_line(
             .truncate()
             .px(ui_px(8.))
             .py(ui_px(3.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(theme.muted))
             .text_size(ui_px(12.))
             .child(text),
     )

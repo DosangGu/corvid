@@ -505,6 +505,7 @@ impl WorkspaceView {
         } else {
             None
         };
+        let theme = cx.global::<Appearance>().palette();
         div()
             .id("workspace-picker")
             .occlude()
@@ -517,9 +518,9 @@ impl WorkspaceView {
             .p(ui_px(10.))
             .gap(ui_px(5.))
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .when_some(self.switcher.query_input.clone(), |panel, input| {
                 panel.child(div().flex_none().child(input))
             })
@@ -529,7 +530,7 @@ impl WorkspaceView {
                     .px(ui_px(10.))
                     .py(ui_px(4.))
                     .text_size(ui_px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("↑↓ Move   ←→ Expand or collapse   Enter Select   Esc Return"),
             )
             .when_some(note, |panel, note| {
@@ -538,7 +539,7 @@ impl WorkspaceView {
                         .flex_none()
                         .px(ui_px(10.))
                         .text_size(ui_px(12.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(note),
                 )
             })
@@ -566,6 +567,7 @@ impl WorkspaceView {
         can_create: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let theme = cx.global::<Appearance>().palette();
         let machine = matches!(row.key, RowKey::Machine(_));
         let key = row.key.clone();
         let expanded = row.expanded;
@@ -580,10 +582,10 @@ impl WorkspaceView {
             .pr(ui_px(10.))
             .py(ui_px(7.))
             .rounded_md()
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme.text))
             .text_size(ui_px(13.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(ACTIVE_FILL)))
+            .hover(move |style| style.bg(rgb(theme.active_surface)))
             .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
             .when(!row.status.is_empty(), |item| {
                 item.child(
@@ -591,9 +593,9 @@ impl WorkspaceView {
                         .flex_none()
                         .text_size(ui_px(12.))
                         .text_color(rgb(if row.status == "Current" {
-                            ACTIVE
+                            theme.text
                         } else {
-                            MUTED
+                            theme.muted
                         }))
                         .child(row.status),
                 )
@@ -608,11 +610,11 @@ impl WorkspaceView {
             .items_center()
             .rounded_md()
             .bg(rgb(if selected {
-                ACTIVE_FILL
+                theme.active_surface
             } else if machine {
-                BACKGROUND
+                theme.background
             } else {
-                PANEL
+                theme.panel
             }))
             .child(item)
             .when(machine, |row_element| {
@@ -662,12 +664,14 @@ impl WorkspaceView {
                         .px(ui_px(6.))
                         .rounded_md()
                         .text_size(ui_px(15.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child("×");
                     row_element.pr(ui_px(4.)).child(if can_create {
                         disconnect
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                            .hover(move |style| {
+                                style.bg(rgb(theme.border)).text_color(rgb(theme.text))
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.confirm_disconnect_direct(
@@ -684,13 +688,14 @@ impl WorkspaceView {
     }
 
     fn picker_actions(&self, row: Option<&Row>, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let mut actions = div()
             .flex()
             .flex_none()
             .gap(ui_px(6.))
             .pt(ui_px(6.))
             .border_t_1()
-            .border_color(rgb(BORDER));
+            .border_color(rgb(theme.border));
         if let Some(RowKey::Direct(destination)) = row.map(|row| &row.key)
             && self.has_live_direct_session(destination)
         {

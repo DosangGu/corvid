@@ -211,10 +211,8 @@ if [ "$platform:$product" = Darwin:desktop ] &&
         applications=$(cd -- "$applications" && pwd -P)
         app="$applications/Corvid.app"
         if [ -e "$app" ] || [ -L "$app" ]; then
-            if [ ! -L "$app" ] || [ "$(readlink "$app")" != "$install_root/current/Corvid.app" ]; then
-                app="$install_root/Corvid.app"
-                [ ! -e "$app" ] && [ ! -L "$app" ] || fail "Existing $app belongs to another installation"
-            fi
+            app="$install_root/Corvid.app"
+            [ ! -e "$app" ] && [ ! -L "$app" ] || fail "Existing $app belongs to another installation"
         fi
     fi
     "$destination/${payload}corvid" publish-macos-desktop --root "$install_root" --app "$app"
@@ -229,18 +227,6 @@ if [ "$product" = desktop ] && [ -f "$destination/install-desktop.sh" ]; then
     sh "$destination/install-desktop.sh" "$install_root"
 fi
 printf 'Installed Corvid %s (%s).\n' "$release_version" "$product"
-if [ "$platform:$product" = Darwin:desktop ] && ! "$managed_app"; then
-    # Explicit installation roots stay self-contained (CI and portable installs).
-    applications="$install_root"
-    if [ "$install_root" = "$default_root" ]; then applications="$HOME/Applications"; fi
-    mkdir -p "$applications"
-    app="$applications/Corvid.app"
-    if [ ! -e "$app" ] && [ ! -L "$app" ]; then
-        ln -s "$install_root/current/Corvid.app" "$app"
-    elif [ ! -L "$app" ] || [ "$(readlink "$app")" != "$install_root/current/Corvid.app" ]; then
-        printf 'Open the updated app at %s/current/Corvid.app. Existing %s was preserved.\n' "$install_root" "$app"
-    fi
-fi
 if ! "$managed_app"; then
     printf 'CORVID_EXECUTABLE=%s/%scorvid\n' "$destination" "$payload"
 fi

@@ -156,7 +156,9 @@ pub fn publish_managed(root: &Path, app: &Path) -> Result<u32> {
 
     match installed {
         None => rename(&next, app, libc::RENAME_EXCL).context("installing the Corvid app")?,
-        Some(file) if file.is_symlink() => migrate_bundle(root, app, &next)?,
+        Some(file) if file.is_symlink() => {
+            bail!("symlinked Corvid.app is not supported; reinstall Corvid Desktop");
+        }
         Some(_) => exchange_contents(app, &next)?,
     }
     report_managed_app(app)
@@ -165,34 +167,6 @@ pub fn publish_managed(root: &Path, app: &Path) -> Result<u32> {
 fn report_managed_app(app: &Path) -> Result<u32> {
     println!("CORVID_EXECUTABLE={}", app.join(CLI).display());
     Ok(0)
-}
-
-fn migrate_bundle(root: &Path, app: &Path, next: &Path) -> Result<()> {
-    let current = root.join("current").join(BUNDLE);
-    ensure!(
-        fs::read_link(app)? == current,
-        "the existing app link belongs to another installation"
-    );
-    let previous = fs::canonicalize(current)?;
-    ensure!(
-        previous.parent().and_then(Path::parent) == Some(root.join("versions").as_path()),
-        "invalid previous app directory"
-    );
-    verify(&previous)?;
-
-    // Keep the outer directory recognized by the Dock. Put the old Contents back
-    // under its version directory so retirement can still identify running images.
-    exchange_contents(&previous, next)?;
-    if let Err(error) = rename(&previous, app, libc::RENAME_SWAP) {
-        exchange_contents(&previous, next).context("restoring the previous app contents")?;
-        return Err(error).context("moving the bookmarked app to its permanent location");
-    }
-    if let Err(error) = rename(next, &previous, libc::RENAME_SWAP) {
-        rename(app, &previous, libc::RENAME_SWAP).context("restoring the previous app link")?;
-        exchange_contents(&previous, next).context("restoring the previous app contents")?;
-        return Err(error).context("returning the previous executables to their package");
-    }
-    Ok(())
 }
 
 /// Resolve the installer receipt for a stable app. A bundle installed from a

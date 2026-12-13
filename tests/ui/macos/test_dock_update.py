@@ -10,7 +10,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import uuid
@@ -129,57 +128,6 @@ def update(app, release):
     return version
 
 
-def check_managed_update(previous, archive, directory, dock, live_dock):
-    # Lay out the legacy installation directly so the candidate installer always
-    # exercises migration, even when the previous release uses a different installer.
-    user = directory / "managed-home"
-    root = user / "Library/Application Support/Corvid/install/desktop"
-    binaries = user / ".local/bin"
-    applications = user / "Applications"
-    binaries.mkdir(parents=True)
-    applications.mkdir()
-    old_version = previous.name.removeprefix("corvid-desktop-").removesuffix("-aarch64-apple-darwin.tar.gz")
-    old = root / "versions" / old_version
-    old.mkdir(parents=True)
-    with tarfile.open(previous) as package:
-        package.extractall(old, filter="data")
-    (root / "current").symlink_to(Path("versions") / old_version)
-    (root / "install.json").write_text('{"schema_version":1,"product":"desktop"}\n')
-    (root / "bin-dir").write_text(f"{binaries}\n")
-    app = applications / "Corvid.app"
-    app.symlink_to(root / "current/Corvid.app")
-    for binary in ("corvid", "corvid-desktop"):
-        (binaries / binary).symlink_to(root / "current/Corvid.app/Contents/MacOS" / binary)
-
-    bookmark = directory / "managed-bookmark"
-    run(dock, "save-bookmark", app, bookmark)
-    tile_bookmark = directory / "managed-dock-tile"
-    if live_dock:
-        check_dock_tiles(app, dock, tile_bookmark, expected=0)
-    tile = run(dock, "pin", app, tile_bookmark) if live_dock else None
-    try:
-        original_inode = app.stat().st_ino
-        release = release_fixture(archive, directory)
-        version, _, _, environment = release
-        environment["HOME"] = str(user)
-        result = run_update(app, release)
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert not app.is_symlink(), "Desktop must launch from a stable, real app bundle"
-        assert app.stat().st_ino == original_inode, "The legacy app directory identity was lost"
-        assert not old.exists(), "Unused version directories must still be retired"
-        resolved = Path(run(dock, "resolve-bookmark", app, bookmark)).resolve()
-        assert resolved == app, f"Original Dock bookmark points to {resolved}"
-        assert run(app / CLI, "--version") == f"corvid {version}"
-        assert run(binaries / "corvid", "--version") == f"corvid {version}"
-        run("codesign", "--verify", "--deep", "--strict", app)
-        if tile:
-            launch_dock_tile(dock, app, tile_bookmark, tile)
-    finally:
-        if tile:
-            run(dock, "remove", app, tile_bookmark, tile)
-    print("PASS legacy managed Desktop bookmark survives its in-place CLI update")
-
-
 def handoff_with_launch_error(dock, app, *args):
     executable = app / "Contents/MacOS/corvid-desktop"
     held = app.parent / "held-desktop"
@@ -288,12 +236,12 @@ return dockEntries as text
 
 
 def check_relaunch_entries(app, directory, dock, alias, tile):
-    for entry in ("Contents/MacOS/corvid-desktop", "Contents/Helpers/corvid-relaunch"):
-        print(f"Checking pinned Desktop relaunch through {entry}", flush=True)
-        check_running_relaunch(app, directory, dock, alias, entry)
-        run(dock, "resolve", app, alias, tile)
-        check_dock_tiles(app, dock, alias, expected=1)
-        print(f"PASS {entry} restored the pinned Desktop with one Dock item")
+    entry = "Contents/Helpers/corvid-relaunch"
+    print(f"Checking pinned Desktop relaunch through {entry}", flush=True)
+    check_running_relaunch(app, directory, dock, alias, entry)
+    run(dock, "resolve", app, alias, tile)
+    check_dock_tiles(app, dock, alias, expected=1)
+    print(f"PASS {entry} restored the pinned Desktop with one Dock item")
 
 
 def check_pinned_relaunch(binary):
@@ -416,24 +364,15 @@ def check(dmg, archive):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous-dmg", type=Path)
-    parser.add_argument("--previous-archive", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--relaunch-binary", type=Path)
     args = parser.parse_args()
     if args.relaunch_binary:
         check_pinned_relaunch(args.relaunch_binary)
         raise SystemExit(0)
-    if not args.archive or not (args.previous_dmg or args.previous_archive):
-        parser.error("provide --previous-dmg or --previous-archive")
+    if not args.archive or not args.previous_dmg:
+        parser.error("provide --previous-dmg and --archive, or --relaunch-binary")
     archive = args.archive.resolve()
     live_dock = os.environ.get("GITHUB_ACTIONS") == "true"
     with hide_recent_dock_apps() if live_dock else nullcontext():
-        if args.previous_dmg:
-            check(args.previous_dmg.resolve(), archive)
-        if args.previous_archive:
-            test_home = Path.home() if live_dock else None
-            with tempfile.TemporaryDirectory(prefix=".cv-managed-", dir=test_home) as directory:
-                directory = Path(directory).resolve()
-                dock = directory / "dock-test"
-                run("swiftc", Path(__file__).with_name("macos_dock_fixture.swift"), "-o", dock)
-                check_managed_update(args.previous_archive.resolve(), archive, directory, dock, live_dock)
+        check(args.previous_dmg.resolve(), archive)

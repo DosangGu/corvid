@@ -550,9 +550,7 @@ impl WorkspaceView {
                                 }
                                 view.focus_from_deck(window, cx, activation.reply);
                             } else {
-                                let _ = activation.reply.send(Err(
-                                    "The selected Desktop pane changed before it could receive focus.".into(),
-                                ));
+                                activation.reply.finish();
                             }
                         });
                     }

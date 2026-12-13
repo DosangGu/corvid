@@ -15,20 +15,13 @@ use self::process::DaemonProcess;
 use super::state_path;
 use super::upgrade::{
     ManagedUpgradeOps, daemon_needs_upgrade, daemon_ready, run_managed_upgrade,
-    validate_staged_binary, validated_legacy_binary_in, verify_replacement,
+    validate_staged_binary, verify_replacement,
 };
 use crate as corvid_client;
 use crate::UpgradeTarget;
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_POLL: Duration = Duration::from_millis(50);
-
-fn local_app_data() -> Result<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .context("LOCALAPPDATA is unavailable")
-}
 
 pub async fn upgrade(
     runtime: &Path,
@@ -237,15 +230,7 @@ pub async fn upgrade_managed(
     let installation = StateDirectory::open(&install_dir)?;
     let directory = StateDirectory::create_all(runtime)?;
     let _startup = lock_startup(&directory, Instant::now() + COMMAND_TIMEOUT).await?;
-    let legacy_binary = validated_legacy_binary();
-    super::verify_managed_upgrade(
-        runtime,
-        &state_dir,
-        own_version,
-        previous_version,
-        legacy_binary.as_deref(),
-    )
-    .await?;
+    super::verify_managed_upgrade(runtime, &state_dir, own_version, previous_version).await?;
 
     let image = std::fs::read(&staged).context("reading the staged Corvid binary")?;
     let previous =
@@ -266,17 +251,7 @@ pub async fn upgrade_managed(
         ssh,
     };
     run_managed_upgrade(&mut ops, expected_host, &state_dir).await?;
-    if let Some(legacy) = legacy_binary {
-        let _ = std::fs::remove_file(&legacy);
-    }
     Ok(())
-}
-
-fn validated_legacy_binary() -> Option<PathBuf> {
-    let legacy_root = local_app_data().ok()?.join("Corvid-SSH");
-    validated_legacy_binary_in(&legacy_root, "corvid.exe", |dir| {
-        StateDirectory::open(dir).map(|_| ())
-    })
 }
 
 pub async fn ensure(

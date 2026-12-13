@@ -384,7 +384,7 @@ impl Backend {
     pub(super) fn host_version(&self) -> Option<String> {
         match self {
             Self::Local(_) => Some(env!("CARGO_PKG_VERSION").to_owned()),
-            Self::Hosted(client) => client.host_version.clone(),
+            Self::Hosted(client) => Some(client.host_version.clone()),
         }
     }
 

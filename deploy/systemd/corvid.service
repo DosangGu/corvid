@@ -1,9 +1,9 @@
 [Unit]
-Description=Corvid terminal and coding-agent daemon
+Description=Corvid terminal multiplexer daemon
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/corvid daemon
+ExecStart=%h/.local/bin/corvidd
 RuntimeDirectory=corvid
 RuntimeDirectoryMode=0700
 UMask=0077

@@ -117,7 +117,6 @@ fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLay
 
 pub(crate) struct VersionedPackage<'a> {
     pub root: &'a Path,
-    pub directory: &'a Path,
 }
 
 impl<'a> VersionedPackage<'a> {
@@ -128,30 +127,12 @@ impl<'a> VersionedPackage<'a> {
         }
         Some(Self {
             root: versions.parent()?,
-            directory,
         })
     }
 
     pub fn receipt(&self) -> PathBuf {
         self.root.join("install.json")
     }
-
-    fn active_path(&self, executable: &Path) -> Option<PathBuf> {
-        let relative = executable.strip_prefix(self.directory).ok()?;
-        Some(self.root.join("current").join(relative))
-    }
-}
-
-/// Convert a versioned executable in a managed Unix installation to the path
-/// through its current symlink, including a nested helper's bundle components.
-pub fn unix_startup_executable(executable: &Path) -> PathBuf {
-    executable
-        .ancestors()
-        .skip(1)
-        .filter_map(VersionedPackage::at)
-        .find(|package| package.receipt().is_file())
-        .and_then(|package| package.active_path(executable))
-        .unwrap_or_else(|| executable.to_owned())
 }
 
 pub(crate) struct WindowsInstall<'a> {
@@ -181,22 +162,5 @@ impl<'a> WindowsInstall<'a> {
 
     pub fn version_directory(&self, version: &Version) -> PathBuf {
         self.root.join("versions").join(version.to_string())
-    }
-}
-
-/// Keep observer commands embedded in agent sessions usable after a managed update.
-pub fn observer_executable(executable: &Path) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(package) = executable.parent().and_then(VersionedPackage::at)
-            && (package.receipt().is_file() || WindowsInstall::marker(package.directory).is_file())
-        {
-            let launcher = package.root.join("bin/corvid.exe");
-            if launcher.is_file() {
-                return launcher;
-            }
-        }
-        executable.to_owned()
-    } else {
-        unix_startup_executable(executable)
     }
 }

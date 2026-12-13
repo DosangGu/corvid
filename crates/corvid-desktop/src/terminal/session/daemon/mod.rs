@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::focus::{FocusFailure, FocusReply, FocusRequest};
+use super::focus::{FocusReply, FocusRequest};
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{Instant, timeout};
 use corvid_async::{mpsc, oneshot, watch};
@@ -655,9 +655,7 @@ impl Client<'_> {
         let run = request.run;
         let session = self.link.session();
         if run.host_id != session.host_id || run.remote_epoch != session.server_epoch {
-            let _ = request.result.send(Err(
-                "The agent belongs to a different daemon session.".into()
-            ));
+            request.result.finish();
             return Ok(());
         }
         let state = self.shared.snapshot();
@@ -667,9 +665,7 @@ impl Client<'_> {
             self.shared.reserve_view_change()
         };
         let Some(reservation) = reservation else {
-            let _ = request
-                .result
-                .send(Err("Desktop is changing views. Try again.".into()));
+            request.result.finish();
             return Ok(());
         };
         let selection = state
@@ -685,9 +681,7 @@ impl Client<'_> {
             })
             .and_then(|terminal| terminal.location.clone());
         let Some(selection) = selection else {
-            let _ = request
-                .result
-                .send(Err("The agent pane is no longer available.".into()));
+            request.result.finish();
             return Ok(());
         };
         self.view_change = Some(reservation);
@@ -696,12 +690,12 @@ impl Client<'_> {
         self.select(selection, false, Some(run.terminal_id)).await
     }
 
-    fn finish_deck_focus(&mut self, result: Result<(), FocusFailure>) {
+    fn finish_deck_focus(&mut self, ok: bool) {
         let Some(reply) = self.deck_result.take() else {
             return;
         };
-        if let Err(error) = result {
-            let _ = reply.send(Err(error));
+        if !ok {
+            reply.finish();
             return;
         }
         let activation = DeckActivation {
@@ -710,10 +704,7 @@ impl Client<'_> {
             reply,
         };
         if let Err(error) = self.activation.try_send(activation) {
-            let _ = error
-                .into_inner()
-                .reply
-                .send(Err("Desktop could not receive focus.".into()));
+            error.into_inner().reply.finish();
         }
     }
 
@@ -970,7 +961,7 @@ impl Client<'_> {
                     self.shared.update_ui(|ui| ui.changing = false);
                 }
                 if pending {
-                    self.finish_deck_focus(Ok(()));
+                    self.finish_deck_focus(true);
                 }
             }
             Body::Pong(_) => {
@@ -993,7 +984,7 @@ impl Client<'_> {
                 let fault = ProtocolFault::from_wire(&error);
                 let message = fault.to_string();
                 if matched {
-                    self.finish_deck_focus(Err(fault.into()));
+                    self.finish_deck_focus(false);
                 }
                 self.shared.update_ui(move |ui| {
                     if matched {

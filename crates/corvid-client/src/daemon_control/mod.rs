@@ -32,7 +32,6 @@ pub(super) async fn verify_managed_upgrade(
     state: &Path,
     own_version: &str,
     previous_version: &str,
-    legacy_binary: Option<&Path>,
 ) -> Result<()> {
     use corvid_protocol::ProtocolFault;
 
@@ -50,11 +49,6 @@ pub(super) async fn verify_managed_upgrade(
 
     let matches = if let Some((_, ref path)) = highest {
         verify_installed_version(path, previous_version)
-            .await
-            .is_ok()
-            || running_daemon_matches(runtime, previous_version).await
-    } else if let Some(legacy) = legacy_binary {
-        verify_installed_version(legacy, previous_version)
             .await
             .is_ok()
             || running_daemon_matches(runtime, previous_version).await
