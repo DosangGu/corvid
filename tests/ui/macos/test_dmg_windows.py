@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import signal
 import subprocess
 import sys
 import tempfile
@@ -16,7 +15,7 @@ UI_TESTS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(UI_TESTS), str(UI_TESTS.parents[1] / "deploy")]
 from macos.driver import Desktop
 from package import MACOS, RUNTIME_TARGETS, WINDOWS_TARGETS, digest
-from scenario import open_deck_from_desktop, wait_for
+from scenario import open_deck_from_desktop, terminate_process_tree, wait_for
 
 
 def run(*arguments):
@@ -40,6 +39,27 @@ def attach_dmg(dmg, mount):
         time.sleep(delay)
 
 
+def detach_dmg(mount):
+    for attempt in range(5):
+        result = subprocess.run(["hdiutil", "detach", str(mount)],
+                                text=True, capture_output=True, timeout=60)
+        if result.returncode == 0:
+            return
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr, flush=True)
+        if attempt < 4:
+            delay = attempt + 1
+            print(f"Retrying DMG detach in {delay}s (attempt {attempt + 2}/5)",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
+    print("Forcing DMG detach", file=sys.stderr, flush=True)
+    force = subprocess.run(["hdiutil", "detach", "-force", str(mount)],
+                           text=True, capture_output=True, timeout=60)
+    if force.stderr:
+        print(force.stderr, end="", file=sys.stderr, flush=True)
+    force.check_returncode()
+
+
 @contextmanager
 def running(arguments, environment, log):
     process = subprocess.Popen(arguments, stdout=log, stderr=log, env=environment,
@@ -47,18 +67,7 @@ def running(arguments, environment, log):
     try:
         yield process
     finally:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=15)
+        terminate_process_tree(process.pid, process=process, timeout=15.0)
 
 
 def compile_panel_query(directory):
@@ -110,13 +119,16 @@ def check_window(binaries, directory, environment, log):
                 subprocess.run(["screencapture", "-x", "-l", window[1], screenshot],
                                timeout=10, check=False)
             deck_window = open_deck_from_desktop(ui, desktop, window)
-            panel_id = check_panel_placement(query, int(deck_window[0]))
-            if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
-                subprocess.run(["screencapture", "-x", "-l", panel_id, screenshot],
-                               timeout=10, check=False)
-                preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
-                subprocess.run(["screencapture", "-x", "-D", "1", preview],
-                               timeout=10, check=False)
+            try:
+                panel_id = check_panel_placement(query, int(deck_window[0]))
+                if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
+                    subprocess.run(["screencapture", "-x", "-l", panel_id, screenshot],
+                                   timeout=10, check=False)
+                    preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
+                    subprocess.run(["screencapture", "-x", "-D", "1", preview],
+                                   timeout=10, check=False)
+            finally:
+                terminate_process_tree(int(deck_window[0]))
 
 
 def check_panel_placement(query, pid):
@@ -169,7 +181,7 @@ def check(assets):
             with (directory / "desktop.log").open("w+") as log:
                 check_window(binaries, directory, environment, log)
         finally:
-            run("hdiutil", "detach", mount)
+            detach_dmg(mount)
     print("PASS macOS: DMG, signatures, architecture, bundled runtimes, Desktop window, hosted Agent Deck")
 
 
