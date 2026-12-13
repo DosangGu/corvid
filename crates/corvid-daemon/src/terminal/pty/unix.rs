@@ -278,16 +278,17 @@ impl TerminalPty {
     }
 
     pub(crate) fn stop(&mut self) -> Option<ExitStatus> {
+        let self_pgrp = unsafe { nix::libc::getpgrp() };
         match &mut self.owner {
             PtyOwner::Owned { child } => {
                 if let Some(status) = child.try_wait().ok()? {
                     return Some(status.into());
                 }
                 if let Ok(pgrp) = tcgetpgrp(&self.io) {
-                    let _ = killpg(pgrp, Signal::SIGHUP);
+                    signal_pgrp(pgrp, self_pgrp, Signal::SIGHUP);
                 }
                 if let Ok(raw_pid) = i32::try_from(child.id()) {
-                    let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGHUP);
+                    signal_pid_group(raw_pid, self_pgrp, Signal::SIGHUP);
                     let _ = kill(Pid::from_raw(raw_pid), Signal::SIGHUP);
                 }
                 let deadline = Instant::now() + Duration::from_millis(100);
@@ -298,10 +299,10 @@ impl TerminalPty {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 if let Ok(pgrp) = tcgetpgrp(&self.io) {
-                    let _ = killpg(pgrp, Signal::SIGKILL);
+                    signal_pgrp(pgrp, self_pgrp, Signal::SIGKILL);
                 }
                 if let Ok(raw_pid) = i32::try_from(child.id()) {
-                    let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGKILL);
+                    signal_pid_group(raw_pid, self_pgrp, Signal::SIGKILL);
                 }
                 let _ = child.kill();
                 child.wait().ok().map(Into::into)
@@ -317,7 +318,7 @@ impl TerminalPty {
                     return Some(ExitStatus::with_exit_code(0));
                 }
                 if let Ok(pgrp) = tcgetpgrp(&self.io) {
-                    let _ = killpg(pgrp, Signal::SIGHUP);
+                    signal_pgrp(pgrp, self_pgrp, Signal::SIGHUP);
                 }
                 if let Ok(raw_pid) = i32::try_from(*child_pid) {
                     #[cfg(target_os = "linux")]
@@ -327,7 +328,7 @@ impl TerminalPty {
                     #[cfg(not(target_os = "linux"))]
                     let sent = false;
                     if adopted_child_alive(*child_pid, *child_birth) {
-                        let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGHUP);
+                        signal_pid_group(raw_pid, self_pgrp, Signal::SIGHUP);
                         if !sent {
                             let _ = kill(Pid::from_raw(raw_pid), Signal::SIGHUP);
                         }
@@ -352,7 +353,7 @@ impl TerminalPty {
                     #[cfg(not(target_os = "linux"))]
                     let killed = false;
                     if adopted_child_alive(*child_pid, *child_birth) {
-                        let _ = killpg(Pid::from_raw(raw_pid), Signal::SIGKILL);
+                        signal_pid_group(raw_pid, self_pgrp, Signal::SIGKILL);
                         if !killed {
                             let _ = kill(Pid::from_raw(raw_pid), Signal::SIGKILL);
                         }
@@ -362,6 +363,19 @@ impl TerminalPty {
                 Some(ExitStatus::with_exit_code(0))
             }
         }
+    }
+}
+
+fn signal_pgrp(pgrp: Pid, self_pgrp: nix::libc::pid_t, signal: Signal) {
+    let raw = pgrp.as_raw();
+    if raw > 0 && raw != self_pgrp {
+        let _ = killpg(pgrp, signal);
+    }
+}
+
+fn signal_pid_group(raw_pid: i32, self_pgrp: nix::libc::pid_t, signal: Signal) {
+    if raw_pid > 0 && raw_pid != self_pgrp {
+        let _ = killpg(Pid::from_raw(raw_pid), signal);
     }
 }
 

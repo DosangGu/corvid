@@ -14,7 +14,7 @@ pub(crate) mod shell_env;
 mod ui;
 mod worker;
 
-pub(crate) use handle::{Action, AttachSpec, Event, Render, TerminalHandle};
+pub(crate) use handle::{Action, AttachSpec, Event, Render, TerminalHandle, worker_phase_name};
 pub(crate) use launch::{Launch, LaunchScope, RetainedTerminal};
 pub use pty::TerminalPty;
 pub use screen::TerminalScreen;
