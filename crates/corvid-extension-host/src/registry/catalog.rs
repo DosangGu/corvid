@@ -126,22 +126,6 @@ pub struct PreparedPluginPackage {
     pub manifest: PluginManifest,
 }
 
-pub fn validate_github_repo(repo: &str) -> Result<(&str, &str)> {
-    let trimmed = repo.trim();
-    let (owner, name) = trimmed
-        .split_once('/')
-        .context("repository must be in 'owner/repo' format")?;
-    ensure!(
-        !owner.is_empty()
-            && !name.is_empty()
-            && !name.contains('/')
-            && valid_repo_segment(owner)
-            && valid_repo_segment(name),
-        "invalid GitHub repository '{trimmed}'"
-    );
-    Ok((owner, name))
-}
-
 pub fn parse_github_repo(input: &str) -> Result<ParsedGitHubRepo> {
     let mut trimmed = input.trim();
     ensure!(
@@ -514,13 +498,9 @@ mod tests {
 
     #[test]
     fn validates_github_repos_and_selects_matching_asset() {
-        assert_eq!(
-            validate_github_repo("DosangGu/sample").unwrap(),
-            ("DosangGu", "sample")
-        );
-        assert!(validate_github_repo("invalid").is_err());
-        assert!(validate_github_repo("a/b/c").is_err());
-        assert!(validate_github_repo("../evil").is_err());
+        assert!(parse_github_repo("invalid").is_err());
+        assert!(parse_github_repo("a/b/c").is_err());
+        assert!(parse_github_repo("../evil").is_err());
 
         let p1 = parse_github_repo("DosangGu/sample").unwrap();
         assert_eq!(p1.slug(), "DosangGu/sample");

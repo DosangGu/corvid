@@ -1,16 +1,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use corvid_async::time::timeout;
 use corvid_client::view_state::ViewStore;
-use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::{
-    CLAIM_WORKSPACE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
-    FrameReader, FrameRole, FrameWriter, PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault,
-    accept_hello,
-};
-use uuid::Uuid;
+use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 
 use super::super::*;
 
@@ -19,16 +13,6 @@ fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {
     isolated_fixture(
         "terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal",
         run_fixture,
-    )
-}
-
-#[test]
-fn desktop_attaches_without_agent_restore_support() -> Result<()> {
-    isolated_fixture(
-        "terminal::session::tests::restore::desktop_attaches_without_agent_restore_support",
-        async |root| {
-            verify_attach_without_agent_restore(&root.join("runtime"), &root.join("desktop")).await
-        },
     )
 }
 
@@ -100,70 +84,6 @@ async fn with_daemon(root: &Path, run: impl AsyncFnOnce(&Path) -> Result<()>) ->
     Ok(())
 }
 
-async fn verify_attach_without_agent_restore(runtime: &Path, state: &Path) -> Result<()> {
-    #[cfg(windows)]
-    let mut listener = corvid_protocol::windows::DaemonPipe::Client.bind(
-        &corvid_protocol::windows::StateDirectory::create_all(runtime)?,
-    )?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let directory = corvid_protocol::unix::RuntimeDir::create_all(runtime)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let instance = directory.lock_instance()?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let listener = instance
-        .bind(corvid_protocol::unix::SocketRole::Client)
-        .await?;
-
-    let desktop = AttachedSession::start(state)?;
-    timeout(COMMAND_TIMEOUT, async {
-        let host = Uuid::new_v4().to_string();
-        let epoch = Uuid::new_v4().to_string();
-        // The fixture exposes no upgrade socket. Desktop retries with the same daemon.
-        for _ in 0..2 {
-            #[cfg(windows)]
-            let stream = listener.accept().await?;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let stream = listener.accept().await?.context("rejected fixture peer")?;
-
-            let (read, write) = corvid_async::io::split_native(stream);
-            let mut writer = FrameWriter::start(write, FrameRole::TuiOutput).await?;
-            let mut reader = FrameReader::start(read, FrameRole::StructuredOnly).await?;
-            let hello = reader
-                .next_envelope()
-                .await?
-                .context("missing Desktop Hello")?;
-            let (session, reply) = accept_hello(
-                &hello,
-                PeerRole::Tui,
-                &host,
-                &epoch,
-                &[
-                    "attach.v1",
-                    "render.v1",
-                    "paste.v1",
-                    "select_view.v1",
-                    CREATE_VIEW_CAPABILITY,
-                    CLAIM_WORKSPACE_CAPABILITY,
-                    PANE_PREVIEW_CAPABILITY,
-                    DEFAULT_SHELL_CAPABILITY,
-                ],
-            )?;
-            writer.envelope(&reply).await?;
-            if let Some(request) = reader.next_envelope().await? {
-                ensure!(matches!(
-                    session.validate_request(&request)?,
-                    Body::Attach(_)
-                ));
-                ensure!(!desktop.session.ui().restore_supported);
-                return Ok(());
-            }
-        }
-        bail!("Desktop did not attach")
-    })
-    .await
-    .context("waiting for Desktop to attach without agent restoration")?
-}
-
 struct AttachedSession {
     session: Session,
     job: Option<Job>,
@@ -183,14 +103,13 @@ impl AttachedSession {
     }
 
     fn with_destination(
-        state: &Path,
+        _state: &Path,
         store: ViewStore,
         target: AttachTarget,
         destination: Destination,
     ) -> Result<Self> {
         let (session, job, _prompts, _activations) = Session::start(
             destination,
-            state.to_owned(),
             store,
             target,
             false,

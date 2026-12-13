@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::upgrade::{
     ManagedUpgradeOps, daemon_needs_upgrade, daemon_ready, run_managed_upgrade,
-    validate_staged_binary, validated_legacy_binary_in, verify_replacement,
+    validate_staged_binary, verify_replacement,
 };
 use crate as corvid_client;
 use crate::UpgradeTarget;
@@ -163,15 +163,7 @@ pub async fn upgrade_managed(
     let installed = install_dir.join(corvid_update::daemon::EXECUTABLE);
     let runtime = RuntimeDir::create_all(path)?;
     let _startup = upgrade_lock(&runtime).await?;
-    let legacy_binary = validated_legacy_binary();
-    super::verify_managed_upgrade(
-        runtime.path(),
-        &state,
-        own_version,
-        previous_version,
-        legacy_binary.as_deref(),
-    )
-    .await?;
+    super::verify_managed_upgrade(runtime.path(), &state, own_version, previous_version).await?;
 
     let previous_running = running_image(&runtime).await;
     let backup = tempfile::tempdir_in(&install_dir)?;
@@ -189,18 +181,7 @@ pub async fn upgrade_managed(
         runtime: &runtime,
     };
     run_managed_upgrade(&mut ops, expected_host, &state).await?;
-    if let Some(legacy) = legacy_binary {
-        let _ = fs::remove_file(&legacy);
-    }
     Ok(())
-}
-
-fn validated_legacy_binary() -> Option<PathBuf> {
-    let home = env::var_os("HOME")?;
-    let legacy_root = PathBuf::from(home).join(".corvid");
-    validated_legacy_binary_in(&legacy_root, "corvid", |dir| {
-        RuntimeDir::open(dir).map(|_| ())
-    })
 }
 
 async fn upgrade_lock(runtime: &RuntimeDir) -> Result<Flock<File>> {

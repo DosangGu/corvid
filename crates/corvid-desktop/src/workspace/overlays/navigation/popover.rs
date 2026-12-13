@@ -60,6 +60,7 @@ impl WorkspaceView {
     }
 
     fn leader_popover(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.global::<Appearance>().palette();
         let rows = self
             .leader_entries()
             .into_iter()
@@ -68,9 +69,9 @@ impl WorkspaceView {
                 LeaderEntry::Core(command) => {
                     let mut key_buf = [0u8; 4];
                     let key = command.key().encode_utf8(&mut key_buf).to_owned();
-                    popover_row(("leader-command-row", row), false)
+                    popover_row(("leader-command-row", row), false, theme)
                         .child(div().flex_1().min_w_0().truncate().child(command.label()))
-                        .child(key_badge(key))
+                        .child(key_badge(key, theme))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.run_command(Command::Workspace(command), window, cx);
                         }))
@@ -81,9 +82,9 @@ impl WorkspaceView {
                     action_id,
                     title,
                     key,
-                } => popover_row(("leader-command-row", row), false)
+                } => popover_row(("leader-command-row", row), false, theme)
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(key_badge(key))
+                    .child(key_badge(key, theme))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.invoke_plugin_action(
                             &plugin_id,
@@ -105,6 +106,7 @@ impl WorkspaceView {
             None,
             rows,
             LEADER_FOOTER_HINTS,
+            theme,
         )
     }
 
@@ -115,6 +117,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        let theme = cx.global::<Appearance>().palette();
         let (selected, inventory) = self.navigation_target()?;
         let workspace = inventory.workspaces.iter().find(|workspace| {
             workspace.workspace_id == workspace_id && workspace_id == selected.workspace_id
@@ -124,7 +127,7 @@ impl WorkspaceView {
         let can_reorder = ui.as_ref().is_some_and(Ui::can_reorder_tabs);
         let tab_count = workspace.tabs.len();
 
-        let new_button = action_chip("tabs-new", "+ New (n)", true)
+        let new_button = action_chip("tabs-new", "+ New (n)", true, theme)
             .on_click(cx.listener(|view, _, window, cx| view.new_tab_from_overlay(window, cx)));
 
         let rows = workspace
@@ -150,7 +153,7 @@ impl WorkspaceView {
                             .child(corvid_core::layout::clean_title(&tab.label)),
                     );
                 if active {
-                    left = left.child(muted_tag("Current"));
+                    left = left.child(muted_tag("Current", theme));
                 }
 
                 let mut actions = div().flex().flex_none().items_center().gap(ui_px(4.));
@@ -159,8 +162,9 @@ impl WorkspaceView {
                     let can_right = row + 1 < tab_count;
                     let ws_left = workspace_id.to_owned();
                     let tab_left = tab.tab_id.clone();
-                    let left_chip =
-                        action_chip(("tab-move-left", row), "←", can_left).when(can_left, |chip| {
+                    let left_chip = action_chip(("tab-move-left", row), "←", can_left, theme).when(
+                        can_left,
+                        |chip| {
                             chip.on_click(cx.listener(move |view, _, _, cx| {
                                 cx.stop_propagation();
                                 view.reorder_tab_step(
@@ -170,12 +174,12 @@ impl WorkspaceView {
                                     cx,
                                 );
                             }))
-                        });
+                        },
+                    );
                     let ws_right = workspace_id.to_owned();
                     let tab_right = tab.tab_id.clone();
-                    let right_chip = action_chip(("tab-move-right", row), "→", can_right).when(
-                        can_right,
-                        |chip| {
+                    let right_chip = action_chip(("tab-move-right", row), "→", can_right, theme)
+                        .when(can_right, |chip| {
                             chip.on_click(cx.listener(move |view, _, _, cx| {
                                 cx.stop_propagation();
                                 view.reorder_tab_step(
@@ -185,30 +189,30 @@ impl WorkspaceView {
                                     cx,
                                 );
                             }))
-                        },
-                    );
+                        });
                     actions = actions.child(left_chip).child(right_chip);
                 }
                 if can_close {
                     let ws_close = workspace_id.to_owned();
                     let tab_close = tab.tab_id.clone();
-                    actions = actions.child(action_chip(("tab-close", row), "×", true).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.close_highlighted(
-                                CloseView {
-                                    workspace_id: ws_close.clone(),
-                                    tab_id: Some(tab_close.clone()),
-                                    ..Default::default()
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                    ));
+                    actions =
+                        actions.child(action_chip(("tab-close", row), "×", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.close_highlighted(
+                                    CloseView {
+                                        workspace_id: ws_close.clone(),
+                                        tab_id: Some(tab_close.clone()),
+                                        ..Default::default()
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ));
                 }
 
-                popover_row(("tab-row", row), previewed)
+                popover_row(("tab-row", row), previewed, theme)
                     .child(left)
                     .child(actions)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -227,6 +231,7 @@ impl WorkspaceView {
             None,
             rows,
             tab_mode_hints(can_close, can_reorder),
+            theme,
         ))
     }
 
@@ -236,6 +241,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        let theme = cx.global::<Appearance>().palette();
         let (selected, inventory) = self.navigation_target()?;
         let tab = inventory
             .workspaces
@@ -279,7 +285,7 @@ impl WorkspaceView {
                     .gap(ui_px(6.))
                     .child(div().min_w_0().truncate().child(label));
                 if active {
-                    left = left.child(muted_tag("Current"));
+                    left = left.child(muted_tag("Current", theme));
                 }
 
                 let split_r_target = row_target.clone();
@@ -290,8 +296,8 @@ impl WorkspaceView {
                     .items_center()
                     .gap(ui_px(4.))
                     .child(
-                        action_chip(("pane-split-r", row), "Split →", true).on_click(cx.listener(
-                            move |view, _, window, cx| {
+                        action_chip(("pane-split-r", row), "Split →", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.split_pane_target(
                                     split_r_target.clone(),
@@ -299,12 +305,12 @@ impl WorkspaceView {
                                     window,
                                     cx,
                                 );
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
-                        action_chip(("pane-split-d", row), "Split ↓", true).on_click(cx.listener(
-                            move |view, _, window, cx| {
+                        action_chip(("pane-split-d", row), "Split ↓", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.split_pane_target(
                                     split_d_target.clone(),
@@ -312,29 +318,30 @@ impl WorkspaceView {
                                     window,
                                     cx,
                                 );
-                            },
-                        )),
+                            }),
+                        ),
                     );
                 if can_close {
                     let close_target = row_target.clone();
-                    actions = actions.child(action_chip(("pane-close", row), "×", true).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.close_highlighted(
-                                CloseView {
-                                    workspace_id: close_target.workspace_id.clone(),
-                                    tab_id: Some(close_target.tab_id.clone()),
-                                    pane_id: Some(close_target.pane_id.clone()),
-                                    ..Default::default()
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                    ));
+                    actions =
+                        actions.child(action_chip(("pane-close", row), "×", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.close_highlighted(
+                                    CloseView {
+                                        workspace_id: close_target.workspace_id.clone(),
+                                        tab_id: Some(close_target.tab_id.clone()),
+                                        pane_id: Some(close_target.pane_id.clone()),
+                                        ..Default::default()
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ));
                 }
 
-                popover_row(("pane-row", row), highlighted)
+                popover_row(("pane-row", row), highlighted, theme)
                     .child(left)
                     .child(actions)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -353,6 +360,7 @@ impl WorkspaceView {
             None,
             rows,
             pane_mode_hints(can_close),
+            theme,
         ))
     }
 
@@ -368,6 +376,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let theme = cx.global::<Appearance>().palette();
         let rows = items
             .iter()
             .enumerate()
@@ -390,9 +399,9 @@ impl WorkspaceView {
                     .clone()
                     .or_else(|| (!item.argv.is_empty()).then(|| item.argv.join(" ")));
                 if let Some(detail) = preview {
-                    left = left.child(muted_tag(detail));
+                    left = left.child(muted_tag(detail, theme));
                 }
-                popover_row(("launch-agent-row", row), row == index)
+                popover_row(("launch-agent-row", row), row == index, theme)
                     .child(left)
                     .child(
                         div()
@@ -401,7 +410,7 @@ impl WorkspaceView {
                             .items_center()
                             .gap(ui_px(4.))
                             .child(
-                                action_chip(("launch-agent-split-r", row), "Split →", true)
+                                action_chip(("launch-agent-split-r", row), "Split →", true, theme)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
                                         view.launch_plugin_item(
@@ -414,7 +423,7 @@ impl WorkspaceView {
                                     })),
                             )
                             .child(
-                                action_chip(("launch-agent-split-d", row), "Split ↓", true)
+                                action_chip(("launch-agent-split-d", row), "Split ↓", true, theme)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
                                         view.launch_plugin_item(
@@ -452,12 +461,13 @@ impl WorkspaceView {
             subtitle.map(|s| {
                 div()
                     .text_size(ui_px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child(s.to_owned())
                     .into_any_element()
             }),
             rows,
             launcher_hints(true),
+            theme,
         )
     }
 
@@ -469,6 +479,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let theme = cx.global::<Appearance>().palette();
         let items = self.commands(query);
         let start = index.saturating_sub(5).min(items.len().saturating_sub(10));
         let mut rows: Vec<AnyElement> = items
@@ -479,9 +490,11 @@ impl WorkspaceView {
             .map(|(row, command)| {
                 let shortcut = command.shortcut();
                 let label = command.label().to_owned();
-                popover_row(("command-row", row), row == index)
+                popover_row(("command-row", row), row == index, theme)
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when_some(shortcut, |row, shortcut| row.child(key_badge(shortcut)))
+                    .when_some(shortcut, |row, shortcut| {
+                        row.child(key_badge(shortcut, theme))
+                    })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.run_command(command.clone(), window, cx);
                     }))
@@ -494,7 +507,7 @@ impl WorkspaceView {
                     .px(ui_px(8.))
                     .py(ui_px(6.))
                     .text_size(ui_px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("No matching commands")
                     .into_any_element(),
             );
@@ -511,6 +524,7 @@ impl WorkspaceView {
             Some(search_box.into_any_element()),
             rows,
             COMMANDS_FOOTER_HINTS,
+            theme,
         )
     }
 }
@@ -525,6 +539,7 @@ fn popover_shell(
     top_accessory: Option<AnyElement>,
     rows: Vec<AnyElement>,
     footer_hints: &[KeyHint],
+    theme: ThemePalette,
 ) -> Stateful<Div> {
     let id = id.into();
     let body_id = SharedString::from(format!("{id}-rows"));
@@ -540,10 +555,10 @@ fn popover_shell(
         .p(ui_px(8.))
         .gap(ui_px(6.))
         .rounded_md()
-        .bg(rgb(PANEL))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(BORDER))
-        .text_color(rgb(TEXT))
+        .border_color(rgb(theme.border))
+        .text_color(rgb(theme.text))
         .child(
             div()
                 .flex()
@@ -555,7 +570,7 @@ fn popover_shell(
                 .child(
                     div()
                         .text_size(ui_px(13.))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(theme.text))
                         .child(title.into()),
                 )
                 .child(
@@ -565,7 +580,7 @@ fn popover_shell(
                         .items_center()
                         .gap(ui_px(6.))
                         .children(header_action)
-                        .child(key_badge(badge.into())),
+                        .child(key_badge(badge.into(), theme)),
                 ),
         )
         .children(top_accessory)
@@ -581,10 +596,10 @@ fn popover_shell(
                 .overflow_y_scroll()
                 .children(rows),
         )
-        .child(popover_footer(footer_hints))
+        .child(popover_footer(footer_hints, theme))
 }
 
-fn popover_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+fn popover_row(id: impl Into<ElementId>, selected: bool, theme: ThemePalette) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex()
@@ -596,35 +611,40 @@ fn popover_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .py(ui_px(5.))
         .rounded_md()
         .text_size(ui_px(13.))
-        .text_color(rgb(TEXT))
-        .when(selected, |row| row.bg(rgb(ACTIVE_FILL)))
-        .hover(|style| style.bg(rgb(ACTIVE_FILL)))
+        .text_color(rgb(theme.text))
+        .when(selected, |row| row.bg(rgb(theme.active_surface)))
+        .hover(move |style| style.bg(rgb(theme.active_surface)))
         .cursor_pointer()
 }
 
-fn key_badge(keys: impl Into<SharedString>) -> Div {
+fn key_badge(keys: impl Into<SharedString>, theme: ThemePalette) -> Div {
     div()
         .flex_none()
         .px(ui_px(5.))
         .py(ui_px(1.))
         .rounded_sm()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(theme.background))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(theme.border))
         .text_size(ui_px(11.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme.muted))
         .child(keys.into())
 }
 
-fn muted_tag(label: impl Into<SharedString>) -> Div {
+fn muted_tag(label: impl Into<SharedString>, theme: ThemePalette) -> Div {
     div()
         .flex_none()
         .text_size(ui_px(11.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme.muted))
         .child(label.into())
 }
 
-fn action_chip(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {
+fn action_chip(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    enabled: bool,
+    theme: ThemePalette,
+) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex_none()
@@ -632,16 +652,19 @@ fn action_chip(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> 
         .py(ui_px(1.))
         .rounded_sm()
         .text_size(ui_px(11.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme.muted))
         .when(enabled, |chip| {
-            chip.cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER_FILL)).text_color(rgb(TEXT)))
+            chip.cursor_pointer().hover(move |style| {
+                style
+                    .bg(rgb(theme.hover_surface))
+                    .text_color(rgb(theme.text))
+            })
         })
         .when(!enabled, |chip| chip.opacity(0.35))
         .child(label)
 }
 
-fn popover_footer(hints: &[KeyHint]) -> Div {
+fn popover_footer(hints: &[KeyHint], theme: ThemePalette) -> Div {
     div()
         .flex()
         .flex_none()
@@ -652,18 +675,18 @@ fn popover_footer(hints: &[KeyHint]) -> Div {
         .pt(ui_px(6.))
         .px(ui_px(4.))
         .border_t_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(theme.border))
         .children(hints.iter().map(|hint| {
             div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(ui_px(4.))
-                .child(key_badge(hint.keys))
+                .child(key_badge(hint.keys, theme))
                 .child(
                     div()
                         .text_size(ui_px(11.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(hint.label),
                 )
         }))

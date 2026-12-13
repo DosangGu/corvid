@@ -115,61 +115,9 @@ impl Job {
     }
 }
 
-/// Companion monitor state and pipe configuration owned by Desktop sessions.
-#[derive(Clone)]
-pub struct MonitorSettings {
-    state: std::path::PathBuf,
-    #[cfg(windows)]
-    pipe_instance: String,
-}
-
-impl MonitorSettings {
-    pub fn new(state: std::path::PathBuf) -> Self {
-        Self {
-            state,
-            #[cfg(windows)]
-            pipe_instance: "main".into(),
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn with_pipe_instance(mut self, pipe_instance: String) -> Self {
-        self.pipe_instance = pipe_instance;
-        self
-    }
-
-    #[cfg(windows)]
-    pub fn pipe_instance(&self) -> &str {
-        &self.pipe_instance
-    }
-
-    pub fn state_dir(&self) -> &std::path::Path {
-        &self.state
-    }
-
-    pub fn scope(
-        &self,
-        endpoint: &corvid_client::ControlEndpoint,
-        host: uuid::Uuid,
-    ) -> Result<corvid_companion::monitor::Scope> {
-        #[cfg(windows)]
-        let instance = self.pipe_instance.as_str();
-        #[cfg(not(windows))]
-        let instance = "main";
-        corvid_companion::monitor::Scope::prepare(&self.state, endpoint, host, instance)
-    }
-}
-
-impl From<std::path::PathBuf> for MonitorSettings {
-    fn from(state: std::path::PathBuf) -> Self {
-        Self::new(state)
-    }
-}
-
 impl Session {
     pub fn start(
         destination: Destination,
-        settings: impl Into<MonitorSettings>,
         store: ViewStore,
         target: AttachTarget,
         explicit: bool,
@@ -177,8 +125,6 @@ impl Session {
     ) -> Result<Connection> {
         let runtime = session_runtime()?;
         parked.start(runtime);
-        let settings = settings.into();
-        let state_dir = settings.state_dir().to_path_buf();
         let grid = Grid::new(26, 112);
         let shared = Arc::new(Shared::new(&destination, runtime));
         let (actions, incoming) = mpsc::channel(32);
@@ -205,7 +151,6 @@ impl Session {
                 target
             };
             let requests = Requests {
-                monitor: settings,
                 recorder: match store.recorder() {
                     Ok(recorder) => Some(recorder),
                     Err(error) => {
@@ -224,10 +169,8 @@ impl Session {
                 closing,
                 parked,
                 attached: None,
-                wake_monitor: explicit && matches!(destination, Destination::Ssh(_)),
             };
-            let driver =
-                DaemonDriver::new(destination, state_dir, target, explicit, requests, close);
+            let driver = DaemonDriver::new(destination, target, explicit, requests, close);
             runtime.block_on(driver::execute(driver, &state, stopped));
         })?;
         Ok((
@@ -683,19 +626,8 @@ impl Session {
         self.change(Action::Create(target, None));
     }
 
-    pub fn create_with_launch(
-        &self,
-        target: Target,
-        argv: Vec<String>,
-        legacy_provider_id: Option<String>,
-    ) {
-        self.change(Action::Create(
-            target,
-            Some(state::CreateLaunch {
-                argv,
-                legacy_provider_id,
-            }),
-        ));
+    pub fn create_with_launch(&self, target: Target, argv: Vec<String>) {
+        self.change(Action::Create(target, Some(state::CreateLaunch { argv })));
     }
 
     pub fn view_revision(&self) -> u64 {
@@ -754,7 +686,6 @@ impl Session {
     pub fn rename_tab(&self, name: String, revision: u64) {
         self.change(Action::Rename(corvid_protocol::wire::RenameView {
             expected_view_revision: Some(revision),
-            pane: false,
             name,
         }));
     }
@@ -777,9 +708,7 @@ impl Session {
         if let Err(error) = self.actions.try_send(Action::FocusAgent(request))
             && let Action::FocusAgent(request) = error.into_inner()
         {
-            let _ = request
-                .result
-                .send(Err("Desktop is busy. Try again.".into()));
+            request.result.finish();
         }
     }
 

@@ -14,8 +14,6 @@ use crate::transport::time::timeout;
 
 mod bootstrap;
 pub(crate) mod native;
-mod presentation;
-pub use presentation::CompioPresentation;
 mod process;
 mod tui;
 pub(crate) use tui::TuiConnection;
@@ -125,21 +123,6 @@ impl SshAlias {
         controller: &str,
     ) -> Result<ControlConnection> {
         let command = self.command(PeerRole::Control)?;
-        let error = match ControlConnection::relay(command, capability, controller).await {
-            Ok(connection) => return Ok(connection),
-            Err(error) => error,
-        };
-        if self.desktop_daemon.is_some() || !can_discover_daemon(&error) {
-            return Err(error);
-        }
-
-        // Saved companion profiles have only the alias. The direct command also
-        // supports SSH keys restricted to that exact command, so try it first.
-        let host = RemoteHost::Ssh(self.clone());
-        let Ok(Ok(platform)) = timeout(RELAY_SETUP_TIMEOUT, host.probe_platform()).await else {
-            return Err(error);
-        };
-        let command = self.remote_command(&bootstrap::auto_control_command(platform))?;
         ControlConnection::relay(command, capability, controller).await
     }
 
@@ -263,17 +246,6 @@ impl InteractiveConnection {
         &mut self,
         query: corvid_protocol::wire::BrowseDirectories,
     ) -> Result<corvid_protocol::wire::DirectoryListing> {
-        ensure!(
-            self.0
-                .session()
-                .capabilities
-                .iter()
-                .any(|cap| cap == corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY),
-            ProtocolFault::new(
-                "UnsupportedCapability",
-                "Update Corvid on this host to choose a workspace folder."
-            )
-        );
         let reply = self.0.exchange(Body::BrowseDirectories(query)).await?;
         match reply.body {
             Some(Body::DirectoryListing(listing)) => Ok(listing),
@@ -437,15 +409,6 @@ fn relay_failure(diagnostic: &[u8]) -> ProtocolFault {
     } else {
         ProtocolFault::new("Offline", "Corvid relay connection failed")
     }
-}
-
-fn can_discover_daemon(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ProtocolFault>().is_some_and(|fault| {
-        matches!(
-            fault.code.as_str(),
-            "RelayUnavailable" | "DaemonUnavailable" | "Offline"
-        )
-    })
 }
 
 #[cfg(test)]

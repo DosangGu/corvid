@@ -6,13 +6,11 @@ use uuid::Uuid;
 use crate::runtime::executor::{self, Task};
 use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
-use corvid_core::agent::ProviderId;
 use corvid_core::layout::Layout;
 use corvid_core::layout::Location;
-use corvid_protocol::wire::{HistoricalRun, ProgramResumeInfo, ProgramStatus};
+use corvid_protocol::wire::{ProgramResumeInfo, ProgramStatus};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::history::{History, RunRecord};
 use crate::runtime::platform::{StateDirectory, StateLock};
 
 const STATE: &str = "state.json";
@@ -34,15 +32,9 @@ struct Version {
     schema_version: u32,
 }
 
-#[derive(Deserialize)]
-struct LegacyLayout {
-    layout: Layout,
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 struct Stored {
     layout: Arc<Layout>,
-    history: Arc<History>,
     #[serde(default, skip_serializing_if = "is_empty_program_resumes")]
     program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
     #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
@@ -73,8 +65,6 @@ pub(crate) struct SavedProgramResume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) owner_uid: Option<u32>,
     pub(crate) reported_unix_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_id: Option<ProviderId>,
 }
 
 impl SavedProgramResume {
@@ -113,7 +103,6 @@ impl SavedProgramResume {
             program,
             cwd,
             reported_unix_secs: self.reported_unix_secs,
-            provider_id: self.provider_id.as_ref().map(|id| id.as_str().to_owned()),
             arg_count: u32::try_from(self.argv.len()).unwrap_or(u32::MAX),
             osc_7577: true,
         }
@@ -136,7 +125,6 @@ impl Stored {
     fn from_layout(layout: Layout) -> Self {
         Self {
             layout: Arc::new(layout),
-            history: Arc::new(History::default()),
             program_resumes: Arc::default(),
             auto_restore_guards: Arc::default(),
         }
@@ -144,7 +132,6 @@ impl Stored {
 
     fn same_revision(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.layout, &other.layout)
-            && Arc::ptr_eq(&self.history, &other.history)
             && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
             && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
     }
@@ -174,15 +161,10 @@ pub(crate) struct MetadataView {
     updates: watch::Receiver<Stored>,
     display: watch::Receiver<DisplayLayout>,
     saved: watch::Receiver<Saved>,
-    history: watch::Receiver<Arc<Vec<HistoricalRun>>>,
     pub(crate) recovery: Recovery,
 }
 
 impl MetadataView {
-    pub(crate) fn history(&self) -> Arc<Vec<HistoricalRun>> {
-        Arc::clone(&self.history.borrow())
-    }
-
     pub(crate) fn display_layout(&self) -> Arc<Layout> {
         Arc::clone(&self.display.borrow().layout)
     }
@@ -229,7 +211,6 @@ pub(crate) struct DisplayLayout {
 pub(crate) struct MetadataUpdates(
     watch::Sender<Stored>,
     watch::Sender<DisplayLayout>,
-    watch::Sender<Arc<Vec<HistoricalRun>>>,
     async_channel::Sender<()>,
 );
 
@@ -252,7 +233,7 @@ impl MetadataUpdates {
                 guards.insert(*pane, guard.clone());
             }
         });
-        let _ = self.3.try_send(());
+        let _ = self.2.try_send(());
     }
 
     pub(crate) fn clear_auto_restore_guard(&self, pane: Uuid) {
@@ -337,12 +318,9 @@ impl MetadataUpdates {
 
     fn new(updates: watch::Sender<Stored>, flush: async_channel::Sender<()>) -> Self {
         let titles = Arc::new(HashMap::new());
-        let (layout, history) = {
+        let layout = {
             let stored = updates.borrow();
-            (
-                Arc::new(stored.layout.display(&titles)),
-                Arc::new(stored.history.wire()),
-            )
+            Arc::new(stored.layout.display(&titles))
         };
         let display = DisplayLayout {
             layout,
@@ -354,12 +332,7 @@ impl MetadataUpdates {
             user_vars: Arc::default(),
             pending_input_panes: Arc::default(),
         };
-        Self(
-            updates,
-            watch::channel(display).0,
-            watch::channel(history).0,
-            flush,
-        )
+        Self(updates, watch::channel(display).0, flush)
     }
 
     pub(crate) fn publish_display(&self, titles: &Arc<HashMap<Uuid, String>>) {
@@ -458,66 +431,28 @@ impl MetadataUpdates {
         Arc::clone(&self.0.borrow().layout)
     }
 
-    pub(crate) fn update(
-        &self,
-        layout: Option<Arc<Layout>>,
-        history: impl Iterator<Item = RunRecord>,
-    ) {
-        let mut history = history.peekable();
-        if layout.is_none() && history.peek().is_none() {
-            return;
-        }
-        let mut history_updated = false;
+    pub(crate) fn update(&self, layout: Arc<Layout>) {
         self.0.send_if_modified(|stored| {
-            let mut changed = false;
-            if let Some(layout) = layout {
-                changed = true;
-                let panes: std::collections::HashSet<_> =
-                    layout.locations().map(|location| location.pane).collect();
-                if stored
-                    .program_resumes
-                    .keys()
-                    .any(|pane| !panes.contains(pane))
-                {
-                    Arc::make_mut(&mut stored.program_resumes)
-                        .retain(|pane, _| panes.contains(pane));
-                }
-                if stored
-                    .auto_restore_guards
-                    .keys()
-                    .any(|pane| !panes.contains(pane))
-                {
-                    Arc::make_mut(&mut stored.auto_restore_guards)
-                        .retain(|pane, _| panes.contains(pane));
-                }
-                stored.layout = layout;
+            let panes: std::collections::HashSet<_> =
+                layout.locations().map(|location| location.pane).collect();
+            if stored
+                .program_resumes
+                .keys()
+                .any(|pane| !panes.contains(pane))
+            {
+                Arc::make_mut(&mut stored.program_resumes).retain(|pane, _| panes.contains(pane));
             }
-            if history.peek().is_some() {
-                // Retain the published revision when an observation only changes transient state.
-                let mut next = Arc::clone(&stored.history);
-                let records = Arc::make_mut(&mut next);
-                let mut updated = false;
-                for record in history {
-                    updated |= records.record(record);
-                }
-                if updated {
-                    stored.history = next;
-                    changed = true;
-                    history_updated = true;
-                }
+            if stored
+                .auto_restore_guards
+                .keys()
+                .any(|pane| !panes.contains(pane))
+            {
+                Arc::make_mut(&mut stored.auto_restore_guards)
+                    .retain(|pane, _| panes.contains(pane));
             }
-            changed
+            stored.layout = layout;
+            true
         });
-        if history_updated {
-            let wire = Arc::new(self.0.borrow().history.wire());
-            self.2.send_if_modified(|current| {
-                if *current == wire {
-                    return false;
-                }
-                *current = wire;
-                true
-            });
-        }
     }
 }
 
@@ -538,7 +473,6 @@ pub(crate) fn start(
     let (updates, snapshots) = watch::channel(stored.clone());
     let (flush_tx, flush_rx) = async_channel::bounded(1);
     let updates = MetadataUpdates::new(updates, flush_tx);
-    let history = updates.2.subscribe();
     let (results, saved) = watch::channel(Saved {
         stored,
         succeeded: true,
@@ -549,7 +483,6 @@ pub(crate) fn start(
             updates: snapshots,
             display: updates.1.subscribe(),
             saved,
-            history,
             recovery,
         },
         updates,
@@ -708,35 +641,14 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
         return Ok(Candidate::Damaged(bytes));
     };
     let stored = match version.schema_version {
-        1 => serde_json::from_slice::<LegacyLayout>(&bytes)
-            .map(|old| Stored::from_layout(old.layout)),
-        2 | 3 | 4 | SCHEMA_VERSION => serde_json::from_slice::<Stored>(&bytes),
+        4 | SCHEMA_VERSION => serde_json::from_slice::<Stored>(&bytes),
         version => bail!(
             "{name} uses unsupported layout schema {}; use a compatible Corvid version",
             version
         ),
     };
-    let stored = stored.map(|mut stored| {
-        if version.schema_version < 4 {
-            for workspace in &mut Arc::make_mut(&mut stored.layout).workspaces {
-                for tab in &mut workspace.tabs {
-                    let generated = tab.label == "Shell"
-                        || tab
-                            .label
-                            .strip_prefix("Shell ")
-                            .is_some_and(|suffix| suffix.parse::<usize>().is_ok());
-                    tab.manual_name = (!generated).then(|| tab.label.clone());
-                }
-            }
-        }
-        stored
-    });
     match stored {
-        Ok(stored)
-            if stored.layout.validate().is_ok()
-                && stored.history.validate()
-                && valid_program_resumes(&stored) =>
-        {
+        Ok(stored) if stored.layout.validate().is_ok() && valid_program_resumes(&stored) => {
             Ok(Candidate::Valid(stored, bytes))
         }
         _ => Ok(Candidate::Damaged(bytes)),
@@ -790,7 +702,6 @@ mod tests {
             cwd_required: true,
             owner_uid: None,
             reported_unix_secs: 1_795_543_200,
-            provider_id: None,
         }
     }
 
@@ -815,7 +726,7 @@ mod tests {
         Arc::make_mut(&mut layout)
             .close(CloseTarget::Pane(first))
             .unwrap();
-        metadata.update(Some(layout), std::iter::empty());
+        metadata.update(layout);
         assert!(metadata.saved_program_resume(first.pane).is_none());
         assert!(metadata.saved_program_resume(second.pane).is_some());
         // Late event for removed pane cannot recreate its resume entry.
@@ -866,60 +777,31 @@ mod tests {
     }
 
     #[test]
-    fn older_schemas_load_without_inventing_pane_sessions_and_newer_state_is_untouched() {
+    fn older_schemas_load_without_inventing_pane_sessions_and_unsupported_state_is_untouched() {
         let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
         let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
-        for schema in 1..=4 {
-            let mut value =
-                serde_json::to_value(Stored::from_layout(Layout::empty_terminal())).unwrap();
-            value["schema_version"] = schema.into();
-            let bytes = serde_json::to_vec(&value).unwrap();
+        let mut value =
+            serde_json::to_value(Stored::from_layout(Layout::empty_terminal())).unwrap();
+        value["schema_version"] = 4.into();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        directory.replace_private_file(STATE, &bytes).unwrap();
+        let Candidate::Valid(stored, _) = read(&directory, STATE).unwrap() else {
+            panic!("schema 4 state rejected")
+        };
+        assert!(stored.program_resumes.is_empty());
+        assert!(stored.layout.primary().is_some());
+
+        for unsupported in [1, 2, 3, 99] {
+            let bytes = format!(r#"{{"schema_version":{unsupported},"data":true}}"#).into_bytes();
             directory.replace_private_file(STATE, &bytes).unwrap();
-            let Candidate::Valid(stored, _) = read(&directory, STATE).unwrap() else {
-                panic!("legacy state rejected")
-            };
-            assert!(stored.program_resumes.is_empty());
-            assert!(stored.layout.primary().is_some());
+            assert!(load(&directory).is_err());
+            assert_eq!(
+                directory
+                    .read_private_file(STATE, MAX_BYTES)
+                    .unwrap()
+                    .unwrap(),
+                bytes
+            );
         }
-        let bytes = br#"{"schema_version":99,"future":true}"#;
-        directory.replace_private_file(STATE, bytes).unwrap();
-        assert!(load(&directory).is_err());
-        assert_eq!(
-            directory
-                .read_private_file(STATE, MAX_BYTES)
-                .unwrap()
-                .unwrap(),
-            bytes
-        );
-    }
-
-    #[compio::test]
-    async fn metadata_view_history_updates_live_when_run_record_is_captured() {
-        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
-        let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
-        let lock = directory.lock_storage().unwrap();
-        let (view, updates, saver) = start(directory, lock).unwrap();
-        assert!(view.history().is_empty());
-
-        let layout = Layout::empty_terminal();
-        let location = layout.primary().unwrap();
-        let mut osc = crate::agents::osc::OscAgents::default();
-        let term = Uuid::new_v4();
-        osc.record_program_status(
-            term,
-            location,
-            Some(&corvid_protocol::wire::ProgramStatus {
-                phase: corvid_protocol::wire::ProgramPhase::Working as i32,
-                app: "claude".into(),
-                osc_7501: true,
-                ..Default::default()
-            }),
-        );
-        let record = osc.retire_terminal(term, Uuid::new_v4()).unwrap();
-        updates.update(None, std::iter::once(record));
-        assert_eq!(view.history().len(), 1);
-        drop(updates);
-        drop(view);
-        let _ = saver.finish().await;
     }
 }

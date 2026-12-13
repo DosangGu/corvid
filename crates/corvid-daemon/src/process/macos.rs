@@ -1,8 +1,8 @@
+use super::Stat;
 use super::inspection::{
     ARGUMENT_LIMIT, BirthIdentity, Observation, ObservationError, ProcessInspector,
     ProcessObservation,
 };
-use super::{Executable, Stat};
 use std::ffi::OsStr;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
@@ -11,11 +11,6 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::PathBuf;
 
 use nix::libc;
-use uuid::Uuid;
-
-pub(crate) fn boot_id() -> Option<Uuid> {
-    Uuid::parse_str(&corvid_protocol::macos::boot_session().ok()?).ok()
-}
 
 /// Darwin has no retained procfs directory. Bind the PID/birth pair and recheck
 /// it around multi-query observations. This rejects PID reuse, but does not
@@ -51,12 +46,6 @@ impl ProcessObservation for ProcessDirectory {
         let path = corvid_protocol::unix::process_image_path(self.pid)?;
         self.stat()?;
         Ok(path)
-    }
-
-    fn executable(&self) -> Observation<Executable> {
-        let image = Executable::read(&self.path()?).ok_or(ObservationError::Unavailable)?;
-        self.stat()?;
-        Ok(image)
     }
 
     fn cwd(&self) -> Observation<PathBuf> {
@@ -169,14 +158,7 @@ fn stat(pid: u32) -> Observation<Stat> {
         .ok_or(ObservationError::Invalid)?;
     Ok(Stat {
         parent_pid: info.pbi_ppid,
-        process_group: info.pbi_pgid as i32,
-        tty: if info.e_tdev == u32::MAX {
-            0
-        } else {
-            info.e_tdev as i32
-        },
         birth: BirthIdentity::from_raw(started),
-        foreground_group: i32::try_from(info.e_tpgid).ok().filter(|group| *group > 0),
         exited: info.pbi_status == 5, // SZOMB, from Darwin's sys/proc.h.
         uid: Some(info.pbi_uid),
     })

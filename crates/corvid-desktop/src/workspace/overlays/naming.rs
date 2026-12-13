@@ -27,7 +27,7 @@ impl WorkspaceView {
             return;
         };
         let (ui, revision) = session.ui_with_revision();
-        if !ui.can_write() || !ui.naming_supported || ui.changing || !ui.inventory_ready {
+        if !ui.can_write() || ui.changing || !ui.inventory_ready {
             return;
         }
         let Some(selected) = ui.selected.as_ref() else {
@@ -132,6 +132,7 @@ impl WorkspaceView {
     }
 
     pub(in crate::workspace) fn naming_panel(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let draft = self.naming.as_ref().expect("name editor is open");
         let panel = div()
             .id("rename-view")
@@ -143,17 +144,17 @@ impl WorkspaceView {
             .w(ui_px(440.))
             .p(ui_px(16.))
             .gap(ui_px(12.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .rounded_md()
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme.text))
             .child(div().text_size(ui_px(18.)).child("Rename tab"))
             .child(draft.input.clone())
             .child(
                 div()
                     .text_size(ui_px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("Enter saves · Esc cancels · Empty name restores automatic titles"),
             )
             .child(

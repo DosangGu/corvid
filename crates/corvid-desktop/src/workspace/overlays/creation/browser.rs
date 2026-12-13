@@ -1,8 +1,6 @@
-use std::path::PathBuf;
-
 use anyhow::{Result, ensure};
 use corvid_client::InteractiveConnection;
-use corvid_protocol::{ProtocolFault, WORKSPACE_DIRECTORY_CAPABILITY};
+use corvid_protocol::ProtocolFault;
 
 use super::*;
 use crate::terminal::session::prepare_destination;
@@ -89,7 +87,6 @@ impl Draft {
 
 pub(in crate::workspace) fn start(
     destination: Destination,
-    state_dir: PathBuf,
     known: Option<ControlEndpoint>,
     host: Option<String>,
     store: corvid_client::view_state::ViewStore,
@@ -118,7 +115,7 @@ pub(in crate::workspace) fn start(
                         Ok((endpoint, link))
                     }
                     None => prepare_destination(
-                        &destination, &state_dir, Vec::new(), true, host.as_deref(),
+                        &destination, Vec::new(), true, host.as_deref(),
                         &prompts, status,
                     ).await,
                 }
@@ -130,9 +127,8 @@ pub(in crate::workspace) fn start(
             match result {
                 Ok((endpoint, link)) if host.as_deref().is_none_or(|host| host == link.session().host_id) => {
                     let host = link.session().host_id.clone();
-                    let supports_directory = link.session().capabilities.iter().any(|name| name == WORKSPACE_DIRECTORY_CAPABILITY);
-                    let ready = Prepared { endpoint: endpoint.clone(), host: host.clone(), supports_directory };
-                    if updates.send(Update::Ready(ready)).is_ok() && supports_directory {
+                    let ready = Prepared { endpoint: endpoint.clone(), host: host.clone(), supports_directory: true };
+                    if updates.send(Update::Ready(ready)).is_ok() {
                         browse(endpoint, host, link, &mut pending, &updates).await;
                     }
                 }
@@ -184,9 +180,7 @@ async fn list(
 ) -> Result<DirectoryListing> {
     match link.browse_directories(query.clone()).await {
         Err(error) if error.downcast_ref::<ProtocolFault>().is_none() => {
-            let next = endpoint
-                .interactive(vec![WORKSPACE_DIRECTORY_CAPABILITY.into()])
-                .await?;
+            let next = endpoint.interactive(Vec::new()).await?;
             ensure!(
                 next.session().host_id == host,
                 "The connection points to a different Corvid host."

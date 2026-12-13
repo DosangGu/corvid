@@ -12,7 +12,7 @@
 - [Protocol & IPC](protocol.md) — Discovery, SSH transport, Public protocol v1, framing, schema evolution, snapshot/watch barrier
 - [Terminal Runtime](terminal-runtime.md) — PTY/screen pipeline, rendering, writer ownership, input protocols, overload bounds
 - [Native OSC Policy & OSC 7577](osc-policy.md) — Four-tier OSC trust model, native-vs-plugin consumption boundary, and token-authenticated program resume (`OSC 7577`)
-- [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`OscAgents`), FocusAgent & WezTerm registration
+- [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`TerminalAttentionTracker`), exact terminal focus & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
 - [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract
 
@@ -83,7 +83,7 @@ disproves it. It does not mean a feature is built or compatibility is establishe
 | PTY size | One canonical size per PTY, derived from its workspace writer | Client viewport is separate; last size survives writer departure |
 | Input path | Modal controls plus byte-preserving passthrough first | Legacy bytes do not always identify unambiguous keys |
 | Rendering | Server composition and per-client frame state | Ratatui is a composition/diff tool, not a VT engine or recovery protocol |
-| Agent observation | Terminal OSC signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`) | Unified per-PTY observation in `OscAgents` without provider hooks |
+| Program / terminal observation | Terminal OSC signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`) | Unified per-PTY observation in `TerminalAttentionTracker` without provider hooks |
 | Public control format | Protobuf with explicit application versions and capabilities | Shared schema and generated types across daemon, TUI, and companion; independent of Rust domain enums |
 | Internal structured messages | The same Protobuf schema family in bounded length-prefixed frames | One structured wire format; Rust evaluation baseline is `prost` / `prost-build` 0.14.4 |
 | Render payload | Small Protobuf header plus raw ANSI bytes in a separate frame kind | Custom encoding is limited to framing; no bulk terminal data over the control subscription |
@@ -154,7 +154,7 @@ Blocking PTY reads/writes and disk I/O stay off the coordinator.
 ### 3.3 Extensible VT events, ProviderRegistry, and `corvid-hub`
 
 - **Single-pass VT/OSC events (`corvid-vt`)**: Terminal parsing runs in a single `vte::Parser` pass and emits bounded `VtEvent` queues (`ProgramStatusChanged`, `Notification`, `ProgramResume`) so fast `OSC 7501` status transitions and token-authenticated `OSC 7577` resume updates are not lost between poll ticks. See [Native OSC Policy & OSC 7577](osc-policy.md).
-- **Extensible provider identity (`corvid-core`, `corvid-protocol`, `corvid-daemon`)**: Built-in providers (`claude`, `codex`, `antigravity`) and declarative JSON manifests under `~/.config/corvid/providers/*.json` resolve through `ProviderRegistry` (`provider_registry.v1`). Unknown `OSC 7501 app=<name>` identifiers are preserved via `ProviderId` alongside `AgentProvider::Terminal`.
+- **Extensible provider identity (`corvid-daemon`, `corvid-ai-agents`)**: Built-in providers (`claude`, `codex`, `antigravity`) and declarative JSON manifests under `~/.config/corvid/providers/*.json` resolve through `ProviderRegistry` (`provider_registry.v1`) and `corvid-ai-agents`'s `ProviderCatalog`. Unknown `OSC 7501 app=<name>` identifiers are preserved as normalized `app_id`/`provider_id` strings.
 - **Multi-host Hub boundary (`corvid-hub`, `plugins/agent-deck`)**: `corvid-hub` owns multi-host snapshot extraction (including `HubTopic::Terminals` for normalized native OSC state and empty rebooted resumable panes), state diffing, and the local `hub.sock` Event Bus + safe-action service (`PeerRole::Hub`), keeping Agent Deck slot/pin and UI presentation policy in `plugins/agent-deck`.
 
 ## 4. Identity and execution location
@@ -256,9 +256,9 @@ ambiguous; do not guess from arrival time or route it to the newest run.
 The daemon is authoritative about **what Corvid has observed**. That does not guarantee
 that the provider exposed every event or that a monitoring channel never lost one.
 
-The [core agent reducer](../../crates/corvid-core/src/agent/reducer.rs) implements these
-transitions for normalized observations. The Claude collector uses the reducer and
-`ListAgents` exposes a compact inventory. The control snapshot and its change feed
+The daemon projects live `TerminalState` and `AttentionState` via
+`GetControlSnapshot` and `WatchControlEvents` (while AI-provider resolution and
+historical agent sessions live in `corvid.ai-agents`). The control snapshot and its change feed
 project requests and attention as separate entries. The outline below describes
 the domain fields.
 

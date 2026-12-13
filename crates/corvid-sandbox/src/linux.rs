@@ -258,7 +258,6 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("/dev/urandom"),
         PathBuf::from("/dev/zero"),
     ];
-    rw.extend(policy.extra_rw_dirs.iter().cloned());
 
     let mut sock_dirs = vec![policy.runtime_dir.clone()];
 
@@ -588,7 +587,6 @@ mod tests {
             plugin_data_dir: PathBuf::from("/tmp/data"),
             runtime_dir: PathBuf::from("/tmp/runtime"),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: Vec::new(),
             profile: SandboxProfile::Strict,
             fallback: SandboxFallback::EnforceOrDegrade,
@@ -608,7 +606,6 @@ mod tests {
             plugin_data_dir: PathBuf::from("/tmp/data"),
             runtime_dir: PathBuf::from("/tmp/runtime"),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: Vec::new(),
             profile: SandboxProfile::UiSurface,
             fallback: SandboxFallback::EnforceOrDegrade,

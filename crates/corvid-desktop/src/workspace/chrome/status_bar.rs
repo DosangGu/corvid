@@ -17,6 +17,7 @@ impl WorkspaceView {
         reconnect: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         div()
             .absolute()
             .bottom_0()
@@ -24,18 +25,15 @@ impl WorkspaceView {
             .right_0()
             .px(ui_px(12.))
             .py(ui_px(5.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .text_size(ui_px(12.))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme.text))
             .flex()
             .items_center()
             .justify_between()
             .gap(ui_px(8.))
             .child(message)
             .when(reconnect, |row| {
-                let theme = cx
-                    .global::<crate::config::appearance::Appearance>()
-                    .palette();
                 row.child(
                     button("reconnect-ssh", "Reconnect", true, theme).on_click(
                         cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
@@ -77,11 +75,7 @@ pub(super) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
         recovery_supported: false,
         restore_results: Vec::new(),
         restore_unavailable: false,
-        naming_supported: true,
-        split_target_supported: true,
-        create_view_agent_supported: false,
         create_view_launch_supported: false,
-        command_history_supported: false,
         host_id: None,
         epoch: None,
         endpoint: None,
@@ -92,10 +86,7 @@ pub(super) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
         message: message.into(),
         connected,
         changing: false,
-        close_supported: true,
         restart_supported: true,
-        reorder_supported: false,
-        tab_preview_supported: false,
         session_clients_supported: false,
         closed_view: false,
         reconnecting: false,

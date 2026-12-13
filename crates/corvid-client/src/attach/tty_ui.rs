@@ -1,10 +1,7 @@
 use std::time::Instant;
 
 use corvid_core::Viewport;
-use corvid_protocol::wire::AgentProvider;
-use corvid_protocol::{CLIPBOARD_WRITE_CAPABILITY, RESPONSE_NOTIFICATION_CAPABILITY, Session};
-
-use uuid::Uuid;
+use corvid_protocol::{CLIPBOARD_WRITE_CAPABILITY, Session, TERMINAL_NOTIFICATIONS_CAPABILITY};
 
 #[derive(Default)]
 pub(super) struct TuiTerminalModes {
@@ -101,17 +98,17 @@ pub(super) fn clipboard_write_enabled(session: &Session) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ResponseNotification {
+pub(super) enum TerminalNotificationMode {
     Bell,
     Osc9,
 }
 
-impl ResponseNotification {
+impl TerminalNotificationMode {
     pub(super) fn negotiate(session: &Session) -> Option<Self> {
         if !session
             .capabilities
             .iter()
-            .any(|name| name == RESPONSE_NOTIFICATION_CAPABILITY)
+            .any(|name| name == TERMINAL_NOTIFICATIONS_CAPABILITY)
         {
             return None;
         }
@@ -122,32 +119,6 @@ impl ResponseNotification {
                 Some(Self::Bell)
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn signal(self, provider: i32) -> Option<&'static [u8]> {
-        let provider = AgentProvider::try_from(provider).ok()?;
-        match (self, provider) {
-            (
-                Self::Bell,
-                AgentProvider::Claude
-                | AgentProvider::Codex
-                | AgentProvider::Antigravity
-                | AgentProvider::Terminal,
-            ) => Some(b"\x07"),
-            (Self::Osc9, AgentProvider::Claude) => {
-                Some(b"\x1b]9;Corvid: Claude response observed\x1b\\")
-            }
-            (Self::Osc9, AgentProvider::Codex) => {
-                Some(b"\x1b]9;Corvid: Codex response observed\x1b\\")
-            }
-            (Self::Osc9, AgentProvider::Antigravity) => {
-                Some(b"\x1b]9;Corvid: Antigravity response observed\x1b\\")
-            }
-            (Self::Osc9, AgentProvider::Terminal) => {
-                Some(b"\x1b]9;Corvid: Terminal response observed\x1b\\")
-            }
-            (_, AgentProvider::Unspecified) => None,
         }
     }
 }
@@ -178,11 +149,6 @@ pub(super) fn format_tty_notification(
 pub(super) struct PendingResize {
     pub(super) viewport: Viewport,
     pub(super) request_id: String,
-    pub(super) deadline: Instant,
-}
-
-pub(super) struct PairingDisplay {
-    pub(super) code: Uuid,
     pub(super) deadline: Instant,
 }
 

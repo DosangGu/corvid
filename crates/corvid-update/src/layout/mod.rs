@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use semver::Version;
 
 #[cfg(test)]
@@ -18,11 +18,6 @@ pub trait PackageLayout {
 
     fn package_metadata(&self) -> PathBuf {
         self.resource_directory().join("package.json")
-    }
-
-    fn local_daemon(&self) -> PathBuf {
-        self.binary_directory()
-            .join(format!("corvid{}", self.executable_suffix()))
     }
 
     fn desktop(&self) -> PathBuf {
@@ -100,28 +95,6 @@ pub fn bundled_daemon(executable: &Path) -> Result<Option<PathBuf>> {
     Ok(daemon.is_file().then_some(daemon))
 }
 
-/// A packaged Desktop delegates daemon work to its adjacent runtime.
-/// Standalone and development executables can run the daemon themselves.
-pub fn local_daemon_executable(executable: &Path) -> Result<PathBuf> {
-    local_daemon_for_platform(executable, std::env::consts::OS)
-}
-
-fn local_daemon_for_platform(executable: &Path, os: &str) -> Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    if let Some(runtime) = crate::macos::versioned_runtime(executable) {
-        return Ok(runtime);
-    }
-    let layout = for_platform(executable, os)?;
-    if executable.file_stem() != Some("corvid-desktop".as_ref())
-        || !layout.package_metadata().is_file()
-    {
-        return Ok(executable.to_owned());
-    }
-    let runtime = layout.local_daemon();
-    ensure!(runtime.is_file(), "the packaged Corvid runtime is missing");
-    Ok(runtime)
-}
-
 fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLayout + 'a>> {
     let directory = executable
         .parent()
@@ -144,7 +117,6 @@ fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLay
 
 pub(crate) struct VersionedPackage<'a> {
     pub root: &'a Path,
-    pub directory: &'a Path,
 }
 
 impl<'a> VersionedPackage<'a> {
@@ -155,30 +127,12 @@ impl<'a> VersionedPackage<'a> {
         }
         Some(Self {
             root: versions.parent()?,
-            directory,
         })
     }
 
     pub fn receipt(&self) -> PathBuf {
         self.root.join("install.json")
     }
-
-    fn active_path(&self, executable: &Path) -> Option<PathBuf> {
-        let relative = executable.strip_prefix(self.directory).ok()?;
-        Some(self.root.join("current").join(relative))
-    }
-}
-
-/// Convert a versioned executable in a managed Unix installation to the path
-/// through its current symlink, including a nested helper's bundle components.
-pub fn unix_startup_executable(executable: &Path) -> PathBuf {
-    executable
-        .ancestors()
-        .skip(1)
-        .filter_map(VersionedPackage::at)
-        .find(|package| package.receipt().is_file())
-        .and_then(|package| package.active_path(executable))
-        .unwrap_or_else(|| executable.to_owned())
 }
 
 pub(crate) struct WindowsInstall<'a> {
@@ -208,22 +162,5 @@ impl<'a> WindowsInstall<'a> {
 
     pub fn version_directory(&self, version: &Version) -> PathBuf {
         self.root.join("versions").join(version.to_string())
-    }
-}
-
-/// Keep observer commands embedded in agent sessions usable after a managed update.
-pub fn observer_executable(executable: &Path) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(package) = executable.parent().and_then(VersionedPackage::at)
-            && (package.receipt().is_file() || WindowsInstall::marker(package.directory).is_file())
-        {
-            let launcher = package.root.join("bin/corvid.exe");
-            if launcher.is_file() {
-                return launcher;
-            }
-        }
-        executable.to_owned()
-    } else {
-        unix_startup_executable(executable)
     }
 }

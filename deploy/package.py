@@ -204,12 +204,10 @@ def package(args):
             copy(args.build / f"corvid-desktop{suffix}", stage / f"corvid-desktop{suffix}", True)
             copy(args.build / f"corvid-ai-agents{suffix}", stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
             copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
-            if not args.without_agent_deck:
-                copy(args.build / f"corvid-agent-deck{suffix}", stage / "plugins" / "agent-deck" / f"corvid-agent-deck{suffix}", True)
-                copy(ROOT / "plugins/agent-deck/plugin.json", stage / "plugins" / "agent-deck" / "plugin.json")
+            copy(args.build / f"corvid-agent-deck{suffix}", stage / "plugins" / "agent-deck" / f"corvid-agent-deck{suffix}", True)
+            copy(ROOT / "plugins/agent-deck/plugin.json", stage / "plugins" / "agent-deck" / "plugin.json")
             if windows:
                 copy(args.build / "corvid-desktop-launch.exe", stage / "corvid-desktop-launch.exe", True)
-                copy(ROOT / "deploy/windows/Set-CorvidStartup.ps1", stage / "Set-CorvidStartup.ps1")
             for target, directory in [
                 (LINUX, args.linux_runtime), (LINUX_ARM64, args.linux_arm64_runtime),
                 (WINDOWS, args.windows_runtime), (WINDOWS_ARM64, args.windows_arm64_runtime),
@@ -343,7 +341,6 @@ def main():
     command.add_argument("--build", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.set_defaults(run=package)
-    command.add_argument("--without-agent-deck", action="store_true")
     command = sub.add_parser("manifest")
     command.add_argument("--output", type=Path, required=True)
     command.set_defaults(run=manifest)

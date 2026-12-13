@@ -468,17 +468,6 @@ impl Prepared {
 }
 
 impl Installed {
-    pub fn start_desktop(&self) -> Result<()> {
-        self.start_desktop_with_args(env::args_os().skip(1))
-    }
-
-    pub fn start_desktop_with_args(
-        &self,
-        args: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> Result<()> {
-        self.start_desktop_restoring(args, &[])
-    }
-
     pub fn start_desktop_restoring(
         &self,
         args: impl IntoIterator<Item = std::ffi::OsString>,
@@ -598,16 +587,10 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&public, root.join("macos-app")).unwrap();
-        let daemon = contents.join("MacOS/corvid");
-        fs::write(&daemon, b"daemon").unwrap();
         for binary in ["corvid", "corvid-desktop"] {
             let executable = public.join("Contents/MacOS").join(binary);
             let installation = Installation::at(&executable).unwrap();
             assert_eq!(installation.root.as_deref(), Some(root));
-            assert_eq!(
-                layout::local_daemon_executable(&executable).unwrap(),
-                daemon
-            );
         }
     }
 

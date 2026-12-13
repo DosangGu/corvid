@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use corvid_protocol::controller::{ACK_CAPABILITY, FOCUS_CAPABILITY, PAIR_CAPABILITY};
+use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AcknowledgeAttention, ConnectionStatus, Envelope, FocusAgentRequest, GetCapabilities,
-    GetConnectionStatus, GetHost, HelloResult, HostInfo, RegisterClientBinding,
-    UnregisterClientBinding,
+    AcknowledgeAttention, ConnectionStatus, Envelope, GetCapabilities, GetConnectionStatus,
+    GetHost, HelloResult, HostInfo,
 };
 use corvid_protocol::{CAPABILITY_QUERY, COMMAND_TIMEOUT, ProtocolFault, Session};
 use uuid::Uuid;
@@ -19,7 +18,7 @@ pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod upgrade;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use local::{agents, clients, controller, host, ping, status, workspaces};
+pub use local::{clients, controller, host, ping, status, workspaces};
 
 pub struct ControllerScope {
     pub controller_id: String,
@@ -28,22 +27,7 @@ pub struct ControllerScope {
 }
 
 pub enum ControllerRequest {
-    Register {
-        code: Uuid,
-    },
-    Unregister {
-        client: Uuid,
-        revision: u64,
-    },
-    Acknowledge {
-        run: Uuid,
-        attention: Uuid,
-    },
-    Focus {
-        client: Uuid,
-        run: Uuid,
-        revision: u64,
-    },
+    Acknowledge { terminal: Uuid, attention: Uuid },
 }
 
 impl ControlEndpoint {
@@ -125,40 +109,15 @@ impl ControlEndpoint {
 impl ControllerRequest {
     fn body(self, controller_id: String) -> (&'static str, Body) {
         match self {
-            ControllerRequest::Register { code } => (
-                PAIR_CAPABILITY,
-                Body::RegisterClientBinding(RegisterClientBinding {
-                    controller_id,
-                    code: code.to_string(),
-                }),
-            ),
-            ControllerRequest::Unregister { client, revision } => (
-                PAIR_CAPABILITY,
-                Body::UnregisterClientBinding(UnregisterClientBinding {
-                    controller_id,
-                    client_id: client.to_string(),
-                    binding_revision: Some(revision),
-                }),
-            ),
-            ControllerRequest::Acknowledge { run, attention } => (
+            ControllerRequest::Acknowledge {
+                terminal,
+                attention,
+            } => (
                 ACK_CAPABILITY,
                 Body::AcknowledgeAttention(AcknowledgeAttention {
                     controller_id,
-                    agent_run_id: run.to_string(),
+                    terminal_id: terminal.to_string(),
                     attention_id: attention.to_string(),
-                }),
-            ),
-            ControllerRequest::Focus {
-                client,
-                run,
-                revision,
-            } => (
-                FOCUS_CAPABILITY,
-                Body::FocusAgent(FocusAgentRequest {
-                    controller_id,
-                    client_id: client.to_string(),
-                    agent_run_id: run.to_string(),
-                    binding_revision: Some(revision),
                 }),
             ),
         }

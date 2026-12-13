@@ -5,25 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
-#[cfg(test)]
-use corvid_ai_agents::intelligence::NormalizedAvailability;
-use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_ai_agents::intelligence::{
-    AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse, PinAgentRequest,
-    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
+    AgentKey, AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse,
+    NotificationKey, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
+    TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::watch;
-#[cfg(test)]
-use corvid_plugin_sdk::AgentBadge;
-#[cfg(test)]
-use corvid_plugin_sdk::AttentionReason;
 use corvid_plugin_sdk::{
-    AgentKey, AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
-};
-#[cfg(test)]
-use corvid_protocol::wire::{
-    AgentBadge as WireAgentBadge, AgentCollection, AttentionReason as WireAttentionReason,
-    EvidenceConfidence, PresentedAttention, PresentedRun, PresentedRunKey, RunAvailability,
+    AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
 };
 
 use crate::app::signal::UiSignal;
@@ -51,15 +40,8 @@ struct AiAgentsBridgeState {
 #[derive(Clone, Default)]
 pub(crate) struct AiAgentsBridge {
     state: Arc<Mutex<AiAgentsBridgeState>>,
-    resolve_tx: Option<mpsc::SyncSender<(Option<String>, i32)>>,
+    resolve_tx: Option<mpsc::SyncSender<String>>,
     snapshot_tx: Option<watch::Sender<Option<AgentSnapshot>>>,
-}
-
-fn provider_cache_key(provider_id: Option<&str>, wire_provider: i32) -> String {
-    match provider_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => format!("id:{id}"),
-        None => format!("wire:{wire_provider}"),
-    }
 }
 
 impl AiAgentsBridge {
@@ -82,7 +64,7 @@ impl AiAgentsBridge {
         signal: UiSignal,
         snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
     ) -> Self {
-        let (resolve_tx, resolve_rx) = mpsc::sync_channel::<(Option<String>, i32)>(64);
+        let (resolve_tx, resolve_rx) = mpsc::sync_channel::<String>(64);
         let bridge = Self {
             state: Arc::new(Mutex::new(AiAgentsBridgeState::default())),
             resolve_tx: Some(resolve_tx),
@@ -172,12 +154,11 @@ impl AiAgentsBridge {
         Ok(snapshot)
     }
 
-    pub(crate) fn provider_display_name(
-        &self,
-        provider_id: Option<&str>,
-        wire_provider: i32,
-    ) -> Option<String> {
-        let key = provider_cache_key(provider_id, wire_provider);
+    pub(crate) fn provider_display_name(&self, provider_id: Option<&str>) -> Option<String> {
+        let key = provider_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_ascii_lowercase();
         let should_queue = {
             let mut guard = self.state.lock().expect("ai_agents bridge lock");
             if let Some(cached) = guard.provider_names.get(&key) {
@@ -187,9 +168,7 @@ impl AiAgentsBridge {
         };
         if should_queue
             && let Some(tx) = &self.resolve_tx
-            && tx
-                .try_send((provider_id.map(str::to_owned), wire_provider))
-                .is_err()
+            && tx.try_send(key.clone()).is_err()
         {
             self.state
                 .lock()
@@ -223,34 +202,33 @@ impl AiAgentsBridge {
 }
 
 fn cache_snapshot_providers(state: &mut AiAgentsBridgeState, snapshot: &AgentSnapshot) {
-    for agent in &snapshot.agents {
-        let name = agent.provider_display_name.trim();
-        if !name.is_empty() {
-            state.provider_names.insert(
-                provider_cache_key(Some(&agent.provider_id), 0),
-                Some(name.to_owned()),
-            );
-        }
-    }
-    for att in &snapshot.attention {
-        let name = att.provider_display_name.trim();
-        if !name.is_empty() {
-            state.provider_names.insert(
-                provider_cache_key(Some(&att.provider_id), 0),
-                Some(name.to_owned()),
-            );
+    for (provider_id, display_name) in snapshot
+        .agents
+        .iter()
+        .map(|a| (a.provider_id.as_str(), a.provider_display_name.as_str()))
+        .chain(
+            snapshot
+                .attention
+                .iter()
+                .map(|a| (a.provider_id.as_str(), a.provider_display_name.as_str())),
+        )
+    {
+        let key = provider_id.trim().to_ascii_lowercase();
+        let name = display_name.trim();
+        if !key.is_empty() && !name.is_empty() {
+            state.provider_names.insert(key, Some(name.to_owned()));
         }
     }
     state.snapshot = Some(snapshot.clone());
 }
 
 fn run_provider_resolver(
-    rx: mpsc::Receiver<(Option<String>, i32)>,
+    rx: mpsc::Receiver<String>,
     state: Arc<Mutex<AiAgentsBridgeState>>,
     signal: UiSignal,
 ) {
-    while let Ok((provider_id, wire_provider)) = rx.recv() {
-        let key = provider_cache_key(provider_id.as_deref(), wire_provider);
+    while let Ok(provider_id) = rx.recv() {
+        let key = provider_id.clone();
         let client = {
             let guard = state.lock().expect("ai_agents bridge lock");
             if guard.provider_names.contains_key(&key) {
@@ -270,8 +248,7 @@ fn run_provider_resolver(
                     AI_AGENTS_SERVICE_ID,
                     "resolve_provider",
                     &ResolveProviderRequest {
-                        provider_id,
-                        wire_provider: Some(wire_provider),
+                        provider_id: Some(provider_id),
                     },
                 )
                 .ok()
@@ -419,10 +396,7 @@ fn next_bridge_event(
             HostEvent::ActionInvoked { action_id } if action_id == "open_surface" => {
                 signal.open();
             }
-            HostEvent::OpenSurface { .. } => {
-                signal.open();
-            }
-            HostEvent::Retire { .. } => return Ok(BridgeEventOutcome::Retired),
+            HostEvent::Retire => return Ok(BridgeEventOutcome::Retired),
             _ => {}
         }
     }
@@ -474,7 +448,7 @@ impl AiAgentsSession {
                 self.snapshot = snapshot;
                 Ok(Some(true))
             }
-            HostEvent::Retire { .. } => Ok(Some(false)),
+            HostEvent::Retire => Ok(Some(false)),
             _ => Ok(None),
         }
     }
@@ -538,92 +512,12 @@ impl AiAgentsSession {
     pub(crate) fn resolve_provider(
         &self,
         provider_id: Option<String>,
-        wire_provider: Option<i32>,
     ) -> Result<ResolvedProviderMetadata> {
         Ok(self.client.call_service_json(
             AI_AGENTS_SERVICE_ID,
             "resolve_provider",
-            &ResolveProviderRequest {
-                provider_id,
-                wire_provider,
-            },
+            &ResolveProviderRequest { provider_id },
         )?)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn presented_runs(&self) -> Vec<PresentedRun> {
-        self.snapshot
-            .agents
-            .iter()
-            .map(|agent| PresentedRun {
-                key: Some(PresentedRunKey {
-                    host_id: agent.key.host_id.to_string(),
-                    remote_epoch: agent.key.epoch.to_string(),
-                    agent_run_id: agent.key.agent_run_id.to_string(),
-                }),
-                availability: match agent.availability {
-                    NormalizedAvailability::Available => RunAvailability::Available as i32,
-                    NormalizedAvailability::Historical => RunAvailability::Historical as i32,
-                    NormalizedAvailability::Offline => RunAvailability::Offline as i32,
-                    NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded as i32,
-                },
-                last_badge: to_wire_badge(agent.badge) as i32,
-                provider: 4,
-                provider_id: Some(agent.provider_id.clone()),
-                confidence: EvidenceConfidence::Confirmed as i32,
-                collection: AgentCollection::Healthy as i32,
-                pending_requests: agent.pending_requests,
-                unverified_requests: agent.unverified_requests,
-                unseen_attention: agent.unseen_attention,
-                latest_unseen_attention_id: agent.latest_unseen_attention_id.clone(),
-                last_response_unix_ms: agent.response_observed_unix_ms,
-                last_observed_unix_ms: agent.last_observed_unix_ms,
-                session_title: agent.session_title.clone(),
-                ..Default::default()
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn presented_attention(&self) -> Vec<PresentedAttention> {
-        self.snapshot
-            .attention
-            .iter()
-            .map(|att| PresentedAttention {
-                run: Some(PresentedRunKey {
-                    host_id: att.key.host_id.to_string(),
-                    remote_epoch: att.key.epoch.to_string(),
-                    agent_run_id: att.key.agent_run_id.to_string(),
-                }),
-                attention_id: att.key.attention_id.clone(),
-                reason: match att.reason {
-                    AttentionReason::Unknown => WireAttentionReason::Unspecified as i32,
-                    AttentionReason::Input => WireAttentionReason::Input as i32,
-                    AttentionReason::Response => WireAttentionReason::Response as i32,
-                    AttentionReason::Failure => WireAttentionReason::Failure as i32,
-                },
-                created_unix_ms: att.created_unix_ms,
-                provider: 4,
-                provider_id: Some(att.provider_id.clone()),
-                request_status: None,
-                request_kind: None,
-                session_title: att.session_title.clone(),
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
-    match badge {
-        AgentBadge::Unknown => WireAgentBadge::Unspecified,
-        AgentBadge::Ended => WireAgentBadge::Ended,
-        AgentBadge::NeedsInput => WireAgentBadge::NeedsInput,
-        AgentBadge::Working => WireAgentBadge::Working,
-        AgentBadge::Ready => WireAgentBadge::Ready,
-        AgentBadge::ResponseObserved => WireAgentBadge::ResponseObserved,
-        AgentBadge::Interrupted => WireAgentBadge::Interrupted,
-        AgentBadge::Error => WireAgentBadge::Error,
     }
 }
 
@@ -632,14 +526,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use corvid_ai_agents::{REQUIRED_PERMISSIONS, run_with_client_and_hub};
+    use corvid_ai_agents::{REQUIRED_PERMISSIONS, run_with_client};
     use corvid_extension_host::{
         ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
     };
     use corvid_hub::{
-        HostConnectionState, HostSnapshot, HubAgentKey, HubAgentRecord, HubAttentionKey,
-        HubAttentionRecord, HubServer, UnavailableActions,
+        HostConnectionState, HostSnapshot, HubAttentionKey, HubAttentionRecord, HubServer,
+        HubTerminalKey, HubTerminalRecord, HubTerminalTarget, UnavailableActions,
     };
+    use corvid_protocol::wire::{ProgramPhase, ProgramStatus};
     use uuid::Uuid;
 
     use super::*;
@@ -695,41 +590,48 @@ mod tests {
 
         let host_a = Uuid::new_v4();
         let epoch_a = Uuid::new_v4();
-        let run_a = Uuid::new_v4();
-        let key_a = HubAgentKey {
+        let term_a = Uuid::new_v4();
+        let term_a_key = HubTerminalKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            pane_id: Uuid::new_v4(),
         };
-        let agent_a = HubAgentRecord {
-            key: key_a,
-            terminal_id: Uuid::new_v4(),
+        let key_a = AgentKey {
+            host_id: host_a,
+            epoch: epoch_a,
+            terminal_id: term_a,
+        };
+        let rec_a = HubTerminalRecord {
+            key: term_a_key,
+            terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
-            pane_id: Uuid::new_v4(),
-            provider: 4,
-            provider_id: Some("aider".to_owned()),
-            badge: 3,
-            pending_requests: 1,
-            unverified_requests: 0,
-            terminal_available: true,
-            session_title: Some("Aider".to_owned()),
-            program_status: None,
+            pane_title: Some("Aider".to_owned()),
+            is_live: true,
+            program_status: Some(ProgramStatus {
+                phase: ProgramPhase::Blocked as i32,
+                app: "aider".into(),
+                osc_7501: true,
+                ..Default::default()
+            }),
             program_resume: None,
-            last_observed_unix_ms: Some(1_000_000),
+            reported_directory: None,
+            execution_context: None,
+            user_vars: Vec::new(),
+            program_observed_unix_ms: Some(1_000_000),
             response_observed_unix_ms: None,
+            response_pending: false,
         };
         let att_a = HubAttentionRecord {
             key: HubAttentionKey {
                 host_id: host_a,
                 epoch: epoch_a,
-                agent_run_id: run_a,
+                terminal_id: term_a,
                 attention_id: "att-1".to_owned(),
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider: 4,
-            provider_id: Some("aider".to_owned()),
+            app_id: Some("aider".to_owned()),
             session_title: Some("Aider".to_owned()),
             acknowledged: false,
         };
@@ -739,15 +641,15 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                agents: BTreeMap::from([(key_a, agent_a)]),
                 attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
-                terminals: BTreeMap::new(),
+                terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
 
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
         let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         let ext_thread = std::thread::spawn(move || {
@@ -765,10 +667,8 @@ mod tests {
         )
         .unwrap();
         let providers_clone = providers_dir.clone();
-        let hub_clone = hub_dir.clone();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_clone), Some(hub_clone))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_clone)).unwrap();
         });
 
         loop {
@@ -793,17 +693,20 @@ mod tests {
         assert_eq!(session.snapshot().agents.len(), 1);
         assert_eq!(session.snapshot().agents[0].provider_display_name, "Aider");
         assert_eq!(session.snapshot().agents[0].unseen_attention, 1);
-        assert_eq!(session.presented_runs().len(), 1);
-        assert_eq!(session.presented_attention().len(), 1);
 
         // Live Hub update streams through corvid.ai-agents -> agents.updated.
         let host_b = Uuid::new_v4();
         let epoch_b = Uuid::new_v4();
-        let run_b = Uuid::new_v4();
-        let key_b = HubAgentKey {
+        let term_b = Uuid::new_v4();
+        let term_b_key = HubTerminalKey {
             host_id: host_b,
             epoch: epoch_b,
-            agent_run_id: run_b,
+            pane_id: Uuid::new_v4(),
+        };
+        let key_b = AgentKey {
+            host_id: host_b,
+            epoch: epoch_b,
+            terminal_id: term_b,
         };
         hub_handle.upsert_host_snapshot(
             host_b,
@@ -811,29 +714,31 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_b,
                 sequence: 1,
-                agents: BTreeMap::from([(
-                    key_b,
-                    HubAgentRecord {
-                        key: key_b,
-                        terminal_id: Uuid::new_v4(),
+                attention: BTreeMap::new(),
+                terminals: BTreeMap::from([(
+                    term_b_key,
+                    HubTerminalRecord {
+                        key: term_b_key,
+                        terminal_id: Some(term_b),
                         workspace_id: Uuid::new_v4(),
                         tab_id: Uuid::new_v4(),
-                        pane_id: Uuid::new_v4(),
-                        provider: 1,
-                        provider_id: Some("claude".to_owned()),
-                        badge: 4,
-                        pending_requests: 0,
-                        unverified_requests: 0,
-                        terminal_available: true,
-                        session_title: Some("Claude".to_owned()),
-                        program_status: None,
+                        pane_title: Some("Claude".to_owned()),
+                        is_live: true,
+                        program_status: Some(ProgramStatus {
+                            phase: ProgramPhase::Working as i32,
+                            app: "claude".into(),
+                            osc_7501: true,
+                            ..Default::default()
+                        }),
                         program_resume: None,
-                        last_observed_unix_ms: Some(1_000_000),
+                        reported_directory: None,
+                        execution_context: None,
+                        user_vars: Vec::new(),
+                        program_observed_unix_ms: Some(1_000_000),
                         response_observed_unix_ms: None,
+                        response_pending: false,
                     },
                 )]),
-                attention: BTreeMap::new(),
-                terminals: BTreeMap::new(),
             },
         );
         while session.snapshot().hosts.len() < 2 || session.snapshot().agents.len() < 2 {
@@ -845,16 +750,16 @@ mod tests {
         }
 
         // Pinning agent B moves it to index 0; unpinning succeeds cleanly.
-        assert!(session.pin_agent(key_b.into()).unwrap());
-        while session.snapshot().agents[0].key != key_b.into() {
+        assert!(session.pin_agent(key_b).unwrap());
+        while session.snapshot().agents[0].key != key_b {
             assert!(
                 session
                     .next_event_within(Duration::from_secs(15))
                     .expect("pin agents.updated event")
             );
         }
-        assert!(session.unpin_agent(key_b.into()).unwrap());
-        while session.snapshot().agents[0].key != key_a.into() {
+        assert!(session.unpin_agent(key_b).unwrap());
+        while session.snapshot().agents[0].key != key_a {
             assert!(
                 session
                     .next_event_within(Duration::from_secs(15))
@@ -866,7 +771,7 @@ mod tests {
         let nkey = NotificationKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            terminal_id: term_a,
             attention_id: "att-1".to_owned(),
         };
         assert_eq!(
@@ -876,14 +781,12 @@ mod tests {
         assert!(session.claim_notifications(vec![nkey]).unwrap().is_empty());
 
         // Provider resolution RPC works for builtin and custom providers.
-        let meta = session
-            .resolve_provider(Some("aider".into()), None)
-            .unwrap();
+        let meta = session.resolve_provider(Some("aider".into())).unwrap();
         assert_eq!(meta.display_name, "Aider");
         assert!(meta.known);
 
         // Retire corvid.ai-agents and reconnect it; Agent Deck resynchronizes via ServiceProviderChanged.
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
 
         let (ai_client_2, ai_events_2) = HostClient::connect(
@@ -894,12 +797,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread_2 = std::thread::spawn(move || {
-            let _ = run_with_client_and_hub(
-                ai_client_2,
-                ai_events_2,
-                Some(providers_dir),
-                Some(hub_dir),
-            );
+            let _ = run_with_client(ai_client_2, ai_events_2, Some(providers_dir));
         });
         assert!(
             session
@@ -910,7 +808,7 @@ mod tests {
 
         // Cleanup.
         let _ = hub_handle;
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread_2.join().unwrap();
         drop(session);
         drop(ext_stop_tx);
@@ -925,11 +823,7 @@ mod tests {
         let disconnected = AiAgentsBridge::disconnected();
         assert!(!disconnected.is_connected());
         assert!(disconnected.snapshot().is_none());
-        assert!(
-            disconnected
-                .provider_display_name(Some("aider"), 4)
-                .is_none()
-        );
+        assert!(disconnected.provider_display_name(Some("aider")).is_none());
         assert!(disconnected.claim_notifications(Vec::new()).is_none());
 
         let dir = tempfile::tempdir().unwrap();
@@ -962,7 +856,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hub_server, _hub_handle) = HubServer::new(
+        let (hub_server, hub_handle) = HubServer::new(
             &hub_dir,
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -981,6 +875,7 @@ mod tests {
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        ext_handle.set_hub(hub_handle, Arc::new(UnavailableActions));
         let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         let ext_thread = std::thread::spawn(move || {
@@ -998,8 +893,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_dir), Some(hub_dir))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_dir)).unwrap();
         });
         loop {
             if matches!(
@@ -1018,11 +912,11 @@ mod tests {
         }
         assert!(bridge.is_connected());
         // First call is non-blocking and triggers background resolution.
-        let _ = bridge.provider_display_name(Some("aider"), 4);
+        let _ = bridge.provider_display_name(Some("aider"));
         let resolve_deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut resolved = None;
         while std::time::Instant::now() < resolve_deadline {
-            resolved = bridge.provider_display_name(Some("aider"), 4);
+            resolved = bridge.provider_display_name(Some("aider"));
             if resolved.is_some() {
                 break;
             }
@@ -1033,7 +927,7 @@ mod tests {
         let nkey = NotificationKey {
             host_id: Uuid::new_v4(),
             epoch: Uuid::new_v4(),
-            agent_run_id: Uuid::new_v4(),
+            terminal_id: Uuid::new_v4(),
             attention_id: "att-bridge".to_owned(),
         };
         assert_eq!(
@@ -1051,7 +945,7 @@ mod tests {
                 .is_empty()
         );
 
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
         signal.quit();
         drop(ext_stop_tx);
@@ -1065,7 +959,10 @@ mod tests {
     }
 
     impl corvid_hub::HubActionHandler for RecordingHubActions {
-        fn focus_agent(&self, _key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+        fn focus_terminal(
+            &self,
+            _target: HubTerminalTarget,
+        ) -> std::result::Result<(), (String, String)> {
             Ok(())
         }
 
@@ -1135,43 +1032,45 @@ mod tests {
 
         let host_a = Uuid::new_v4();
         let epoch_a = Uuid::new_v4();
-        let run_a = Uuid::new_v4();
+        let term_a = Uuid::new_v4();
         let pane_a = Uuid::new_v4();
         let att_uuid = Uuid::new_v4().to_string();
-        let key_a = HubAgentKey {
+        let term_a_key = HubTerminalKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            pane_id: pane_a,
         };
-        let agent_a = HubAgentRecord {
-            key: key_a,
-            terminal_id: Uuid::new_v4(),
+        let rec_a = HubTerminalRecord {
+            key: term_a_key,
+            terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
-            pane_id: pane_a,
-            provider: 4,
-            provider_id: Some("aider".to_owned()),
-            badge: 3,
-            pending_requests: 1,
-            unverified_requests: 0,
-            terminal_available: true,
-            session_title: Some("Aider SDK Session".to_owned()),
-            program_status: None,
+            pane_title: Some("Aider SDK Session".to_owned()),
+            is_live: true,
+            program_status: Some(ProgramStatus {
+                phase: ProgramPhase::Blocked as i32,
+                app: "aider".into(),
+                osc_7501: true,
+                ..Default::default()
+            }),
             program_resume: None,
-            last_observed_unix_ms: Some(1_000_000),
+            reported_directory: None,
+            execution_context: None,
+            user_vars: Vec::new(),
+            program_observed_unix_ms: Some(1_000_000),
             response_observed_unix_ms: None,
+            response_pending: false,
         };
         let att_a = HubAttentionRecord {
             key: HubAttentionKey {
                 host_id: host_a,
                 epoch: epoch_a,
-                agent_run_id: run_a,
+                terminal_id: term_a,
                 attention_id: att_uuid.clone(),
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider: 4,
-            provider_id: Some("aider".to_owned()),
+            app_id: Some("aider".to_owned()),
             session_title: Some("Aider SDK Session".to_owned()),
             acknowledged: false,
         };
@@ -1181,9 +1080,8 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                agents: BTreeMap::from([(key_a, agent_a)]),
                 attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
-                terminals: BTreeMap::new(),
+                terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
 
@@ -1214,8 +1112,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_dir), Some(hub_dir))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_dir)).unwrap();
         });
         loop {
             if matches!(
@@ -1260,7 +1157,7 @@ mod tests {
         let run = snapshot.data.slots[0].run.as_ref().unwrap();
         assert_eq!(run.session_title.as_deref(), Some("Aider SDK Session"));
         assert_eq!(
-            ai_agents.provider_display_name(Some("aider"), 4).as_deref(),
+            ai_agents.provider_display_name(Some("aider")).as_deref(),
             Some("Aider")
         );
 
@@ -1282,7 +1179,7 @@ mod tests {
                 plugin_id,
                 host_id,
                 remote_epoch,
-                agent_run_id,
+                terminal_id,
                 pane_id,
                 peer_pid: _,
             }) = ext_events.try_recv()
@@ -1290,7 +1187,7 @@ mod tests {
                 assert_eq!(plugin_id, "corvid.agent-deck");
                 assert_eq!(host_id, host_a);
                 assert_eq!(remote_epoch, epoch_a);
-                assert_eq!(agent_run_id, Some(run_a));
+                assert_eq!(terminal_id, Some(term_a));
                 assert_eq!(pane_id, Some(pane_a));
                 break;
             }
@@ -1300,8 +1197,15 @@ mod tests {
 
         // 3. Pin via Catalog::submit updates projected slot.pinned == true.
         let pin_id = Uuid::new_v4();
-        let pin_body = snapshot.pin(&snapshot.data.slots[0]).unwrap();
-        assert!(catalog.submit(pin_id, snapshot.clone(), pin_body));
+        let run_key = run.key.clone().unwrap();
+        assert!(catalog.submit(
+            pin_id,
+            snapshot.clone(),
+            crate::runtime::catalog::DeckAction::SetPinned {
+                run: run_key.clone(),
+                pinned: true,
+            },
+        ));
         let pin_deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if catalog
@@ -1320,14 +1224,21 @@ mod tests {
 
         // 4. Acknowledge via Catalog::submit routes to HubActionHandler::acknowledge_attention.
         let ack_id = Uuid::new_v4();
-        let ack_body = snapshot.acknowledge(run).unwrap();
-        assert!(catalog.submit(ack_id, snapshot, ack_body));
+        let attention_id = run.latest_unseen_attention_id.clone().unwrap();
+        assert!(catalog.submit(
+            ack_id,
+            snapshot,
+            crate::runtime::catalog::DeckAction::AcknowledgeAttention {
+                run: run_key,
+                attention_id,
+            },
+        ));
         let acked = acked_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("hub acknowledge_attention event");
         assert_eq!(acked.host_id, host_a);
         assert_eq!(acked.epoch, epoch_a);
-        assert_eq!(acked.agent_run_id, run_a);
+        assert_eq!(acked.terminal_id, term_a);
         assert_eq!(acked.attention_id, att_uuid);
 
         // 5. invoke_or_queue_action("open_surface") triggers signal.take_presentation() == Open.
@@ -1344,14 +1255,14 @@ mod tests {
         }
 
         // 6. retire_plugin triggers signal.quitting() == true.
-        ext_handle.retire_plugin("corvid.agent-deck", None).unwrap();
+        ext_handle.retire_plugin("corvid.agent-deck").unwrap();
         let retire_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !signal.quitting() {
             assert!(std::time::Instant::now() < retire_deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
         drop(ext_stop_tx);
         ext_thread.join().unwrap().unwrap();

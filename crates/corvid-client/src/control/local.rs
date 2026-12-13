@@ -1,12 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentList, ClientList, ConnectionStatus, HostInfo, ListAgents, ListClients, ListWorkspaces,
-    Ping, WorkspaceList,
+    ClientList, ConnectionStatus, HostInfo, ListClients, ListWorkspaces, Ping, WorkspaceList,
 };
 
 use super::{ControlEndpoint, ControllerRequest, ControllerScope};
@@ -31,29 +28,6 @@ pub async fn workspaces(runtime: &Path) -> Result<WorkspaceList> {
         Body::WorkspaceList(workspaces) => Ok(workspaces),
         _ => bail!("unexpected response to ListWorkspaces"),
     }
-}
-
-pub async fn agents(runtime: &Path) -> Result<AgentList> {
-    match request(runtime, Body::ListAgents(ListAgents {}), "list_agents.v1").await {
-        Ok(Body::AgentList(agents)) => return Ok(agents),
-        Ok(_) => bail!("unexpected response to ListAgents"),
-        Err(error)
-            if error
-                .downcast_ref::<ProtocolFault>()
-                .is_some_and(|fault| fault.code == "InventoryTooLarge") => {}
-        Err(error) => return Err(error),
-    }
-
-    let snapshot = super::snapshot::snapshot(runtime).await?;
-    let agents = snapshot
-        .snapshot()
-        .entities()
-        .filter_map(|entity| match &entity.body {
-            Some(EntityBody::Agent(agent)) => agent.summary.clone(),
-            _ => None,
-        })
-        .collect();
-    Ok(AgentList { agents })
 }
 
 pub async fn clients(runtime: &Path) -> Result<ClientList> {

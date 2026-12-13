@@ -10,7 +10,6 @@ use std::{
 #[cfg(any(test, not(target_os = "macos")))]
 use anyhow::Context;
 use anyhow::Result;
-use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
@@ -19,13 +18,11 @@ pub(crate) const RUNTIME_DIR: &str = "CORVID_RUNTIME_DIR";
 pub const HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
 pub const EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
 const VIEW_STATE_DIR: &str = "CORVID_VIEW_STATE_DIR";
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
-const COMPANION_SOCKET_NAME: &str = "corvid-companion";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateRole {
     Daemon,
-    Companion,
+    Desktop,
     TuiViews,
 }
 
@@ -103,9 +100,6 @@ trait PathInputs {
 
     #[cfg(any(test, target_os = "macos"))]
     fn boot_session(&self) -> io::Result<String>;
-
-    #[cfg(any(test, target_os = "linux"))]
-    fn user_runtime(&self) -> Option<PathBuf>;
 }
 
 struct System;
@@ -123,18 +117,6 @@ impl PathInputs for System {
     #[cfg(all(test, not(target_os = "macos")))]
     fn boot_session(&self) -> io::Result<String> {
         unreachable!("only macOS queries the boot session")
-    }
-
-    #[cfg(target_os = "linux")]
-    fn user_runtime(&self) -> Option<PathBuf> {
-        let uid = nix::unistd::geteuid().as_raw();
-        let path = PathBuf::from(format!("/run/user/{uid}"));
-        path.is_dir().then_some(path)
-    }
-
-    #[cfg(all(test, not(target_os = "linux")))]
-    fn user_runtime(&self) -> Option<PathBuf> {
-        unreachable!("only Linux checks the systemd user runtime")
     }
 }
 
@@ -164,7 +146,8 @@ trait PlatformPaths {
                 Some(name) => root.join(name),
                 None => root,
             },
-            StateRole::Companion => root.join("companion"),
+            // Preserve the legacy "companion" on-disk directory shared by desktop state and plugins.
+            StateRole::Desktop => root.join("companion"),
             StateRole::TuiViews => root.join("clients").join("tui"),
         })
     }
@@ -202,9 +185,7 @@ impl PlatformPaths for Linux {
 
         let home = inputs.nonempty("HOME");
         let hint = match role {
-            StateRole::Companion => {
-                "set HOME, XDG_STATE_HOME, or choose a companion state directory"
-            }
+            StateRole::Desktop => "set HOME, XDG_STATE_HOME, or choose a Desktop state directory",
             _ => "set XDG_STATE_HOME or --state-dir",
         };
         Ok(home.context(hint)?.join(".local/state/corvid"))
@@ -255,7 +236,7 @@ fn is_boot_id(id: &str) -> bool {
 impl PlatformPaths for Windows {
     fn state_root(inputs: &impl PathInputs, role: StateRole) -> Result<PathBuf> {
         let hint = match role {
-            StateRole::Companion => "set LOCALAPPDATA or choose a companion state directory",
+            StateRole::Desktop => "set LOCALAPPDATA or choose a Desktop state directory",
             _ => "LOCALAPPDATA is unavailable",
         };
         Ok(inputs
@@ -306,111 +287,4 @@ fn scoped_runtime(
         return Ok(RuntimePath::direct(path));
     }
     Ok(Native::default_runtime(inputs)?.join(subdir))
-}
-
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
-#[derive(Clone, Copy)]
-enum UnixEndpoint {
-    Companion,
-    Monitor(Option<Uuid>),
-}
-
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
-trait UnixPaths: PlatformPaths {
-    const SLOT_PREFIX: &'static str;
-
-    fn endpoint_base(
-        inputs: &impl PathInputs,
-        role: UnixEndpoint,
-        local_runtime: Option<&Path>,
-    ) -> Result<RuntimePath>;
-
-    fn endpoint(
-        inputs: &impl PathInputs,
-        role: UnixEndpoint,
-        local_runtime: Option<&Path>,
-    ) -> Result<RuntimePath> {
-        let name = match role {
-            UnixEndpoint::Companion | UnixEndpoint::Monitor(None) => {
-                COMPANION_SOCKET_NAME.to_owned()
-            }
-            UnixEndpoint::Monitor(Some(controller)) => {
-                format!("{}{}", Self::SLOT_PREFIX, controller.simple())
-            }
-        };
-        Ok(Self::endpoint_base(inputs, role, local_runtime)?.join(name))
-    }
-}
-
-#[cfg(any(test, target_os = "linux"))]
-impl UnixPaths for Linux {
-    const SLOT_PREFIX: &'static str = "cv-slot-";
-
-    fn endpoint_base(
-        inputs: &impl PathInputs,
-        role: UnixEndpoint,
-        local_runtime: Option<&Path>,
-    ) -> Result<RuntimePath> {
-        // Presentation endpoints use XDG_RUNTIME_DIR directly, not its corvid child.
-        if let Some(base) = inputs.nonempty("XDG_RUNTIME_DIR") {
-            return Ok(RuntimePath::direct(base));
-        }
-
-        let hint = match role {
-            UnixEndpoint::Companion => "set XDG_RUNTIME_DIR or companion --socket-dir",
-            UnixEndpoint::Monitor(_) => {
-                // An SSH session may lack XDG_RUNTIME_DIR even with a running user manager.
-                return inputs
-                    .user_runtime()
-                    .or_else(|| local_runtime.map(Path::to_owned))
-                    .map(RuntimePath::direct)
-                    .or_else(|| {
-                        Self::runtime(inputs, None)
-                            .ok()
-                            .map(DaemonRuntime::into_runtime_path)
-                    })
-                    .context("set XDG_RUNTIME_DIR for the agent monitor");
-            }
-        };
-        anyhow::bail!(hint)
-    }
-}
-
-#[cfg(any(test, target_os = "macos"))]
-impl UnixPaths for MacOs {
-    const SLOT_PREFIX: &'static str = "s-";
-
-    fn endpoint_base(
-        inputs: &impl PathInputs,
-        _: UnixEndpoint,
-        _: Option<&Path>,
-    ) -> Result<RuntimePath> {
-        Ok(Self::runtime(inputs, None)?.into_runtime_path())
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn companion_socket(explicit: Option<PathBuf>) -> Result<RuntimePath> {
-    match explicit {
-        Some(path) => Ok(RuntimePath::direct(path)),
-        None => Native::endpoint(&System, UnixEndpoint::Companion, None),
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn monitor_socket(
-    controller: Option<Uuid>,
-    local_runtime: Option<&Path>,
-) -> Result<RuntimePath> {
-    Native::endpoint(&System, UnixEndpoint::Monitor(controller), local_runtime)
-}
-
-#[cfg(any(test, windows))]
-pub fn monitor_pipe_instance(shared_instance: &str, controller: Option<Uuid>) -> String {
-    controller.map_or_else(|| shared_instance.to_owned(), controller_pipe_instance)
-}
-
-#[cfg(any(test, windows))]
-pub fn controller_pipe_instance(controller: Uuid) -> String {
-    controller.simple().to_string()
 }

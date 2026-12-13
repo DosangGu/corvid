@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::focus::{FocusFailure, FocusReply, FocusRequest};
+use super::focus::{FocusReply, FocusRequest};
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{Instant, timeout};
 use corvid_async::{mpsc, oneshot, watch};
@@ -13,9 +12,9 @@ use corvid_protocol::ansi_screen::Decoder;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    ClaimWorkspaceWriter, CloseView, CreateView, DisconnectWorkspaceClients, FocusViewAgent,
-    FrameApplied, InputChunk, LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory,
-    ResizeViewport, RouteToken, SelectView, SetPreviewTab, ViewSelection,
+    CreateView, DisconnectWorkspaceClients, FocusViewTerminal, FrameApplied, InputChunk,
+    LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory, ResizeViewport,
+    RouteToken, SelectView, SetPreviewTab, ViewSelection,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, Frame, GRACEFUL_DETACH_CAPABILITY, ProtocolFault, RenderFrame,
@@ -46,7 +45,6 @@ const MAX_PENDING_TAB_REORDERS: usize = 32;
 
 pub(super) struct DaemonDriver {
     destination: Destination,
-    state_dir: PathBuf,
     target: AttachTarget,
     explicit: bool,
     requests: Option<Requests>,
@@ -58,7 +56,6 @@ pub(super) struct DaemonDriver {
 impl DaemonDriver {
     pub(super) fn new(
         destination: Destination,
-        state_dir: PathBuf,
         target: AttachTarget,
         explicit: bool,
         requests: Requests,
@@ -68,7 +65,6 @@ impl DaemonDriver {
         let restoring = matches!(target, AttachTarget::Restore(_));
         Self {
             destination,
-            state_dir,
             target,
             explicit,
             requests: Some(requests),
@@ -96,7 +92,6 @@ impl SessionDriver for DaemonDriver {
         let close = self.close.take();
         let client = run_reconnecting(
             self.destination.clone(),
-            self.state_dir.clone(),
             self.target.clone(),
             self.explicit,
             requests,
@@ -156,7 +151,6 @@ impl SessionDriver for DaemonDriver {
 }
 
 pub(super) struct Requests {
-    pub(super) monitor: super::MonitorSettings,
     pub(super) recorder: Option<Recorder>,
     pub(super) view_store: ViewStore,
     pub(super) actions: mpsc::Receiver<Action>,
@@ -169,7 +163,6 @@ pub(super) struct Requests {
     pub(super) closing: oneshot::Receiver<bool>,
     pub(super) parked: ParkedConnections,
     pub(super) attached: Option<oneshot::Sender<()>>,
-    pub(super) wake_monitor: bool,
 }
 
 struct Client<'a> {
@@ -212,8 +205,6 @@ struct Pending {
 
 enum Operation {
     Rename,
-    Claim(ViewSelection, bool, Option<String>),
-    ClaimClose(CloseView),
     View,
     Close,
     RestartTerminal(ViewSelection),
@@ -223,11 +214,9 @@ enum Operation {
 
 pub(super) async fn run(
     destination: Destination,
-    state_dir: PathBuf,
     target: AttachTarget,
     explicit: bool,
     Requests {
-        monitor,
         recorder,
         view_store,
         actions,
@@ -240,7 +229,6 @@ pub(super) async fn run(
         closing,
         parked,
         attached: attach_ready,
-        wake_monitor,
     }: &mut Requests,
     shared: &Arc<Shared>,
 ) -> Result<String> {
@@ -252,11 +240,9 @@ pub(super) async fn run(
         selected,
         route,
         grid,
-        reconnect_attempt,
         record_navigation,
     } = match attach_session(
         &destination,
-        &state_dir,
         target,
         explicit,
         view_store,
@@ -273,16 +259,6 @@ pub(super) async fn run(
         AttachOutcome::Attached(session) => *session,
         AttachOutcome::Finished(message) => return Ok(message),
     };
-    let monitor_host = Uuid::parse_str(&host)?;
-    let wake_monitor = std::mem::take(wake_monitor) || reconnect_attempt;
-    let mut monitor_reconnect = shared.ssh_control_reconnect.subscribe();
-    let mut monitor_tasks = corvid_async::task::JoinSet::new();
-    monitor_tasks.spawn(refresh_agent_monitor(
-        monitor.clone(),
-        endpoint.clone(),
-        monitor_host,
-        wake_monitor,
-    ));
     let mut client = Client {
         recorder: recorder.as_ref(),
         record_navigation,
@@ -317,19 +293,6 @@ pub(super) async fn run(
     let keep_connection = loop {
         corvid_async::select! {
             close = &mut *closing => break close.unwrap_or(false),
-            Ok(()) = monitor_reconnect.changed() if monitor_tasks.is_empty() => {
-                monitor_tasks.spawn(refresh_agent_monitor(
-                    monitor.clone(),
-                    endpoint.clone(),
-                    monitor_host,
-                    true,
-                ));
-            }
-            Some(result) = monitor_tasks.join_next() if !monitor_tasks.is_empty() => {
-                if let Err(error) = result.unwrap_or_else(|error| Err(error.into())) {
-                    shared.update_ui(move |ui| ui.message = format!("Agent monitor unavailable: {error:#}"));
-                }
-            }
             frame = client.link.receive() => {
                 if let Some(message) = client.receive(frame?).await? {
                     return Ok(message);
@@ -423,23 +386,6 @@ pub(super) async fn run(
         Err(_) => eprintln!("Timed out waiting for Desktop detach"),
     }
     Ok("Detached from Corvid.".into())
-}
-
-async fn refresh_agent_monitor(
-    settings: super::MonitorSettings,
-    endpoint: ControlEndpoint,
-    host: Uuid,
-    reconnect: bool,
-) -> Result<()> {
-    let scope = settings.scope(&endpoint, host)?;
-    scope.configure(&endpoint)?;
-    scope
-        .ensure_running(&corvid_tui::monitor_executable()?)
-        .await?;
-    if reconnect {
-        scope.reconnect().await?;
-    }
-    Ok(())
 }
 
 impl Client<'_> {
@@ -639,17 +585,8 @@ impl Client<'_> {
                         .await?;
                 }
             }
-            Action::Select(selection, open) => self.begin_select(selection, open, None).await?,
+            Action::Select(selection, open) => self.select(selection, open, None).await?,
             Action::Create(target, launch) => self.create(target, launch).await?,
-            Action::Close(target) if target.workspace_id != self.selected.workspace_id => {
-                self.request(
-                    Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                        workspace_id: target.workspace_id.clone(),
-                    }),
-                    Operation::ClaimClose(target),
-                )
-                .await?;
-            }
             Action::Close(target) => {
                 self.request(Body::CloseView(target), Operation::Close)
                     .await?
@@ -718,9 +655,7 @@ impl Client<'_> {
         let run = request.run;
         let session = self.link.session();
         if run.host_id != session.host_id || run.remote_epoch != session.server_epoch {
-            let _ = request.result.send(Err(
-                "The agent belongs to a different daemon session.".into()
-            ));
+            request.result.finish();
             return Ok(());
         }
         let state = self.shared.snapshot();
@@ -730,9 +665,7 @@ impl Client<'_> {
             self.shared.reserve_view_change()
         };
         let Some(reservation) = reservation else {
-            let _ = request
-                .result
-                .send(Err("Desktop is changing views. Try again.".into()));
+            request.result.finish();
             return Ok(());
         };
         let selection = state
@@ -741,30 +674,28 @@ impl Client<'_> {
             .as_ref()
             .filter(|_| state.ui.inventory_ready)
             .and_then(|inventory| {
-                inventory.agents.iter().find(|agent| {
-                    agent.agent_run_id == run.agent_run_id && agent.terminal_available
-                })
+                inventory
+                    .terminals
+                    .iter()
+                    .find(|terminal| terminal.terminal_id == run.terminal_id)
             })
-            .and_then(|agent| agent.location.clone());
+            .and_then(|terminal| terminal.location.clone());
         let Some(selection) = selection else {
-            let _ = request
-                .result
-                .send(Err("The agent pane is no longer available.".into()));
+            request.result.finish();
             return Ok(());
         };
         self.view_change = Some(reservation);
         self.shared.ui_changed.send_replace(());
         self.deck_result = Some(request.result);
-        self.begin_select(selection, false, Some(run.agent_run_id))
-            .await
+        self.select(selection, false, Some(run.terminal_id)).await
     }
 
-    fn finish_deck_focus(&mut self, result: Result<(), FocusFailure>) {
+    fn finish_deck_focus(&mut self, ok: bool) {
         let Some(reply) = self.deck_result.take() else {
             return;
         };
-        if let Err(error) = result {
-            let _ = reply.send(Err(error));
+        if !ok {
+            reply.finish();
             return;
         }
         let activation = DeckActivation {
@@ -773,54 +704,22 @@ impl Client<'_> {
             reply,
         };
         if let Err(error) = self.activation.try_send(activation) {
-            let _ = error
-                .into_inner()
-                .reply
-                .send(Err("Desktop could not receive focus.".into()));
+            error.into_inner().reply.finish();
         }
-    }
-
-    async fn begin_select(
-        &mut self,
-        selection: ViewSelection,
-        open: bool,
-        run: Option<String>,
-    ) -> Result<()> {
-        if selection.workspace_id != self.selected.workspace_id {
-            let body = Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                workspace_id: selection.workspace_id.clone(),
-            });
-            self.request(body, Operation::Claim(selection, open, run))
-                .await
-        } else {
-            self.select(selection, open, run).await
-        }
-    }
-
-    fn has_run(&self, run: &str, selection: &ViewSelection) -> bool {
-        let buffer = self.shared.snapshot();
-        buffer.ui.inventory_ready
-            && buffer.ui.inventory.as_ref().is_some_and(|inventory| {
-                inventory.agents.iter().any(|agent| {
-                    agent.agent_run_id == run
-                        && agent.terminal_available
-                        && agent.location.as_ref() == Some(selection)
-                })
-            })
     }
 
     async fn select(
         &mut self,
         selection: ViewSelection,
         open: bool,
-        run: Option<String>,
+        terminal_id: Option<String>,
     ) -> Result<()> {
-        if let Some(run) = run {
+        if let Some(terminal_id) = terminal_id {
             return self
                 .request(
-                    Body::FocusViewAgent(FocusViewAgent {
+                    Body::FocusViewTerminal(FocusViewTerminal {
                         expected_view_revision: Some(self.route.view_revision),
-                        agent_run_id: run,
+                        terminal_id,
                         expected_location: Some(selection),
                     }),
                     Operation::View,
@@ -844,38 +743,21 @@ impl Client<'_> {
 
     async fn create(&mut self, target: Target, launch: Option<CreateLaunch>) -> Result<()> {
         let ui = self.shared.snapshot().ui.clone();
-        let target = if matches!(target, Target::TabLabel(_)) && ui.naming_supported {
+        let target = if matches!(target, Target::TabLabel(_)) {
             Target::TabLabel(String::new())
         } else {
             target
         };
-        let (launch, agent_provider, agent_provider_id) = match launch {
-            Some(spec) if ui.create_view_launch_supported && !spec.argv.is_empty() => (
-                Some(LaunchCommand {
-                    argv: spec.argv.into_iter().map(String::into_bytes).collect(),
-                    ..Default::default()
-                }),
-                None,
-                None,
-            ),
-            Some(spec) => {
-                use corvid_protocol::wire::AgentProvider;
-                let legacy_provider = spec.legacy_provider_id.as_deref().and_then(|id| match id {
-                    "claude" => Some(AgentProvider::Claude as i32),
-                    "codex" => Some(AgentProvider::Codex as i32),
-                    "antigravity" => Some(AgentProvider::Antigravity as i32),
-                    _ => None,
-                });
-                (None, legacy_provider, spec.legacy_provider_id)
-            }
-            None => (None, None, None),
-        };
+        let launch = launch
+            .filter(|spec| ui.create_view_launch_supported && !spec.argv.is_empty())
+            .map(|spec| LaunchCommand {
+                argv: spec.argv.into_iter().map(String::into_bytes).collect(),
+                ..Default::default()
+            });
         self.request(
             Body::CreateView(CreateView {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
-                agent_provider,
-                agent_provider_id,
                 launch,
             }),
             Operation::View,
@@ -1079,39 +961,7 @@ impl Client<'_> {
                     self.shared.update_ui(|ui| ui.changing = false);
                 }
                 if pending {
-                    self.finish_deck_focus(Ok(()));
-                }
-            }
-            Body::WriterClaimed(claim) => {
-                let pending = self.pending.take().context("unsolicited writer claim")?;
-                if let Operation::ClaimClose(target) = pending.kind {
-                    ensure!(
-                        id.as_deref() == Some(&pending.id)
-                            && claim.workspace_id == target.workspace_id
-                            && claim.generation > 0,
-                        "invalid writer claim"
-                    );
-                    self.request(Body::CloseView(target), Operation::Close)
-                        .await?;
-                    return Ok(None);
-                }
-                let Operation::Claim(selection, open, run) = pending.kind else {
-                    bail!("unexpected writer claim");
-                };
-                ensure!(
-                    id.as_deref() == Some(&pending.id)
-                        && claim.workspace_id == selection.workspace_id
-                        && claim.generation > 0,
-                    "invalid writer claim"
-                );
-                if run.as_ref().is_none_or(|run| self.has_run(run, &selection)) {
-                    self.select(selection, open, run).await?;
-                } else {
-                    self.shared.update_ui(|ui| {
-                        ui.changing = false;
-                        ui.message = "The selected agent has moved or ended.".into();
-                    });
-                    self.finish_deck_focus(Err("The selected agent has moved or ended.".into()));
+                    self.finish_deck_focus(true);
                 }
             }
             Body::Pong(_) => {
@@ -1134,7 +984,7 @@ impl Client<'_> {
                 let fault = ProtocolFault::from_wire(&error);
                 let message = fault.to_string();
                 if matched {
-                    self.finish_deck_focus(Err(fault.into()));
+                    self.finish_deck_focus(false);
                 }
                 self.shared.update_ui(move |ui| {
                     if matched {

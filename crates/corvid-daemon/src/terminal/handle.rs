@@ -116,7 +116,6 @@ pub(crate) enum Event {
     Click(Uuid, Mouse),
     Close(corvid_core::layout::CloseTarget),
     Restart(corvid_core::layout::Location),
-    PairController,
     DisconnectOthers,
 }
 
@@ -172,7 +171,6 @@ pub(crate) struct TerminalHandle {
     commands: mpsc::Sender<Command>,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
-    hidden_viewport: watch::Sender<Option<Viewport>>,
     screen_version: watch::Sender<u64>,
 }
 
@@ -214,7 +212,6 @@ impl TerminalHandle {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let live = Arc::new(AtomicBool::new(false));
         let viewing = Arc::new(AtomicBool::new(false));
-        let (hidden_viewport, pending_viewport) = watch::channel(None);
         let (screen_version, _) = watch::channel(0u64);
         let worker_live = Arc::clone(&live);
         let worker_viewing = Arc::clone(&viewing);
@@ -226,7 +223,6 @@ impl TerminalHandle {
                 receiver,
                 worker_live,
                 worker_viewing,
-                pending_viewport,
                 worker_version,
             );
         });
@@ -235,7 +231,6 @@ impl TerminalHandle {
                 commands,
                 live,
                 viewing,
-                hidden_viewport,
                 screen_version,
             },
             worker,
@@ -247,10 +242,6 @@ impl TerminalHandle {
 
     pub(crate) fn has_view(&self) -> bool {
         self.viewing.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn resize_hidden(&self, viewport: Viewport) {
-        self.hidden_viewport.send_replace(Some(viewport));
     }
 
     pub(crate) async fn attach(&self, spec: AttachSpec) -> Reply<InputRoute> {

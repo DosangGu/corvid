@@ -107,9 +107,6 @@ class OuterTerminal:
         self.output = bytearray()
         self.resize(cols, rows)
         env = dict(os.environ if env is None else env)
-        # Dedicated monitor/SSH fixtures exercise background monitoring and clean it up.
-        env.setdefault("CORVID_AGENT_MONITOR", "0")
-        env.setdefault("CORVID_LEGACY_TUI", "1")
         # Crossterm must measure this PTY, not an inherited terminal's dimensions.
         env.pop("COLUMNS", None)
         env.pop("LINES", None)
@@ -188,8 +185,10 @@ def wait_for_daemon(command, process):
 
 def verify_resize(outer, progress, cols, rows, inner_size):
     outer.resize(cols, rows)
-    footer = f"\x1b[{rows};1H\x1b[0;2m\x1b[2KCORVID".encode()
-    outer.expect(re.escape(footer))
+    hint = "Ctrl+] commands"
+    start = min(cols, 1024) - len(hint) + 1
+    header = f"\x1b[1;{start}H\x1b[0;2m{hint}".encode()
+    outer.expect(re.escape(header))
     wait_for_child_size(progress, inner_size)
 
 
@@ -209,11 +208,10 @@ def verify(command, directory):
     start = [*command, "attach", "--", sys.executable, __file__, "--child", progress]
     with OuterTerminal(start) as first:
         initial = first.expect(rb"PID=(\d+) TICK=(\d+) SIZE=80x23")
-        first.expect(re.escape(b"\x1b[24;1H\x1b[0;2m\x1b[2KCORVID  Main"))
+        first.expect(rb"\x1b\[1;1H\x1b\[0m\x1b\[2K\x1b\[0;2m[^\x1b]*Main")
         pid, tick = int(initial[1]), int(initial[2])
         first.send(b"a")
         first.expect("한글 e\u0301".encode())
-        verify_pairing(command, first, pid)
         verify_command_menu(first, progress, pid)
 
         with OuterTerminal([*command, "attach", "--new"], cols=110, rows=31) as busy:
@@ -224,9 +222,8 @@ def verify(command, directory):
 
         verify_resize(first, progress, 100, 30, "100x29")
         verify_resize(first, progress, 319, 80, "319x79")
-        verify_resize(first, progress, 500, 100, "500x72")
-        first.expect(re.escape(b"\x1b[1;72r"))
-        verify_resize(first, progress, 1200, 81, "1024x35")
+        verify_resize(first, progress, 500, 100, "500x71")
+        verify_resize(first, progress, 1200, 81, "1024x34")
         first.send(b"\x1dd")
         first.wait(0)
 
@@ -259,26 +256,6 @@ def verify(command, directory):
         second.wait(7)
 
 
-def verify_pairing(command, outer, pid):
-    outer.send(b"\x1dr")
-    outer.expect(b"Controller pairing code")
-    code = outer.expect(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")[0].decode()
-    host = subprocess.check_output([*command, "control", "host"], text=True, timeout=3)
-    identity = dict(field.split("=", 1) for field in host.split())
-    paired = subprocess.run(
-        [*command, "controller", "--controller-id", "tty-fixture", "--host-id", identity["host_id"],
-         "--server-epoch", identity["server_epoch"], "pair"],
-        input=code + "\n", text=True, capture_output=True, timeout=3, check=True,
-    )
-    assert "binding_revision=1" in paired.stdout
-    clients = subprocess.check_output([*command, "control", "clients"], text=True, timeout=3)
-    assert "binding=tty-fixture/1" in clients and code not in clients
-    outer.output.clear()
-    outer.send(b"\r")
-    restored = outer.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
-    assert int(restored[1]) == pid
-
-
 def verify_command_menu(outer, progress, pid):
     outer.output.clear()
     outer.send(b"\x1d?")
@@ -292,7 +269,7 @@ def verify_command_menu(outer, progress, pid):
     outer.send(b"\x1b")
     restored = outer.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
     assert int(restored[1]) == pid
-    outer.expect(re.escape(b"CORVID  Main"))
+    outer.expect(rb"\x1b\[1;1H\x1b\[0m\x1b\[2K\x1b\[0;2m[^\x1b]*Main")
     wait_for_child_size(progress, "80x23")
 
 
@@ -336,12 +313,12 @@ def verify_tabs(command, directory):
     second_log = directory / "second-tab"
     with OuterTerminal([*attach, "--new-tab", "Second", "--", *fixture, second_log]) as second:
         second_pid = second.expect(marker)[1]
-        second.expect(re.escape(b"[2:Second]"))
+        second.expect(re.escape(b"[2 Second"))
         assert second_pid != first_pid
         second.output.clear()
         second.send(b"\x1d1")
         assert second.expect(marker)[1] == first_pid
-        second.expect(re.escape(b"[1:Pane 1]"))
+        second.expect(re.escape(b"[1 Pane 1"))
         second.resize(100, 30)
         second.expect(b"RESIZED=100x29")
         # Pane writers resize their selected pane; hidden panes retain their size
@@ -351,7 +328,7 @@ def verify_tabs(command, directory):
         second.send(b"\x1d2")
         assert second.expect(rb"PID=(\d+) TICK=\d+ SIZE=\d+x\d+")[1] == second_pid
         wait_for_child_size(second_log, "100x29")
-        second.expect(re.escape(b"[2:Second]"))
+        second.expect(re.escape(b"[2 Second"))
         second.send(b"\x1dd")
         second.wait(0)
 
@@ -380,7 +357,7 @@ def verify_tab_move(command, directory, moved_pid, visible_pid):
     visible_tab = re.search(r"^  tab ([\da-f-]+) Second$", layout, re.M)[1]
     move = [
         *attach, "--workspace", source_id, "--tab", visible_tab,
-        "--claim-workspace", destination_id, "--move-tab", moved_tab, "--to-workspace", destination_id,
+        "--move-tab", moved_tab, "--to-workspace", destination_id,
     ]
     with OuterTerminal(move, cols=100, rows=30) as visible:
         assert visible.expect(marker)[1] == visible_pid
@@ -394,74 +371,9 @@ def verify_tab_move(command, directory, moved_pid, visible_pid):
     with OuterTerminal([*attach, "--workspace", destination_id, "--tab", moved_tab],
                        cols=100, rows=30) as moved:
         assert moved.expect(marker)[1] == moved_pid
-        moved.expect(b"CORVID  Destination")
+        moved.expect(rb"\x1b\[1;1H\x1b\[0m\x1b\[2K\x1b\[0;2m[^\x1b]*Destination")
         moved.send(b"\x1dd")
         moved.wait(0)
-
-
-def verify_tab_picker(command, directory):
-    attach = [*command, "attach"]
-    child_command = [sys.executable, __file__, "--child"]
-    marker = rb"PID=(\d+) TICK=\d+ SIZE=\d+x\d+"
-    with OuterTerminal([*attach, "--new-workspace", "Picker", "--", *child_command,
-                        directory / "picker-1"]) as first:
-        pids = {1: first.expect(marker)[1]}
-        first.send(b"\x1dd")
-        first.wait(0)
-
-    layout = subprocess.check_output([*command, "control", "workspaces"], text=True, timeout=3)
-    workspace = re.search(r"^workspace ([\da-f-]+) Picker$", layout, re.M)[1]
-    attach.extend(["--workspace", workspace])
-    tenth = "열번째"
-    for number in range(2, 12):
-        name = tenth if number == 10 else f"Task {number}"
-        with OuterTerminal([*attach, "--new-tab", name, "--", *child_command,
-                            directory / f"picker-{number}"]) as tab:
-            pids[number] = tab.expect(marker)[1]
-            tab.send(b"q" if number == 11 else b"\x1dd")
-            tab.wait(7 if number == 11 else 0)
-
-    with OuterTerminal(attach, rows=6) as outer:
-        assert outer.expect(marker)[1] == pids[1]
-        outer.expect(re.escape(b"[1:Pane 1]"))
-        outer.output.clear()
-        outer.send(b"\x1dw")
-        outer.expect(b"Tabs 1/11")
-        outer.send(b"\x1b[B" * 8)
-        outer.expect(b"Tabs 9/11")
-        outer.expect(f"10: {tenth}".encode())
-        outer.send(b"q" + PASTE_START + b"q" + PASTE_END + b"\x1b")
-        assert outer.expect(marker)[1] == pids[1]
-
-        outer.output.clear()
-        outer.send(b"\x1d9")
-        assert outer.expect(marker)[1] == pids[9]
-        outer.expect(re.escape(b"[9:Task 9]"))
-        outer.output.clear()
-        outer.send(b"\x1dw")
-        outer.expect(b"Tabs 9/11")
-        outer.output.clear()
-        outer.resize(60, 6)
-        outer.expect(b"Tabs 9/11")
-        outer.send(b"\x1bOB\x1b[B")
-        outer.expect(b"Tabs 11/11")
-        outer.expect(re.escape(b"11 (closed): Task 11"))
-        outer.send(b"\r\x1b[A")
-        outer.expect(b"Tabs 10/11")
-        outer.output.clear()
-        outer.send(b"\r")
-        assert outer.expect(marker)[1] == pids[10]
-        outer.expect(re.escape(f"[10:{tenth}]".encode()))
-        outer.output.clear()
-        outer.send(b"\x1dw")
-        outer.expect(b"Tabs 10/11")
-        outer.send(tenth.encode())
-        outer.expect(b"Tabs 1/1")
-        outer.output.clear()
-        outer.send(b"\r")
-        assert outer.expect(marker)[1] == pids[10]
-        outer.send(b"\x1dd")
-        outer.wait(0)
 
 
 def background_daemon_pid(runtime):
@@ -557,7 +469,7 @@ def verify_default_start(binary, directory):
             assert os.getsid(daemon) == daemon
             active.output.clear()
             active.send(b"\x1d")
-            active.expect(b"CORVID CMD")
+            active.expect(b"w Workspaces")
             active.send(b"d")
             active.wait(0)
 
@@ -647,7 +559,10 @@ def verify_shell_with_agents(binary, directory, providers):
         with OuterTerminal(command, env=client_env) as terminal:
             terminal.expect(b"CORVID-SHELL>")
             assert not agent_log.exists(), "startup ran a provider"
-            assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"app=- phase=None" in terminals, terminals
+            for provider in providers:
+                assert f"app={provider}".encode() not in terminals, terminals
             terminal.send(b"\x1dd")
             terminal.wait(0)
 
@@ -658,9 +573,9 @@ def verify_shell_with_agents(binary, directory, providers):
                 terminal.send(b"\x1dd")
                 terminal.wait(0)
 
-        agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
+        terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
         for provider in providers:
-            assert f"provider={provider.title()} process=Running".encode() in agents, agents
+            assert f"app={provider} phase=Working".encode() in terminals, terminals
     finally:
         stop(daemon)
 
@@ -723,22 +638,23 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
         client_env["SSH_TTY"] = "/dev/pts/fixture"
         attach = command
     else:
-        attach = [*ssh, "-tt", shlex.join(map(os.fspath, ["env", "CORVID_AGENT_MONITOR=0", *command]))]
+        attach = [*ssh, "-tt", shlex.join(map(os.fspath, command))]
     daemon = subprocess.Popen([*command, "daemon", "--state-dir", root / "state"], env=env)
     try:
         wait_for_daemon(command, daemon)
         with OuterTerminal(attach, env=client_env) as terminal:
             terminal.expect(b"NOTIFY-SHELL>")
-            assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"phase=None " in terminals, terminals
             terminal.send(b"printf '\\033]7501;state=working:app=claude\\007WORKING-osc\\n'\n")
             terminal.expect(b"WORKING-osc")
-            agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
-            assert b"provider=Claude process=Running" in agents, agents
-            run_ids = [
-                line.split()[0] for line in agents.splitlines()
-                if b"provider=Claude " in line
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"app=claude phase=Working" in terminals, terminals
+            term_ids = [
+                line.split()[0] for line in terminals.splitlines()
+                if b"app=claude phase=Working" in line
             ]
-            assert len(run_ids) == 1, agents
+            assert len(term_ids) == 1, terminals
 
             terminal.output.clear()
             terminal.send(b"printf '\\033]7501;state=done:app=claude\\007DONE-osc\\n'\n")
@@ -747,7 +663,7 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
             attention = subprocess.check_output([*command, "control", "attention"], timeout=3)
             responses = [
                 line for line in attention.splitlines()
-                if b"run_id=" + run_ids[0] + b" " in line and b"reason=Response " in line
+                if b"terminal_id=" + term_ids[0] + b" " in line and b"reason=Response " in line
             ]
             assert responses, attention
             terminal.send(b"exit\n")
@@ -757,7 +673,6 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
 
 
 def verify_workspace_ui(command, directory):
-    env = os.environ | {"CORVID_LEGACY_TUI": "0"}
     mouse_marker = directory / "app-mouse-input"
 
     def send_line(terminal, text):
@@ -801,7 +716,7 @@ def verify_workspace_ui(command, directory):
     pane_hint = rb"\x1b\[30;1H\x1b\[0;7m\x1b\[2KPane "
     cursor_visible = rb"\x1b\[\?25h"
     launch = [*command, "attach", "--new-workspace", "Workspace UI"]
-    with OuterTerminal(launch, cols=100, rows=30, env=env) as terminal:
+    with OuterTerminal(launch, cols=100, rows=30) as terminal:
         terminal.expect(rb"Ctrl\+\] commands")
         terminal.send(b"\x1d?")
         terminal.expect(b"CORVID COMMANDS")
@@ -840,7 +755,7 @@ def verify_workspace_ui(command, directory):
         terminal.send(b"\x1dd")
         terminal.wait(0)
 
-    with OuterTerminal([*command, "attach"], cols=100, rows=30, env=env) as terminal:
+    with OuterTerminal([*command, "attach"], cols=100, rows=30) as terminal:
         terminal.expect(b"left-PANE")
         terminal.expect(b"top-PREVIEW")
         terminal.expect(b"bottom-PANE")
@@ -1008,10 +923,9 @@ def verify_workspace_ui(command, directory):
 
 
 def verify_overflowing_titles(command):
-    env = os.environ | {"CORVID_LEGACY_TUI": "0"}
     with OuterTerminal(
         [*command, "attach", "--new-workspace", "workspace-review-WEST"],
-        cols=40, rows=12, env=env,
+        cols=40, rows=12,
     ) as terminal:
         terminal.expect(rb"workspace-rev")
         terminal.send(b"\x1dtn")
@@ -1089,13 +1003,12 @@ def run(binary, *, tty_only=False):
             verify(command, directory)
             verify_paste(command)
             verify_tabs(command, directory)
-            verify_tab_picker(command, directory)
             verify_workspace_ui(command, directory)
             verify_overflowing_titles(command)
         finally:
             stop(daemon)
         verify_resume(binary, directory)
-        print("PASS live TTY input, paste, resize, redraw, pairing, menu isolation, tabs, detach, resume, and TTY restoration.", flush=True)
+        print("PASS live TTY input, paste, resize, redraw, menu isolation, tabs, detach, resume, and TTY restoration.", flush=True)
         if tty_only:
             return
         verify_default_start(binary, directory)

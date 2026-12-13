@@ -475,7 +475,6 @@ impl WorkspaceView {
         draft.status = Some(format!("Connecting to {}…", machine_label(&destination)));
         let result = browser::start(
             destination,
-            self.monitor_settings.state_dir().to_path_buf(),
             known_endpoint,
             expected_host,
             self.store.clone(),
@@ -718,6 +717,7 @@ impl WorkspaceView {
             Some(FolderQuery::Browse { .. } | FolderQuery::Complete) => Some("Loading folders…"),
             _ => None,
         });
+        let theme = cx.global::<Appearance>().palette();
         let panel = div()
             .id("new-workspace")
             .occlude()
@@ -730,10 +730,10 @@ impl WorkspaceView {
             .gap(ui_px(8.))
             .p(ui_px(14.))
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .border_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(TEXT))
+            .border_color(rgb(theme.border))
+            .text_color(rgb(theme.text))
             .child(
                 div()
                     .flex_none()
@@ -746,7 +746,7 @@ impl WorkspaceView {
                     panel.child(self.creation_folders(draft, prepared, cx))
                 } else {
                     panel.child(
-                        div().text_color(rgb(MUTED)).child(
+                        div().text_color(rgb(theme.muted)).child(
                             "Update Corvid on this machine to choose a folder. The default starting folder is available.",
                         ),
                     )
@@ -758,7 +758,7 @@ impl WorkspaceView {
                     div()
                         .flex_none()
                         .text_size(ui_px(12.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme.muted))
                         .child(status.to_owned()),
                 )
             })
@@ -904,7 +904,7 @@ impl WorkspaceView {
                         div()
                             .flex_none()
                             .text_size(ui_px(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme.muted))
                             .child("↑↓ Move   ←→ Browse   Tab Complete   Shift+Tab Edit path"),
                     )
                     .child(
@@ -920,9 +920,9 @@ impl WorkspaceView {
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(if draft.field == Field::Folders {
-                                ACTIVE
+                                theme.text
                             } else {
-                                BORDER
+                                theme.border
                             }))
                             .children(list.entries.iter().enumerate().map(|(index, entry)| {
                                 folder_button(
@@ -939,7 +939,7 @@ impl WorkspaceView {
                                     div()
                                         .px(ui_px(10.))
                                         .py(ui_px(5.))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(theme.muted))
                                         .child("No matching folders"),
                                 )
                             }),
@@ -949,7 +949,7 @@ impl WorkspaceView {
                             div()
                                 .flex_none()
                                 .text_size(ui_px(12.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme.muted))
                                 .child("Type more of the folder name to narrow the results."),
                         )
                     })
@@ -962,7 +962,7 @@ impl WorkspaceView {
                         .items_center()
                         .gap(ui_px(4.))
                         .overflow_hidden()
-                        .child(div().text_color(rgb(MUTED)).child("Recent"))
+                        .child(div().text_color(rgb(theme.muted)).child("Recent"))
                         .children(paths.iter().enumerate().take(3).map(|(index, path)| {
                             folder_button(
                                 format!("workspace-recent-{index}"),
@@ -984,8 +984,9 @@ impl WorkspaceView {
         field: Field,
         label: &'static str,
         _text: &Text,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let Some(draft) = self.creation.as_ref() else {
             return div();
         };
@@ -1002,7 +1003,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .text_size(ui_px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child(label),
             )
             .when_some(input.cloned(), |col, input| col.child(input))

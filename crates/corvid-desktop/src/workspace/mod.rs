@@ -31,15 +31,12 @@ use gpui::{
     WindowHandle, div, prelude::*, rgb,
 };
 
-use crate::config::appearance::{self, Appearance, ui_px};
+use crate::config::appearance::{self, Appearance, ThemePalette, ui_px};
 use crate::config::shortcuts;
 use crate::connection::ssh_hosts;
 use crate::terminal::session::{AttachTarget, Connection, Destination, Inventory, Session, Ui};
 use crate::terminal::view::{PendingPanePointer, TerminalView, preview};
-use crate::ui::widgets::{
-    ACTIVE, ACTIVE_BORDER, ACTIVE_FILL, BACKGROUND, BORDER, HOVER_FILL, MUTED,
-    NAVIGATION_HIGHLIGHT, PANEL, TEXT, button, button_frame,
-};
+use crate::ui::widgets::{button, button_frame};
 use crate::windows::{DesktopWindows, WindowLaunch};
 use corvid_async::{oneshot, watch};
 
@@ -100,7 +97,6 @@ pub struct WorkspaceView {
     updates: Option<Task<()>>,
     events: Option<Task<()>>,
     error: Option<String>,
-    monitor_settings: crate::terminal::session::MonitorSettings,
     extensions: corvid_extension_host::ExtensionRegistry,
     switcher_open: bool,
     switcher: switcher::Picker,
@@ -146,7 +142,6 @@ impl WorkspaceView {
                 .last()
                 .and_then(|saved| Destination::from_saved(saved.target).ok())
         });
-        let monitor_settings = windows.settings();
         let extensions = windows.current_extensions();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
@@ -181,7 +176,6 @@ impl WorkspaceView {
             updates: None,
             events: None,
             error: None,
-            monitor_settings,
             extensions,
             switcher_open: false,
             switcher: switcher::Picker::default(),

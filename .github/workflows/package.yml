@@ -198,23 +198,6 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Install Rust target for installer fixtures
         run: rustup target add ${{ matrix.target }}
-      # The Dock fixture observes the real Corvid name and bundle identity.
-      # Run it before starting other copies of the packaged application.
-      - name: Upgrade the previous macOS installs and verify Dock references
-        if: *qualify
-        run: |
-          dmg=target/corvid-previous.dmg
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/DosangGu/corvid/releases/download/v0.3.3/corvid-desktop-0.3.3-aarch64-apple-darwin.dmg \
-            --output "$dmg"
-          printf '%s  %s\n' '22b75cb30cbfeff6bba273f95012994f1844e14e5d03b85f6cc954907e76018d' "$dmg" | shasum -a 256 -c
-          previous=target/corvid-desktop-0.3.3-aarch64-apple-darwin.tar.gz
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/DosangGu/corvid/releases/download/v0.3.3/corvid-desktop-0.3.3-aarch64-apple-darwin.tar.gz \
-            --output "$previous"
-          printf '%s  %s\n' '8c7af98454eb28b6b4b9cf601333a92186a050c0cda42914365a64a7165632cb' "$previous" | shasum -a 256 -c
-          python3 tests/ui/macos/test_dock_update.py --previous-dmg "$dmg" --previous-archive "$previous" \
-            --archive target/dist/corvid-desktop-*-aarch64-apple-darwin.tar.gz
       - name: Desktop package installation
         if: *qualify
         run: python deploy/test_install.py --assets target/dist --binary target/runtimes/runtime-${{ matrix.native }}/corvid --product desktop

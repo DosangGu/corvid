@@ -14,15 +14,13 @@ pub use framing::session::{
     CAPABILITY_QUERY, CLIENT_UPGRADE_REQUIRED_CODE, COMMAND_TIMEOUT, CompatibilityDetail,
     CompatibilityStatus, MIN_COMPATIBLE_CLIENT_VERSION, MIN_COMPATIBLE_DAEMON_VERSION,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, accept_hello,
-    accept_hello_with_compatibility, accept_hello_with_profiles, check_hello_result,
-    evaluate_compatibility, hello, hello_with_version,
+    accept_hello_with_compatibility, check_hello_result, evaluate_compatibility, hello,
+    hello_with_version,
 };
 pub use framing::{
     CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER_LIMIT, RenderFrame,
     decode_envelope,
 };
-#[cfg(feature = "borrowed-io")]
-pub use framing::{FrameReader, FrameWriter};
 pub use schema::controller;
 pub use schema::extension;
 pub use schema::upgrade;
@@ -50,37 +48,20 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/corvid.protocol.v1.rs"));
 }
 
-impl wire::PromptObservation {
-    pub fn confirms_execution(self) -> bool {
-        matches!(
-            self,
-            Self::ModelRequested | Self::ModelAttemptFinished | Self::ToolExecuted
-        )
-    }
-}
-
-pub const CLAIM_WORKSPACE_CAPABILITY: &str = "claim_workspace.v1";
 pub const CREATE_VIEW_CAPABILITY: &str = "create_view.v1";
-pub const CREATE_VIEW_AGENT_CAPABILITY: &str = "create_view.agent.v1";
 pub const CREATE_VIEW_LAUNCH_CAPABILITY: &str = "create_view.launch.v1";
-pub const WORKSPACE_DIRECTORY_CAPABILITY: &str = "workspace.directory.v1";
 pub const VIEW_TITLES_CAPABILITY: &str = "view_titles.v1";
 pub const CLOSE_VIEW_CAPABILITY: &str = "close_view.v1";
 pub const PANE_PREVIEW_CAPABILITY: &str = "pane_preview.v1";
 pub const TAB_PREVIEW_CAPABILITY: &str = "tab_preview.v1";
 pub const TERMINAL_HISTORY_CAPABILITY: &str = "terminal_history.v1";
 pub const COMMAND_HISTORY_CAPABILITY: &str = "command_history.v1";
-pub const PROCESS_AGENT_LAUNCH_CAPABILITY: &str = "agent_launch.process.v1";
-pub const PANE_WRITERS_CAPABILITY: &str = "pane_writers.v1";
 pub const SESSION_CLIENTS_CAPABILITY: &str = "session_clients.v1";
 pub const WRITER_RESUME_CAPABILITY: &str = "writer_resume.v1";
-pub const ATTACH_AGENT_CAPABILITY: &str = "attach_agent.v1";
 pub const PARK_TERMINAL_CAPABILITY: &str = "park_terminal.v1";
 pub const GRACEFUL_DETACH_CAPABILITY: &str = "graceful_detach.v1";
 /// User-initiated attaches may resume a writer, including default-shell attaches.
 pub const RESUME_ATTACH_CAPABILITY: &str = "attach.resume.v1";
-/// Explicitly restore saved provider conversations through the interactive socket.
-pub const RESTORE_AGENTS_CAPABILITY: &str = "workspace.restore_agents.v1";
 /// Opt in to a single-pane WorkspaceRestored reply before attaching to a recoverable empty pane.
 pub const ATTACH_RECOVERY_CAPABILITY: &str = "attach.recovery.v1";
 /// Native OSC 7577 Program Resume Protocol support (per-PTY token, verified persistence, and restore).
@@ -100,14 +81,11 @@ pub const MOVE_TAB_CAPABILITY: &str = "move_tab.v1";
 pub const REORDER_TAB_CAPABILITY: &str = "reorder_tab.v1";
 pub const WORKSPACE_UI_CAPABILITY: &str = "workspace_ui.v1";
 pub const STATUS_BAR_CAPABILITY: &str = "status_bar.v1";
-pub const ADAPTIVE_VIEWPORT_CAPABILITY: &str = "adaptive_viewport.v1";
-pub const RESPONSE_NOTIFICATION_CAPABILITY: &str = "response_notification.v1";
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
 pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
 pub const KITTY_DND_CAPABILITY: &str = "kitty_dnd.v1";
 pub const TERMINAL_HOST_RESTART_CAPABILITY: &str = "terminal_host_restart.v1";
-pub const PROVIDER_REGISTRY_CAPABILITY: &str = "provider_registry.v1";
 pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
@@ -123,7 +101,6 @@ pub use extension::{
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
     valid_toolbar_item, valid_workspace_relative_path,
 };
-pub use schema::provider::{valid_provider_descriptors, valid_provider_id};
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
@@ -171,7 +148,6 @@ pub fn valid_terminal_notification(notification: &wire::TerminalNotification) ->
     }
 }
 pub const DEFAULT_SHELL_CAPABILITY: &str = "default_shell.v1";
-pub const LEGACY_DEFAULT_LAUNCH_CAPABILITY: &str = "default_launch.v1";
 pub const DAEMON_UPGRADE_CAPABILITY: &str = "daemon_upgrade.v1";
 pub const DAEMON_HANDOFF_CAPABILITY: &str = "daemon_handoff.v1";
 

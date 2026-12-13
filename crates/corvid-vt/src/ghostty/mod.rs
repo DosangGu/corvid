@@ -395,18 +395,6 @@ impl Ghostty {
             .map_or(0, |flags| u32::from(flags.bits()))
     }
 
-    pub(super) fn backarrow_key_mode(&self) -> bool {
-        self.mode(Mode::BACKARROW_KEY_MODE)
-    }
-
-    pub(super) fn alt_esc_prefix(&self) -> bool {
-        self.mode(Mode::ALT_ESC_PREFIX)
-    }
-
-    pub(super) fn ignore_keypad_with_numlock(&self) -> bool {
-        self.mode(Mode::NUMLOCK_KEYPAD)
-    }
-
     pub(super) fn focus_events(&self) -> bool {
         self.mode(Mode::FOCUS_EVENT)
     }

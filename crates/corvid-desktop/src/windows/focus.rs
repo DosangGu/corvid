@@ -1,4 +1,3 @@
-use anyhow::Result;
 use corvid_async::oneshot;
 use corvid_client::ControlEndpoint;
 use corvid_client::view_state::windows::WindowRegistry;
@@ -6,14 +5,14 @@ use gpui::App;
 use uuid::Uuid;
 
 use super::DesktopWindows;
-use crate::terminal::session::focus::{FocusFailure, FocusReply, FocusRequest};
+use crate::terminal::session::focus::{FocusReply, FocusRequest};
 
 impl DesktopWindows {
     pub(crate) fn route_plugin_focus(
         &self,
         host_id: Uuid,
         remote_epoch: Uuid,
-        agent_run_id: Uuid,
+        terminal_id: Uuid,
         peer_pid: Option<u32>,
         cx: &mut App,
     ) {
@@ -29,7 +28,7 @@ impl DesktopWindows {
             return;
         };
         let (request, done) =
-            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, peer_pid);
+            build_plugin_focus_request(host_id, remote_epoch, terminal_id, peer_pid);
         cx.background_executor()
             .spawn(async move {
                 let _ = done.await;
@@ -44,18 +43,14 @@ impl DesktopWindows {
         }
         if self.0.entries.borrow().is_empty() {
             if self.0.opening.get() != 0 {
-                let _ = request
-                    .result
-                    .send(Err("Desktop is opening a window. Try again.".into()));
+                request.result.finish();
                 return;
             }
             let allocation = self.0.storage.request(WindowRegistry::create);
             let windows = self.clone();
             self.complete_open(allocation, cx, move |state, cx| {
                 if let Err(error) = state.and_then(|state| windows.open(state, None, true, cx)) {
-                    let _ = request
-                        .result
-                        .send(Err("Could not open a Desktop window.".into()));
+                    request.result.finish();
                     eprintln!("Could not open a Desktop window: {error:#}");
                     return;
                 }
@@ -85,9 +80,7 @@ impl DesktopWindows {
                 view.route_deck_focus(endpoint, request, window, cx)
             });
         } else {
-            let _ = request
-                .result
-                .send(Err("No Desktop window is available.".into()));
+            request.result.finish();
         }
     }
 }
@@ -95,16 +88,16 @@ impl DesktopWindows {
 fn build_plugin_focus_request(
     host_id: Uuid,
     remote_epoch: Uuid,
-    agent_run_id: Uuid,
+    terminal_id: Uuid,
     peer_pid: Option<u32>,
-) -> (FocusRequest, oneshot::Receiver<Result<(), FocusFailure>>) {
+) -> (FocusRequest, oneshot::Receiver<()>) {
     let (result, done) = oneshot::channel();
     (
         FocusRequest {
-            run: corvid_protocol::wire::PresentedRunKey {
+            run: crate::terminal::session::focus::FocusRunKey {
                 host_id: host_id.to_string(),
                 remote_epoch: remote_epoch.to_string(),
-                agent_run_id: agent_run_id.to_string(),
+                terminal_id: terminal_id.to_string(),
             },
             result: FocusReply::with_peer_pid(result, peer_pid),
         },
@@ -120,15 +113,15 @@ mod tests {
     fn plugin_focus_request_keeps_reply_channel_open_while_receiver_lives() {
         let host_id = Uuid::new_v4();
         let remote_epoch = Uuid::new_v4();
-        let agent_run_id = Uuid::new_v4();
+        let terminal_id = Uuid::new_v4();
         let (request, done) =
-            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, Some(42));
+            build_plugin_focus_request(host_id, remote_epoch, terminal_id, Some(42));
 
         assert!(!request.result.is_closed());
         assert_eq!(request.result.peer_pid(), Some(42));
         assert_eq!(request.run.host_id, host_id.to_string());
         assert_eq!(request.run.remote_epoch, remote_epoch.to_string());
-        assert_eq!(request.run.agent_run_id, agent_run_id.to_string());
+        assert_eq!(request.run.terminal_id, terminal_id.to_string());
         drop(done);
         assert!(request.result.is_closed());
     }

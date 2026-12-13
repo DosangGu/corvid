@@ -10,9 +10,9 @@ use corvid_hub::{
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList,
-    HubTerminalList, HubTopic, PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch,
-    ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
+    HubActionResult, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList, HubTopic,
+    PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
+    ServiceProviderChanged, ServiceRegistered, SessionRestoreMode,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
@@ -144,12 +144,12 @@ pub(super) async fn handle_rpc(
                     ProtocolFault::new("InvalidArgument", "invalid remote_epoch").into_wire(),
                 ));
             };
-            let agent_run_id = match focus.agent_run_id.as_deref() {
+            let terminal_id = match focus.terminal_id.as_deref() {
                 Some(raw) => match Uuid::parse_str(raw) {
                     Ok(id) => Some(id),
                     Err(_) => {
                         return Some(Body::Error(
-                            ProtocolFault::new("InvalidArgument", "invalid agent_run_id")
+                            ProtocolFault::new("InvalidArgument", "invalid terminal_id")
                                 .into_wire(),
                         ));
                     }
@@ -167,6 +167,12 @@ pub(super) async fn handle_rpc(
                 },
                 None => None,
             };
+            if terminal_id.is_none() && pane_id.is_none() {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "missing terminal_id or pane_id")
+                        .into_wire(),
+                ));
+            }
             let inner = handle.inner.lock().unwrap();
             if let Err(err) = inner.registry.authorize_focus(plugin_id) {
                 return Some(Body::Error(
@@ -179,7 +185,7 @@ pub(super) async fn handle_rpc(
                     plugin_id: plugin_id.to_owned(),
                     host_id,
                     remote_epoch,
-                    agent_run_id,
+                    terminal_id,
                     pane_id,
                     peer_pid,
                 });
@@ -925,7 +931,6 @@ pub(super) async fn handle_rpc(
                         label: item.label,
                         detail: item.detail,
                         argv: item.argv,
-                        provider_id: item.provider_id,
                     })
                     .collect(),
             };
@@ -945,8 +950,10 @@ pub(super) async fn handle_rpc(
                 ));
             }
             let valid_mode = matches!(
-                AgentRestoreMode::try_from(req.mode),
-                Ok(AgentRestoreMode::Inspect | AgentRestoreMode::Resume | AgentRestoreMode::Retry)
+                SessionRestoreMode::try_from(req.mode),
+                Ok(SessionRestoreMode::Inspect
+                    | SessionRestoreMode::Resume
+                    | SessionRestoreMode::Retry)
             );
             let valid_ids = Uuid::parse_str(&req.workspace_id).is_ok()
                 && req
@@ -995,34 +1002,6 @@ pub(super) async fn handle_rpc(
             };
             let hosts = hub.hosts().iter().map(hub_wire::host_to_wire).collect();
             Some(Body::HubHostList(HubHostList { hosts }))
-        }
-        Body::ListHubAgents(query) => {
-            let Some((hub, _)) =
-                authorize_hub(handle, plugin_id, granted, PluginPermission::ReadAgents)
-            else {
-                return Some(Body::Error(
-                    ProtocolFault::new("PermissionDenied", "plugin lacks read.agents permission")
-                        .into_wire(),
-                ));
-            };
-            let filter = match query.host_id.as_deref() {
-                Some(raw) => match Uuid::parse_str(raw) {
-                    Ok(id) => Some(id),
-                    Err(_) => {
-                        return Some(Body::Error(
-                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
-                        ));
-                    }
-                },
-                None => None,
-            };
-            let raw_agents: Vec<_> = hub
-                .agents(filter)
-                .iter()
-                .map(hub_wire::agent_to_wire)
-                .collect();
-            let agents = hub_wire::budget_agent_list(raw_agents, 1024);
-            Some(Body::HubAgentList(HubAgentList { agents }))
         }
         Body::ListHubAttention(query) => {
             let Some((hub, _)) =
@@ -1093,7 +1072,7 @@ pub(super) async fn handle_rpc(
             let terminals = hub_wire::budget_terminal_list(raw_terminals, 1024);
             Some(Body::HubTerminalList(HubTerminalList { terminals }))
         }
-        Body::HubFocusAgent(req) => {
+        Body::HubFocusTerminal(req) => {
             let Some((_, actions)) =
                 authorize_hub(handle, plugin_id, granted, PluginPermission::ActionFocus)
             else {
@@ -1102,12 +1081,8 @@ pub(super) async fn handle_rpc(
                         .into_wire(),
                 ));
             };
-            let result = match req
-                .key
-                .as_ref()
-                .and_then(|k| hub_wire::agent_key_from_wire(k).ok())
-            {
-                Some(key) => match actions.focus_agent(key) {
+            let result = match hub_wire::focus_terminal_from_wire(&req) {
+                Ok(target) => match actions.focus_terminal(target) {
                     Ok(()) => HubActionResult {
                         ok: true,
                         error_code: None,
@@ -1119,10 +1094,10 @@ pub(super) async fn handle_rpc(
                         error_message: Some(msg),
                     },
                 },
-                None => HubActionResult {
+                Err(_) => HubActionResult {
                     ok: false,
                     error_code: Some("InvalidArgument".to_owned()),
-                    error_message: Some("invalid HubAgentKey".to_owned()),
+                    error_message: Some("invalid HubFocusTerminal target".to_owned()),
                 },
             };
             Some(Body::HubActionResult(result))
@@ -1183,9 +1158,6 @@ pub(super) async fn handle_rpc(
                 if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadHosts) {
                     allowed.push(HubTopic::Hosts as i32);
                 }
-                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAgents) {
-                    allowed.push(HubTopic::Agents as i32);
-                }
                 if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAttention) {
                     allowed.push(HubTopic::Attention as i32);
                 }
@@ -1196,7 +1168,7 @@ pub(super) async fn handle_rpc(
                     return Some(Body::Error(
                         ProtocolFault::new(
                             "PermissionDenied",
-                            "plugin lacks read.hosts, read.agents, read.attention, or read.terminals permission",
+                            "plugin lacks read.hosts, read.attention, or read.terminals permission",
                         )
                         .into_wire(),
                     ));
@@ -1206,7 +1178,6 @@ pub(super) async fn handle_rpc(
                 for &topic in &sub.topics {
                     let required = match HubTopic::try_from(topic) {
                         Ok(HubTopic::Hosts) => PluginPermission::ReadHosts,
-                        Ok(HubTopic::Agents) => PluginPermission::ReadAgents,
                         Ok(HubTopic::Attention) => PluginPermission::ReadAttention,
                         Ok(HubTopic::Terminals) => PluginPermission::ReadTerminals,
                         _ => {

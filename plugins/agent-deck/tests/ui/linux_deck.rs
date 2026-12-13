@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use async_process::{Child, Command};
 use corvid_agent_deck_ui::deck_core::layout::{BAR_HEIGHT, GAP, KEY_HEIGHT, KEY_WIDTH};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
+use corvid_ai_agents::intelligence::{AgentBadge, AgentKey};
 use corvid_ai_agents::intelligence::{
     AgentSnapshot, ClaimNotificationsResponse, NormalizedAgent, NormalizedAvailability,
     ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
@@ -17,7 +18,7 @@ use corvid_async::time::{sleep, timeout};
 use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle, discover_in_dirs,
 };
-use corvid_plugin_sdk::{AgentBadge, AgentKey, HostClient, HostConnection, HostEvent, HostInfo};
+use corvid_plugin_sdk::{HostClient, HostConnection, HostEvent, HostInfo};
 use corvid_protocol::COMMAND_TIMEOUT;
 use image::GenericImageView;
 use uuid::Uuid;
@@ -39,7 +40,7 @@ struct ExpectedFocus {
 fn fixture_agent(
     host_id: Uuid,
     epoch: Uuid,
-    run_id: Uuid,
+    terminal_id: Uuid,
     pane_id: Uuid,
     provider_id: &str,
     display_name: &str,
@@ -52,9 +53,9 @@ fn fixture_agent(
         key: AgentKey {
             host_id,
             epoch,
-            agent_run_id: run_id,
+            terminal_id,
         },
-        terminal_id: Uuid::new_v4(),
+        terminal_id,
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
         pane_id,
@@ -145,13 +146,9 @@ impl MockExtensionHarness {
                             let _ = synced_tx.send(true);
                         }
                         "resolve_provider" => {
-                            let req: ResolveProviderRequest = serde_json::from_slice(
-                                &call.payload_json,
-                            )
-                            .unwrap_or(ResolveProviderRequest {
-                                provider_id: None,
-                                wire_provider: None,
-                            });
+                            let req: ResolveProviderRequest =
+                                serde_json::from_slice(&call.payload_json)
+                                    .unwrap_or(ResolveProviderRequest { provider_id: None });
                             let id = req.provider_id.unwrap_or_else(|| "terminal".into());
                             let display_name = match id.as_str() {
                                 "codex" => "Codex",
@@ -184,7 +181,7 @@ impl MockExtensionHarness {
                             );
                         }
                     },
-                    HostEvent::Retire { .. } => break,
+                    HostEvent::Retire => break,
                     _ => {}
                 }
             }
@@ -229,7 +226,7 @@ impl MockExtensionHarness {
 
 impl Drop for MockExtensionHarness {
     fn drop(&mut self) {
-        let _ = self.ext_handle.retire_plugin("corvid.ai-agents", None);
+        let _ = self.ext_handle.retire_plugin("corvid.ai-agents");
         if let Some(thread) = self.ai_thread.take() {
             let _ = thread.join();
         }
@@ -634,7 +631,7 @@ async fn click_card(
                         plugin_id,
                         host_id,
                         remote_epoch,
-                        agent_run_id,
+                        terminal_id,
                         pane_id,
                         peer_pid: _,
                     } = event
@@ -642,7 +639,7 @@ async fn click_card(
                         ensure!(plugin_id == "corvid.agent-deck");
                         ensure!(host_id == expected.host_id);
                         ensure!(remote_epoch == expected.epoch);
-                        ensure!(agent_run_id == Some(expected.run_id));
+                        ensure!(terminal_id == Some(expected.run_id));
                         ensure!(pane_id == Some(expected.pane_id));
                         return Ok(());
                     }

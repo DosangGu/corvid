@@ -5,8 +5,6 @@ use anyhow::{Context, Result, ensure};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub(crate) struct Running {
-    #[cfg(windows)]
-    pub pid: u32,
     pub image: PathBuf,
     pub args: Vec<OsString>,
 }
@@ -52,12 +50,6 @@ impl Running {
         None
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn subcommand(&self) -> Option<&OsStr> {
-        self.subcommand_index()
-            .and_then(|idx| self.args.get(idx).map(OsString::as_os_str))
-    }
-
     pub fn daemon(&self) -> bool {
         let Some(idx) = self.subcommand_index() else {
             return false;
@@ -65,17 +57,9 @@ impl Running {
         self.args.get(idx).is_some_and(|a| a == "daemon")
             && self.args[idx + 1..].iter().any(|a| a == "--autostarted")
     }
-
-    pub fn monitor(&self) -> bool {
-        let Some(idx) = self.subcommand_index() else {
-            return false;
-        };
-        self.args.get(idx).is_some_and(|a| a == "companion")
-            && self.args[idx + 1..].iter().any(|a| a == "run")
-    }
 }
 
-pub(crate) fn snapshot(packages: &[PathBuf], runtime: &Path) -> Result<Vec<Running>> {
+pub(crate) fn snapshot(packages: &[PathBuf]) -> Result<Vec<Running>> {
     let mut system = System::new().context("could not initialize local process enumeration")?;
     let images = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, images);
@@ -90,12 +74,7 @@ pub(crate) fn snapshot(packages: &[PathBuf], runtime: &Path) -> Result<Vec<Runni
     for (pid, p) in system.processes() {
         if let Some(image) = p.exe()
             && let Ok(image) = dunce::canonicalize(image)
-            && (packages.iter().any(|dir| image.starts_with(dir))
-                || image.parent() == Some(runtime)
-                || (cfg!(windows)
-                    && image
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("pty-host-"))))
+            && packages.iter().any(|dir| image.starts_with(dir))
         {
             selected.push((*pid, image));
         }
@@ -114,8 +93,6 @@ pub(crate) fn snapshot(packages: &[PathBuf], runtime: &Path) -> Result<Vec<Runni
             && p.exe().and_then(|p| dunce::canonicalize(p).ok()).as_ref() == Some(&image)
         {
             entries.push(Running {
-                #[cfg(windows)]
-                pid: pid.as_u32(),
                 image,
                 args: p.cmd().iter().skip(1).cloned().collect(),
             });
@@ -178,61 +155,6 @@ pub(crate) async fn handoff(process: &Running, runtime: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn monitor(process: &Running, executable: &Path) -> Result<()> {
-    let Some(state) = process.option("--state-dir").map(Path::new) else {
-        return Ok(());
-    };
-    let scope = corvid_companion::monitor::discover(state)?
-        .into_iter()
-        .find(|s| s.state == state);
-    if let Some(scope) = scope {
-        scope.refresh_running(executable).await?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) async fn legacy_desktop(
-    process: &Running,
-    package: &Path,
-    executable: &Path,
-) -> Result<()> {
-    if process.image != package.join("corvid-desktop.exe") {
-        return Ok(());
-    }
-    let (args, remainder) = process.args.as_chunks::<2>();
-    if !remainder.is_empty()
-        || !args.iter().all(|pair| {
-            matches!(
-                pair[0].to_str(),
-                Some("--state-dir" | "--pipe-instance" | "--ssh-alias" | "--wsl-distribution")
-            )
-        })
-    {
-        return Ok(());
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(package.join("package.json"))?)?;
-    if metadata["update_protocol"].as_u64().is_some() {
-        return Ok(());
-    }
-    super::legacy_desktop::close_legacy_desktop(process.pid, &process.image).await?;
-    let installed = corvid_update::Installed {
-        executable: executable.to_owned(),
-        message: String::new(),
-    };
-    // The replacement restores saved windows. An explicit SSH destination would
-    // select only one of them.
-    let mut args = Vec::new();
-    for option in ["--state-dir", "--pipe-instance"] {
-        if let Some(value) = process.option(option) {
-            args.extend([OsString::from(option), value.to_owned()]);
-        }
-    }
-    corvid_async::task::spawn_blocking(move || installed.start_desktop_with_args(args)).await??;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::Running;
@@ -241,8 +163,6 @@ mod tests {
 
     fn running(args: &[&str]) -> Running {
         Running {
-            #[cfg(windows)]
-            pid: 1,
             image: PathBuf::from("/usr/bin/corvid"),
             args: args.iter().map(OsString::from).collect(),
         }
@@ -263,15 +183,5 @@ mod tests {
             daemon_eq.option("--runtime-dir").and_then(|v| v.to_str()),
             Some("/tmp/rt2")
         );
-
-        let monitor = running(&[
-            "--runtime-dir",
-            "/tmp/rt",
-            "companion",
-            "run",
-            "--state-dir",
-            "/tmp/state",
-        ]);
-        assert!(monitor.monitor());
     }
 }

@@ -146,14 +146,9 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn create_with_launch(
-        &self,
-        target: Target,
-        argv: Vec<String>,
-        legacy_provider_id: Option<String>,
-    ) {
+    pub(super) fn create_with_launch(&self, target: Target, argv: Vec<String>) {
         if let Some(session) = &self.session {
-            session.create_with_launch(target, argv, legacy_provider_id);
+            session.create_with_launch(target, argv);
         }
     }
 
@@ -186,15 +181,16 @@ impl WorkspaceView {
         target: CloseView,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let theme = cx.global::<Appearance>().palette();
         div()
             .id(id)
             .flex_none()
             .px(ui_px(6.))
             .rounded_md()
             .text_size(ui_px(15.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(theme.muted))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+            .hover(move |style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
             .child("×")
             .on_click(cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();

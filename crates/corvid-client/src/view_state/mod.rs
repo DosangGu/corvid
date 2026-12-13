@@ -352,6 +352,7 @@ impl ViewStore {
         }
     }
 
+    #[cfg(test)]
     fn save(&self, view: &SavedView) -> Result<()> {
         self.save_views(std::slice::from_ref(view))
     }

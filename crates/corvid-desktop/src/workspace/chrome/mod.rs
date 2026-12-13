@@ -111,10 +111,11 @@ impl Render for WorkspaceView {
                     }),
                 );
         }
+        let theme = cx.global::<Appearance>().palette();
         root.flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(theme.background))
             .child(self.toolbar(ui.as_ref(), workspace, window, cx))
             .when_some(
                 ui.as_ref().and_then(|ui| self.restore_errors(ui, cx)),

@@ -23,14 +23,12 @@
   "requires": [],
   "permissions": [
     "read.hosts",
-    "read.agents",
     "read.attention",
     "read.terminals",
     "read.user_vars",
     "storage.private",
     "service.provide",
     "action.launch_pane",
-    "action.restore_session",
     "ui.commands"
   ],
   "contributions": {

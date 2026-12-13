@@ -5,17 +5,6 @@ use gpui::{
 
 use crate::config::appearance::{ThemePalette, ui_px};
 
-pub(crate) const BACKGROUND: u32 = 0x141416;
-pub(crate) const PANEL: u32 = 0x18181b;
-pub(crate) const BORDER: u32 = 0x27272c;
-pub(crate) const ACTIVE_BORDER: u32 = 0x3f3f46;
-pub(crate) const TEXT: u32 = 0xededf0;
-pub(crate) const MUTED: u32 = 0x8b8b95;
-pub(crate) const ACTIVE: u32 = 0xededf0;
-pub(crate) const ACTIVE_FILL: u32 = 0x252529;
-pub(crate) const HOVER_FILL: u32 = 0x202024;
-pub(crate) const NAVIGATION_HIGHLIGHT: u32 = 0xe5a93c;
-
 pub(crate) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,

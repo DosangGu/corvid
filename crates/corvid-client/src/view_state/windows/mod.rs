@@ -61,11 +61,6 @@ impl WindowRegistry {
         if from_empty_store {
             let mut window = self.allocate(&mut windows)?;
             window.first_launch = true;
-            if let Some(legacy) = ViewStore::new(self.path.clone()).read() {
-                for view in legacy.views.iter().rev() {
-                    window.store.save(view)?;
-                }
-            }
             restored.push(window);
             write(&directory, &windows)?;
         }

@@ -38,7 +38,6 @@ pub(super) fn run_worker(
     receiver: mpsc::Receiver<Command>,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
-    hidden_viewport: watch::Receiver<Option<Viewport>>,
     screen_version: watch::Sender<u64>,
 ) {
     let mut worker = Worker {
@@ -47,7 +46,6 @@ pub(super) fn run_worker(
         lease: None,
         live,
         viewing,
-        hidden_viewport,
         screen_version,
         retaining: false,
     };
@@ -72,7 +70,6 @@ struct Worker {
     lease: Option<Lease>,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
-    hidden_viewport: watch::Receiver<Option<Viewport>>,
     screen_version: watch::Sender<u64>,
     retaining: bool,
 }
@@ -370,7 +367,6 @@ impl Worker {
         if let Some(lease) = &mut self.lease {
             lease.frozen = retain;
             lease.leader = None;
-            lease.picker = None;
             lease.command_help = false;
             lease.host_outdated = false;
             lease.naming = None;
@@ -404,9 +400,7 @@ impl Worker {
             self.scope
                 .content(lease.viewport, lease.location, lease.keymap)
         } else {
-            self.hidden_viewport
-                .borrow()
-                .unwrap_or_else(|| Viewport::new(80, 24).expect("default viewport"))
+            Viewport::new(80, 24).expect("default viewport")
         };
         if let Some(mut old) = self.terminal.take() {
             let _ = old.session.stop();
@@ -433,7 +427,6 @@ impl Worker {
             lease.pending_image_upload = None;
             lease.paste = None;
             lease.leader = None;
-            lease.picker = None;
             lease.command_help = false;
             lease.host_outdated = false;
             lease.naming = None;
@@ -608,7 +601,6 @@ impl Worker {
         terminal.fence_input().map_err(|_| input_busy())?;
         lease.frozen = true;
         lease.leader = None;
-        lease.picker = None;
         lease.command_help = false;
         lease.naming = None;
         Ok(())
@@ -752,13 +744,6 @@ impl Worker {
                             self.revoke();
                         }
                     }
-                    Some(KeyCommand::Close(kind)) => {
-                        lease.switch_pending = true;
-                        let target = kind.target(lease.location);
-                        if lease.events.try_send(Event::Close(target)).is_err() {
-                            self.revoke();
-                        }
-                    }
                     Some(KeyCommand::RequestRestartPane) => {
                         lease.confirm_restart = true;
                         lease.set_notice(
@@ -852,14 +837,6 @@ impl Worker {
                             self.revoke();
                         }
                     }
-                    Some(KeyCommand::PickTab) => {
-                        lease.picker = self.scope.tab_picker(lease.location);
-                    }
-                    Some(KeyCommand::PairController) => {
-                        if lease.events.try_send(Event::PairController).is_err() {
-                            self.revoke();
-                        }
-                    }
                     Some(KeyCommand::DisconnectOthers)
                         if lease.events.try_send(Event::DisconnectOthers).is_err() =>
                     {
@@ -918,7 +895,7 @@ impl Worker {
                 let bytes = paste.finish();
                 if let Some(editor) = &mut lease.naming {
                     editor.append(&String::from_utf8_lossy(&bytes));
-                } else if lease.picker.is_none() && lease.overlay.is_none() && !lease.command_help {
+                } else if lease.overlay.is_none() && !lease.command_help {
                     let non_empty = !bytes.is_empty();
                     if !terminal.session.paste(bytes) {
                         return Err(input_busy());
@@ -1034,18 +1011,6 @@ impl Worker {
         let Some(terminal) = &mut self.terminal else {
             return;
         };
-        let viewport = if self.hidden_viewport.has_changed().unwrap_or(false) {
-            *self.hidden_viewport.borrow_and_update()
-        } else {
-            None
-        };
-        if self.lease.is_none()
-            && terminal.exit.is_none()
-            && let Some(viewport) = viewport
-            && terminal.resize(viewport).is_ok()
-        {
-            bump_version(&self.screen_version);
-        }
         let clipboard_route = self.lease.as_ref().and_then(Lease::clipboard_route);
         let notifications_route = self.lease.as_ref().and_then(Lease::notifications_route);
         let AdvanceResult {
@@ -1067,7 +1032,6 @@ impl Worker {
         if terminal.exit.is_some() {
             self.live.store(false, Ordering::Release);
             if let Some(lease) = &mut self.lease {
-                lease.picker = None;
                 lease.command_help = false;
                 lease.naming = None;
                 lease.overlay = None;

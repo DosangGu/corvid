@@ -54,9 +54,6 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         window_ready_directory: Option<PathBuf>,
         #[arg(long, hide = true, requires = "update_startup")]
         restore_window: Vec<uuid::Uuid>,
-        #[cfg(windows)]
-        #[arg(long, hide = true, default_value = "main")]
-        pipe_instance: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         #[arg(long)]
@@ -70,23 +67,9 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let options = Options::parse();
     #[cfg(target_os = "macos")]
-    let ready_directory = {
-        // Published updaters start the replacement executable directly. Become
-        // the background helper before initializing AppKit on that first upgrade.
-        if options.update_ready_directory.is_some()
-            && let Some(helper) = corvid_update::macos::relaunch_helper(&std::env::current_exe()?)
-        {
-            use anyhow::Context;
-            use std::os::unix::process::CommandExt;
-            let error = std::process::Command::new(helper)
-                .args(std::env::args_os().skip(1))
-                .exec();
-            return Err(error).context("starting the macOS relaunch helper");
-        }
-        options
-            .window_ready_directory
-            .or(options.update_ready_directory)
-    };
+    let ready_directory = options
+        .window_ready_directory
+        .or(options.update_ready_directory);
     #[cfg(not(target_os = "macos"))]
     let ready_directory = options.update_ready_directory;
 
@@ -123,14 +106,11 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         destination
     };
     let state = corvid_protocol::paths::state_directory(
-        corvid_protocol::paths::StateRole::Companion,
+        corvid_protocol::paths::StateRole::Desktop,
         options.state_dir,
     )?;
     let preferences_state = state.clone();
-    let monitor_settings = terminal_session::MonitorSettings::new(state);
-    #[cfg(windows)]
-    let monitor_settings = monitor_settings.with_pipe_instance(options.pipe_instance);
-    let windows = DesktopWindows::new(monitor_settings)?;
+    let windows = DesktopWindows::new(state)?;
     let app_windows = windows.clone();
 
     #[cfg(target_os = "linux")]

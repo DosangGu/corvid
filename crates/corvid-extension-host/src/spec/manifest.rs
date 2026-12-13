@@ -475,7 +475,7 @@ pub(crate) mod tests {
             },
             "permissions": [
                 "read.hosts",
-                "read.agents",
+                "read.terminals",
                 "read.attention",
                 "action.focus",
                 "action.ack_attention",

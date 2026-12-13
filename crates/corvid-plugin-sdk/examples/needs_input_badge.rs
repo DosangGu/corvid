@@ -1,37 +1,45 @@
 use std::collections::HashMap;
 
 use corvid_plugin_sdk::{
-    AgentBadge, HostClient, HubClient, HubEvent, HubTopic, PluginPermission, ToolbarItem,
+    AttentionKey, AttentionReason, HostClient, HostEvent, HubEvent, HubTopic, PluginPermission,
+    ToolbarItem,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (host, _events) =
-        HostClient::connect_from_env(&[PluginPermission::ReadAgents, PluginPermission::UiToolbar])?;
-    let hub = HubClient::connect_default("example.needs-input-badge")?;
-    let mut sub = hub.subscribe(&[HubTopic::Agents], true)?;
+    let (host, events) = HostClient::connect_from_env(&[
+        PluginPermission::ReadAttention,
+        PluginPermission::UiToolbar,
+    ])?;
+    let initial = host.subscribe_hub_events(&[HubTopic::Attention], true)?;
 
-    let mut badges: HashMap<corvid_plugin_sdk::AgentKey, AgentBadge> = HashMap::new();
-    for event in sub.initial_events() {
-        apply_event(&mut badges, event);
+    let mut attention: HashMap<AttentionKey, (AttentionReason, bool)> = HashMap::new();
+    for event in &initial {
+        apply_event(&mut attention, event);
     }
-    publish_count(&host, &badges)?;
+    publish_count(&host, &attention)?;
 
-    while let Some(batch) = sub.next_batch()? {
-        for event in &batch {
-            apply_event(&mut badges, event);
+    while let Some(host_event) = events.next() {
+        match host_event {
+            HostEvent::HubEvents(batch) => {
+                for event in &batch {
+                    apply_event(&mut attention, event);
+                }
+                publish_count(&host, &attention)?;
+            }
+            HostEvent::Retire => break,
+            _ => {}
         }
-        publish_count(&host, &badges)?;
     }
     Ok(())
 }
 
-fn apply_event(badges: &mut HashMap<corvid_plugin_sdk::AgentKey, AgentBadge>, event: &HubEvent) {
+fn apply_event(attention: &mut HashMap<AttentionKey, (AttentionReason, bool)>, event: &HubEvent) {
     match event {
-        HubEvent::AgentUpserted(agent) => {
-            badges.insert(agent.key, agent.badge);
+        HubEvent::AttentionAdded(item) => {
+            attention.insert(item.key.clone(), (item.reason, item.acknowledged));
         }
-        HubEvent::AgentRemoved { key } => {
-            badges.remove(key);
+        HubEvent::AttentionRemoved { key } => {
+            attention.remove(key);
         }
         _ => {}
     }
@@ -39,11 +47,11 @@ fn apply_event(badges: &mut HashMap<corvid_plugin_sdk::AgentKey, AgentBadge>, ev
 
 fn publish_count(
     host: &HostClient,
-    badges: &HashMap<corvid_plugin_sdk::AgentKey, AgentBadge>,
+    attention: &HashMap<AttentionKey, (AttentionReason, bool)>,
 ) -> Result<(), corvid_plugin_sdk::SdkError> {
-    let needs_input = badges
+    let needs_input = attention
         .values()
-        .filter(|badge| **badge == AgentBadge::NeedsInput)
+        .filter(|(reason, acknowledged)| *reason == AttentionReason::Input && !*acknowledged)
         .count() as u32;
     host.upsert_toolbar_item(ToolbarItem {
         item_id: "needs-input-count".into(),

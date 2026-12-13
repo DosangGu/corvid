@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use corvid_core::agent::{ProviderId, valid_session_id};
 use corvid_core::layout::clean_title;
 use corvid_plugin_sdk::{
     ExecutionContextEntrySummary, ProgramResumeSummary, ReportedDirectorySummary, TerminalInfo,
@@ -9,7 +8,7 @@ use corvid_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::providers::ProviderCatalog;
+use crate::providers::{ProviderCatalog, ProviderId, valid_session_id};
 
 pub const SAVED_SESSIONS_STORAGE_KEY: &str = "saved_sessions.v1";
 
@@ -60,7 +59,6 @@ impl SavedSessionRecord {
             program,
             cwd,
             reported_unix_secs: self.updated_unix_secs,
-            provider_id: Some(provider_id.as_str().to_owned()),
             arg_count: 0,
             osc_7577: false,
         })
@@ -86,13 +84,6 @@ pub struct SavedSessionStore {
 }
 
 impl SavedSessionStore {
-    /// Clears transient per-live-PTY tracking on Hub reconnect without erasing
-    /// persisted `SavedSession` records.
-    pub fn clear_live_tracking(&mut self) {
-        self.live_pane_providers.clear();
-        self.live_osc7577_panes.clear();
-    }
-
     pub fn load_json_bytes(&mut self, bytes: &[u8]) -> bool {
         let Ok(stored) = serde_json::from_slice::<StoredSavedSessions>(bytes) else {
             return false;
@@ -514,10 +505,12 @@ mod tests {
                 program: "claude".into(),
                 cwd: cwd.map(str::to_owned),
                 reported_unix_secs: 1_700_000_000,
-                provider_id: Some("claude".into()),
                 arg_count: 3,
                 osc_7577: true,
             }),
+            program_observed_unix_ms: None,
+            response_observed_unix_ms: None,
+            response_pending: false,
             reported_directory: cwd.map(|path| ReportedDirectorySummary {
                 host: None,
                 path: path.to_owned(),
@@ -825,9 +818,8 @@ mod tests {
         ));
         assert!(store.get(host, pane_cleared).is_none());
 
-        // TerminalRemoved + clear_live_tracking (daemon restart / Hub reconnect) keeps persisted records.
+        // TerminalRemoved keeps persisted records.
         store.observe_terminal_removed(host, pane_restarted);
-        store.clear_live_tracking();
         assert!(store.get(host, pane_restarted).is_some());
     }
 

@@ -58,7 +58,7 @@ class PackageTests(unittest.TestCase):
             linux_arm64_runtime=self.runtimes[package.LINUX_ARM64],
             windows_runtime=self.runtimes[package.WINDOWS],
             windows_arm64_runtime=self.runtimes[package.WINDOWS_ARM64],
-            macos_runtime=self.runtimes[package.MACOS], without_agent_deck=False,
+            macos_runtime=self.runtimes[package.MACOS],
         )
 
     def archive(self, product, target):

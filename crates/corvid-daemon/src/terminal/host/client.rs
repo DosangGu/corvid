@@ -22,10 +22,7 @@ pub(in crate::terminal) struct Client {
     pub(in crate::terminal) pid: Option<u32>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::terminal) host_pid: Option<u32>,
-    #[cfg(windows)]
-    #[allow(dead_code)]
-    pub(in crate::terminal) process_key: Option<crate::process::ProcessKey>,
-    pub(in crate::terminal) host_version: Option<String>,
+    pub(in crate::terminal) host_version: String,
     #[cfg_attr(windows, allow(dead_code))]
     host_capabilities: Vec<String>,
     pub(in crate::terminal) paste_pending: bool,
@@ -234,9 +231,7 @@ impl Client {
             pid: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             host_pid: None,
-            #[cfg(windows)]
-            process_key: None,
-            host_version: None,
+            host_version: String::new(),
             host_capabilities: Vec::new(),
             paste_pending: false,
             retained: false,
@@ -249,7 +244,7 @@ impl Client {
             ..Default::default()
         })?;
         ensure!(
-            response.version == VERSION && !response.rejected,
+            response.version == VERSION && !response.rejected && !response.host_version.is_empty(),
             "incompatible terminal host"
         );
         client.pid = response.pid;
@@ -257,17 +252,13 @@ impl Client {
         {
             client.host_pid = response.host_pid;
         }
-        #[cfg(windows)]
-        if let Some((pid, created)) = response.pid.zip(response.process_created) {
-            client.process_key = Some(crate::process::ProcessKey { pid, created });
-        }
-        client.host_version = (!response.host_version.is_empty()).then_some(response.host_version);
+        client.host_version = response.host_version;
         client.host_capabilities = response.host_capabilities;
         Ok(client)
     }
 
     pub(in crate::terminal) fn host_outdated(&self) -> bool {
-        self.host_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+        self.host_version != env!("CARGO_PKG_VERSION")
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

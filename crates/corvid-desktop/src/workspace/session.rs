@@ -154,7 +154,7 @@ impl WorkspaceView {
         &mut self,
         workspace_id: &str,
         pane_id: Option<&str>,
-        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
+        mode: Option<corvid_protocol::wire::SessionRestoreMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -217,7 +217,7 @@ impl WorkspaceView {
         &mut self,
         view: ViewSelection,
         pane_only: bool,
-        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
+        mode: Option<corvid_protocol::wire::SessionRestoreMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -416,7 +416,6 @@ impl WorkspaceView {
         let destination = destination.with_daemon_mode(false);
         let result = Session::start(
             destination.clone(),
-            self.monitor_settings.clone(),
             self.store.clone(),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -460,7 +459,6 @@ impl WorkspaceView {
         }
         let result = Session::start(
             destination.clone(),
-            self.monitor_settings.clone(),
             self.store.clone(),
             target,
             explicit,
@@ -552,9 +550,7 @@ impl WorkspaceView {
                                 }
                                 view.focus_from_deck(window, cx, activation.reply);
                             } else {
-                                let _ = activation.reply.send(Err(
-                                    "The selected Desktop pane changed before it could receive focus.".into(),
-                                ));
+                                activation.reply.finish();
                             }
                         });
                     }

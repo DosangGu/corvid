@@ -12,18 +12,14 @@ mod native;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix::Stat;
-#[cfg(target_os = "linux")]
-use unix::environment_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::*;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
     use std::collections::VecDeque;
-    use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -32,7 +28,6 @@ mod unix {
     pub(crate) use super::inspection::BirthIdentity;
     use super::inspection::{self, ProcessInspector, ProcessObservation};
     use super::native::Inspector as NativeInspector;
-    pub(crate) use super::native::boot_id;
 
     const PROBE_SPACING: Duration = Duration::from_millis(50);
     const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -69,14 +64,10 @@ mod unix {
         }
     }
 
-    #[allow(dead_code)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Stat {
         pub(super) parent_pid: u32,
-        pub(super) process_group: i32,
-        pub(super) tty: i32,
         pub(super) birth: BirthIdentity,
-        pub(super) foreground_group: Option<i32>,
         pub(super) exited: bool,
         pub(super) uid: Option<u32>,
     }
@@ -95,24 +86,6 @@ mod unix {
         Unavailable,
     }
 
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct Executable {
-        pub(super) device: u64,
-        pub(super) inode: u64,
-    }
-
-    impl Executable {
-        #[allow(dead_code)]
-        pub(crate) fn read(path: &Path) -> Option<Self> {
-            let metadata = fs::metadata(path).ok()?;
-            metadata.is_file().then_some(Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            })
-        }
-    }
-
     pub(crate) struct Probe {
         budget: Arc<ProbeBudget>,
         terminal: Uuid,
@@ -129,7 +102,6 @@ mod unix {
             budget: Arc<ProbeBudget>,
             pid: u32,
             expected_parent_pid: Option<u32>,
-            _boot_id: Uuid,
             terminal: Uuid,
         ) -> Self {
             let stagger = Duration::from_millis((terminal.as_u128() % 2_000) as u64);
@@ -193,14 +165,6 @@ mod unix {
         fn drop(&mut self) {
             self.budget.cancel(self.terminal);
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn environment_path(bytes: &[u8]) -> Option<OsString> {
-        bytes
-            .split(|&byte| byte == 0)
-            .find_map(|entry| entry.strip_prefix(b"PATH="))
-            .map(|path| OsString::from_vec(path.to_vec()))
     }
 
     /// Checked on a wheel history request, including after the shell execs another image.

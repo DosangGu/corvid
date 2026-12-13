@@ -301,6 +301,9 @@ impl DirectWorkspace {
                 user_vars: pane.screen.user_vars(),
                 host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 host_outdated: false,
+                program_observed_unix_ms: None,
+                response_observed_unix_ms: None,
+                response_pending: false,
             });
         }
         Arc::new(Inventory {
@@ -310,7 +313,6 @@ impl DirectWorkspace {
                 tabs,
             }],
             terminals,
-            agents: Vec::new(),
             clients: Vec::new(),
             attention: Vec::new(),
             hub_snapshot: None,
@@ -427,15 +429,7 @@ impl DirectDriver {
     }
 
     fn direct_capabilities() -> DriverCapabilities {
-        DriverCapabilities {
-            close_supported: true,
-            naming_supported: true,
-            reorder_supported: true,
-            split_target_supported: true,
-            command_history_supported: true,
-            tab_preview_supported: true,
-            ..Default::default()
-        }
+        DriverCapabilities::default()
     }
 }
 
@@ -774,12 +768,11 @@ async fn run(
                             }
                         }
                         Action::Rename(rename) => {
-                            if !rename.pane
-                                && let Some((index, tab)) = workspace
-                                    .tabs
-                                    .iter_mut()
-                                    .enumerate()
-                                    .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
+                            if let Some((index, tab)) = workspace
+                                .tabs
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
                             {
                                 let cleaned = corvid_core::layout::clean_title(&rename.name);
                                 let trimmed = cleaned.trim();
@@ -850,9 +843,7 @@ async fn run(
                             let _ = read.reply.send(result);
                         }
                         Action::FocusAgent(request) => {
-                            let _ = request
-                                .result
-                                .send(Err("Agent focus is unavailable in Direct mode.".into()));
+                            request.result.finish();
                         }
                         Action::UpdateTerminalColors(colors) => {
                             workspace.terminal_colors = Some(colors.clone());

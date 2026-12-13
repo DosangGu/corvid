@@ -332,9 +332,9 @@ pub(super) fn resolve(
             .flat_map(|tab| layout.panes(location.workspace, tab.id))
             .filter(|location| registry.has_live_at(*location));
         if let Some(first) = live.next() {
-            if prefer_available && registry.check_attach(first, target.keymap).is_err() {
+            if prefer_available && registry.check_attach(first).is_err() {
                 return Ok(live
-                    .find(|location| registry.check_attach(*location, target.keymap).is_ok())
+                    .find(|location| registry.check_attach(*location).is_ok())
                     .unwrap_or(first));
             }
             return Ok(first);
@@ -541,7 +541,8 @@ mod title_tests {
     use uuid::Uuid;
 
     use super::{Destination, Registry, View, new_launch, resolve_switch};
-    use crate::agents::Agents;
+    use crate::programs::attention::TerminalAttentionTracker;
+    use crate::programs::resume::ProgramResumeTracker;
     use crate::sync::metadata::MetadataUpdates;
     use crate::sync::projection;
     use crate::sync::publication::Publication;
@@ -554,7 +555,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -563,14 +564,12 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,
@@ -625,7 +624,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -634,14 +633,12 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,
@@ -668,7 +665,7 @@ mod title_tests {
             Destination::CreateTab(String::new(), Some(launch)),
             None,
         ) else {
-            panic!("expected resolved launch for new agent_provider_id tab");
+            panic!("expected resolved launch for new tab");
         };
 
         let tab = layout.workspaces[0]
@@ -689,7 +686,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -698,14 +695,12 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,

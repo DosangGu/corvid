@@ -1,3 +1,5 @@
+use crate::runtime::catalog::DeckAction;
+
 use super::*;
 
 pub(super) fn column() -> Div {
@@ -42,16 +44,16 @@ impl DeckView {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         snapshot: &Arc<Snapshot>,
-        body: Option<Body>,
+        action: Option<DeckAction>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let colors = self.colors;
-        let enabled = body.is_some() && self.ready(snapshot);
+        let enabled = action.is_some() && self.ready(snapshot);
         let snapshot = snapshot.clone();
         colors.button(id, label, enabled).when(enabled, |button| {
             button.on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(body) = &body {
-                    view.submit(&snapshot, body.clone());
+                if let Some(action) = &action {
+                    view.submit(&snapshot, action.clone());
                 }
                 view.menu = None;
                 view.refresh_view();
@@ -73,7 +75,7 @@ impl DeckView {
         let resolved_provider = self
             .session
             .ai_agents
-            .provider_display_name(run.provider_id.as_deref(), run.provider);
+            .provider_display_name(run.provider_id.as_deref());
         let mut menu = column()
             .id("agent-actions")
             .p(px(16.))
@@ -96,21 +98,31 @@ impl DeckView {
                 view.refresh_view();
                 cx.notify();
             }));
-        if slot.revision != 0 {
+        if slot.revision != 0
+            && let Some(run_key) = run.key.as_ref()
+        {
             menu = menu.child(self.action_button(
                 "pin-agent",
                 if slot.pinned { "Unpin" } else { "Pin" },
                 snapshot,
-                snapshot.pin(slot),
+                Some(DeckAction::SetPinned {
+                    run: run_key.clone(),
+                    pinned: !slot.pinned,
+                }),
                 cx,
             ));
         }
-        if run.latest_unseen_attention_id.is_some() {
+        if let (Some(run_key), Some(attention_id)) =
+            (run.key.as_ref(), run.latest_unseen_attention_id.as_ref())
+        {
             menu = menu.child(self.action_button(
                 "ack-agent",
                 "Acknowledge alert",
                 snapshot,
-                snapshot.acknowledge(run),
+                Some(DeckAction::AcknowledgeAttention {
+                    run: run_key.clone(),
+                    attention_id: attention_id.clone(),
+                }),
                 cx,
             ));
         }
@@ -142,7 +154,6 @@ impl DeckView {
             let sections = [
                 (Section::Slots, "Deck".to_owned()),
                 (Section::Overflow, format!("Queue ({})", self.queue_len())),
-                (Section::History, "Run history".to_owned()),
             ];
             content = content.child(row().children(sections.into_iter().enumerate().map(
                 |(index, (section, label))| {
@@ -159,11 +170,10 @@ impl DeckView {
             content = content.child(match self.section {
                 Section::Slots => self.board(window, cx),
                 Section::Overflow => self.overflow(window, cx),
-                Section::History => self.history(),
                 _ => column(),
             });
         } else {
-            content = content.child(colors.muted("Connecting to companion…"));
+            content = content.child(colors.muted("Connecting to Corvid…"));
         }
         column()
             .size_full()
@@ -185,35 +195,24 @@ impl DeckView {
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let colors = self.colors;
-        let mut header = column().flex_shrink_0().p(px(12.)).bg(colors.panel).child(
-            row()
-                .flex_wrap()
-                .child(colors.button("hosts", "Hosts", true).on_click(
-                    cx.listener(|view, _, window, cx| view.expand(Section::Hosts, window, cx)),
-                ))
-                .child(
-                    colors
-                        .button("notifications", "Notifications", true)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.expand(Section::Notifications, window, cx)
-                        })),
-                ),
-        );
-        if !cfg!(target_os = "macos")
-            && let Some(code) = self.connection_issue()
-        {
-            header = header.child(colors.muted(format!("Connection issue ({code})")));
-        }
-        header.child(self.layout_controls(cx))
-    }
-
-    pub(super) fn connection_issue(&self) -> Option<&str> {
-        self.view
-            .snapshot
-            .as_ref()?
-            .data
-            .issue_code
-            .as_deref()
-            .filter(|code| safe_code(code))
+        column()
+            .flex_shrink_0()
+            .p(px(12.))
+            .bg(colors.panel)
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(colors.button("hosts", "Hosts", true).on_click(
+                        cx.listener(|view, _, window, cx| view.expand(Section::Hosts, window, cx)),
+                    ))
+                    .child(
+                        colors
+                            .button("notifications", "Notifications", true)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.expand(Section::Notifications, window, cx)
+                            })),
+                    ),
+            )
+            .child(self.layout_controls(cx))
     }
 }

@@ -120,7 +120,6 @@ impl DirectLayout {
                     .map_or_else(|| "Shell".to_owned(), |pane| pane.title.clone());
                 nodes.push(LayoutNodeState {
                     title,
-                    manual_name: None,
                     body: Some(NodeBody::PaneId(pane_id.clone())),
                     resume_info: None,
                 });
@@ -133,7 +132,6 @@ impl DirectLayout {
                 }
                 nodes[index as usize] = LayoutNodeState {
                     title: String::new(),
-                    manual_name: None,
                     body: Some(NodeBody::Split(SplitState {
                         axis: *axis as i32,
                         children: child_indices,

@@ -12,7 +12,7 @@ hooks, shell wrappers, or separate collector sockets are required.
 
 Any program running inside a Corvid PTY (launched via `corvid attach -- <program>`,
 a plugin-provided TUI/Desktop launcher, or typed directly in a shell) automatically
-surfaces in `Snapshot`, `corvid-companion`, **Agent Deck**, **Corvid Desktop**,
+surfaces in `Snapshot`, **Agent Deck**, **Corvid Desktop**,
 and the **TUI** as soon as it emits supported OSC status or notification
 sequences.
 
@@ -36,9 +36,9 @@ ESC ] 7501 ; state=<state>[:kind=<wait_kind>][:app=<name>] BEL
   Observed** (`AttentionReason::Response`).
 - `state=error` → **Error** (`AttentionReason::Error`).
 - `state=idle` → **Idle** (`AgentProcessState::WaitingForInput`).
-- `app=<name>` → Maps known agent names (`claude`, `codex`, `antigravity`/`agy`)
-  to their provider identity, and any other name to `AgentProvider::Terminal`
-  with the reported app name shown in Agent Deck / Desktop.
+- `app=<name>` → Preserves normalized agent/program identifiers (e.g., `claude`,
+  `codex`, `antigravity`/`agy`, or custom provider names) as `provider_id`,
+  shown with resolved provider metadata in Agent Deck / Desktop.
 
 ### 2. Progress Fallback: `OSC 9;4`
 
@@ -55,7 +55,7 @@ explicit `OSC 7501` report (and restored after a full terminal reset `RIS`):
 
 Terminal notification sequences (`OSC 9;<msg>`, `OSC 777;notify;<title>;<body>`,
 `OSC 99;...`) emitted by tools such as Claude Code, Codex CLI, or build scripts
-automatically create/update an `OscAgents` run when `OSC 7501` is not active on
+automatically update `TerminalState` and attention records via `TerminalAttentionTracker` when `OSC 7501` is not active on
 that PTY:
 
 - Raises a `ResponseObserved` attention record and surfaces the terminal in

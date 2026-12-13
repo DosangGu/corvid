@@ -1,6 +1,5 @@
 use super::super::*;
 use super::banners::{active_outdated_terminal, outdated_locations_in_workspace};
-use corvid_protocol::wire::AgentBadge;
 use gpui::{Anchor, MouseButton, anchored, deferred, px};
 
 #[cfg(windows)]
@@ -76,10 +75,10 @@ impl WorkspaceView {
                         "Ctrl+] → p → d".into(),
                     ),
                 ];
-                if ui.as_ref().is_some_and(|ui| {
-                    !ui.direct_mode
-                        && (ui.create_view_launch_supported || ui.create_view_agent_supported)
-                }) {
+                if ui
+                    .as_ref()
+                    .is_some_and(|ui| !ui.direct_mode && ui.create_view_launch_supported)
+                {
                     for entry in self.extensions.leader_commands() {
                         if let Some(key) = &entry.leader_key {
                             items.push((
@@ -122,7 +121,7 @@ impl WorkspaceView {
             ));
         }
         if let Some(ui) = ui.filter(|ui| ui.connected && !ui.changing) {
-            if ui.can_write() && ui.naming_supported && ui.inventory_ready {
+            if ui.can_write() && ui.inventory_ready {
                 items.push((
                     MenuAction::Rename,
                     "Rename tab…".into(),
@@ -404,6 +403,7 @@ impl WorkspaceView {
         #[cfg(not(any(windows, target_os = "macos")))]
         let drag_region: Option<Div> = None;
 
+        let theme = cx.global::<Appearance>().palette();
         let bar = div()
             .flex()
             .flex_none()
@@ -411,9 +411,9 @@ impl WorkspaceView {
             .h(ui_px(40.))
             .gap(ui_px(5.))
             .px(ui_px(8.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .when(cfg!(target_os = "macos"), |bar| bar.min_h(px(40.)))
             .when(
                 cfg!(target_os = "macos") && !window.is_fullscreen(),
@@ -432,8 +432,7 @@ impl WorkspaceView {
                         "create-menu",
                         "+",
                         self.menu_open && self.menu_create,
-                        cx.global::<crate::config::appearance::Appearance>()
-                            .palette(),
+                        theme,
                     )
                     .on_click(
                         cx.listener(|view, _, window, cx| view.toggle_menu(true, window, cx)),
@@ -443,9 +442,6 @@ impl WorkspaceView {
             .when(
                 ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
                 |bar| {
-                    let theme = cx
-                        .global::<crate::config::appearance::Appearance>()
-                        .palette();
                     bar.children(self.extensions.toolbar_items().iter().map(|item| {
                         let plugin_id = item.plugin_id.clone();
                         let action_id = item.action_id.clone();
@@ -456,7 +452,9 @@ impl WorkspaceView {
                             highlighted,
                             theme,
                         )
-                        .when(highlighted, |btn| btn.text_color(rgb(NAVIGATION_HIGHLIGHT)))
+                        .when(highlighted, |btn| {
+                            btn.text_color(rgb(theme.navigation_highlight))
+                        })
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
                                 view.invoke_plugin_action(
@@ -480,8 +478,7 @@ impl WorkspaceView {
                             "commands",
                             "Ctrl+] Commands",
                             self.leader || self.navigation.is_some(),
-                            cx.global::<crate::config::appearance::Appearance>()
-                                .palette(),
+                            theme,
                         )
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.toggle_commands(window, cx);
@@ -508,8 +505,7 @@ impl WorkspaceView {
                     "workspace-menu",
                     "⋯",
                     self.menu_open && !self.menu_create,
-                    cx.global::<crate::config::appearance::Appearance>()
-                        .palette(),
+                    theme,
                 )
                 .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(false, window, cx))),
             );
@@ -518,7 +514,7 @@ impl WorkspaceView {
             bar.pr_0()
                 // Leave GPUI's top-edge resize hit test clear in restored windows.
                 .when(!window.is_maximized(), |bar| bar.pt(px(5.)))
-                .child(window_controls::render(window))
+                .child(window_controls::render(window, theme))
         });
         bar
     }
@@ -537,129 +533,131 @@ impl WorkspaceView {
             .and_then(|mode| mode.highlighted_tab(&workspace.workspace_id));
         let inventory = ui.inventory.as_ref();
         let reorder_view = self.session.as_ref().and_then(Session::tab_reorder_view);
-        self.tab_bar.render(workspace.tabs.iter().filter_map(|tab| {
-            let (target, open) = self.choose(workspace, tab, inventory?)?;
-            let active = selected == Some(tab.tab_id.as_str());
-            let previewed = highlighted == Some(tab.tab_id.as_str());
-            let fill = if previewed {
-                BORDER
-            } else if active {
-                ACTIVE_FILL
-            } else {
-                PANEL
-            };
-            let attention = ui.connected
-                && ui.inventory_ready
-                && inventory?.agents.iter().any(|agent| {
-                    agent.terminal_available
-                        && agent.badge == AgentBadge::NeedsInput as i32
-                        && agent
+        let theme = cx.global::<Appearance>().palette();
+        self.tab_bar.render(
+            workspace.tabs.iter().filter_map(|tab| {
+                let (target, open) = self.choose(workspace, tab, inventory?)?;
+                let active = selected == Some(tab.tab_id.as_str());
+                let previewed = highlighted == Some(tab.tab_id.as_str());
+                let fill = if previewed {
+                    theme.border
+                } else if active {
+                    theme.active_surface
+                } else {
+                    theme.panel
+                };
+                let attention = ui.connected
+                    && ui.inventory_ready
+                    && inventory?.terminals.iter().any(|terminal| {
+                        terminal.program_status.as_ref().is_some_and(|status| {
+                            status.phase == corvid_protocol::wire::ProgramPhase::Blocked as i32
+                        }) && terminal
                             .location
                             .as_ref()
                             .is_some_and(|location| location.tab_id == tab.tab_id)
-                });
-            let program_summary = (ui.connected && ui.inventory_ready && !attention)
-                .then(|| {
-                    inventory?
-                        .terminals
-                        .iter()
-                        .filter(|terminal| {
-                            terminal.location.as_ref().is_some_and(|location| {
-                                location.workspace_id == workspace.workspace_id
-                                    && location.tab_id == tab.tab_id
+                    });
+                let program_summary = (ui.connected && ui.inventory_ready && !attention)
+                    .then(|| {
+                        inventory?
+                            .terminals
+                            .iter()
+                            .filter(|terminal| {
+                                terminal.location.as_ref().is_some_and(|location| {
+                                    location.workspace_id == workspace.workspace_id
+                                        && location.tab_id == tab.tab_id
+                                })
                             })
+                            .filter_map(|terminal| terminal.program_status.as_ref())
+                            .max_by_key(|status| status.summary_priority())
+                            .map(|status| status.label())
+                    })
+                    .flatten();
+                let outdated_tab = ui.connected
+                    && ui.inventory_ready
+                    && inventory.is_some_and(|inventory| {
+                        inventory.terminals.iter().any(|terminal| {
+                            terminal.host_outdated
+                                && terminal.location.as_ref().is_some_and(|location| {
+                                    location.workspace_id == workspace.workspace_id
+                                        && location.tab_id == tab.tab_id
+                                })
                         })
-                        .filter_map(|terminal| terminal.program_status.as_ref())
-                        .max_by_key(|status| status.summary_priority())
-                        .map(|status| status.label())
-                })
-                .flatten();
-            let outdated_tab = ui.connected
-                && ui.inventory_ready
-                && inventory.is_some_and(|inventory| {
-                    inventory.terminals.iter().any(|terminal| {
-                        terminal.host_outdated
-                            && terminal.location.as_ref().is_some_and(|location| {
-                                location.workspace_id == workspace.workspace_id
-                                    && location.tab_id == tab.tab_id
-                            })
-                    })
-                });
-            let title = tab_display_title(&tab.label, program_summary);
-            let badge = if attention {
-                Some("!")
-            } else if outdated_tab {
-                Some("•")
-            } else {
-                None
-            };
-            let button = super::title::button(
-                button_frame(
-                    "select-tab",
-                    active,
-                    cx.global::<crate::config::appearance::Appearance>()
-                        .palette(),
+                    });
+                let title = tab_display_title(&tab.label, program_summary);
+                let badge = if attention {
+                    Some("!")
+                } else if outdated_tab {
+                    Some("•")
+                } else {
+                    None
+                };
+                let button = super::title::button(
+                    button_frame("select-tab", active, theme)
+                        .bg(rgb(fill))
+                        .when(previewed && !active, |button| {
+                            button.text_color(rgb(theme.text))
+                        })
+                        .min_w_0()
+                        .flex_shrink(1.),
+                    title.clone(),
+                    badge,
                 )
-                .bg(rgb(fill))
-                .when(previewed && !active, |button| button.text_color(rgb(TEXT)))
-                .min_w_0()
-                .flex_shrink(1.),
-                title.clone(),
-                badge,
-            )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.dismiss_overlay(window, cx);
-                view.open_pane(target.clone(), open, window, cx);
-            }))
-            .when_some(reorder_view.clone(), |button, view| {
-                tab_bar::TabDrag {
-                    window: window.window_handle(),
-                    view,
-                    workspace: workspace.workspace_id.clone(),
-                    tab: tab.tab_id.clone(),
-                }
-                .title_button(button, title)
-            });
-            Some((
-                tab.tab_id.as_str(),
-                div()
-                    .id(SharedString::from(tab.tab_id.clone()))
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .rounded_md()
-                    .bg(rgb(fill))
-                    .when(active, |tab| {
-                        tab.border_1().border_color(rgb(ACTIVE_BORDER))
-                    })
-                    .p(px(1.))
-                    .max_w(ui_px(240.))
-                    .child(button)
-                    .when(ui.can_close(), |row| {
-                        row.child(Self::close_button(
-                            "close-tab",
-                            "End this tab and its terminals?",
-                            CloseView {
-                                workspace_id: workspace.workspace_id.clone(),
-                                tab_id: Some(tab.tab_id.clone()),
-                                ..Default::default()
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(reorder_view.is_some(), |row| {
-                        row.children(tab_bar::drop_zones(
-                            &workspace.workspace_id,
-                            &tab.tab_id,
-                            cx,
-                        ))
-                    }),
-            ))
-        }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.dismiss_overlay(window, cx);
+                    view.open_pane(target.clone(), open, window, cx);
+                }))
+                .when_some(reorder_view.clone(), |button, view| {
+                    tab_bar::TabDrag {
+                        window: window.window_handle(),
+                        view,
+                        workspace: workspace.workspace_id.clone(),
+                        tab: tab.tab_id.clone(),
+                    }
+                    .title_button(button, title)
+                });
+                Some((
+                    tab.tab_id.as_str(),
+                    div()
+                        .id(SharedString::from(tab.tab_id.clone()))
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded_md()
+                        .bg(rgb(fill))
+                        .when(active, |tab| {
+                            tab.border_1().border_color(rgb(theme.active_border))
+                        })
+                        .p(px(1.))
+                        .max_w(ui_px(240.))
+                        .child(button)
+                        .when(ui.can_close(), |row| {
+                            row.child(Self::close_button(
+                                "close-tab",
+                                "End this tab and its terminals?",
+                                CloseView {
+                                    workspace_id: workspace.workspace_id.clone(),
+                                    tab_id: Some(tab.tab_id.clone()),
+                                    ..Default::default()
+                                },
+                                cx,
+                            ))
+                        })
+                        .when(reorder_view.is_some(), |row| {
+                            row.children(tab_bar::drop_zones(
+                                &workspace.workspace_id,
+                                &tab.tab_id,
+                                cx,
+                            ))
+                        }),
+                ))
+            }),
+            theme,
+        )
     }
 
     pub(super) fn action_menu(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         let panel = div()
             .id("action-menu")
             .occlude()
@@ -671,9 +669,9 @@ impl WorkspaceView {
             .p(ui_px(7.))
             .gap(ui_px(2.))
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .children(self.menu_items().into_iter().enumerate().map(
                 |(index, (action, label, shortcut))| {
                     div()
@@ -686,19 +684,19 @@ impl WorkspaceView {
                         .py(ui_px(6.))
                         .rounded_md()
                         .bg(rgb(if index == self.menu_index {
-                            ACTIVE_FILL
+                            theme.active_surface
                         } else {
-                            PANEL
+                            theme.panel
                         }))
                         .text_size(ui_px(13.))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(theme.text))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(ACTIVE_FILL)))
+                        .hover(move |style| style.bg(rgb(theme.active_surface)))
                         .child(label)
                         .child(
                             div()
                                 .text_size(ui_px(11.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme.muted))
                                 .child(shortcut),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {

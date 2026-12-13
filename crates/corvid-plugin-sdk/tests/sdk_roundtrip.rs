@@ -5,25 +5,28 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
 };
 use corvid_hub::{
-    HostConnectionState, HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord,
-    HubAttentionKey, HubAttentionRecord, HubServer, HubTerminalKey, HubTerminalRecord,
+    HostConnectionState, HostSnapshot, HubActionHandler, HubAttentionKey, HubAttentionRecord,
+    HubServer, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
 use corvid_plugin_sdk::{
-    AgentBadge, AgentKey, AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection,
-    HostEvent, HubClient, HubEvent, HubTopic, PluginPermission, SdkError, ToolbarItem,
+    AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection, HostEvent, HubClient,
+    HubEvent, HubTopic, PluginPermission, SdkError, TerminalTarget, ToolbarItem,
 };
 use corvid_protocol::wire::ProgramResumeInfo;
 use uuid::Uuid;
 
 #[derive(Default)]
 struct RecordingActions {
-    focused: Mutex<Vec<HubAgentKey>>,
+    focused: Mutex<Vec<HubTerminalTarget>>,
     acked: Mutex<Vec<HubAttentionKey>>,
 }
 
 impl HubActionHandler for RecordingActions {
-    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
-        self.focused.lock().unwrap().push(key);
+    fn focus_terminal(
+        &self,
+        target: HubTerminalTarget,
+    ) -> std::result::Result<(), (String, String)> {
+        self.focused.lock().unwrap().push(target);
         Ok(())
     }
 
@@ -36,28 +39,32 @@ impl HubActionHandler for RecordingActions {
     }
 }
 
-fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid) -> HubAgentRecord {
-    HubAgentRecord {
-        key: HubAgentKey {
+fn sample_terminal(host_id: Uuid, epoch: Uuid, term_id: Uuid) -> HubTerminalRecord {
+    HubTerminalRecord {
+        key: HubTerminalKey {
             host_id,
             epoch,
-            agent_run_id: run_id,
+            pane_id: Uuid::new_v4(),
         },
-        terminal_id: Uuid::new_v4(),
+        terminal_id: Some(term_id),
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
-        pane_id: Uuid::new_v4(),
-        provider: 4,
-        provider_id: Some("aider".to_owned()),
-        badge: 3, // NEEDS_INPUT
-        pending_requests: 1,
-        unverified_requests: 0,
-        terminal_available: true,
-        session_title: Some("Aider".to_owned()),
+        pane_title: Some("Saved Claude".into()),
+        is_live: false,
         program_status: None,
-        program_resume: None,
-        last_observed_unix_ms: Some(1000),
+        program_resume: Some(ProgramResumeInfo {
+            program: "claude".into(),
+            cwd: Some("/work/repo".into()),
+            reported_unix_secs: 1_700_000_000,
+            arg_count: 2,
+            osc_7577: true,
+        }),
+        reported_directory: None,
+        execution_context: None,
+        user_vars: Vec::new(),
+        program_observed_unix_ms: Some(1000),
         response_observed_unix_ms: None,
+        response_pending: false,
     }
 }
 
@@ -85,58 +92,31 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
 
     let host_id = Uuid::new_v4();
     let epoch = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let agent = sample_agent(host_id, epoch, run_id);
+    let term_id = Uuid::new_v4();
     let att_key = HubAttentionKey {
         host_id,
         epoch,
-        agent_run_id: run_id,
+        terminal_id: term_id,
         attention_id: "att-1".into(),
     };
     let att = HubAttentionRecord {
         key: att_key.clone(),
         reason: 1,
         created_unix_ms: 2000,
-        provider: 4,
-        provider_id: Some("aider".into()),
+        app_id: Some("aider".into()),
         session_title: Some("Aider".into()),
         acknowledged: false,
     };
-    let term_pane = Uuid::new_v4();
-    let term_key = HubTerminalKey {
-        host_id,
-        epoch,
-        pane_id: term_pane,
-    };
-    let term_record = HubTerminalRecord {
-        key: term_key,
-        terminal_id: None,
-        workspace_id: Uuid::new_v4(),
-        tab_id: Uuid::new_v4(),
-        pane_title: Some("Saved Claude".into()),
-        is_live: false,
-        program_status: None,
-        program_resume: Some(ProgramResumeInfo {
-            program: "claude".into(),
-            cwd: Some("/work/repo".into()),
-            reported_unix_secs: 1_700_000_000,
-            provider_id: Some("claude".into()),
-            arg_count: 2,
-            osc_7577: true,
-        }),
-        reported_directory: None,
-        execution_context: None,
-        user_vars: Vec::new(),
-    };
+    let term_record = sample_terminal(host_id, epoch, term_id);
+    let term_pane = term_record.key.pane_id;
     handle.upsert_host_snapshot(
         host_id,
         "devbox".into(),
         HostSnapshot {
             epoch,
             sequence: 1,
-            agents: BTreeMap::from([(agent.key, agent)]),
             attention: BTreeMap::from([(att.key.clone(), att)]),
-            terminals: BTreeMap::from([(term_key, term_record)]),
+            terminals: BTreeMap::from([(term_record.key, term_record)]),
         },
     );
 
@@ -146,16 +126,11 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     // Subscribe while continuing to issue RPCs on the same HubClient!
     let mut sub = client
         .subscribe(
-            &[
-                HubTopic::Hosts,
-                HubTopic::Agents,
-                HubTopic::Attention,
-                HubTopic::Terminals,
-            ],
+            &[HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
             true,
         )
         .unwrap();
-    assert_eq!(sub.initial_events().len(), 4);
+    assert_eq!(sub.initial_events().len(), 3);
     assert!(matches!(
         &sub.initial_events()[0],
         HubEvent::HostStateChanged(h) if h.connection == HostConnection::Ready
@@ -169,15 +144,13 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     // Sync queries & safe actions while subscribed.
     let hosts = client.list_hosts().unwrap();
     assert_eq!(hosts.len(), 1);
-    let agents = client.list_agents(Some(host_id)).unwrap();
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].provider_id, "aider");
-    assert_eq!(agents[0].badge, AgentBadge::NeedsInput);
 
     let terminals = client.list_terminals(Some(host_id)).unwrap();
     assert_eq!(terminals.len(), 1);
     assert_eq!(terminals[0].key.pane_id, term_pane);
+    assert_eq!(terminals[0].terminal_id, Some(term_id));
     assert!(!terminals[0].is_live);
+    assert_eq!(terminals[0].program_observed_unix_ms, Some(1000));
     assert_eq!(
         terminals[0].program_resume.as_ref().unwrap().program,
         "claude"
@@ -186,19 +159,20 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     let attention = client.list_attention(None).unwrap();
     assert_eq!(attention.len(), 1);
     assert_eq!(attention[0].reason, AttentionReason::Input);
+    assert_eq!(attention[0].app_id.as_deref(), Some("aider"));
 
     client
-        .focus_agent(AgentKey {
+        .focus_terminal(TerminalTarget {
             host_id,
             epoch,
-            agent_run_id: run_id,
+            terminal_id: term_id,
         })
         .unwrap();
     client
         .acknowledge_attention(AttentionKey {
             host_id,
             epoch,
-            agent_run_id: run_id,
+            terminal_id: term_id,
             attention_id: "att-1".into(),
         })
         .unwrap();
@@ -244,7 +218,7 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
             "kind": ["ui-surface"],
             "min_corvid_version": "0.13.0",
             "entrypoint": { "unix": "full-bin" },
-            "permissions": ["read.agents", "action.focus", "ui.toolbar", "ui.surface"]
+            "permissions": ["read.terminals", "action.focus", "ui.toolbar", "ui.surface"]
         }"#,
     )
     .unwrap();
@@ -329,13 +303,13 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
         })
         .unwrap();
 
-    let run_id = Uuid::new_v4();
+    let term_id = Uuid::new_v4();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         full_client
             .focus_target_async(FocusTarget {
                 host_id,
                 remote_epoch: epoch,
-                agent_run_id: Some(run_id),
+                terminal_id: Some(term_id),
                 pane_id: None,
             })
             .await
@@ -343,7 +317,7 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     });
 
     handle
-        .invoke_action("community.full", "open_prs".into())
+        .invoke_or_queue_action("community.full", "open_prs".into())
         .unwrap();
     assert_eq!(
         full_events.next(),
@@ -362,9 +336,9 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
         match ev {
             ExtensionHostEvent::ToolbarUpserted(item) if item.badge_count == 2 => saw_upsert = true,
             ExtensionHostEvent::FocusRequested {
-                agent_run_id: Some(id),
+                terminal_id: Some(id),
                 ..
-            } if id == run_id => saw_focus = true,
+            } if id == term_id => saw_focus = true,
             ExtensionHostEvent::ToolbarRemoved { item_id, .. } if item_id == "badge" => {
                 saw_remove = true
             }
@@ -373,13 +347,8 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     }
     assert!(saw_upsert && saw_focus && saw_remove);
 
-    handle.retire_plugin("community.full", None).unwrap();
-    assert_eq!(
-        full_events.next(),
-        Some(HostEvent::Retire {
-            controller_id: None
-        })
-    );
+    handle.retire_plugin("community.full").unwrap();
+    assert_eq!(full_events.next(), Some(HostEvent::Retire));
 
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
@@ -550,7 +519,7 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
             "kind": ["background-service"],
             "min_corvid_version": "0.13.0",
             "entrypoint": { "unix": "hub-consumer" },
-            "permissions": ["read.hosts", "read.agents", "ui.toolbar"]
+            "permissions": ["read.hosts", "read.terminals", "ui.toolbar"]
         }"#,
     )
     .unwrap();
@@ -571,17 +540,16 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
 
     let host_id = Uuid::new_v4();
     let epoch = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let agent = sample_agent(host_id, epoch, run_id);
+    let term_id = Uuid::new_v4();
+    let term = sample_terminal(host_id, epoch, term_id);
     hub_handle.upsert_host_snapshot(
         host_id,
         "proxied-box".into(),
         HostSnapshot {
             epoch,
             sequence: 1,
-            agents: BTreeMap::from([(agent.key, agent)]),
             attention: BTreeMap::new(),
-            terminals: BTreeMap::new(),
+            terminals: BTreeMap::from([(term.key, term)]),
         },
     );
 
@@ -604,7 +572,7 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
         "0.1.0",
         &[
             PluginPermission::ReadHosts,
-            PluginPermission::ReadAgents,
+            PluginPermission::ReadTerminals,
             PluginPermission::UiToolbar,
         ],
     )
@@ -613,11 +581,11 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
     let hosts = client.list_hosts().unwrap();
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].label, "proxied-box");
-    let agents = client.list_agents(Some(host_id)).unwrap();
-    assert_eq!(agents.len(), 1);
+    let terminals = client.list_terminals(Some(host_id)).unwrap();
+    assert_eq!(terminals.len(), 1);
 
     let initial = client
-        .subscribe_hub_events(&[HubTopic::Hosts, HubTopic::Agents], true)
+        .subscribe_hub_events(&[HubTopic::Hosts, HubTopic::Terminals], true)
         .unwrap();
     assert_eq!(initial.len(), 2);
 

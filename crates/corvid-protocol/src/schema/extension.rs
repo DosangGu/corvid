@@ -200,19 +200,13 @@ pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
         && launcher.leader_key.as_deref().is_none_or(valid_leader_key)
         && launcher.items.len() <= MAX_LAUNCHER_ITEMS
         && launcher.items.iter().all(|item| {
-            let valid_target = if !item.argv.is_empty() {
-                valid_launcher_argv(&item.argv)
-                    && (item.provider_id.is_empty() || crate::valid_provider_id(&item.provider_id))
-            } else {
-                crate::valid_provider_id(&item.provider_id)
-            };
             valid_item_id(&item.id)
                 && valid_text(&item.label, 64)
                 && item
                     .detail
                     .as_deref()
                     .is_none_or(|detail| valid_text(detail, 128))
-                && valid_target
+                && valid_launcher_argv(&item.argv)
         })
 }
 
@@ -288,7 +282,6 @@ mod tests {
                 id: "claude".into(),
                 label: "Claude Code".into(),
                 detail: Some("claude".into()),
-                provider_id: "claude".into(),
                 argv: vec!["claude".into()],
             }],
         };
@@ -303,7 +296,6 @@ mod tests {
                 id: "lazygit".into(),
                 label: "Lazygit".into(),
                 detail: Some("lazygit".into()),
-                provider_id: String::new(),
                 argv: vec!["lazygit".into(), "--filter".into(), "status".into()],
             }],
         };
@@ -313,9 +305,9 @@ mod tests {
         shell_argv.items[0].argv = vec!["bash".into(), "-c".into(), "id".into()];
         assert!(!valid_plugin_launcher(&shell_argv));
 
-        let mut bad_provider = valid_launcher;
-        bad_provider.items[0].provider_id = "Bad/Id".into();
-        assert!(!valid_plugin_launcher(&bad_provider));
+        let mut empty_argv = valid_launcher;
+        empty_argv.items[0].argv.clear();
+        assert!(!valid_plugin_launcher(&empty_argv));
 
         assert!(valid_launcher_argv(&[
             "claude".into(),

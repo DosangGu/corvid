@@ -18,17 +18,14 @@ provider hooks:
    - `focus_terminal`, `acknowledge`, `relocate_terminal`, and `retire_terminal`
      handling across panes and tabs.
 
-2. **Daemon + Companion + Exact Focus Integration (`crates/corvid-tui/tests/routing.rs`)**:
-   - `osc_status_and_notifications_surface_in_companion_and_focus_exact_pane`:
-     verifies that live PTYs emitting `OSC 7501` (`Working` → `Blocked`) and
-     `OSC 9` automatically surface in `Snapshot` and `corvid-companion` slots
-     with `unseen_attention >= 1`, and that `FocusAgent` switches an attached
-     TUI to the exact emitting pane.
+2. **Daemon Launch & Exact Focus Integration (`crates/corvid-tui/tests/routing.rs`)**:
    - `agent_launcher_focuses_new_tab_and_rolls_back_failed_launch`: verifies
      direct `CreateView` / `Ctrl-] a` launching of `claude` and clean tab
      rollback when the binary is missing.
+   - `create_view_launch_runs_with_shell_env_and_syncs_osc_title`: verifies
+     shell-env launch and dynamic OSC title synchronization.
 
 3. **Live TTY & SSH Notification Suite (`crates/corvid-tui/tests/interactive.py`, `ssh_lifecycle.py`)**:
    - `verify_osc_agent_notifications`: exercises `OSC 7501` (`working` →
      `done`) inside a live `OuterTerminal` PTY locally and over loopback OpenSSH,
-     verifying `corvid control agents` and `corvid control attention` output.
+     verifying `corvid control terminals` and `corvid control attention` output.

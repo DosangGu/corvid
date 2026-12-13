@@ -1,13 +1,13 @@
-use crate::terminal::session::focus::{FocusReply, FocusRequest};
+use crate::terminal::session::focus::{FocusReply, FocusRequest, FocusRunKey};
 use corvid_client::ControlEndpoint;
-use corvid_protocol::wire::{PresentedRunKey, ViewSelection};
+use corvid_protocol::wire::ViewSelection;
 use gpui::{Context, Window};
 
 use super::WorkspaceView;
 use crate::terminal::session::{AttachTarget, Destination, Session, Ui};
 
 impl WorkspaceView {
-    pub(crate) fn deck_focus_rank(&self, run: &PresentedRunKey) -> u8 {
+    pub(crate) fn deck_focus_rank(&self, run: &FocusRunKey) -> u8 {
         let Some(ui) = self
             .session
             .as_ref()
@@ -31,7 +31,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.connecting(self.session.as_ref().map(Session::ui).as_ref()) {
-            let _ = result.send(Err("Desktop is changing views. Try again.".into()));
+            result.finish();
             return;
         }
         if self.deck_focus_rank(&run) >= 2
@@ -43,13 +43,10 @@ impl WorkspaceView {
         let destination = match Destination::from_endpoint(&endpoint) {
             Ok(destination) => destination,
             Err(_) => {
-                let _ = result.send(Err(
-                    "The selected host is unavailable on this platform.".into()
-                ));
+                result.finish();
                 return;
             }
         };
-        let settings = self.monitor_settings.clone();
         let store = self.store.clone();
         let lifetime = self.lifetime.clone();
         self.host_switch = Some(cx.spawn_in(window, async move |view, cx| {
@@ -64,7 +61,6 @@ impl WorkspaceView {
             } else {
                 Some(Session::start(
                     destination.clone(),
-                    settings,
                     store,
                     AttachTarget::Agent { endpoint, run },
                     false,
@@ -79,8 +75,7 @@ impl WorkspaceView {
                         cx.notify();
                     });
                     if start.is_some() {
-                        let _ = result
-                            .send(Err("Could not start the agent's Desktop connection.".into()));
+                        result.finish();
                     }
                     return;
                 }
@@ -117,9 +112,8 @@ impl WorkspaceView {
                         view.focus_from_deck(window, cx, result);
                     }
                     Some(Ok((_, job, _, _))) => lifetime.discard_job(job),
-                    Some(Err(error)) => {
-                        let fault = corvid_protocol::ProtocolFault::new("FocusUnavailable", &error);
-                        let _ = result.send(Err(fault.into()));
+                    Some(Err(_)) => {
+                        result.finish();
                     }
                     _ => {}
                 }
@@ -136,7 +130,7 @@ impl WorkspaceView {
         reply: FocusReply,
     ) {
         let Some(terminal) = &self.terminal else {
-            let _ = reply.send(Err("The selected terminal pane is unavailable.".into()));
+            reply.finish();
             return;
         };
         let focus = terminal.read(cx).focus_handle().clone();
@@ -146,18 +140,18 @@ impl WorkspaceView {
     }
 }
 
-fn matching_host(ui: &Ui, run: &PresentedRunKey) -> bool {
+fn matching_host(ui: &Ui, run: &FocusRunKey) -> bool {
     ui.connected
         && ui.host_id.as_deref() == Some(run.host_id.as_str())
         && ui.epoch.as_deref() == Some(run.remote_epoch.as_str())
 }
 
-fn agent_view<'a>(ui: &'a Ui, run: &PresentedRunKey) -> Option<&'a ViewSelection> {
+fn agent_view<'a>(ui: &'a Ui, run: &FocusRunKey) -> Option<&'a ViewSelection> {
     let inventory = ui.inventory.as_ref().filter(|_| ui.inventory_ready)?;
     inventory
-        .agents
+        .terminals
         .iter()
-        .find(|agent| agent.agent_run_id == run.agent_run_id && agent.terminal_available)?
+        .find(|terminal| terminal.terminal_id == run.terminal_id)?
         .location
         .as_ref()
 }
@@ -165,7 +159,7 @@ fn agent_view<'a>(ui: &'a Ui, run: &PresentedRunKey) -> Option<&'a ViewSelection
 #[cfg(target_os = "linux")]
 fn activate(window: &Window, _: &Context<WorkspaceView>, reply: FocusReply) {
     window.activate_window();
-    let _ = reply.send(Ok(()));
+    reply.finish();
 }
 
 #[cfg(windows)]
@@ -180,13 +174,11 @@ fn activate(window: &Window, cx: &Context<WorkspaceView>, reply: FocusReply) {
     };
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        let _ = reply.send(Err("Could not access the selected Desktop window.".into()));
+        reply.finish();
         return;
     };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        let _ = reply.send(Err(
-            "Could not access the selected Windows Desktop window.".into()
-        ));
+        reply.finish();
         return;
     };
     let hwnd = handle.hwnd.get() as usize;
@@ -203,7 +195,7 @@ fn activate(window: &Window, cx: &Context<WorkspaceView>, reply: FocusReply) {
                 let mut owner = 0;
                 GetWindowThreadProcessId(hwnd, &mut owner);
                 if owner != std::process::id() {
-                    let _ = reply.send(Err("The selected Desktop window closed.".into()));
+                    reply.finish();
                     return;
                 }
                 let granted = GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0;
@@ -215,30 +207,27 @@ fn activate(window: &Window, cx: &Context<WorkspaceView>, reply: FocusReply) {
             if granted {
                 for _ in 0..10 {
                     if unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 } {
-                        let _ = reply.send(Ok(()));
+                        reply.finish();
                         return;
                     }
                     executor.timer(Duration::from_millis(25)).await;
                 }
             }
-            let _ = reply.send(Err(FOREGROUND_FAILED.into()));
+            reply.finish();
         })
         .detach();
 }
-
-#[cfg(any(windows, target_os = "macos"))]
-const FOREGROUND_FAILED: &str = "The pane was selected, but the OS did not bring Desktop forward.";
 
 #[cfg(target_os = "macos")]
 fn activate(window: &Window, _: &Context<WorkspaceView>, reply: FocusReply) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        let _ = reply.send(Err(FOREGROUND_FAILED.into()));
+        reply.finish();
         return;
     };
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        let _ = reply.send(Err(FOREGROUND_FAILED.into()));
+        reply.finish();
         return;
     };
     // AppKit captures a weak reference to the window before this borrow ends.
@@ -268,11 +257,7 @@ extern "C" fn corvid_desktop_activation_pending(reply: *const std::ffi::c_void) 
 
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
-extern "C" fn corvid_desktop_activation_finished(reply: *mut std::ffi::c_void, active: bool) {
+extern "C" fn corvid_desktop_activation_finished(reply: *mut std::ffi::c_void, _active: bool) {
     let reply = unsafe { Box::from_raw(reply.cast::<FocusReply>()) };
-    let _ = reply.send(if active {
-        Ok(())
-    } else {
-        Err(FOREGROUND_FAILED.into())
-    });
+    reply.finish();
 }

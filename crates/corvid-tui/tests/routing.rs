@@ -6,36 +6,28 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use corvid_async::io::AsyncWriteExt;
+use compio::io::{AsyncWrite, AsyncWriteExt, util::Splittable};
+use compio::runtime::fd::AsyncFd;
 use corvid_async::time::{Instant, sleep, timeout};
-use corvid_client::{ControllerRequest, ControllerScope, controller};
-use corvid_companion::{HostEndpoint, PresentationClient, initialize};
-use corvid_protocol::controller::{FOCUS_CAPABILITY, PAIR_CAPABILITY};
 use corvid_protocol::snapshot::{SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
-use corvid_protocol::wire::FocusViewAgent;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentBadge, AgentInfo, AgentProvider, Attach, AttachRole, ClaimWorkspaceWriter, ClientKeymap,
-    ClientState, CloseView, CompanionConnection, CreateView, EntityKind, Envelope,
-    FocusAgentRequest, FocusApplied, FocusSlot, FrameApplied, GetPresentationSlots, GetSnapshot,
-    InputChunk, IssuePairingCode, LaunchCommand, ListClients, MoveTab, PairTerminal, PasteBegin,
-    PasteChunk, PasteEnd, Ping, PresentationSlots, PresentedSlot, PresentedSlotToken, ReorderTab,
-    ResizeViewport, RouteToken, SelectView, SnapshotWatch, SplitAxis, TabStep, TuiInputMode,
-    ViewSelection, Viewport,
+    Attach, AttachRole, ClientState, CloseView, CreateView, EntityKind, Envelope, FrameApplied,
+    GetSnapshot, InputChunk, LaunchCommand, ListClients, MoveTab, PasteBegin, PasteChunk, PasteEnd,
+    Ping, ReorderTab, ResizeViewport, RouteToken, SelectView, SessionRestoreMode, SnapshotWatch,
+    SplitAxis, TabStep, TerminalState, TuiInputMode, ViewSelection, Viewport,
 };
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CONTROL_LIMIT, CREATE_VIEW_CAPABILITY, FRAME_PREAMBLE, Frame, FrameError,
-    FrameReader, FrameRole, FrameWriter, PANE_PREVIEW_CAPABILITY, PANE_WRITERS_CAPABILITY,
-    PeerRole, ProtocolFault, Session, WORKSPACE_UI_CAPABILITY, check_hello_result, decode_envelope,
-    hello,
+    COMMAND_TIMEOUT, CONTROL_LIMIT, CREATE_VIEW_CAPABILITY, CompioFrameReader, CompioFrameWriter,
+    FRAME_PREAMBLE, Frame, FrameError, FrameRole, PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault,
+    Session, WORKSPACE_UI_CAPABILITY, check_hello_result, decode_envelope, hello,
 };
-type Socket = corvid_async::io::Native<compio::net::UnixStream>;
-type OwnedReadHalf = corvid_async::io::ReadHalf<Socket>;
-type OwnedWriteHalf = corvid_async::io::WriteHalf<Socket>;
+type OwnedReadHalf = compio::net::UnixStream;
+type OwnedWriteHalf = compio::net::UnixStream;
 use uuid::Uuid;
 
 use common::{WAIT, command, daemon, start_daemon};
@@ -122,10 +114,12 @@ async fn compio_stdio_relay_exits_when_daemon_closes_first() -> anyhow::Result<(
         .stdout(Stdio::piped())
         .spawn()?;
     timeout(WAIT, async {
-        let mut writer =
-            FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly).await?;
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly).await?;
+        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap())?)?;
+        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(
+            relay.stdout.take().unwrap(),
+        )?)?;
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly).await?;
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly).await?;
         let greeting = hello(
             "relay-hello".into(),
             Some("compio-relay-test".into()),
@@ -255,16 +249,12 @@ async fn tab_names_and_terminal_titles_share_state_without_changing_input_routes
         let route = tui.route.clone();
         wait_for_names(&runtime, "first;한글", "first;한글").await;
         tui.send(Body::RenameView(corvid_protocol::wire::RenameView {
-            expected_view_revision: Some(route.view_revision + 1), pane: false, name: "stale".into(),
+            expected_view_revision: Some(route.view_revision + 1), name: "stale".into(),
         })).await;
         assert!(matches!(tui.next_body(&mut output).await, Body::Error(error) if error.code == "StaleRoute"));
-        tui.send(Body::RenameView(corvid_protocol::wire::RenameView {
-            expected_view_revision: Some(route.view_revision), pane: true, name: "legacy pane rename".into(),
-        })).await;
-        assert!(matches!(tui.next_body(&mut output).await, Body::Error(error) if error.code == "InvalidMessage"));
         wait_for_names(&runtime, "first;한글", "first;한글").await;
         tui.send(Body::RenameView(corvid_protocol::wire::RenameView {
-            expected_view_revision: Some(route.view_revision), pane: false, name: "manual tab".into(),
+            expected_view_revision: Some(route.view_revision), name: "manual tab".into(),
         })).await;
         assert!(matches!(tui.next_body(&mut output).await, Body::ViewRenamed(_)));
         tui.input(route.clone(), 1, "latest;🐦\n".as_bytes()).await;
@@ -282,7 +272,7 @@ async fn tab_names_and_terminal_titles_share_state_without_changing_input_routes
             sleep(Duration::from_millis(25)).await;
         }
         tui.send(Body::RenameView(corvid_protocol::wire::RenameView {
-            expected_view_revision: Some(route.view_revision), pane: false, name: String::new(),
+            expected_view_revision: Some(route.view_revision), name: String::new(),
         })).await;
         assert!(matches!(tui.next_body(&mut output).await, Body::ViewRenamed(_)));
         wait_for_names(&runtime, "latest;🐦", "latest;🐦").await;
@@ -324,7 +314,6 @@ async fn shared_workspace_keeps_independent_pane_routes_and_blocks_conflicting_e
     let _daemon = daemon(&runtime, &fixture.path().join("state")).await;
     let attach = |new_tab| Attach {
         create_tab: new_tab,
-        terminal_capabilities: vec![corvid_protocol::PANE_WRITERS_CAPABILITY.into()],
         launch: Some(LaunchCommand {
             argv: vec![b"/bin/sh".to_vec()],
             ..Default::default()
@@ -380,7 +369,6 @@ async fn takeover_checks_the_terminal_identity_and_refuses_a_pending_paste() {
         &runtime,
         Attach {
             launch: Some(echo_fixture("OWN")),
-            terminal_capabilities: vec![corvid_protocol::PANE_WRITERS_CAPABILITY.into()],
             ..Default::default()
         },
     )
@@ -393,7 +381,6 @@ async fn takeover_checks_the_terminal_identity_and_refuses_a_pending_paste() {
         pane_id: Some(selection.pane_id.clone()),
         take_over: true,
         expected_terminal_id: Some(terminal),
-        terminal_capabilities: vec![corvid_protocol::PANE_WRITERS_CAPABILITY.into()],
         ..Default::default()
     };
     let wrong = Tui::try_attach_target(&runtime, takeover(Uuid::new_v4().to_string())).await;
@@ -433,15 +420,12 @@ async fn takeover_checks_the_terminal_identity_and_refuses_a_pending_paste() {
 
 #[compio::test]
 async fn resumes_only_the_previous_writer_of_the_exact_terminal() {
-    use corvid_protocol::{PANE_WRITERS_CAPABILITY, WRITER_RESUME_CAPABILITY};
+    use corvid_protocol::WRITER_RESUME_CAPABILITY;
 
     let fixture = fixture_directory().unwrap();
     let runtime = fixture.path().join("run");
     let _daemon = daemon(&runtime, &fixture.path().join("state")).await;
-    let capabilities = vec![
-        PANE_WRITERS_CAPABILITY.into(),
-        WRITER_RESUME_CAPABILITY.into(),
-    ];
+    let capabilities = vec![WRITER_RESUME_CAPABILITY.into()];
     let mut original = Tui::attach_target(
         &runtime,
         Attach {
@@ -573,8 +557,12 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         .join(env!("CARGO_PKG_VERSION"))
         .join(target);
     std::fs::create_dir_all(&install_dir).unwrap();
+    let previous_dir = state_root.join("daemon-bin").join("0.0.1").join(target);
+    std::fs::create_dir_all(&previous_dir).unwrap();
     for dir in [
         state_root.join("daemon-bin"),
+        state_root.join("daemon-bin").join("0.0.1"),
+        previous_dir.clone(),
         state_root
             .join("daemon-bin")
             .join(env!("CARGO_PKG_VERSION")),
@@ -582,13 +570,10 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     ] {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let legacy_dir = home.join(".corvid");
-    std::fs::create_dir(&legacy_dir).unwrap();
-    std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let legacy = legacy_dir.join("corvid");
+    let previous_bin = previous_dir.join("corvidd");
     let previous = b"#!/bin/sh\nprintf 'corvid 0.0.1\\n'\n";
-    std::fs::write(&legacy, previous).unwrap();
-    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&previous_bin, previous).unwrap();
+    std::fs::set_permissions(&previous_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let installed = install_dir.join("corvidd");
     let staged = install_dir.join(".corvidd.upgrade");
@@ -625,7 +610,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     };
     let output = upgrade(Uuid::new_v4().to_string()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("HostMismatch:"));
-    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert_eq!(std::fs::read(&previous_bin).unwrap(), previous);
     assert!(!installed.exists());
 
     let mut client = Tui::attach(&runtime, Some(vec![b"/bin/sh".to_vec()])).await;
@@ -642,12 +627,15 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     {
         // An updater that cannot restore hosted terminals must retain the idle-only contract.
         let directory = RuntimeDir::open(&runtime).unwrap();
-        let (read, write) =
-            corvid_async::io::split_native(directory.connect(SocketRole::Upgrade).await.unwrap());
-        let mut writer = FrameWriter::start(write, FrameRole::StructuredOnly)
+        let (read, write) = directory
+            .connect(SocketRole::Upgrade)
+            .await
+            .unwrap()
+            .split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader = FrameReader::start(read, FrameRole::StructuredOnly)
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
             .await
             .unwrap();
         let greeting = hello(
@@ -677,7 +665,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
     assert!(matches!(client.next_body(&mut output).await, Body::Pong(_)));
     let busy = upgrade(original.host_id.clone()).output().await.unwrap();
     assert!(String::from_utf8_lossy(&busy.stderr).contains("InputBusy:"));
-    assert_eq!(std::fs::read(&legacy).unwrap(), previous);
+    assert_eq!(std::fs::read(&previous_bin).unwrap(), previous);
     assert!(!installed.exists());
     end_paste(&mut client).await;
     client.send(Body::Ping(Ping {})).await;
@@ -691,19 +679,18 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         String::from_utf8_lossy(&updated.stderr)
     );
     assert!(installed.is_file());
-    assert!(!legacy.exists());
     drop(client);
     let mut client = Tui::attach(&runtime, None).await;
     assert_eq!(client.route.terminal_id, terminal_id);
     let mut restore = corvid_client::ControlEndpoint::Local(runtime.clone())
-        .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
+        .interactive(Vec::new())
         .await
         .unwrap();
     let result = restore
         .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
             workspace_id: client.selection.workspace_id.clone(),
             pane_id: Some(client.selection.pane_id.clone()),
-            mode: corvid_protocol::wire::AgentRestoreMode::Retry as i32,
+            mode: SessionRestoreMode::Retry as i32,
         })
         .await
         .unwrap();
@@ -752,8 +739,8 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
 }
 
 struct Tui {
-    reader: FrameReader<OwnedReadHalf>,
-    writer: FrameWriter<OwnedWriteHalf>,
+    reader: CompioFrameReader<OwnedReadHalf>,
+    writer: CompioFrameWriter<OwnedWriteHalf>,
     session: Session,
     route: RouteToken,
     selection: ViewSelection,
@@ -786,12 +773,11 @@ impl Tui {
 
     async fn try_attach_target(runtime: &Path, mut attach: Attach) -> Result<Self, ProtocolFault> {
         let directory = RuntimeDir::open(runtime).unwrap();
-        let (read, write) =
-            corvid_async::io::split_native(directory.connect(SocketRole::Client).await.unwrap());
-        let mut writer = FrameWriter::start(write, FrameRole::StructuredOnly)
+        let (read, write) = directory.connect(SocketRole::Client).await.unwrap().split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader = FrameReader::start(read, FrameRole::TuiOutput)
+        let mut reader = CompioFrameReader::start(read, FrameRole::TuiOutput)
             .await
             .unwrap();
         let greeting = hello("hello".into(), None, vec!["attach.v1".into()]);
@@ -896,12 +882,6 @@ impl Tui {
         assert_eq!(view.selection.as_ref(), Some(destination));
         self.route = view.route_token.unwrap();
         self.selection = view.selection.unwrap();
-    }
-
-    async fn ack_render(&mut self, output: &mut Vec<u8>) {
-        if let Some(body) = self.event(output).await {
-            panic!("expected render frame, got {body:?}");
-        }
     }
 
     async fn wait_for_detach(&mut self) {
@@ -1133,7 +1113,7 @@ async fn reorders_tabs_for_watchers_and_closes_into_the_nearest_available_tab() 
     let state = fixture.path().join("state");
     let mut first = daemon(&runtime, &state).await;
     let writer_capabilities = || {
-        [PANE_WRITERS_CAPABILITY, WORKSPACE_UI_CAPABILITY, "tabs.v1"]
+        [WORKSPACE_UI_CAPABILITY, "tabs.v1"]
             .map(str::to_owned)
             .to_vec()
     };
@@ -1375,7 +1355,7 @@ async fn closes_views_and_preserves_other_writers() {
             workspace_id: other.selection.workspace_id.clone(),
             ..Default::default()
         })).await;
-        assert!(matches!(tui.next_body(&mut output).await, Body::Error(error) if error.code == "WorkspaceBusy"));
+        assert!(matches!(tui.next_body(&mut output).await, Body::Error(error) if error.code == "WriterRequired"));
 
         tui.send(Body::CloseView(CloseView {
             expected_view_revision: Some(tui.route.view_revision),
@@ -1419,7 +1399,6 @@ async fn crash_restores_layout_and_cwd_with_a_new_explicit_terminal() {
                 "printf '\\033]7;file://localhost/forged-directory\\033\\\\'; sleep 20",
             )),
             cwd: Some(launch_dir.as_os_str().as_encoded_bytes().to_vec()),
-            ..Default::default()
         };
         let mut tui = Tui::attach_command(&runtime, Some(command)).await;
         let mut output = Vec::new();
@@ -1481,26 +1460,20 @@ async fn layout_recovery_preserves_evidence_and_future_schema() {
     first.kill().unwrap();
     first.status().await.unwrap();
 
-    let mut current: serde_json::Value =
+    let mut schema4: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
-    let legacy_layout = serde_json::json!({
-        "schema_version": 1,
-        "layout": current["layout"],
-    });
-    current["schema_version"] = serde_json::json!(2);
-    for legacy in [legacy_layout, current] {
-        let bytes = serde_json::to_vec(&legacy).unwrap();
-        std::fs::write(&primary, &bytes).unwrap();
-        let mut migrated = daemon(&runtime, &state).await;
-        assert_eq!(control(&runtime, "workspaces").await, original);
-        let updated: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
-        assert_eq!(updated["schema_version"], 5);
-        assert_eq!(updated["history"], serde_json::json!([]));
-        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-        migrated.kill().unwrap();
-        migrated.status().await.unwrap();
-    }
+    schema4["schema_version"] = serde_json::json!(4);
+    let bytes = serde_json::to_vec(&schema4).unwrap();
+    std::fs::write(&primary, &bytes).unwrap();
+    let mut migrated = daemon(&runtime, &state).await;
+    assert_eq!(control(&runtime, "workspaces").await, original);
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
+    assert_eq!(updated["schema_version"], 5);
+    assert!(updated.get("history").is_none());
+    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+    migrated.kill().unwrap();
+    migrated.status().await.unwrap();
 
     std::fs::copy(&primary, &backup).unwrap();
     std::fs::write(&primary, b"{damaged").unwrap();
@@ -1561,251 +1534,50 @@ fn echo_fixture(label: &str) -> LaunchCommand {
     }
 }
 
-#[compio::test]
-async fn osc_status_and_notifications_surface_in_companion_and_focus_exact_pane() {
-    let temporary = fixture_directory().unwrap();
-    let runtime = temporary.path().join("runtime");
-    let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
-
-    timeout(WAIT, async {
-        let mut first = Tui::attach_command(
-            &runtime,
-            Some(LaunchCommand {
-                argv: vec![
-                    b"/bin/sh".to_vec(),
-                    b"-c".to_vec(),
-                    br#"printf '\033]7501;state=working:app=claude\007\033]7501;state=blocked:kind=permission:app=claude\007OSC-ONE\n'; IFS= read -r _; exit 0"#.to_vec(),
-                ],
-                cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
-                agent_provider: None,
-                agent_provider_id: None,
-            }),
-        )
-        .await;
-        let mut second = Tui::attach_target(
-            &runtime,
-            Attach {
-                create_workspace: Some("Second".into()),
-                launch: Some(LaunchCommand {
-                    argv: vec![
-                        b"/bin/sh".to_vec(),
-                        b"-c".to_vec(),
-                        br#"printf '\033]9;Build finished\007OSC-TWO\n'; IFS= read -r _; exit 0"#.to_vec(),
-                    ],
-                    cwd: Some(temporary.path().as_os_str().as_encoded_bytes().to_vec()),
-                    agent_provider: None,
-                    agent_provider_id: None,
-                }),
-                ..Default::default()
-            },
-        )
-        .await;
-        let (mut first_output, mut second_output) = (Vec::new(), Vec::new());
-        wait_for_text(&mut first, &mut first_output, "OSC-ONE").await;
-        wait_for_text(&mut second, &mut second_output, "OSC-TWO").await;
-
-        let one = wait_for_agent(&runtime, &first.route.terminal_id, |agent| {
-            agent.terminal_available && agent.badge == AgentBadge::NeedsInput as i32
-        })
-        .await;
-        assert_eq!(one.provider, AgentProvider::Claude as i32);
-        let two = wait_for_agent(&runtime, &second.route.terminal_id, |agent| {
-            agent.terminal_available && agent.badge == AgentBadge::ResponseObserved as i32
-        })
-        .await;
-        assert_eq!(two.provider, AgentProvider::Terminal as i32);
-
-        let (_companion, mut companion) =
-            start_companion(&runtime, temporary.path(), &first.session.host_id, 2).await;
-        let placements = presented(&mut companion, |view| {
-            view.connection == CompanionConnection::Ready as i32
-                && slot_run(view, 0).is_some()
-                && slot_run(view, 1).is_some()
-        })
-        .await;
-        let runs: Vec<_> = placements
-            .slots
-            .iter()
-            .filter_map(|slot| slot.run.as_ref())
-            .collect();
-        assert!(runs.iter().any(|run| run.key.as_ref().unwrap().agent_run_id == one.agent_run_id && run.unseen_attention >= 1));
-        assert!(runs.iter().any(|run| run.key.as_ref().unwrap().agent_run_id == two.agent_run_id && run.unseen_attention >= 1));
-
-        // Focus the first OSC run from a second tab on the same workspace.
-        first
-            .send(Body::CreateView(CreateView {
-                expected_view_revision: Some(first.route.view_revision),
-                target: Some(Target::TabLabel("Other".into())),
-                ..Default::default()
-            }))
-            .await;
-        let Body::ViewChanged(other_view) = first.next_body(&mut first_output).await else {
-            panic!("expected ViewChanged for Other tab");
-        };
-        first.selection = other_view.selection.unwrap();
-        first.route = other_view.route_token.unwrap();
-        assert_ne!(first.selection.tab_id, one.location.as_ref().unwrap().tab_id);
-
-        let scope = controller_scope(&first, "osc-controller");
-        let client = Uuid::parse_str(&first.route.client_id).unwrap();
-        let code = issue_pairing(&mut first).await;
-        let Body::ClientBindingRegistered(binding) = controller(
-            &runtime,
-            &scope,
-            "bind".into(),
-            ControllerRequest::Register { code },
-        )
-        .await
-        .unwrap() else {
-            panic!("missing binding");
-        };
-        let applied = focus(
-            &runtime,
-            &scope,
-            "focus-one",
-            client,
-            binding.binding_revision,
-            &one,
-        )
-        .await
-        .unwrap();
-        assert_eq!(applied.terminal_id, one.terminal_id);
-        first
-            .moved(&mut first_output, one.location.as_ref().unwrap())
-            .await;
-    })
-    .await
-    .unwrap();
-}
-
-async fn start_companion(
+async fn wait_for_terminal(
     runtime: &Path,
-    directory: &Path,
-    host_id: &str,
-    slots: u32,
-) -> (async_process::Child, PresentationClient) {
-    let state = directory.join("companion");
-    let socket = directory.join("presentation");
-    initialize(
-        &state,
-        Uuid::parse_str(host_id).unwrap(),
-        HostEndpoint::Local {
-            runtime_dir: runtime.to_owned(),
-        },
-        slots,
-    )
-    .unwrap();
-    let process = command(runtime)
-        .args(["companion", "run", "--state-dir"])
-        .arg(state)
-        .arg("--socket-dir")
-        .arg(&socket)
-        .spawn()
-        .unwrap();
+    terminal_id: &str,
+    condition: impl Fn(&TerminalState) -> bool,
+) -> TerminalState {
     loop {
-        if let Ok(companion) = PresentationClient::connect(&socket).await {
-            return (process, companion);
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-}
-
-#[compio::test]
-async fn companion_hosts_reports_configured_identity_when_daemon_identity_differs() {
-    let temporary = fixture_directory().unwrap();
-    let runtime = temporary.path().join("runtime");
-    let state = temporary.path().join("state");
-    let _daemon = daemon(&runtime, &state).await;
-    let actual = corvid_client::host(&runtime).await.unwrap().host_id;
-    let configured = Uuid::new_v4().to_string();
-    let expected =
-        format!("host_id={configured} endpoint=local connection=Incompatible issue=HostMismatch");
-
-    timeout(WAIT, async {
-        let (_companion, _) = start_companion(&runtime, temporary.path(), &configured, 1).await;
-        loop {
-            let result = command(&runtime)
-                .args(["companion", "hosts", "--socket-dir"])
-                .arg(temporary.path().join("presentation"))
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let line = String::from_utf8(result.stdout).unwrap();
-            assert!(line.starts_with(&format!("host_id={configured} endpoint=local ")));
-            assert!(!line.contains(&actual));
-            assert!(!line.contains("remote_epoch=") && !line.contains("remote_sequence="));
-            if line.trim_end() == expected {
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
-async fn presented(
-    companion: &mut PresentationClient,
-    condition: impl Fn(&PresentationSlots) -> bool,
-) -> PresentationSlots {
-    loop {
-        let reply = companion
-            .request(Body::GetPresentationSlots(GetPresentationSlots::default()))
-            .await
-            .unwrap();
-        let Body::PresentationSlots(view) = reply else {
-            panic!("missing presentation slots")
-        };
-        if condition(&view) {
-            return view;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-}
-
-fn slot_run(view: &PresentationSlots, index: usize) -> Option<&str> {
-    let run = view.slots.get(index)?.run.as_ref()?;
-    Some(&run.key.as_ref()?.agent_run_id)
-}
-
-async fn wait_for_agent(
-    runtime: &Path,
-    terminal: &str,
-    condition: impl Fn(&AgentInfo) -> bool,
-) -> AgentInfo {
-    loop {
-        let agents = corvid_client::agents(runtime).await.unwrap();
-        if let Some(agent) = agents
-            .agents
-            .into_iter()
-            .find(|agent| agent.terminal_id == terminal && condition(agent))
+        let snapshot = corvid_client::snapshot(runtime).await.unwrap();
+        if let Some(terminal) =
+            snapshot
+                .snapshot()
+                .entities()
+                .find_map(|entity| match &entity.body {
+                    Some(EntityBody::Terminal(t))
+                        if t.terminal_id == terminal_id && condition(t) =>
+                    {
+                        Some(t.clone())
+                    }
+                    _ => None,
+                })
         {
-            return agent;
+            return terminal;
         }
         sleep(Duration::from_millis(25)).await;
     }
 }
 
 struct ControlWire {
-    reader: FrameReader<OwnedReadHalf>,
-    writer: FrameWriter<OwnedWriteHalf>,
+    reader: CompioFrameReader<OwnedReadHalf>,
+    writer: CompioFrameWriter<OwnedWriteHalf>,
     session: Session,
 }
 
 impl ControlWire {
     async fn connect(runtime: &Path, capability: &str) -> Self {
         let directory = RuntimeDir::open(runtime).unwrap();
-        let (read, write) =
-            corvid_async::io::split_native(directory.connect(SocketRole::Control).await.unwrap());
-        let mut writer = FrameWriter::start(write, FrameRole::StructuredOnly)
+        let (read, write) = directory
+            .connect(SocketRole::Control)
+            .await
+            .unwrap()
+            .split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader = FrameReader::start(read, FrameRole::StructuredOnly)
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
             .await
             .unwrap();
         let greeting = hello(
@@ -1835,49 +1607,6 @@ impl ControlWire {
     }
 }
 
-fn controller_scope(tui: &Tui, controller_id: &str) -> ControllerScope {
-    ControllerScope {
-        controller_id: controller_id.to_owned(),
-        host_id: tui.session.host_id.clone(),
-        server_epoch: tui.session.server_epoch.clone(),
-    }
-}
-
-async fn issue_pairing(tui: &mut Tui) -> Uuid {
-    tui.send(Body::IssuePairingCode(IssuePairingCode {})).await;
-    let Body::PairingCode(code) = tui.next_body(&mut Vec::new()).await else {
-        panic!("missing pairing code");
-    };
-    assert_eq!(code.expires_in_seconds, 60);
-    Uuid::parse_str(&code.code).unwrap()
-}
-
-async fn focus(
-    runtime: &Path,
-    scope: &ControllerScope,
-    request: &str,
-    client: Uuid,
-    revision: u64,
-    run: &AgentInfo,
-) -> Result<FocusApplied, ProtocolFault> {
-    let result = controller(
-        runtime,
-        scope,
-        request.to_owned(),
-        ControllerRequest::Focus {
-            client,
-            revision,
-            run: Uuid::parse_str(&run.agent_run_id).unwrap(),
-        },
-    )
-    .await;
-    match result {
-        Ok(Body::FocusApplied(applied)) => Ok(applied),
-        Ok(other) => panic!("unexpected focus response: {other:?}"),
-        Err(fault) => Err(fault.downcast().unwrap()),
-    }
-}
-
 #[compio::test]
 async fn expired_and_unmapped_command_prefixes_reach_the_original_terminal() {
     let temporary = fixture_directory().unwrap();
@@ -1892,7 +1621,14 @@ async fn expired_and_unmapped_command_prefixes_reach_the_original_terminal() {
         tui.enter_command_mode(1, &mut output).await;
         assert!(control(&runtime, "clients").await.contains("mode=Command"));
 
-        while tui.client_state(&runtime).await.input_mode == Some(TuiInputMode::Command as i32) {
+        while tui
+            .client_state(&runtime)
+            .await
+            .pane_writer_view
+            .as_ref()
+            .map(|view| view.input_mode)
+            == Some(TuiInputMode::Command as i32)
+        {
             sleep(Duration::from_millis(25)).await;
         }
         assert!(
@@ -1906,7 +1642,11 @@ async fn expired_and_unmapped_command_prefixes_reach_the_original_terminal() {
         tui.input(tui.route.clone(), 4, b"r").await;
         wait_for_text(&mut tui, &mut output, "1d 78 1d 72").await;
         assert_eq!(
-            tui.client_state(&runtime).await.input_mode,
+            tui.client_state(&runtime)
+                .await
+                .pane_writer_view
+                .as_ref()
+                .map(|view| view.input_mode),
             Some(TuiInputMode::Passthrough as i32)
         );
     })
@@ -1924,14 +1664,9 @@ async fn dubeolsik_keys_drive_workspace_commands_and_keep_terminal_text() {
             &runtime,
             Attach {
                 launch: Some(echo_fixture("SOURCE")),
-                terminal_capabilities: [
-                    PANE_WRITERS_CAPABILITY,
-                    WORKSPACE_UI_CAPABILITY,
-                    "tabs.v1",
-                    CREATE_VIEW_CAPABILITY,
-                ]
-                .map(str::to_owned)
-                .to_vec(),
+                terminal_capabilities: [WORKSPACE_UI_CAPABILITY, "tabs.v1", CREATE_VIEW_CAPABILITY]
+                    .map(str::to_owned)
+                    .to_vec(),
                 ..Default::default()
             },
         )
@@ -1963,521 +1698,6 @@ async fn dubeolsik_keys_drive_workspace_commands_and_keep_terminal_text() {
         let split = view.selection.unwrap();
         assert_eq!(split.tab_id, tab.tab_id);
         assert_ne!(split.pane_id, tab.pane_id);
-    })
-    .await
-    .unwrap();
-}
-
-#[compio::test]
-async fn registered_focus_fences_input_and_changes_only_the_named_client() {
-    let temporary = fixture_directory().unwrap();
-    let runtime = temporary.path().join("runtime");
-    let fixture = temporary.path().join("claude");
-    std::fs::write(
-        &fixture,
-        concat!(
-            "#!/bin/sh\n",
-            "[ \"$1\" != --version ] || exit 1\n",
-            "stty -echo\n",
-            "printf '\\033]7501;state=working:app=claude\\007%s-READY\\n' \"$1\"\n",
-            "while IFS= read -r line; do printf '%s=%s\\n' \"$1\" \"$line\"; done\n",
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut daemon_command = command(&runtime);
-    let path =
-        std::env::join_paths([temporary.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-    daemon_command.env("PATH", path);
-    let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
-    let launch = |label: &str| LaunchCommand {
-        argv: vec![label.as_bytes().to_vec()],
-        agent_provider: Some(AgentProvider::Claude as i32),
-        ..Default::default()
-    };
-
-    timeout(WAIT, async {
-        let mut first = Tui::attach_command(&runtime, Some(launch("A"))).await;
-        wait_for_text(&mut first, &mut Vec::new(), "A-READY").await;
-        let a = wait_for_agent(&runtime, &first.route.terminal_id, |agent| agent.terminal_available).await;
-        drop(first);
-        while !corvid_client::clients(&runtime).await.unwrap().clients.is_empty() {
-            sleep(Duration::from_millis(10)).await;
-        }
-
-        let mut main = Tui::attach_target(&runtime, Attach {
-            create_tab: Some("Agent B".to_owned()),
-            launch: Some(launch("B")),
-            terminal_capabilities: vec!["tabs.v1".into()],
-            ..Default::default()
-        }).await;
-        let mut other = Tui::attach_target(&runtime, Attach {
-            create_workspace: Some("Agent C".to_owned()),
-            launch: Some(launch("C")),
-            terminal_capabilities: vec![PAIR_CAPABILITY.into()],
-            ..Default::default()
-        }).await;
-        let mut output = Vec::new();
-        wait_for_text(&mut main, &mut output, "B-READY").await;
-        wait_for_text(&mut other, &mut Vec::new(), "C-READY").await;
-        let b = wait_for_agent(&runtime, &main.route.terminal_id, |agent| agent.terminal_available).await;
-        let c = wait_for_agent(&runtime, &other.route.terminal_id, |agent| agent.terminal_available).await;
-        main.send(Body::FocusViewAgent(FocusViewAgent {
-            expected_view_revision: Some(main.route.view_revision),
-            agent_run_id: a.agent_run_id.clone(),
-            expected_location: b.location.clone(),
-        })).await;
-        assert!(matches!(main.next_body(&mut output).await, Body::Error(fault) if fault.code == "TargetGone"));
-        for agent in [&a, &b] {
-            main.send(Body::FocusViewAgent(FocusViewAgent {
-                expected_view_revision: Some(main.route.view_revision),
-                agent_run_id: agent.agent_run_id.clone(),
-                expected_location: agent.location.clone(),
-            })).await;
-            main.moved(&mut output, agent.location.as_ref().unwrap()).await;
-            assert_eq!(main.route.terminal_id, agent.terminal_id);
-        }
-        let scope = controller_scope(&main, "test");
-        let client = Uuid::parse_str(&main.route.client_id).unwrap();
-        let code = issue_pairing(&mut main).await;
-        let Body::ClientBindingRegistered(binding) = controller(
-            &runtime, &scope, "bind".into(), ControllerRequest::Register { code },
-        ).await.unwrap() else { panic!("missing binding") };
-        let revision = binding.binding_revision;
-        let wrong_owner = focus(&runtime, &scope, "busy-c", client, revision, &c).await.unwrap_err();
-        assert_eq!(wrong_owner.code, "WorkspaceBusy");
-        let source_tab = &a.location.as_ref().unwrap().tab_id;
-        let destination = &c.location.as_ref().unwrap().workspace_id;
-        let refused = main.move_tab(source_tab, destination, &mut output).await;
-        assert!(matches!(refused, Body::Error(fault) if fault.code == "WorkspaceBusy"));
-
-        let original = main.route.clone();
-        let paste_id = Uuid::new_v4().to_string();
-        main.send(Body::PasteBegin(PasteBegin {
-            route_token: Some(original.clone()), input_sequence: 1, paste_id: paste_id.clone(),
-        })).await;
-        main.send(Body::Ping(Ping {})).await;
-        assert!(matches!(main.next_body(&mut output).await, Body::Pong(_)));
-        let blocked = focus(&runtime, &scope, "paste-busy", client, revision, &a).await.unwrap_err();
-        assert_eq!(blocked.code, "InputBusy");
-        main.send(Body::PasteChunk(PasteChunk { paste_id: paste_id.clone(), data: b"kept-on-b\n".to_vec() })).await;
-        main.send(Body::PasteEnd(PasteEnd { paste_id })).await;
-        wait_for_text(&mut main, &mut output, "B=kept-on-b").await;
-
-        main.enter_command_mode(2, &mut output).await;
-        let main_before = main.client_state(&runtime).await;
-        assert_eq!(main_before.input_mode, Some(TuiInputMode::Command as i32));
-        assert_eq!(main_before.keymap, Some(ClientKeymap { tabs: true, pairing: false, panes: false }));
-
-        let mut other_output = Vec::new();
-        other.enter_command_mode(1, &mut other_output).await;
-        let other_before = other.client_state(&runtime).await;
-        assert_eq!(other_before.input_mode, Some(TuiInputMode::Command as i32));
-        assert_eq!(other_before.keymap, Some(ClientKeymap { tabs: false, pairing: true, panes: false }));
-
-        let applied = focus(&runtime, &scope, "focus-a", client, revision, &a).await.unwrap();
-        assert_eq!(applied.agent_run_id, a.agent_run_id);
-        assert_eq!(applied.terminal_id, a.terminal_id);
-        assert_eq!(applied.view_revision, original.view_revision + 1);
-        assert_eq!(other.client_state(&runtime).await, other_before);
-        other.input(other.route.clone(), 2, b"r").await;
-        let Body::PairingCode(other_pairing) = other.next_body(&mut other_output).await else {
-            panic!("missing pairing code from the second client's keymap")
-        };
-        main.input(original, 3, b"retired-route\n").await;
-        main.moved(&mut output, a.location.as_ref().unwrap()).await;
-        let main_after = main.client_state(&runtime).await;
-        assert_eq!(main_after.input_mode, Some(TuiInputMode::Passthrough as i32));
-        assert_eq!(main_after.keymap, main_before.keymap);
-        let Body::Error(fault) = main.next_body(&mut output).await else { panic!("missing stale route rejection") };
-        assert_eq!(fault.code, "StaleRoute");
-        main.input(main.route.clone(), 4, b"fresh\n").await;
-        wait_for_text(&mut main, &mut output, "A=fresh").await;
-        assert!(!String::from_utf8_lossy(&output).contains("retired-route"));
-
-        other.input(other.route.clone(), 3, b"unchanged\n").await;
-        wait_for_text(&mut other, &mut other_output, "C=unchanged").await;
-        assert_eq!(other.client_state(&runtime).await.input_mode, Some(TuiInputMode::Passthrough as i32));
-        focus(&runtime, &scope, "focus-b", client, revision, &b).await.unwrap();
-        main.moved(&mut output, b.location.as_ref().unwrap()).await;
-        // Acknowledge the redraw for `b` before `main` sits idle during companion startup,
-        // so the daemon does not revoke `main` as a stalled render consumer after COMMAND_TIMEOUT.
-        main.ack_render(&mut output).await;
-
-        let mut wire = ControlWire::connect(&runtime, FOCUS_CAPABILITY).await;
-        let run = Uuid::parse_str(&a.agent_run_id).unwrap();
-        let encoded_differently = FocusAgentRequest {
-            controller_id: scope.controller_id.clone(),
-            client_id: client.simple().to_string(),
-            agent_run_id: run.simple().to_string(),
-            binding_revision: Some(revision),
-        };
-        wire.request("focus-a", Body::FocusAgent(encoded_differently.clone())).await;
-        assert_eq!(wire.next().await.body, Some(Body::FocusApplied(applied)));
-        let clients = corvid_client::clients(&runtime).await.unwrap();
-        assert!(clients.clients.iter().any(|view| view.client_id == client.to_string() && view.terminal_id.as_deref() == Some(&b.terminal_id)));
-
-        let missing_revision = FocusAgentRequest { binding_revision: None, ..encoded_differently };
-        wire.request("no-revision", Body::FocusAgent(missing_revision.clone())).await;
-        assert!(matches!(wire.next().await.body, Some(Body::Error(error)) if error.code == "InvalidMessage"));
-        let mut stale = wire.session.envelope(Some("old-epoch".to_owned()), Body::FocusAgent(missing_revision));
-        stale.server_epoch = Some("retired-epoch".to_owned());
-        wire.writer.envelope(&stale).await.unwrap();
-        assert!(matches!(wire.next().await.body, Some(Body::Error(error)) if error.code == "EpochMismatch"));
-
-        verify_focus_rejections(&runtime, temporary.path(), &mut main, other, other_pairing.code, &a).await;
-        let unclaimed = focus(&runtime, &scope, "unclaimed-c", client, revision, &c).await.unwrap_err();
-        assert_eq!(unclaimed.code, "WriterRequired");
-        let refused = main.move_tab(source_tab, destination, &mut output).await;
-        assert!(matches!(refused, Body::Error(fault) if fault.code == "WriterRequired"));
-        main.send(Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-            workspace_id: destination.clone(),
-        })).await;
-        assert!(matches!(main.next_body(&mut output).await, Body::WriterClaimed(_)));
-
-        verify_tab_move(&runtime, temporary.path(), &mut main, &a, destination).await;
-        focus(&runtime, &scope, "preclaimed-c", client, revision, &c).await.unwrap();
-        main.moved(&mut output, c.location.as_ref().unwrap()).await;
-    }).await.unwrap();
-}
-
-async fn verify_focus_rejections(
-    runtime: &Path,
-    directory: &Path,
-    main: &mut Tui,
-    other: Tui,
-    other_code: String,
-    agent: &AgentInfo,
-) {
-    let (_process, mut companion) =
-        start_companion(runtime, &directory.join("a10"), &main.session.host_id, 3).await;
-    let before = presented(&mut companion, |view| {
-        view.connection == CompanionConnection::Ready as i32
-            && slot_for_run(view, &agent.agent_run_id).is_some()
-    })
-    .await;
-    assert!(before.bindings.is_empty());
-    let mut capture = capture_slot(&before, slot_for_run(&before, &agent.agent_run_id).unwrap());
-    // Agent observations may advance the global sequence independently of focus.
-    // Rejected focus requests must preserve the full state of every client.
-    let initial_clients = corvid_client::clients(runtime).await.unwrap();
-    assert_focus_refused(&mut companion, &capture, "NoAttachedClient").await;
-    assert_eq!(
-        corvid_client::clients(runtime).await.unwrap(),
-        initial_clients
-    );
-
-    for code in [issue_pairing(main).await.to_string(), other_code] {
-        let registered = companion
-            .request(Body::PairTerminal(PairTerminal {
-                code,
-                wezterm: None,
-                control_generation: None,
-            }))
-            .await
-            .unwrap();
-        assert!(matches!(registered, Body::ClientBindingRegistered(_)));
-    }
-    let paired = presented(&mut companion, |view| view.bindings.len() == 2).await;
-    let both_attached = corvid_client::clients(runtime).await.unwrap();
-    assert_focus_refused(&mut companion, &capture, "AmbiguousClient").await;
-
-    let other_binding = paired
-        .bindings
-        .iter()
-        .find(|binding| binding.client_id == other.route.client_id)
-        .unwrap();
-    let mut wrong_revision = other_binding.clone();
-    wrong_revision.revision += 1;
-    capture.binding = Some(wrong_revision);
-    assert_focus_refused(&mut companion, &capture, "StaleBinding").await;
-    assert_eq!(
-        corvid_client::clients(runtime).await.unwrap(),
-        both_attached
-    );
-
-    drop(other);
-    presented(&mut companion, |view| {
-        view.bindings.len() == 1 && view.bindings[0].client_id == main.route.client_id
-    })
-    .await;
-    let one_attached = corvid_client::clients(runtime).await.unwrap();
-    capture.binding = None;
-    assert_focus_refused(&mut companion, &capture, "InvalidMessage").await;
-    capture.binding = Some(other_binding.clone());
-    assert_focus_refused(&mut companion, &capture, "StaleBinding").await;
-    let scope = controller_scope(main, &paired.controller_id);
-    let retired = focus(
-        runtime,
-        &scope,
-        "retired-client",
-        Uuid::parse_str(&other_binding.client_id).unwrap(),
-        other_binding.revision,
-        agent,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(retired.code, "NoAttachedClient");
-    assert_eq!(corvid_client::clients(runtime).await.unwrap(), one_attached);
-}
-
-async fn assert_focus_refused(companion: &mut PresentationClient, capture: &FocusSlot, code: &str) {
-    let fault = companion
-        .request(Body::FocusSlot(capture.clone()))
-        .await
-        .unwrap_err()
-        .downcast::<ProtocolFault>()
-        .unwrap();
-    assert_eq!(fault.code, code);
-}
-
-fn slot_for_run<'a>(view: &'a PresentationSlots, run: &str) -> Option<&'a PresentedSlot> {
-    view.slots.iter().find(|slot| {
-        slot.run
-            .as_ref()
-            .and_then(|run| run.key.as_ref())
-            .is_some_and(|key| key.agent_run_id == run)
-    })
-}
-
-fn capture_slot(view: &PresentationSlots, slot: &PresentedSlot) -> FocusSlot {
-    FocusSlot {
-        control_generation: view.control_generation.clone().unwrap(),
-        slot: Some(PresentedSlotToken {
-            slot_id: slot.slot_id,
-            revision: Some(slot.revision),
-            run: slot.run.as_ref().unwrap().key.clone(),
-        }),
-        binding: None,
-    }
-}
-
-async fn verify_tab_move(
-    runtime: &Path,
-    directory: &Path,
-    client: &mut Tui,
-    agent: &AgentInfo,
-    destination: &str,
-) {
-    let (_companion, mut companion) =
-        start_companion(runtime, directory, &client.session.host_id, 3).await;
-    presented(&mut companion, |view| {
-        view.connection == CompanionConnection::Ready as i32
-    })
-    .await;
-    let code = issue_pairing(client).await;
-    let registered = companion
-        .request(Body::PairTerminal(PairTerminal {
-            code: code.to_string(),
-            wezterm: None,
-            control_generation: None,
-        }))
-        .await
-        .unwrap();
-    assert!(matches!(registered, Body::ClientBindingRegistered(_)));
-    let before = presented(&mut companion, |view| {
-        !view.bindings.is_empty() && slot_for_run(view, &agent.agent_run_id).is_some()
-    })
-    .await;
-    let slot = slot_for_run(&before, &agent.agent_run_id).unwrap();
-    let mut captured = capture_slot(&before, slot);
-    captured.binding = Some(before.bindings[0].clone());
-
-    let mut output = Vec::new();
-    let visible = client.selection.tab_id.clone();
-    let refused = client.move_tab(&visible, destination, &mut output).await;
-    assert!(matches!(refused, Body::Error(fault) if fault.code == "InputBusy"));
-
-    let mut watch = corvid_client::watch_snapshot(runtime).await.unwrap();
-    let old = agent.location.as_ref().unwrap();
-    let expected = ViewSelection {
-        workspace_id: destination.to_owned(),
-        ..old.clone()
-    };
-    // Client removal is published before its terminal worker retires the old view.
-    let moved = timeout(WAIT, async {
-        loop {
-            match client.move_tab(&old.tab_id, destination, &mut output).await {
-                Body::TabMoved(moved) => break moved,
-                Body::Error(error) if error.code == "InputBusy" => {
-                    sleep(Duration::from_millis(10)).await;
-                }
-                reply => panic!("unexpected hidden tab relocation response: {reply:?}"),
-            }
-        }
-    })
-    .await
-    .expect("previous client's terminal view remained busy");
-    assert_eq!(moved.location.as_ref(), Some(&expected));
-    while watch.state().snapshot().sequence() < moved.commit_sequence {
-        watch.next_change().await.unwrap();
-    }
-    assert_moved_entities(&watch, agent, &expected, &client.route);
-
-    let after = presented(&mut companion, |view| {
-        view.remote_sequence
-            .is_some_and(|seq| seq >= moved.commit_sequence)
-    })
-    .await;
-    assert!(after.slots.contains(slot));
-    let Body::SlotFocused(focused) = companion.request(Body::FocusSlot(captured)).await.unwrap()
-    else {
-        panic!("missing focus reply");
-    };
-    let focused = focused.remote.unwrap();
-    assert_eq!(focused.agent_run_id, agent.agent_run_id);
-    assert_eq!(focused.terminal_id, agent.terminal_id);
-    assert_eq!(focused.selection.as_ref(), Some(&expected));
-    client.moved(&mut output, &expected).await;
-    wait_for_text(client, &mut output, "A=fresh").await;
-}
-
-fn assert_moved_entities(
-    watch: &corvid_client::SnapshotWatch,
-    original: &AgentInfo,
-    location: &ViewSelection,
-    unchanged: &RouteToken,
-) {
-    let snapshot = watch.state().snapshot();
-    assert_eq!(
-        snapshot
-            .entities()
-            .filter(|entry| matches!(entry.body, Some(EntityBody::Terminal(_))))
-            .count(),
-        3
-    );
-    assert!(snapshot.entities().any(|entry| matches!(&entry.body,
-        Some(EntityBody::Terminal(terminal)) if terminal.terminal_id == original.terminal_id
-            && terminal.location.as_ref() == Some(location))));
-    assert!(snapshot.entities().any(|entry| matches!(&entry.body,
-        Some(EntityBody::Agent(agent)) if agent.summary.as_ref().is_some_and(|agent| {
-            agent.agent_run_id == original.agent_run_id && agent.terminal_id == original.terminal_id
-                && agent.location.as_ref() == Some(location) && agent.process_identity == original.process_identity
-        }))));
-    assert!(snapshot.entities().any(|entry| matches!(&entry.body,
-        Some(EntityBody::Client(client)) if client.client_id == unchanged.client_id
-            && client.terminal_id.as_ref() == Some(&unchanged.terminal_id)
-            && client.view_revision == Some(unchanged.view_revision))));
-}
-
-#[compio::test]
-async fn pairing_code_is_single_use_and_rpc_replay_preserves_the_first_revision() {
-    let temporary = fixture_directory().unwrap();
-    let runtime = temporary.path().join("runtime");
-    let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
-    timeout(WAIT, async {
-        let mut tui = Tui::attach_command(&runtime, Some(echo_fixture("PAIR"))).await;
-        let scope = controller_scope(&tui, "pair-fixture");
-        let client = Uuid::parse_str(&tui.route.client_id).unwrap();
-        let code = issue_pairing(&mut tui).await;
-        let first = controller(
-            &runtime,
-            &scope,
-            "pair".into(),
-            ControllerRequest::Register { code },
-        )
-        .await
-        .unwrap();
-        let replay = controller(
-            &runtime,
-            &scope,
-            "pair".into(),
-            ControllerRequest::Register { code },
-        )
-        .await
-        .unwrap();
-        assert_eq!(first, replay);
-        let Body::ClientBindingRegistered(binding) = first else {
-            panic!("missing binding")
-        };
-        assert_eq!(binding.client_id, client.to_string());
-
-        let conflict = controller(
-            &runtime,
-            &scope,
-            "pair".into(),
-            ControllerRequest::Unregister {
-                client,
-                revision: binding.binding_revision,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            conflict.downcast::<ProtocolFault>().unwrap().code,
-            "InvalidMessage"
-        );
-
-        let reused = controller(
-            &runtime,
-            &scope,
-            "pair-again".into(),
-            ControllerRequest::Register { code },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            reused.downcast::<ProtocolFault>().unwrap().code,
-            "Unauthorized"
-        );
-
-        let refreshed = issue_pairing(&mut tui).await;
-        let Body::ClientBindingRegistered(next) = controller(
-            &runtime,
-            &scope,
-            "rotate".into(),
-            ControllerRequest::Register { code: refreshed },
-        )
-        .await
-        .unwrap() else {
-            panic!("missing rotated binding")
-        };
-        assert!(next.binding_revision > binding.binding_revision);
-        let old = controller(
-            &runtime,
-            &scope,
-            "stale-unpair".into(),
-            ControllerRequest::Unregister {
-                client,
-                revision: binding.binding_revision,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            old.downcast::<ProtocolFault>().unwrap().code,
-            "StaleBinding"
-        );
-
-        let list = corvid_client::clients(&runtime).await.unwrap();
-        assert_eq!(
-            list.clients[0].bindings[0].binding_revision,
-            next.binding_revision
-        );
-        drop(tui);
-        while !corvid_client::clients(&runtime)
-            .await
-            .unwrap()
-            .clients
-            .is_empty()
-        {
-            sleep(Duration::from_millis(10)).await;
-        }
-        let disconnected = controller(
-            &runtime,
-            &scope,
-            "unpair-after-detach".into(),
-            ControllerRequest::Unregister {
-                client,
-                revision: next.binding_revision,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            disconnected.downcast::<ProtocolFault>().unwrap().code,
-            "StaleBinding"
-        );
     })
     .await
     .unwrap();
@@ -2552,9 +1772,10 @@ async fn snapshot_watch_delivers_committed_routes_and_detach_in_order() {
                             EntityBody::Client(state) => {
                                 assert!(terminal);
                                 assert_eq!(state.client_id, tui.route.client_id);
-                                assert_eq!(state.selection.as_ref(), Some(&tui.selection));
+                                let pane_view = state.pane_writer_view.as_ref().unwrap();
+                                assert_eq!(pane_view.selection.as_ref(), Some(&tui.selection));
                                 assert_eq!(
-                                    state.writer_leases[0].generation,
+                                    pane_view.lease_generation,
                                     tui.route.writer_lease_generation
                                 );
                                 client = true;
@@ -2749,24 +1970,11 @@ async fn separate_workspace_writers_and_tab_transitions_preserve_exact_routes() 
         sleep(Duration::from_millis(40)).await;
 
         second_tab.select(&other_selection).await;
-        let Body::Error(error) = second_tab.next_body(&mut switched_output).await else {
-            panic!("expected writer requirement")
-        };
-        assert_eq!(error.code, "WriterRequired");
-        second_tab
-            .send(Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                workspace_id: other_selection.workspace_id.clone(),
-            }))
-            .await;
-        let Body::WriterClaimed(claim) = second_tab.next_body(&mut switched_output).await else {
-            panic!("expected claim")
-        };
-        second_tab.select(&other_selection).await;
         second_tab
             .moved(&mut switched_output, &other_selection)
             .await;
         assert_eq!(second_tab.route.terminal_id, other_terminal);
-        assert_eq!(second_tab.route.writer_lease_generation, claim.generation);
+        assert_ne!(second_tab.route.writer_lease_generation, 0);
     })
     .await
     .unwrap();
@@ -3005,7 +2213,7 @@ async fn malformed_and_stalled_frames_leave_the_existing_pty_usable() {
 
         let (mut stalled, mut write) = connect_raw(&runtime, SocketRole::Control).await;
         {
-            let mut writer = FrameWriter::start(&mut write, FrameRole::StructuredOnly)
+            let mut writer = CompioFrameWriter::start(&mut write, FrameRole::StructuredOnly)
                 .await
                 .unwrap();
             let greeting = hello("stalled".into(), Some("test-controller".into()), vec![]);
@@ -3045,15 +2253,15 @@ async fn malformed_and_stalled_frames_leave_the_existing_pty_usable() {
 async fn connect_raw(
     runtime: &Path,
     role: SocketRole,
-) -> (FrameReader<OwnedReadHalf>, OwnedWriteHalf) {
+) -> (CompioFrameReader<OwnedReadHalf>, OwnedWriteHalf) {
     let runtime = RuntimeDir::open(runtime).unwrap();
-    let (read, write) = corvid_async::io::split_native(runtime.connect(role).await.unwrap());
+    let (read, write) = runtime.connect(role).await.unwrap().split();
     let frame_role = if role == SocketRole::Client {
         FrameRole::TuiOutput
     } else {
         FrameRole::StructuredOnly
     };
-    let reader = FrameReader::start(read, frame_role).await.unwrap();
+    let reader = CompioFrameReader::start(read, frame_role).await.unwrap();
     (reader, write)
 }
 
@@ -3076,15 +2284,16 @@ async fn reject_invalid_frames(runtime: &Path, role: SocketRole) {
     }));
     for bytes in attempts {
         let (mut reader, mut write) = connect_raw(runtime, role).await;
-        write.write_all(&bytes).await.unwrap();
-        write.close().await.unwrap();
+        write.write_all(bytes).await.0.unwrap();
+        write.flush().await.unwrap();
+        write.shutdown().await.unwrap();
         assert!(reader.next_frame().await.unwrap().is_none());
     }
 }
 
 async fn reject_required_capability(runtime: &Path) {
     let (mut reader, write) = connect_raw(runtime, SocketRole::Client).await;
-    let mut writer = FrameWriter::start(write, FrameRole::StructuredOnly)
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
         .await
         .unwrap();
     let greeting = hello(
@@ -3202,7 +2411,7 @@ impl PressureLayout {
             right_tabs.push(pressure_tab(&padding, &right.workspace_id).1);
         }
 
-        let layout = serde_json::json!({"schema_version": 1, "layout": {"workspaces": [
+        let layout = serde_json::json!({"schema_version": 5, "layout": {"workspaces": [
             {"id": left.workspace_id, "label": "Left", "tabs": left_tabs},
             {"id": right.workspace_id, "label": "Right", "tabs": right_tabs},
             {"id": flood.workspace_id, "label": "Flood", "tabs": [flood_tab]},
@@ -3231,14 +2440,6 @@ impl PressureLayout {
             }
         }
         let mut tui = attach_at(runtime, &self.views[0], echo_fixture("INDEPENDENT")).await;
-        tui.send(Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-            workspace_id: self.views[1].workspace_id.clone(),
-        }))
-        .await;
-        assert!(matches!(
-            tui.next_body(&mut Vec::new()).await,
-            Body::WriterClaimed(_)
-        ));
         self.prepare_hidden_tab_for_moves(&mut tui).await;
         tui
     }
@@ -3336,7 +2537,7 @@ fn pressure_tab(label: &str, workspace: &str) -> (ViewSelection, serde_json::Val
         tab_id: Uuid::new_v4().to_string(),
         pane_id: Uuid::new_v4().to_string(),
     };
-    let tab = serde_json::json!({"id": location.tab_id, "label": label, "root": {
+    let tab = serde_json::json!({"id": location.tab_id, "label": label, "manual_name": label, "root": {
         "kind": "pane", "id": location.pane_id, "last_cwd": null,
     }});
     (location, tab)
@@ -3462,10 +2663,10 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
             Attach {
                 launch: Some(LaunchCommand::default()),
                 terminal_capabilities: [
-                    PANE_WRITERS_CAPABILITY,
                     WORKSPACE_UI_CAPABILITY,
                     "tabs.v1",
                     CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -3478,8 +2679,10 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         tui.send(Body::CreateView(CreateView {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            ..Default::default()
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -3491,8 +2694,8 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         assert_ne!(tui.selection.tab_id, original.tab_id);
         assert_ne!(tui.selection.pane_id, original.pane_id);
         wait_for_text(&mut tui, &mut output, "READY-claude").await;
-        let launched = wait_for_agent(&runtime, &tui.route.terminal_id, |agent| {
-            agent.terminal_available
+        let launched = wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+            t.program_status.is_some()
         })
         .await;
         assert_eq!(launched.location, Some(tui.selection.clone()));
@@ -3511,8 +2714,8 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         tui.route = modal_view.route_token.unwrap();
         assert_ne!(tui.selection.tab_id, after_create.tab_id);
         wait_for_text(&mut tui, &mut output, "READY-claude").await;
-        let modal_launched = wait_for_agent(&runtime, &tui.route.terminal_id, |agent| {
-            agent.terminal_available
+        let modal_launched = wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+            t.program_status.is_some()
         })
         .await;
         assert_eq!(modal_launched.location, Some(tui.selection.clone()));
@@ -3543,8 +2746,10 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         tui.send(Body::CreateView(CreateView {
             expected_view_revision: Some(tui.route.view_revision),
             target: Some(Target::TabLabel(String::new())),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            ..Default::default()
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
         }))
         .await;
         let Body::Error(fault) = tui.next_body(&mut output).await else {
@@ -3552,7 +2757,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         };
         assert_eq!(fault.code, "TerminalStartFailed");
         assert!(
-            fault.message.contains("Claude Code"),
+            fault.message.contains("claude"),
             "unexpected fault message: {}",
             fault.message
         );
@@ -3635,14 +2840,9 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
             &runtime,
             Attach {
                 launch: Some(LaunchCommand::default()),
-                terminal_capabilities: [
-                    PANE_WRITERS_CAPABILITY,
-                    WORKSPACE_UI_CAPABILITY,
-                    "tabs.v1",
-                    CREATE_VIEW_CAPABILITY,
-                ]
-                .map(str::to_owned)
-                .to_vec(),
+                terminal_capabilities: [WORKSPACE_UI_CAPABILITY, "tabs.v1", CREATE_VIEW_CAPABILITY]
+                    .map(str::to_owned)
+                    .to_vec(),
                 ..Default::default()
             },
         )
@@ -3662,136 +2862,6 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
         wait_for_text(&mut tui, &mut output, "ENV=from-shell").await;
         wait_for_text(&mut tui, &mut output, "SHELL_PATH=yes").await;
         wait_for_text(&mut tui, &mut output, "READY-home-claude").await;
-    })
-    .await
-    .unwrap();
-}
-
-#[compio::test]
-async fn desktop_agent_provider_id_tab_syncs_osc_title() {
-    let fixture = fixture_directory().unwrap();
-    let runtime = fixture.path().join("run");
-    let bin = fixture.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let provider = bin.join("claude");
-    std::fs::write(
-        &provider,
-        "#!/bin/sh\n\
-         printf '\\033]0;Dynamic Claude Title\\007\\033]7501;state=working:app=claude\\007READY-claude\\n'\n\
-         IFS= read -r _\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let mut daemon_command = command(&runtime);
-    daemon_command
-        .env("HOME", fixture.path())
-        .env(
-            "PATH",
-            std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
-        )
-        .env("SHELL", "/bin/sh")
-        .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
-    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
-
-    timeout(WAIT, async {
-        let mut tui = Tui::attach_target(
-            &runtime,
-            Attach {
-                launch: Some(LaunchCommand::default()),
-                terminal_capabilities: [
-                    PANE_WRITERS_CAPABILITY,
-                    WORKSPACE_UI_CAPABILITY,
-                    "tabs.v1",
-                    CREATE_VIEW_CAPABILITY,
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-                ..Default::default()
-            },
-        )
-        .await;
-        let mut output = Vec::new();
-        tui.send(Body::CreateView(CreateView {
-            expected_view_revision: Some(tui.route.view_revision),
-            target: Some(Target::TabLabel(String::new())),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: Some("claude".into()),
-            launch: None,
-        }))
-        .await;
-        let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
-            panic!("expected ViewChanged for CreateView agent_provider_id");
-        };
-        let selection = view.selection.unwrap();
-        let route = view.route_token.unwrap();
-        tui.selection = selection.clone();
-        tui.route = route.clone();
-        wait_for_text(&mut tui, &mut output, "READY-claude").await;
-        wait_for_agent(&runtime, &route.terminal_id, |agent| {
-            agent.terminal_available
-        })
-        .await;
-
-        let mut control = ControlWire::connect(&runtime, SNAPSHOT_CAPABILITY).await;
-        let host_id = Uuid::parse_str(&control.session.host_id).unwrap();
-        let epoch = Uuid::parse_str(&control.session.server_epoch).unwrap();
-        let mut step = 0_u64;
-        loop {
-            step += 1;
-            control
-                .request(
-                    &format!("snapshot-{step}"),
-                    Body::GetSnapshot(GetSnapshot::default()),
-                )
-                .await;
-            let begin_envelope = control.next().await;
-            let sequence = begin_envelope.sequence.unwrap_or(0);
-            let Some(Body::SnapshotBegin(begin)) = begin_envelope.body else {
-                panic!("missing snapshot begin");
-            };
-            let mut entities = Vec::new();
-            for _ in 0..begin.chunks {
-                let Some(Body::SnapshotChunk(chunk)) = control.next().await.body else {
-                    panic!("missing snapshot chunk");
-                };
-                entities.extend(chunk.entities);
-            }
-            let Some(Body::SnapshotEnd(_)) = control.next().await.body else {
-                panic!("missing snapshot end");
-            };
-            let tab = entities
-                .iter()
-                .filter_map(|entity| match &entity.body {
-                    Some(EntityBody::Workspace(workspace)) => workspace
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.tab_id == selection.tab_id),
-                    _ => None,
-                })
-                .next()
-                .expect("created tab in snapshot");
-            if tab.label == "Dynamic Claude Title" {
-                assert_eq!(tab.manual_name, None);
-                let projection = corvid_protocol::snapshot::project::project_entities(
-                    host_id, epoch, sequence, &entities,
-                )
-                .unwrap();
-                let pane_id = Uuid::parse_str(&selection.pane_id).unwrap();
-                assert_eq!(
-                    projection.pane_titles.get(&pane_id).map(String::as_str),
-                    Some("Dynamic Claude Title")
-                );
-                let agent = projection
-                    .agents
-                    .values()
-                    .find(|agent| agent.terminal_id.to_string() == route.terminal_id)
-                    .expect("projected agent");
-                assert_eq!(agent.session_title.as_deref(), Some("Dynamic Claude Title"));
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
     })
     .await
     .unwrap();
@@ -3844,7 +2914,6 @@ async fn create_view_launch_runs_with_shell_env_and_syncs_osc_title() {
             Attach {
                 launch: Some(LaunchCommand::default()),
                 terminal_capabilities: [
-                    PANE_WRITERS_CAPABILITY,
                     WORKSPACE_UI_CAPABILITY,
                     "tabs.v1",
                     CREATE_VIEW_CAPABILITY,
@@ -3862,9 +2931,8 @@ async fn create_view_launch_runs_with_shell_env_and_syncs_osc_title() {
             target: Some(Target::TabLabel(String::new())),
             launch: Some(LaunchCommand {
                 argv: vec![b"custom-tool".to_vec(), b"--flag".to_vec()],
-                ..Default::default()
+                cwd: None,
             }),
-            ..Default::default()
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {

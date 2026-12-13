@@ -2,23 +2,25 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use corvid_hub::{
-    HostConnectionState, HostSnapshot, HubActionHandler, HubAgentKey, HubAgentRecord,
-    HubAttentionKey, HubAttentionRecord, HubClient, HubEvent, HubServer, HubTerminalKey,
-    HubTerminalRecord,
+    HostConnectionState, HostSnapshot, HubActionHandler, HubAttentionKey, HubAttentionRecord,
+    HubClient, HubEvent, HubServer, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{HubTopic, ProgramResumeInfo};
+use corvid_protocol::wire::{HubTopic, ProgramResumeInfo, ProgramStatus};
 use uuid::Uuid;
 
 #[derive(Default)]
 struct RecordingActions {
-    focused: Mutex<Vec<HubAgentKey>>,
+    focused: Mutex<Vec<HubTerminalTarget>>,
     acked: Mutex<Vec<HubAttentionKey>>,
 }
 
 impl HubActionHandler for RecordingActions {
-    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
-        self.focused.lock().unwrap().push(key);
+    fn focus_terminal(
+        &self,
+        target: HubTerminalTarget,
+    ) -> std::result::Result<(), (String, String)> {
+        self.focused.lock().unwrap().push(target);
         Ok(())
     }
 
@@ -31,28 +33,35 @@ impl HubActionHandler for RecordingActions {
     }
 }
 
-fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid, provider_id: &str) -> HubAgentRecord {
-    HubAgentRecord {
-        key: HubAgentKey {
+fn sample_terminal(
+    host_id: Uuid,
+    epoch: Uuid,
+    pane_id: Uuid,
+    terminal_id: Uuid,
+    app: &str,
+) -> HubTerminalRecord {
+    HubTerminalRecord {
+        key: HubTerminalKey {
             host_id,
             epoch,
-            agent_run_id: run_id,
+            pane_id,
         },
-        terminal_id: Uuid::new_v4(),
+        terminal_id: Some(terminal_id),
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
-        pane_id: Uuid::new_v4(),
-        provider: 4,
-        provider_id: Some(provider_id.to_owned()),
-        badge: 4,
-        pending_requests: 1,
-        unverified_requests: 0,
-        terminal_available: true,
-        session_title: Some("Aider Session".to_owned()),
-        program_status: None,
+        pane_title: Some("Aider Session".to_owned()),
+        is_live: true,
+        program_status: Some(ProgramStatus {
+            app: app.to_owned(),
+            ..Default::default()
+        }),
         program_resume: None,
-        last_observed_unix_ms: Some(1234),
+        reported_directory: None,
+        execution_context: None,
+        user_vars: Vec::new(),
+        program_observed_unix_ms: Some(1234),
         response_observed_unix_ms: None,
+        response_pending: false,
     }
 }
 
@@ -74,20 +83,20 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
 
     let host_a = Uuid::new_v4();
     let epoch_a = Uuid::new_v4();
-    let run_a = Uuid::new_v4();
-    let agent_a = sample_agent(host_a, epoch_a, run_a, "aider");
+    let live_pane_a = Uuid::new_v4();
+    let live_term_id = Uuid::new_v4();
+    let live_term_a = sample_terminal(host_a, epoch_a, live_pane_a, live_term_id, "aider");
     let att_key = HubAttentionKey {
         host_id: host_a,
         epoch: epoch_a,
-        agent_run_id: run_a,
+        terminal_id: live_term_id,
         attention_id: "att-1".to_owned(),
     };
     let att_a = HubAttentionRecord {
         key: att_key.clone(),
         reason: 1,
         created_unix_ms: 999,
-        provider: 4,
-        provider_id: Some("aider".to_owned()),
+        app_id: Some("aider".to_owned()),
         session_title: Some("Aider Session".to_owned()),
         acknowledged: false,
     };
@@ -109,13 +118,15 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
             program: "claude".to_owned(),
             cwd: Some("/work/repo".to_owned()),
             reported_unix_secs: 1_700_000_000,
-            provider_id: Some("claude".to_owned()),
             arg_count: 2,
             osc_7577: true,
         }),
         reported_directory: None,
         execution_context: None,
         user_vars: Vec::new(),
+        program_observed_unix_ms: None,
+        response_observed_unix_ms: None,
+        response_pending: false,
     };
     handle.upsert_host_snapshot(
         host_a,
@@ -123,30 +134,25 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         HostSnapshot {
             epoch: epoch_a,
             sequence: 1,
-            agents: BTreeMap::from([(agent_a.key, agent_a.clone())]),
             attention: BTreeMap::from([(att_a.key.clone(), att_a.clone())]),
-            terminals: BTreeMap::from([(term_key, term_a.clone())]),
+            terminals: BTreeMap::from([
+                (live_term_a.key, live_term_a.clone()),
+                (term_key, term_a.clone()),
+            ]),
         },
     );
 
     let mut client = HubClient::connect(&runtime, "test-plugin").await.unwrap();
     assert_eq!(client.list_hosts().await.unwrap().len(), 1);
-    assert_eq!(
-        client.list_agents(Some(host_a)).await.unwrap(),
-        vec![agent_a]
-    );
     assert_eq!(client.list_attention(None).await.unwrap(), vec![att_a]);
-    assert_eq!(
-        client.list_terminals(Some(host_a)).await.unwrap(),
-        vec![term_a]
-    );
+    assert_eq!(client.list_terminals(Some(host_a)).await.unwrap().len(), 2);
 
     // Safe actions succeed and reach HubActionHandler.
     client
-        .focus_agent(HubAgentKey {
+        .focus_terminal(HubTerminalTarget {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            terminal_id: live_term_id,
         })
         .await
         .unwrap();
@@ -167,21 +173,16 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     let sub_client = HubClient::connect(&runtime, "sub-plugin").await.unwrap();
     let (initial, mut stream) = sub_client
         .subscribe_events(
-            vec![
-                HubTopic::Hosts,
-                HubTopic::Agents,
-                HubTopic::Attention,
-                HubTopic::Terminals,
-            ],
+            vec![HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
             true,
         )
         .await
         .unwrap();
     assert_eq!(initial.len(), 4);
-    assert!(matches!(
-        &initial[3],
+    assert!(initial.iter().any(|ev| matches!(
+        ev,
         HubEvent::TerminalUpserted(t) if t.key == term_key && !t.is_live
-    ));
+    )));
 
     let host_b = Uuid::new_v4();
     handle.set_host_connection(host_b, "beta".to_owned(), HostConnectionState::Connecting);
@@ -196,10 +197,16 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     // Subscribing with >256 initial events chunks replay across multiple HubEventBatch frames.
     let bulk_host = Uuid::new_v4();
     let bulk_epoch = Uuid::new_v4();
-    let mut bulk_agents = BTreeMap::new();
+    let mut bulk_terminals = BTreeMap::new();
     for i in 0..300 {
-        let ag = sample_agent(bulk_host, bulk_epoch, Uuid::new_v4(), &format!("p-{i}"));
-        bulk_agents.insert(ag.key, ag);
+        let term = sample_terminal(
+            bulk_host,
+            bulk_epoch,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &format!("p-{i}"),
+        );
+        bulk_terminals.insert(term.key, term);
     }
     handle.upsert_host_snapshot(
         bulk_host,
@@ -207,21 +214,20 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         HostSnapshot {
             epoch: bulk_epoch,
             sequence: 1,
-            agents: bulk_agents,
             attention: BTreeMap::new(),
-            terminals: BTreeMap::new(),
+            terminals: bulk_terminals,
         },
     );
     let bulk_sub_client = HubClient::connect(&runtime, "bulk-sub").await.unwrap();
     let (bulk_initial, mut bulk_stream) = bulk_sub_client
-        .subscribe_events(vec![HubTopic::Agents], true)
+        .subscribe_events(vec![HubTopic::Terminals], true)
         .await
         .unwrap();
     assert_eq!(bulk_initial.len(), 256);
     let rest = bulk_stream.next_batch().await.unwrap().unwrap();
     assert_eq!(
         bulk_initial.len() + rest.len(),
-        257,
+        258,
         "initial={} rest={}",
         bulk_initial.len(),
         rest.len()

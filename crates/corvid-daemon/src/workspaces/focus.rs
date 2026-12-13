@@ -1,50 +1,28 @@
 use std::time::Instant;
 
-use corvid_async::mpsc::error::TrySendError;
 use corvid_core::InputRoute;
 use corvid_core::layout::Location;
-use corvid_protocol::wire::FocusApplied;
-use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
-use super::controllers::{Sender, no_client};
+use super::controllers::no_client;
 use super::{Active, Registry, Reply, ReservedSwitch, Workspaces, open_pane, target_gone};
-use crate::sync::projection::selection;
 use crate::terminal::InputMode;
 
 #[derive(Clone)]
 pub(super) struct FocusTarget {
     pub(super) client: Uuid,
-    pub(super) run: Uuid,
+    pub(super) terminal: Uuid,
     pub(super) authorization: FocusAuthorization,
     pub(super) expires: Instant,
 }
 
 #[derive(Clone)]
 pub(super) enum FocusAuthorization {
-    Binding { controller: String, revision: u64 },
     Writer { location: Location },
 }
 
-pub(crate) struct FocusDispatch {
-    target: FocusTarget,
-    receipt: Sender,
-}
-
-impl FocusDispatch {
-    pub(super) fn new(target: FocusTarget, receipt: Sender) -> Self {
-        Self { target, receipt }
-    }
-
-    pub(crate) fn complete(self, outcome: Reply<FocusApplied>) {
-        self.receipt
-            .send_replace(Some(outcome.map(Body::FocusApplied)));
-    }
-}
-
 pub(crate) struct Focused {
-    pub(crate) reply: FocusApplied,
     pub(crate) active: Option<Active>,
 }
 
@@ -76,28 +54,20 @@ struct FocusDestination {
 }
 
 enum Prepared {
-    Current(FocusApplied),
+    Current,
     Move(FocusDestination, Box<ReservedSwitch>),
 }
 
 impl Workspaces {
-    pub(crate) async fn focus(
+    pub(crate) async fn focus_own_terminal(
         &self,
         old: &Active,
-        dispatch: &FocusDispatch,
-    ) -> Result<Focused, Box<FocusRejected>> {
-        self.focus_target(old, &dispatch.target).await
-    }
-
-    pub(crate) async fn focus_own_agent(
-        &self,
-        old: &Active,
-        run: Uuid,
+        terminal: Uuid,
         location: Location,
     ) -> Result<Focused, Box<FocusRejected>> {
         let target = FocusTarget {
             client: old.route.client_id,
-            run,
+            terminal,
             authorization: FocusAuthorization::Writer { location },
             expires: Instant::now() + COMMAND_TIMEOUT,
         };
@@ -110,11 +80,8 @@ impl Workspaces {
         target: &FocusTarget,
     ) -> Result<Focused, Box<FocusRejected>> {
         let (destination, reserved) = match self.prepare_focus(old, target).await? {
-            Prepared::Current(reply) => {
-                return Ok(Focused {
-                    reply,
-                    active: None,
-                });
+            Prepared::Current => {
+                return Ok(Focused { active: None });
             }
             Prepared::Move(destination, reserved) => (destination, *reserved),
         };
@@ -154,7 +121,7 @@ impl Workspaces {
             let destination = registry.focus_destination(&target)?;
             registry.require_route(old.route)?;
             if old.route.terminal_id == destination.terminal {
-                return Ok(Prepared::Current(registry.focus_reply(&target, &old)?));
+                return Ok(Prepared::Current);
             }
             let reserved = workspaces.reserve_view(
                 registry,
@@ -209,10 +176,7 @@ impl Workspaces {
         }
         .await;
         match committed {
-            Ok(reply) => Ok(Focused {
-                reply,
-                active: Some(next),
-            }),
+            Ok(()) => Ok(Focused { active: Some(next) }),
             Err(fault) => {
                 drop(next);
                 let recovery = self.restore_source(old).await;
@@ -227,7 +191,7 @@ impl Workspaces {
         next: &Active,
         target: &FocusTarget,
         expected: FocusDestination,
-    ) -> Reply<FocusApplied> {
+    ) -> Reply<()> {
         let old = old.view();
         let next = next.view();
         let target = target.clone();
@@ -241,7 +205,7 @@ impl Workspaces {
                     return Err(target_gone());
                 }
                 registry.record_view(&next);
-                registry.focus_reply(&target, &next)
+                Ok(())
             })
             .await
     }
@@ -292,56 +256,26 @@ impl FocusTarget {
 }
 
 impl Registry {
-    pub(super) fn dispatch_focus(&self, dispatch: FocusDispatch) {
-        if let Err(fault) = self.focus_destination(&dispatch.target) {
-            dispatch.complete(Err(fault));
-            return;
-        }
-        let client = &self.clients[&dispatch.target.client];
-        if let Err(error) = client.focuses.try_send(dispatch) {
-            let (dispatch, fault) = match error {
-                TrySendError::Full(dispatch) => (
-                    dispatch,
-                    ProtocolFault::new("InputBusy", "client has a pending focus command"),
-                ),
-                TrySendError::Closed(dispatch) => (dispatch, no_client()),
-            };
-            dispatch.complete(Err(fault));
-        }
-    }
-
     fn focus_destination(&self, target: &FocusTarget) -> Reply<FocusDestination> {
         target.require_time()?;
         self.require_publication()?;
         let client = self
             .clients
             .get(&target.client)
-            .filter(|client| client.view.is_some() && !client.focuses.is_closed())
+            .filter(|client| client.view.is_some())
             .ok_or_else(no_client)?;
-        if let FocusAuthorization::Binding {
-            controller,
-            revision,
-        } = &target.authorization
-        {
-            self.controllers
-                .verify(target.client, controller, *revision)?;
-        }
 
-        let (location, terminal) = self.agent_terminal(target.run)?;
-        if matches!(target.authorization, FocusAuthorization::Writer { location: expected } if location != expected)
-        {
+        let (location, terminal) = self.live_terminal(target.terminal)?;
+        let FocusAuthorization::Writer { location: expected } = target.authorization;
+        if location != expected {
             return Err(target_gone());
         }
-        let lease = if client.keymap.pane_writer {
-            let view = client.view.as_ref().expect("validated client view");
-            if view.location.workspace != location.workspace {
-                return Err(super::writer_required());
-            }
-            self.check_pane_available(target.client, location)?;
-            view.route.writer_lease_generation
-        } else {
-            self.require_writer(target.client, location.workspace)?
-        };
+        let view = client.view.as_ref().expect("validated client view");
+        if view.location.workspace != location.workspace {
+            return Err(super::writer_required());
+        }
+        self.check_pane_available(target.client, location)?;
+        let lease = view.route.writer_lease_generation;
         debug_assert_eq!(client.view.as_ref().unwrap().route.client_id, target.client);
         Ok(FocusDestination {
             location,
@@ -350,9 +284,8 @@ impl Registry {
         })
     }
 
-    pub(super) fn agent_terminal(&self, run: Uuid) -> Reply<(Location, Uuid)> {
+    pub(super) fn live_terminal(&self, terminal: Uuid) -> Reply<(Location, Uuid)> {
         self.require_publication()?;
-        let terminal = self.agents.focus_terminal(run).ok_or_else(target_gone)?;
         let location = *self.terminals.get(&terminal).ok_or_else(target_gone)?;
         if !self
             .slots
@@ -376,26 +309,13 @@ impl Registry {
             Err(no_client())
         }
     }
-
-    fn focus_reply(&self, target: &FocusTarget, view: &super::View) -> Reply<FocusApplied> {
-        Ok(FocusApplied {
-            client_id: target.client.to_string(),
-            agent_run_id: target.run.to_string(),
-            terminal_id: view.route.terminal_id.to_string(),
-            selection: Some(selection(view.location)),
-            view_revision: view.route.view_revision,
-            commit_sequence: self.publication.sequence()?,
-        })
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use std::ffi::OsString;
-    use std::time::Instant;
 
     use crate::runtime::executor::time::timeout;
-    use corvid_async::mpsc;
     use corvid_core::layout::Layout;
     use corvid_core::{KEY_LEADER, Viewport};
     use corvid_protocol::COMMAND_TIMEOUT;
@@ -404,16 +324,16 @@ mod tests {
     use super::*;
     use crate::sync::metadata::MetadataUpdates;
     use crate::terminal::{Action, Event, Keymap, Launch, TuiViewport};
-    use crate::workspaces::{AttachTarget, ControllerCommand};
+    use crate::workspaces::AttachTarget;
 
     fn workspaces() -> Workspaces {
         let metadata = MetadataUpdates::in_memory(Layout::empty_terminal());
         Workspaces::new(metadata)
     }
 
-    fn attach_target(tab: Option<&str>, agent_run: Option<Uuid>) -> AttachTarget {
+    fn attach_target(tab: Option<&str>, terminal_id: Option<Uuid>) -> AttachTarget {
         AttachTarget {
-            agent_run,
+            terminal_id,
             pane: None,
             take_over: false,
             expected_terminal: None,
@@ -434,7 +354,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
             },
-            launch: agent_run.is_none().then(|| Launch {
+            launch: terminal_id.is_none().then(|| Launch {
                 argv: ["/bin/sleep", "30"].map(OsString::from).to_vec(),
                 cwd: None,
                 if_empty: false,
@@ -443,19 +363,14 @@ mod tests {
         }
     }
 
-    async fn attach(
-        workspaces: &Workspaces,
-        tab: Option<&str>,
-    ) -> (Active, mpsc::Receiver<FocusDispatch>) {
-        let (sender, receiver) = mpsc::channel(1);
-        let active = workspaces
-            .attach(Uuid::new_v4(), attach_target(tab, None), sender, None)
+    async fn attach(workspaces: &Workspaces, tab: Option<&str>) -> Active {
+        workspaces
+            .attach(Uuid::new_v4(), attach_target(tab, None), None)
             .await
-            .unwrap();
-        (active, receiver)
+            .unwrap()
     }
 
-    async fn observe_agent(workspaces: &Workspaces, target: &Active) -> Uuid {
+    async fn observe_terminal(workspaces: &Workspaces, target: &Active) -> Uuid {
         let terminal = target.route.terminal_id;
         workspaces
             .registry
@@ -475,25 +390,19 @@ mod tests {
                 );
             })
             .await;
-        Uuid::parse_str(&workspaces.agents().await.agents[0].agent_run_id).unwrap()
+        terminal
     }
 
     #[compio::test]
-    async fn attaching_by_run_opens_its_exact_pane_and_respects_the_existing_writer() {
+    async fn attaching_by_terminal_id_opens_its_exact_pane_and_respects_the_existing_writer() {
         let workspaces = workspaces();
-        let (target, _mailbox) = attach(&workspaces, Some("Agent")).await;
-        let run = observe_agent(&workspaces, &target).await;
-        let (sender, _receiver) = mpsc::channel(1);
+        let target = attach(&workspaces, Some("Agent")).await;
+        let term_id = observe_terminal(&workspaces, &target).await;
         let fault = workspaces
-            .attach(
-                Uuid::new_v4(),
-                attach_target(None, Some(run)),
-                sender.clone(),
-                None,
-            )
+            .attach(Uuid::new_v4(), attach_target(None, Some(term_id)), None)
             .await
             .err()
-            .expect("an attached agent pane must keep its writer");
+            .expect("an attached pane must keep its writer");
         assert!(
             matches!(fault, crate::workspaces::AttachFailure::Fault(fault) if fault.code == "WorkspaceBusy")
         );
@@ -502,12 +411,11 @@ mod tests {
             .attach(
                 Uuid::new_v4(),
                 attach_target(None, Some(Uuid::new_v4())),
-                sender.clone(),
                 None,
             )
             .await
             .err()
-            .expect("an unknown run must never attach a default pane");
+            .expect("an unknown terminal must never attach a default pane");
         assert!(
             matches!(fault, crate::workspaces::AttachFailure::Fault(fault) if fault.code == "TargetGone")
         );
@@ -516,7 +424,7 @@ mod tests {
         target.terminal.retire_view(target.route).await.unwrap();
         workspaces.release(target.route.client_id).await;
         let active = workspaces
-            .attach(Uuid::new_v4(), attach_target(None, Some(run)), sender, None)
+            .attach(Uuid::new_v4(), attach_target(None, Some(term_id)), None)
             .await
             .unwrap();
         assert_eq!(active.location, location);
@@ -524,39 +432,27 @@ mod tests {
     }
 
     #[compio::test]
-    async fn revoking_binding_after_fence_restores_source_with_a_new_input_token() {
+    async fn expired_focus_after_fence_restores_source_with_a_new_input_token() {
         let workspaces = workspaces();
-        let (target, _target_mailbox) = attach(&workspaces, None).await;
-        let run = observe_agent(&workspaces, &target).await;
+        let target = attach(&workspaces, None).await;
+        let term_id = observe_terminal(&workspaces, &target).await;
+        let expected_location = target.location;
         workspaces.release(target.route.client_id).await;
         drop(target);
 
-        let (mut old, _source_mailbox) = attach(&workspaces, Some("Source")).await;
+        let mut old = attach(&workspaces, Some("Source")).await;
         let client = old.route.client_id;
-        let offer = workspaces
-            .issue_pairing_code(client, old.route.connection_generation)
-            .await
-            .unwrap();
-        let code = Uuid::parse_str(&offer.code).unwrap();
-        let Body::ClientBindingRegistered(binding) = workspaces
-            .controller_command("controller", "pair", ControllerCommand::Register { code })
-            .await
-            .unwrap()
-        else {
-            panic!("missing binding")
-        };
-        let target = FocusTarget {
+        let focus = FocusTarget {
             client,
-            run,
-            authorization: FocusAuthorization::Binding {
-                controller: "controller".to_owned(),
-                revision: binding.binding_revision,
+            terminal: term_id,
+            authorization: FocusAuthorization::Writer {
+                location: expected_location,
             },
             expires: Instant::now() + COMMAND_TIMEOUT,
         };
 
         let Prepared::Move(destination, reserved) =
-            workspaces.prepare_focus(&old, &target).await.unwrap()
+            workspaces.prepare_focus(&old, &focus).await.unwrap()
         else {
             panic!("focus must prepare a distinct view");
         };
@@ -582,30 +478,26 @@ mod tests {
             .unwrap();
         old.terminal.freeze(old.route).await.unwrap();
         assert_eq!(
-            workspaces.clients().await.clients[0].input_mode,
+            workspaces.clients().await.clients[0]
+                .pane_writer_view
+                .as_ref()
+                .map(|view| view.input_mode),
             Some(TuiInputMode::Command as i32)
         );
         next.terminal
             .activate(next.route, next.viewport)
             .await
             .unwrap();
-        workspaces
-            .controller_command(
-                "controller",
-                "unpair",
-                ControllerCommand::Unregister {
-                    client,
-                    revision: binding.binding_revision,
-                },
-            )
-            .await
-            .unwrap();
 
+        let expired = FocusTarget {
+            expires: Instant::now() - COMMAND_TIMEOUT,
+            ..focus
+        };
         let fault = workspaces
-            .commit_focus(&old, &next, &target, destination)
+            .commit_focus(&old, &next, &expired, destination)
             .await
             .unwrap_err();
-        assert_eq!(fault.code, "StaleBinding");
+        assert_eq!(fault.code, "Timeout");
         drop(next);
         let FocusRecovery::Restored(restored) = workspaces.restore_source(&old).await else {
             panic!("source was not restored");
@@ -613,15 +505,10 @@ mod tests {
         assert_eq!(restored.terminal_id, old.route.terminal_id);
         assert_eq!(restored.view_revision, old.route.view_revision + 1);
         let client_state = workspaces.clients().await.clients.pop().unwrap();
-        assert_eq!(client_state.view_revision, Some(restored.view_revision));
-        assert_eq!(
-            client_state.input_mode,
-            Some(TuiInputMode::Passthrough as i32)
-        );
-        assert_eq!(
-            client_state.terminal_id.as_deref(),
-            Some(restored.terminal_id.to_string().as_str())
-        );
+        let pane_view = client_state.pane_writer_view.as_ref().unwrap();
+        assert_eq!(pane_view.view_revision, restored.view_revision);
+        assert_eq!(pane_view.input_mode, TuiInputMode::Passthrough as i32);
+        assert_eq!(pane_view.terminal_id, restored.terminal_id.to_string());
 
         old.terminal
             .action(

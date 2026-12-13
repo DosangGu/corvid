@@ -284,11 +284,8 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let valid_launch = if !item.argv.is_empty() {
-            corvid_protocol::valid_launcher_argv(&item.argv)
-        } else {
-            !item.provider_id.is_empty()
-        };
+        let valid_launch =
+            !item.argv.is_empty() && corvid_protocol::valid_launcher_argv(&item.argv);
         if !valid_launch {
             self.error = Some(format!(
                 "Plugin '{plugin_id}' provided an invalid launch command."
@@ -298,8 +295,7 @@ impl WorkspaceView {
         }
         self.error = None;
         self.dismiss_overlay(window, cx);
-        let legacy_provider_id = (!item.provider_id.is_empty()).then(|| item.provider_id.clone());
-        self.create_with_launch(target, item.argv.clone(), legacy_provider_id);
+        self.create_with_launch(target, item.argv.clone());
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -389,18 +385,11 @@ impl WorkspaceView {
         let axis = axis as i32;
         if self.selected.as_ref() == Some(&target) {
             self.create(Target::SplitAxis(axis));
-        } else if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.ui().split_target_supported)
-        {
+        } else {
             self.create(Target::SplitPane(SplitPane {
                 pane_id: target.pane_id,
                 axis,
             }));
-        } else {
-            self.error = Some("Focus that pane before splitting on this daemon version.".into());
-            cx.notify();
         }
     }
 

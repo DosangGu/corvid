@@ -23,11 +23,9 @@ compio = { workspace = true, features = ["signal"] }
 anyhow.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
-corvid-companion.workspace = true
 corvid-extension-host = { workspace = true, default-features = false, features = ["installer"] }
 corvid-plugin-sdk.workspace = true
-corvid-presentation.workspace = true
-corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
+corvid-protocol = { workspace = true, features = ["compio"] }
 corvid-update.workspace = true
 corvid-core.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "events", "windows"] }
@@ -42,11 +40,9 @@ nix = { workspace = true, features = ["fs", "poll"] }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-sha2.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console",
     "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
@@ -63,6 +59,7 @@ nix = { workspace = true, features = ["term"] }
 embed-resource.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+sha2.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
 
 [lints]

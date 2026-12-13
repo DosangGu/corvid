@@ -15,11 +15,10 @@ The executable and its UI, launch, background, notification, and OS integration
 code remain in [`plugins/agent-deck`](../../plugins/agent-deck/) for source and package
 compatibility. This is an internal module boundary, not a user-installable plugin
 or a public plugin API. Desktop and the Windows CLI delegate to that package.
-The daemon remains authoritative for PTYs and agent state; `corvid-companion`
-owns the shared slot policy and presentation service. Desktop/TUI start that
-headless service when verifying a host, before this UI opens. The UI and its
-Hosts overview only read the companion; closing or reopening a display does
-not restart monitoring. The service retains the verified remote launcher.
+The daemon remains authoritative for PTYs and agent state; the Desktop-hosted
+`agent-deck` plugin owns its local slot policy (`deck_core`) and subscribes to
+the `ai-agents` service over the ExtensionHost/Hub bus. Closing or reopening the
+Agents window does not interrupt daemon monitoring.
 Agent Deck renders its floating grid and management views with GPUI, sharing the
 workspace UI framework with Desktop. Background workers notify the foreground
 executor through a coalesced channel so hidden windows can reopen or quit.
@@ -195,9 +194,8 @@ A confirmed pending request keeps the amber **Needs input** indication. When
 the outcome of a request is uncertain and current execution is confirmed,
 the card shows an amber **Check terminal** border and a blue dot. Hover for
 the last prompt event and its age. The **Hosts** list and cards use the same
-status for each run. Process-only sessions stay gray. `corvid companion slots`
-also shows the last prompt observation and its timestamp when available. On Linux
-and macOS they are also available from `corvid control agents`.
+status for each run. Process-only sessions stay gray. On Linux
+and macOS live terminals and their observed program status are also available from `corvid control terminals`.
 
 ![Agent Deck showing Working, Check terminal with a blue working dot, and an observed response](../images/agent-deck/working-with-unverified-input.png)
 

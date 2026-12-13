@@ -1,16 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use corvid_presentation::ipc::Completion;
-use corvid_presentation::model::Snapshot;
-use corvid_protocol::wire::{PresentedRunKey, envelope::Body};
 use uuid::Uuid;
 
+use crate::deck_core::model::{Completion, DeckRunKey, Snapshot};
+
 #[derive(Clone)]
-pub enum FocusAction {
-    Desktop(Arc<Snapshot>, PresentedRunKey),
-    Companion(Arc<Snapshot>, Box<Body>),
-}
+pub struct FocusAction(pub Arc<Snapshot>, pub DeckRunKey);
 
 #[derive(Default)]
 pub struct Actions {
@@ -48,7 +44,6 @@ impl Actions {
                     "The action was not confirmed. Review the current state before trying again."
                         .into(),
                 failed: true,
-                paired: None,
             });
         }
     }
@@ -65,9 +60,8 @@ impl Actions {
         } else {
             self.notice = Some(Completion {
                 id,
-                message: "Could not send the action. Wait for the companion and try again.".into(),
+                message: "Could not send the action. Wait for Corvid and try again.".into(),
                 failed: true,
-                paired: None,
             });
         }
     }

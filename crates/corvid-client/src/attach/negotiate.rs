@@ -2,32 +2,27 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result, bail, ensure};
 use corvid_core::Viewport;
-use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attach, AttachRole, LaunchCommand, RouteToken, Viewport as WireViewport,
 };
 use corvid_protocol::{
-    ADAPTIVE_VIEWPORT_CAPABILITY, CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY,
-    COMMAND_HISTORY_CAPABILITY, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
-    PANE_WRITERS_CAPABILITY, ProtocolFault, RESPONSE_NOTIFICATION_CAPABILITY,
-    STATUS_BAR_CAPABILITY, Session,
+    CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY,
+    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, ProtocolFault, STATUS_BAR_CAPABILITY,
 };
 
-use super::tty_ui::{ResponseNotification, clipboard_write_enabled};
-use super::{AttachOptions, LEGACY_MAX_COLS, LEGACY_MAX_ROWS};
+use super::AttachOptions;
+use super::tty_ui::{TerminalNotificationMode, clipboard_write_enabled};
 use crate::AttachRecovery;
 use crate::transport::endpoint::TuiConnection;
 use uuid::Uuid;
 
-pub(super) fn workspace_ui(connection: &TuiConnection, pane_writer: bool) -> bool {
-    pane_writer
-        && std::env::var_os("CORVID_LEGACY_TUI").is_none_or(|value| value != "1")
-        && connection
-            .session()
-            .capabilities
-            .iter()
-            .any(|name| name == corvid_protocol::WORKSPACE_UI_CAPABILITY)
+pub(super) fn workspace_ui(connection: &TuiConnection) -> bool {
+    connection
+        .session()
+        .capabilities
+        .iter()
+        .any(|name| name == corvid_protocol::WORKSPACE_UI_CAPABILITY)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +32,6 @@ pub(super) async fn request_attach(
     cell_size: (u32, u32),
     probe: &crate::attach::tty::colors::TtyProbe,
     options: AttachOptions,
-    pane_writer: bool,
     offer_recovery: bool,
     implicit_takeover: bool,
 ) -> Result<(
@@ -45,10 +39,8 @@ pub(super) async fn request_attach(
     RouteToken,
     Option<corvid_protocol::wire::ViewSelection>,
 )> {
-    check_viewport_support(connection.session(), viewport)?;
     let mut terminal_capabilities = vec!["legacy_vt.v1".into(), "tabs.v1".into()];
     for capability in [
-        PAIR_CAPABILITY,
         STATUS_BAR_CAPABILITY,
         corvid_protocol::VIEW_TITLES_CAPABILITY,
         CLOSE_VIEW_CAPABILITY,
@@ -63,17 +55,8 @@ pub(super) async fn request_attach(
             terminal_capabilities.push(capability.into());
         }
     }
-    if workspace_ui(&connection, pane_writer) {
+    if workspace_ui(&connection) {
         terminal_capabilities.push(corvid_protocol::WORKSPACE_UI_CAPABILITY.into());
-    }
-    if pane_writer
-        && connection
-            .session()
-            .capabilities
-            .iter()
-            .any(|name| name == PANE_WRITERS_CAPABILITY)
-    {
-        terminal_capabilities.push(PANE_WRITERS_CAPABILITY.into());
     }
     if clipboard_write_enabled(connection.session()) {
         terminal_capabilities.push(CLIPBOARD_WRITE_CAPABILITY.into());
@@ -86,16 +69,8 @@ pub(super) async fn request_attach(
     {
         terminal_capabilities.push(COMMAND_HISTORY_CAPABILITY.into());
     }
-    if ResponseNotification::negotiate(connection.session()).is_some() {
-        terminal_capabilities.push(RESPONSE_NOTIFICATION_CAPABILITY.into());
-        if connection
-            .session()
-            .capabilities
-            .iter()
-            .any(|name| name == corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY)
-        {
-            terminal_capabilities.push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
-        }
+    if TerminalNotificationMode::negotiate(connection.session()).is_some() {
+        terminal_capabilities.push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
     }
     if connection
         .session()
@@ -132,12 +107,11 @@ pub(super) async fn request_attach(
     if launch_if_empty {
         terminal_capabilities.push(DEFAULT_SHELL_CAPABILITY.into());
     }
-    let can_resume = pane_writer
+    let can_resume = options.move_tab.is_none()
         && options.new_workspace.is_none()
         && options.new_tab.is_none()
         && (options.launch.is_none() || launch_if_empty)
         && [
-            PANE_WRITERS_CAPABILITY,
             corvid_protocol::SESSION_CLIENTS_CAPABILITY,
             corvid_protocol::RESUME_ATTACH_CAPABILITY,
         ]
@@ -150,54 +124,31 @@ pub(super) async fn request_attach(
                 .any(|name| name == capability)
         });
     let take_over = options.take_over || (implicit_takeover && can_resume);
-    let workspace_directory_supported = connection
-        .session()
-        .capabilities
-        .iter()
-        .any(|name| name == corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY);
     let launch = options
         .launch
         .or_else(|| launch_if_empty.then(Vec::new))
         .map(|argv| -> Result<LaunchCommand> {
             Ok(LaunchCommand {
                 argv: argv.into_iter().map(OsString::into_encoded_bytes).collect(),
-                agent_provider: None,
-                agent_provider_id: None,
-                cwd: if options.restore_cwd || workspace_directory_supported {
-                    None
-                } else if launch_if_empty {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|path| path.as_os_str().as_encoded_bytes().to_vec())
-                } else {
-                    Some(
-                        std::env::current_dir()?
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .to_vec(),
-                    )
-                },
+                cwd: None,
             })
         })
         .transpose()?;
-    let fallback_directory = if workspace_directory_supported
-        && !options.restore_cwd
-        && launch.is_some()
-        && options.workspace_directory.is_none()
-    {
-        let cwd = if launch_if_empty {
-            std::env::current_dir().ok()
+    let fallback_directory =
+        if !options.restore_cwd && launch.is_some() && options.workspace_directory.is_none() {
+            let cwd = if launch_if_empty {
+                std::env::current_dir().ok()
+            } else {
+                Some(std::env::current_dir()?)
+            };
+            cwd.map(|path| path.into_os_string().into_encoded_bytes())
         } else {
-            Some(std::env::current_dir()?)
+            None
         };
-        cwd.map(|path| path.into_os_string().into_encoded_bytes())
-    } else {
-        None
-    };
     let terminal_colors = probe.colors.clone();
     let mut attach = Attach {
         writer_resume_token: None,
-        agent_run_id: None,
+        terminal_id: None,
         workspace_id: options.workspace,
         tab_id: options.tab,
         pane_id: options.pane,
@@ -239,25 +190,6 @@ pub(super) async fn request_attach(
         "invalid initial input route"
     );
     Ok((connection, route, attached.selection))
-}
-
-pub(super) fn check_viewport_support(session: &Session, viewport: Viewport) -> Result<()> {
-    let cols = viewport.cols.get();
-    let rows = viewport.rows.get();
-    ensure!(
-        (cols <= LEGACY_MAX_COLS && rows <= LEGACY_MAX_ROWS)
-            || session
-                .capabilities
-                .iter()
-                .any(|name| name == ADAPTIVE_VIEWPORT_CAPABILITY),
-        ProtocolFault::new(
-            "ProtocolMismatch",
-            &format!(
-                "the running Corvid daemon supports up to {LEGACY_MAX_COLS}×{LEGACY_MAX_ROWS} cells. Restart it with this build after closing live sessions to use {cols}×{rows}"
-            )
-        )
-    );
-    Ok(())
 }
 
 pub(super) fn wire_viewport(

@@ -1,11 +1,10 @@
-#![cfg(feature = "borrowed-io")]
-
-use corvid_async::io::AsyncWriteExt;
+use compio::io::{AsyncWrite, AsyncWriteExt};
+use compio::net::{TcpListener, TcpStream};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Attach, Envelope, LaunchCommand, RenderHeader};
 use corvid_protocol::{
-    CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameReader, FrameRole, FrameWriter,
-    RENDER_LIMIT, RenderFrame, decode_envelope, hello,
+    CONTROL_LIMIT, CompioFrameReader, CompioFrameWriter, FRAME_PREAMBLE, Frame, FrameError,
+    FrameRole, RENDER_LIMIT, RenderFrame, decode_envelope, hello,
 };
 use prost::Message;
 use prost::encoding::{WireType, encode_key, encode_varint};
@@ -48,21 +47,24 @@ fn render() -> RenderFrame {
 
 #[compio::test]
 async fn fragmented_preamble_and_frames_preserve_wire_boundaries() {
-    let (mut tx, rx) = corvid_async::io::fixture_pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let payload = hello("hello-1".into(), None, vec![]).encode_to_vec();
     let mut burst = framed(1, &payload);
     burst.extend(framed(1, &payload));
-    let writer = corvid_async::task::spawn(async move {
+    let writer = compio::runtime::spawn(async move {
+        let mut tx = TcpStream::connect(addr).await.unwrap();
         for byte in FRAME_PREAMBLE {
-            tx.write_all(&[byte]).await.unwrap();
-            corvid_async::task::yield_now().await;
+            tx.write_all([byte]).await.0.unwrap();
         }
         for chunk in burst.chunks(3) {
-            tx.write_all(chunk).await.unwrap();
+            tx.write_all(chunk.to_vec()).await.0.unwrap();
         }
+        tx.shutdown().await.unwrap();
     });
 
-    let mut reader = FrameReader::start(rx, FrameRole::StructuredOnly)
+    let (rx, _) = listener.accept().await.unwrap();
+    let mut reader = CompioFrameReader::start(rx, FrameRole::StructuredOnly)
         .await
         .unwrap();
     for _ in 0..2 {
@@ -78,11 +80,11 @@ async fn fragmented_preamble_and_frames_preserve_wire_boundaries() {
 #[compio::test]
 async fn rejects_bad_preamble_and_frame_lengths_before_reading_payload() {
     assert!(matches!(
-        FrameReader::start(&b"CRV2"[..], FrameRole::StructuredOnly).await,
+        CompioFrameReader::start(&b"CRV2"[..], FrameRole::StructuredOnly).await,
         Err(FrameError::ProtocolMismatch)
     ));
     assert!(matches!(
-        FrameReader::start(&b"CR"[..], FrameRole::StructuredOnly).await,
+        CompioFrameReader::start(&b"CR"[..], FrameRole::StructuredOnly).await,
         Err(FrameError::Truncated)
     ));
 
@@ -109,7 +111,9 @@ async fn rejects_bad_preamble_and_frame_lengths_before_reading_payload() {
         let mut bytes = FRAME_PREAMBLE.to_vec();
         bytes.extend(length.to_be_bytes());
         bytes.push(kind);
-        let mut reader = FrameReader::start(bytes.as_slice(), role).await.unwrap();
+        let mut reader = CompioFrameReader::start(bytes.as_slice(), role)
+            .await
+            .unwrap();
         let error = reader.next_frame().await.unwrap_err();
         assert_eq!(error.to_string(), expected.to_string());
     }
@@ -119,12 +123,12 @@ async fn rejects_bad_preamble_and_frame_lengths_before_reading_payload() {
 async fn validates_render_length_and_does_not_release_partial_ansi() {
     let frame = render();
     let mut bytes = Vec::new();
-    let mut writer = FrameWriter::start(&mut bytes, FrameRole::TuiOutput)
+    let mut writer = CompioFrameWriter::start(&mut bytes, FrameRole::TuiOutput)
         .await
         .unwrap();
-    writer.render(&frame).await.unwrap();
+    writer.render(render()).await.unwrap();
 
-    let mut reader = FrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
+    let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
         .await
         .unwrap();
     assert_eq!(
@@ -132,7 +136,7 @@ async fn validates_render_length_and_does_not_release_partial_ansi() {
         Some(Frame::Render(frame))
     );
 
-    let mut reader = FrameReader::start(&bytes[..bytes.len() - 1], FrameRole::TuiOutput)
+    let mut reader = CompioFrameReader::start(&bytes[..bytes.len() - 1], FrameRole::TuiOutput)
         .await
         .unwrap();
     assert!(matches!(
@@ -148,7 +152,7 @@ async fn validates_render_length_and_does_not_release_partial_ansi() {
     payload.extend(mismatch.ansi);
     let mut bytes = FRAME_PREAMBLE.to_vec();
     bytes.extend(framed(2, &payload));
-    let mut reader = FrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
+    let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
         .await
         .unwrap();
     assert!(matches!(
@@ -167,11 +171,11 @@ async fn relays_unknown_fields_without_decode_or_reencode() {
     assert_eq!(decode_envelope(&payload).unwrap(), request);
 
     let mut bytes = Vec::new();
-    let mut writer = FrameWriter::start(&mut bytes, FrameRole::StructuredOnly)
+    let mut writer = CompioFrameWriter::start(&mut bytes, FrameRole::StructuredOnly)
         .await
         .unwrap();
-    writer.opaque_envelope(&payload).await.unwrap();
-    let mut reader = FrameReader::start(bytes.as_slice(), FrameRole::StructuredOnly)
+    writer.opaque_envelope(payload.clone()).await.unwrap();
+    let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::StructuredOnly)
         .await
         .unwrap();
     assert_eq!(
@@ -188,7 +192,6 @@ fn round_trips_exact_sequences_and_opaque_bytes() {
             launch: Some(LaunchCommand {
                 argv: vec![vec![0x61, 0xff], vec![0x00, 0x80]],
                 cwd: Some(vec![0x2f, 0x00, 0xfe, 0xff]),
-                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -271,9 +274,7 @@ mod compio_framing {
     use super::*;
 
     #[test]
-    fn exchanges_render_and_opaque_frames_between_runtimes() -> anyhow::Result<()> {
-        let borrowed = compio::runtime::Runtime::new()?;
-        let compio = Runtime::new()?;
+    fn round_trips_large_render_and_opaque_frames() -> anyhow::Result<()> {
         let mut opaque = hello("interop".into(), None, vec![]).encode_to_vec();
         encode_key(99, WireType::Varint, &mut opaque);
         encode_varint(42, &mut opaque);
@@ -285,44 +286,17 @@ mod compio_framing {
             frame
         };
 
-        let mut from_borrowed = Vec::new();
-        borrowed.block_on(async {
-            let mut writer = FrameWriter::start(&mut from_borrowed, FrameRole::TuiOutput).await?;
-            writer.opaque_envelope(&opaque).await?;
-            writer.render(&large_render()).await?;
-            writer.opaque_envelope(&opaque).await
-        })?;
-        compio.block_on(async {
-            let mut reader =
-                CompioFrameReader::start(from_borrowed.as_slice(), FrameRole::TuiOutput).await?;
-            assert_eq!(
-                reader.next_frame().await?,
-                Some(Frame::Structured(opaque.clone()))
-            );
-            assert_eq!(
-                reader.next_frame().await?,
-                Some(Frame::Render(large_render()))
-            );
-            assert_eq!(
-                reader.next_frame().await?,
-                Some(Frame::Structured(opaque.clone()))
-            );
-            assert_eq!(reader.next_frame().await?, None);
-            Ok::<_, FrameError>(())
-        })?;
-
-        let mut from_compio = Vec::new();
-        compio.block_on(async {
-            let mut writer =
-                CompioFrameWriter::start(&mut from_compio, FrameRole::TuiOutput).await?;
+        let mut encoded = Vec::new();
+        let runtime = Runtime::new()?;
+        runtime.block_on(async {
+            let mut writer = CompioFrameWriter::start(&mut encoded, FrameRole::TuiOutput).await?;
             writer.opaque_envelope(opaque.clone()).await?;
             writer.render(large_render()).await?;
             writer.opaque_envelope(opaque.clone()).await
         })?;
-        assert_eq!(from_compio, from_borrowed);
-        borrowed.block_on(async {
+        runtime.block_on(async {
             let mut reader =
-                FrameReader::start(from_compio.as_slice(), FrameRole::TuiOutput).await?;
+                CompioFrameReader::start(encoded.as_slice(), FrameRole::TuiOutput).await?;
             assert_eq!(
                 reader.next_frame().await?,
                 Some(Frame::Structured(opaque.clone()))
@@ -333,8 +307,9 @@ mod compio_framing {
             );
             assert_eq!(reader.next_frame().await?, Some(Frame::Structured(opaque)));
             assert_eq!(reader.next_frame().await?, None);
-            Ok(())
-        })
+            Ok::<_, FrameError>(())
+        })?;
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

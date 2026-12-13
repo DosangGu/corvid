@@ -45,6 +45,7 @@ impl WorkspaceView {
         if errors.is_empty() {
             return None;
         }
+        let theme = cx.global::<Appearance>().palette();
         Some(
             div()
                 .id("restore-errors")
@@ -53,7 +54,7 @@ impl WorkspaceView {
                 .flex_none()
                 .max_h(ui_px(160.))
                 .overflow_y_scroll()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme.panel))
                 .p(ui_px(8.))
                 .gap(ui_px(6.))
                 .children(errors.into_iter().map(|(target, message)| {
@@ -67,13 +68,10 @@ impl WorkspaceView {
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(ui_px(12.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme.muted))
                                 .child(message),
                         )
                         .when(!ui.changing, |row| {
-                            let theme = cx
-                                .global::<crate::config::appearance::Appearance>()
-                                .palette();
                             row.child(
                                 button(format!("retry-{}", target.pane_id), "Retry", false, theme)
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -115,6 +113,7 @@ impl WorkspaceView {
             None => "Legacy terminal host — restart pane to enable latest features".to_owned(),
         };
         let dismiss_id = terminal_id;
+        let theme = cx.global::<Appearance>().palette();
         Some(
             div()
                 .id("legacy-host-banner")
@@ -125,14 +124,14 @@ impl WorkspaceView {
                 .gap(ui_px(10.))
                 .px(ui_px(12.))
                 .py(ui_px(6.))
-                .bg(rgb(PANEL))
+                .bg(rgb(theme.panel))
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(
                     div()
                         .min_w_0()
                         .text_xs()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(theme.text))
                         .truncate()
                         .child(label),
                 )
@@ -143,9 +142,6 @@ impl WorkspaceView {
                         .items_center()
                         .gap(ui_px(6.))
                         .when(ui.can_restart(), |row| {
-                            let theme = cx
-                                .global::<crate::config::appearance::Appearance>()
-                                .palette();
                             row.child(
                                 button("restart-legacy-pane", "Restart pane", true, theme)
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -164,9 +160,11 @@ impl WorkspaceView {
                                 .px(ui_px(6.))
                                 .rounded_md()
                                 .text_size(ui_px(15.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme.muted))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                                .hover(move |style| {
+                                    style.bg(rgb(theme.border)).text_color(rgb(theme.text))
+                                })
                                 .child("×")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.dismissed_legacy_hosts.insert(dismiss_id.clone());

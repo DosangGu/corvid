@@ -4,6 +4,7 @@
 mod preferences;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/config/terminal_fonts.rs"]
 mod terminal_fonts;
 
@@ -42,7 +43,7 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
     assert_eq!(fonts.current().as_str(), DEFAULT_FONT);
     assert_eq!(fonts.default_family().as_str(), DEFAULT_FONT);
     assert!(fonts.selected().is_none());
-    assert!(fonts.allows_clipboard_write());
+    assert!(fonts.store().allows_clipboard_write());
     let alternate = fonts
         .available()
         .iter()
@@ -50,13 +51,22 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
         .expect("macOS provides additional monospaced fonts")
         .clone();
 
-    fonts.set_clipboard_write(false)?;
-    fonts.select(Some(alternate.clone()))?;
+    fonts.apply_clipboard_write_local(false);
+    fonts
+        .store()
+        .update(|preferences| preferences.allow_clipboard_write = false)?;
+    fonts.apply_font_local(Some(alternate.clone()))?;
+    fonts
+        .store()
+        .update(|preferences| preferences.font_family = Some(alternate.to_string()))?;
     let mut restored = TerminalFonts::load(state.path(), text);
     assert_eq!(restored.current(), &alternate);
     assert_eq!(restored.selected(), Some(&alternate));
-    assert!(!restored.allows_clipboard_write());
-    restored.select(None)?;
+    assert!(!restored.store().allows_clipboard_write());
+    restored.apply_font_local(None)?;
+    restored
+        .store()
+        .update(|preferences| preferences.font_family = None)?;
     assert_eq!(
         TerminalFonts::load(state.path(), text).current().as_str(),
         DEFAULT_FONT
@@ -69,7 +79,7 @@ fn verify_preferences(text: &gpui::TextSystem) -> anyhow::Result<()> {
     let fallback = TerminalFonts::load(state.path(), text);
     assert_eq!(fallback.current().as_str(), DEFAULT_FONT);
     assert!(fallback.selected().is_none());
-    assert!(fallback.allows_clipboard_write());
+    assert!(fallback.store().allows_clipboard_write());
     Ok(())
 }
 

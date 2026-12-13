@@ -14,8 +14,8 @@ use corvid_extension_host::{
     PluginSupervisor,
 };
 use corvid_hub::{
-    HostSnapshot, HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubServer,
-    HubTerminalKey, HubTerminalRecord, ProgramResumeInfo, UnavailableActions,
+    HostSnapshot, HubAttentionKey, HubAttentionRecord, HubServer, HubTerminalKey,
+    HubTerminalRecord, ProgramResumeInfo, UnavailableActions,
 };
 use corvid_plugin_sdk::{HostClient, HostEvent};
 use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ReportedDirectory, UserVar};
@@ -121,11 +121,12 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     let host_a = Uuid::new_v4();
     let epoch_a = Uuid::new_v4();
-    let run_a = Uuid::new_v4();
-    let key_a = HubAgentKey {
+    let term_a = Uuid::new_v4();
+    let pane_a = Uuid::new_v4();
+    let term_a_key = HubTerminalKey {
         host_id: host_a,
         epoch: epoch_a,
-        agent_run_id: run_a,
+        pane_id: pane_a,
     };
     let empty_ws = Uuid::new_v4();
     let empty_tab = Uuid::new_v4();
@@ -141,72 +142,78 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         HostSnapshot {
             epoch: epoch_a,
             sequence: 1,
-            agents: BTreeMap::from([(
-                key_a,
-                HubAgentRecord {
-                    key: key_a,
-                    terminal_id: Uuid::new_v4(),
-                    workspace_id: Uuid::new_v4(),
-                    tab_id: Uuid::new_v4(),
-                    pane_id: Uuid::new_v4(),
-                    provider: 1,
-                    provider_id: Some("claude".to_owned()),
-                    badge: 3,
-                    pending_requests: 1,
-                    unverified_requests: 0,
-                    terminal_available: true,
-                    session_title: Some("Claude Code".to_owned()),
-                    program_status: None,
-                    program_resume: None,
-                    last_observed_unix_ms: Some(1_000_000),
-                    response_observed_unix_ms: None,
-                },
-            )]),
             attention: BTreeMap::from([(
                 HubAttentionKey {
                     host_id: host_a,
                     epoch: epoch_a,
-                    agent_run_id: run_a,
+                    terminal_id: term_a,
                     attention_id: "att-1".to_owned(),
                 },
                 HubAttentionRecord {
                     key: HubAttentionKey {
                         host_id: host_a,
                         epoch: epoch_a,
-                        agent_run_id: run_a,
+                        terminal_id: term_a,
                         attention_id: "att-1".to_owned(),
                     },
                     reason: 1,
                     created_unix_ms: 1_000_000,
-                    provider: 1,
-                    provider_id: Some("claude".to_owned()),
+                    app_id: Some("claude".to_owned()),
                     session_title: Some("Claude Code".to_owned()),
                     acknowledged: false,
                 },
             )]),
-            terminals: BTreeMap::from([(
-                empty_term_key,
-                HubTerminalRecord {
-                    key: empty_term_key,
-                    terminal_id: None,
-                    workspace_id: empty_ws,
-                    tab_id: empty_tab,
-                    pane_title: Some("Rebooted Claude".to_owned()),
-                    is_live: false,
-                    program_status: None,
-                    program_resume: Some(ProgramResumeInfo {
-                        program: "claude".to_owned(),
-                        cwd: Some("/work/repo".to_owned()),
-                        reported_unix_secs: 1_700_000_000,
-                        provider_id: Some("claude".to_owned()),
-                        arg_count: 2,
-                        osc_7577: true,
-                    }),
-                    reported_directory: None,
-                    execution_context: None,
-                    user_vars: Vec::new(),
-                },
-            )]),
+            terminals: BTreeMap::from([
+                (
+                    term_a_key,
+                    HubTerminalRecord {
+                        key: term_a_key,
+                        terminal_id: Some(term_a),
+                        workspace_id: Uuid::new_v4(),
+                        tab_id: Uuid::new_v4(),
+                        pane_title: Some("Claude Code".to_owned()),
+                        is_live: true,
+                        program_status: Some(ProgramStatus {
+                            phase: ProgramPhase::Blocked as i32,
+                            app: "claude".into(),
+                            osc_7501: true,
+                            ..Default::default()
+                        }),
+                        program_resume: None,
+                        reported_directory: None,
+                        execution_context: None,
+                        user_vars: Vec::new(),
+                        program_observed_unix_ms: Some(1_000_000),
+                        response_observed_unix_ms: None,
+                        response_pending: false,
+                    },
+                ),
+                (
+                    empty_term_key,
+                    HubTerminalRecord {
+                        key: empty_term_key,
+                        terminal_id: None,
+                        workspace_id: empty_ws,
+                        tab_id: empty_tab,
+                        pane_title: Some("Rebooted Claude".to_owned()),
+                        is_live: false,
+                        program_status: None,
+                        program_resume: Some(ProgramResumeInfo {
+                            program: "claude".to_owned(),
+                            cwd: Some("/work/repo".to_owned()),
+                            reported_unix_secs: 1_700_000_000,
+                            arg_count: 2,
+                            osc_7577: true,
+                        }),
+                        reported_directory: None,
+                        execution_context: None,
+                        user_vars: Vec::new(),
+                        program_observed_unix_ms: None,
+                        response_observed_unix_ms: None,
+                        response_pending: false,
+                    },
+                ),
+            ]),
         },
     );
 
@@ -289,7 +296,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     // 2. Verify Ctrl+] a (launch_agent) emits LauncherPresented with builtin providers.
     ext_handle
-        .invoke_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
+        .invoke_or_queue_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
         .unwrap();
     let launcher = loop {
         assert!(
@@ -301,11 +308,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         }
     };
     assert_eq!(launcher.leader_key.as_deref(), Some("a"));
-    let ids: Vec<&str> = launcher
-        .items
-        .iter()
-        .map(|item| item.provider_id.as_str())
-        .collect();
+    let ids: Vec<&str> = launcher.items.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, vec!["claude", "codex", "antigravity"]);
     let argvs: Vec<&[String]> = launcher
         .items
@@ -324,11 +327,11 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     // 3. Verify live Hub update streams a Deck card snapshot over agents.updated.
     let host_b = Uuid::new_v4();
     let epoch_b = Uuid::new_v4();
-    let run_b = Uuid::new_v4();
-    let key_b = HubAgentKey {
+    let term_b = Uuid::new_v4();
+    let term_b_key = HubTerminalKey {
         host_id: host_b,
         epoch: epoch_b,
-        agent_run_id: run_b,
+        pane_id: Uuid::new_v4(),
     };
     hub_handle.upsert_host_snapshot(
         host_b,
@@ -336,29 +339,31 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         HostSnapshot {
             epoch: epoch_b,
             sequence: 1,
-            agents: BTreeMap::from([(
-                key_b,
-                HubAgentRecord {
-                    key: key_b,
-                    terminal_id: Uuid::new_v4(),
+            attention: BTreeMap::new(),
+            terminals: BTreeMap::from([(
+                term_b_key,
+                HubTerminalRecord {
+                    key: term_b_key,
+                    terminal_id: Some(term_b),
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
-                    pane_id: Uuid::new_v4(),
-                    provider: 2,
-                    provider_id: Some("codex".to_owned()),
-                    badge: 4,
-                    pending_requests: 0,
-                    unverified_requests: 0,
-                    terminal_available: true,
-                    session_title: Some("Codex".to_owned()),
-                    program_status: None,
+                    pane_title: Some("Codex".to_owned()),
+                    is_live: true,
+                    program_status: Some(ProgramStatus {
+                        phase: ProgramPhase::Working as i32,
+                        app: "codex".into(),
+                        osc_7501: true,
+                        ..Default::default()
+                    }),
                     program_resume: None,
-                    last_observed_unix_ms: Some(1_000_100),
+                    reported_directory: None,
+                    execution_context: None,
+                    user_vars: Vec::new(),
+                    program_observed_unix_ms: Some(1_000_100),
                     response_observed_unix_ms: None,
+                    response_pending: false,
                 },
             )]),
-            attention: BTreeMap::new(),
-            terminals: BTreeMap::new(),
         },
     );
 
@@ -381,8 +386,8 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     // Clean shutdown.
     let _ = hub_handle;
-    let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-    supervisor.stop_plugin("corvid.ai-agents");
+    let _ = ext_handle.retire_plugin("corvid.ai-agents");
+    supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
     drop(supervisor);
     drop(consumer);
     drop(ext_stop_tx);
@@ -473,7 +478,6 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         HostSnapshot {
             epoch: epoch_1,
             sequence: 1,
-            agents: BTreeMap::new(),
             attention: BTreeMap::new(),
             terminals: BTreeMap::from([
                 (
@@ -507,6 +511,9 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                         }),
                         execution_context: None,
                         user_vars: Vec::new(),
+                        program_observed_unix_ms: None,
+                        response_observed_unix_ms: None,
+                        response_pending: false,
                     },
                 ),
                 (
@@ -543,6 +550,9 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                                 value: "ses_e2e_codex".into(),
                             },
                         ],
+                        program_observed_unix_ms: None,
+                        response_observed_unix_ms: None,
+                        response_pending: false,
                     },
                 ),
             ]),
@@ -619,8 +629,8 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                 .any(|s| s.pane_id == pane_user_var && s.session_id == "ses_e2e_codex")
         );
 
-        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-        supervisor.stop_plugin("corvid.ai-agents");
+        let _ = ext_handle.retire_plugin("corvid.ai-agents");
+        supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
         drop(supervisor);
         drop(consumer);
         drop(ext_stop_tx);
@@ -635,7 +645,6 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         HostSnapshot {
             epoch: epoch_2,
             sequence: 2,
-            agents: BTreeMap::new(),
             attention: BTreeMap::new(),
             terminals: BTreeMap::new(),
         },
@@ -736,8 +745,8 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].pane_id, pane_user_var);
 
-        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-        supervisor.stop_plugin("corvid.ai-agents");
+        let _ = ext_handle.retire_plugin("corvid.ai-agents");
+        supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
         drop(supervisor);
         drop(consumer);
         drop(ext_stop_tx);

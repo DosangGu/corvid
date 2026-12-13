@@ -556,9 +556,6 @@ fn choices(
             if keymap.close {
                 commands.push(("End workspace…".into(), Choice::EndWorkspace));
             }
-            if keymap.pairing {
-                commands.push(("Pair external controller".into(), Choice::Command(b'r')));
-            }
             if keymap.disconnect {
                 commands.push(("Disconnect other clients".into(), Choice::Command(b'D')));
             }
@@ -781,14 +778,12 @@ mod tests {
                 label: "Claude Code".into(),
                 detail: Some("claude".into()),
                 argv: vec!["claude".into()],
-                provider_id: "claude".into(),
             },
             PluginLauncherItemState {
                 id: "aider".into(),
                 label: "Aider".into(),
                 detail: Some("aider --yes".into()),
                 argv: vec!["aider".into(), "--yes".into()],
-                provider_id: String::new(),
             },
         ];
 

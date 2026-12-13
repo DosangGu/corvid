@@ -3,24 +3,19 @@ use std::time::{Duration, Instant};
 use crate::runtime::executor::time::timeout;
 use crate::runtime::platform::{FrameWriter, Stream, WriteHalf};
 use anyhow::Result;
-use corvid_async::{Semaphore, SemaphoreGuard, mpsc, oneshot};
+use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::RESPONSE_NOTIFICATION_CAPABILITY;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab, TabMoved,
+    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, Pong, ReorderTab, TabMoved,
     TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
-    WorkspaceClientsDisconnected, WorkspaceRestored, WriterClaimed,
+    WorkspaceClientsDisconnected, WorkspaceRestored,
 };
 use corvid_protocol::{
-    ADAPTIVE_VIEWPORT_CAPABILITY, CLAIM_WORKSPACE_CAPABILITY, CLIPBOARD_WRITE_CAPABILITY,
-    CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY,
-    DEFAULT_SHELL_CAPABILITY, LEGACY_DEFAULT_LAUNCH_CAPABILITY, MOVE_TAB_CAPABILITY,
-    PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session,
-    TERMINAL_HISTORY_CAPABILITY, WRITER_RESUME_CAPABILITY,
+    CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT,
+    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, MOVE_TAB_CAPABILITY, PANE_PREVIEW_CAPABILITY,
+    PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session, TERMINAL_HISTORY_CAPABILITY,
+    WRITER_RESUME_CAPABILITY,
 };
 use uuid::Uuid;
 
@@ -29,33 +24,25 @@ use crate::server::control::handshake;
 use crate::server::incoming::Incoming;
 use crate::sync::projection::selection;
 use crate::terminal::{Action, Event};
-use crate::workspaces::{
-    Active, AttachFailure, Closed, Destination, FocusDispatch, FocusRecovery, Workspaces,
-};
+use crate::workspaces::{Active, AttachFailure, Closed, Destination, FocusRecovery, Workspaces};
 
 const CAPABILITIES: &[&str] = &[
-    corvid_protocol::RESTORE_AGENTS_CAPABILITY,
     corvid_protocol::ATTACH_RECOVERY_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     corvid_protocol::VIEW_TITLES_CAPABILITY,
     "attach.v1",
-    corvid_protocol::PANE_WRITERS_CAPABILITY,
     corvid_protocol::SESSION_CLIENTS_CAPABILITY,
     WRITER_RESUME_CAPABILITY,
     corvid_protocol::GRACEFUL_DETACH_CAPABILITY,
     corvid_protocol::PARK_TERMINAL_CAPABILITY,
-    corvid_protocol::ATTACH_AGENT_CAPABILITY,
     corvid_protocol::RESUME_ATTACH_CAPABILITY,
     "render.v1",
     "ping.v1",
     "paste.v1",
     "tabs.v1",
     "select_view.v1",
-    CLAIM_WORKSPACE_CAPABILITY,
     CREATE_VIEW_CAPABILITY,
-    corvid_protocol::CREATE_VIEW_AGENT_CAPABILITY,
     corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
-    corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY,
     CLOSE_VIEW_CAPABILITY,
     PANE_PREVIEW_CAPABILITY,
     corvid_protocol::TAB_PREVIEW_CAPABILITY,
@@ -64,24 +51,14 @@ const CAPABILITIES: &[&str] = &[
     CLIPBOARD_WRITE_CAPABILITY,
     MOVE_TAB_CAPABILITY,
     corvid_protocol::REORDER_TAB_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    PAIR_CAPABILITY,
     STATUS_BAR_CAPABILITY,
     corvid_protocol::WORKSPACE_UI_CAPABILITY,
-    ADAPTIVE_VIEWPORT_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    RESPONSE_NOTIFICATION_CAPABILITY,
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
     corvid_protocol::KITTY_DND_CAPABILITY,
     corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
-    LEGACY_DEFAULT_LAUNCH_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    "agent_launch.v1",
-    #[cfg(windows)]
-    corvid_protocol::PROCESS_AGENT_LAUNCH_CAPABILITY,
 ];
 
 mod pane_stream;
@@ -208,7 +185,6 @@ async fn serve_attachment(
     parked: ParkedTerminal,
 ) -> Result<ParkedTerminal> {
     let client = Uuid::new_v4();
-    let (focus_tx, focuses) = mpsc::channel(1);
     let (disconnect, disconnected) = oneshot::channel();
     let target = match session.validate_request(&request) {
         Ok(Body::Attach(attach)) => {
@@ -225,9 +201,7 @@ async fn serve_attachment(
     };
     let (active, pane_stream_enabled) = match target {
         Ok((target, pane_stream_enabled)) => {
-            let active = workspaces
-                .attach(client, target, focus_tx, Some(disconnect))
-                .await;
+            let active = workspaces.attach(client, target, Some(disconnect)).await;
             (active, pane_stream_enabled)
         }
         Err(error) => (Err(error.into()), false),
@@ -254,7 +228,6 @@ async fn serve_attachment(
         active,
         workspaces,
         ClientEvents {
-            focuses,
             disconnected,
             pane_stream_enabled,
         },
@@ -278,7 +251,6 @@ async fn serve_active(
         client_id: route.client_id.to_string(),
         connection_generation: route.connection_generation,
         route_token: Some(wire_route(route)),
-        writer_leases: vec![active.location.workspace.to_string()],
         selection: Some(selection(active.location)),
         writer_resume_token: active.resume_token.map(|token| token.as_bytes().to_vec()),
     };
@@ -314,7 +286,6 @@ struct TuiConnection<'a> {
 }
 
 struct ClientEvents {
-    focuses: mpsc::Receiver<FocusDispatch>,
     disconnected: oneshot::Receiver<()>,
     pane_stream_enabled: bool,
 }
@@ -337,10 +308,6 @@ impl TuiConnection<'_> {
                 request = incoming.requests.recv() => {
                     let Some(request) = request else { return Ok(None) };
                     if self.request(request?).await? { return Ok(self.parked) }
-                }
-                command = self.client_events.focuses.recv() => {
-                    let Some(command) = command else { return Ok(None) };
-                    if self.focus(command).await? { return Ok(None) }
                 }
                 ready = self.pane_stream.next_ready() => {
                     if let Some((pane_id, handle, version)) = ready {
@@ -386,7 +353,6 @@ impl TuiConnection<'_> {
                 self.send(request.request_id, body).await?;
                 return Ok(true);
             }
-            Body::IssuePairingCode(_) => self.pair(request.request_id).await?,
             Body::SelectView(view) => {
                 let destination = exact_destination(view, self.active.route.view_revision);
                 match destination {
@@ -405,7 +371,6 @@ impl TuiConnection<'_> {
                     view.expected_view_revision,
                     self.active.route.view_revision,
                 ) {
-                    Ok(()) if view.pane => Err(invalid("pane titles follow the terminal")),
                     Ok(()) => {
                         self.workspaces
                             .rename_tab(&self.active, view.name.clone())
@@ -468,9 +433,9 @@ impl TuiConnection<'_> {
                     Err(fault) => self.fault(request.request_id, fault).await?,
                 }
             }
-            Body::FocusViewAgent(agent) => {
+            Body::FocusViewTerminal(target) => {
                 return self
-                    .focus_own_agent(agent, request.request_id.clone())
+                    .focus_own_terminal(target, request.request_id.clone())
                     .await;
             }
             Body::SetPreviewTab(preview) => {
@@ -493,27 +458,6 @@ impl TuiConnection<'_> {
                     self.active.route.view_revision,
                 ) {
                     Ok(()) => self.disconnect_others(request.request_id).await?,
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
-            }
-            Body::ClaimWorkspaceWriter(claim) => {
-                let workspace = parse_id(&claim.workspace_id);
-                let result = match workspace {
-                    Ok(workspace) => {
-                        self.workspaces
-                            .claim(client, workspace, self.active.viewport.content())
-                            .await
-                    }
-                    Err(fault) => Err(fault),
-                };
-                match result {
-                    Ok(generation) => {
-                        let reply = Body::WriterClaimed(WriterClaimed {
-                            workspace_id: claim.workspace_id.clone(),
-                            generation,
-                        });
-                        self.send(request.request_id, reply).await?
-                    }
                     Err(fault) => self.fault(request.request_id, fault).await?,
                 }
             }
@@ -635,7 +579,7 @@ impl TuiConnection<'_> {
                 self.active.viewport.outer = viewport;
                 self.active.viewport.cell_width_px = cell_width_px;
                 self.active.viewport.cell_height_px = cell_height_px;
-                self.workspaces.resize_hidden(&self.active).await;
+                self.workspaces.record_view(&self.active).await;
                 self.view_changed(None, false).await?;
             }
             Event::Exited {
@@ -701,7 +645,6 @@ impl TuiConnection<'_> {
                     Err(fault) => self.fault(None, fault).await?,
                 }
             }
-            Event::PairController => self.pair(None).await?,
             Event::DisconnectOthers => self.disconnect_others(None).await?,
         }
         Ok(false)
@@ -722,64 +665,25 @@ impl TuiConnection<'_> {
         }
     }
 
-    async fn pair(&mut self, id: Option<String>) -> Result<()> {
-        let route = self.active.route;
-        match self
-            .workspaces
-            .issue_pairing_code(route.client_id, route.connection_generation)
-            .await
-        {
-            Ok(code) => self.send(id, Body::PairingCode(code)).await,
-            Err(fault) => self.fault(id, fault).await,
-        }
-    }
-
-    async fn focus(&mut self, command: FocusDispatch) -> Result<bool> {
-        match self.workspaces.focus(&self.active, &command).await {
-            Ok(focused) => {
-                let changed = focused.active.is_some();
-                if let Some(active) = focused.active {
-                    self.active = active;
-                }
-                command.complete(Ok(focused.reply));
-                if changed {
-                    self.view_changed(None, false).await?;
-                }
-            }
-            Err(rejected) => {
-                command.complete(Err(rejected.fault));
-                match rejected.recovery {
-                    FocusRecovery::Unchanged => {}
-                    FocusRecovery::Restored(route) => {
-                        self.active.route = route;
-                        self.view_changed(None, false).await?;
-                    }
-                    FocusRecovery::Lost => return Ok(true),
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    async fn focus_own_agent(
+    async fn focus_own_terminal(
         &mut self,
-        agent: &FocusViewAgent,
+        target: &FocusViewTerminal,
         request_id: Option<String>,
     ) -> Result<bool> {
         let target = (|| {
             require_view(
-                agent.expected_view_revision,
+                target.expected_view_revision,
                 self.active.route.view_revision,
             )?;
-            let run = parse_id(&agent.agent_run_id)?;
-            let view = agent
+            let terminal = parse_id(&target.terminal_id)?;
+            let view = target
                 .expected_location
                 .as_ref()
-                .ok_or_else(|| invalid("missing agent location"))?;
+                .ok_or_else(|| invalid("missing terminal location"))?;
             let location = parse_selection(view)?;
-            Ok((run, location))
+            Ok((terminal, location))
         })();
-        let (run, location) = match target {
+        let (terminal, location) = match target {
             Ok(target) => target,
             Err(fault) => {
                 self.fault(request_id, fault).await?;
@@ -788,7 +692,7 @@ impl TuiConnection<'_> {
         };
         match self
             .workspaces
-            .focus_own_agent(&self.active, run, location)
+            .focus_own_terminal(&self.active, terminal, location)
             .await
         {
             Ok(focused) => {

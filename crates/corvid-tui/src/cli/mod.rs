@@ -1,4 +1,3 @@
-pub(crate) mod companion;
 pub(crate) mod directory_picker;
 pub(crate) mod hub;
 pub(crate) mod plugin;
@@ -123,20 +122,16 @@ pub(crate) enum PlatformCommand {
     Attach {
         #[command(flatten)]
         common: CommonAttachArgs,
-        /// Explicitly claim an additional unowned workspace for this TUI.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, value_name = "WORKSPACE_ID", conflicts_with = "take_over")]
-        claim_workspace: Vec<Uuid>,
         /// Move a hidden live tab from the attached workspace.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(
             long,
             value_name = "TAB_ID",
-            requires_all = ["to_workspace", "claim_workspace"],
+            requires = "to_workspace",
             conflicts_with_all = ["new", "take_over", "new_workspace", "new_tab", "argv"]
         )]
         move_tab: Option<Uuid>,
-        /// Destination for --move-tab. Claim it with --claim-workspace.
+        /// Destination for --move-tab.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, value_name = "WORKSPACE_ID", requires = "move_tab")]
         to_workspace: Option<Uuid>,
@@ -159,7 +154,7 @@ pub(crate) enum PlatformCommand {
     /// Relay the interactive writer protocol over a non-PTY SSH connection.
     #[command(hide = true)]
     TerminalRelay,
-    /// Manage an explicit controller registration or acknowledge an alert.
+    /// Acknowledge a terminal alert on an existing daemon.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Controller {
         #[arg(long)]
@@ -188,10 +183,7 @@ pub(crate) enum ControlRequest {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Workspaces,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Agents,
-    /// Show recorded runs and requests from earlier daemon epochs.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    History,
+    Terminals,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Attention,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -205,28 +197,11 @@ pub(crate) enum ControlRequest {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Subcommand)]
 pub(crate) enum ControllerAction {
-    /// Read the attached TUI's single-use pairing code from stdin.
-    Pair,
-    Unpair {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-    },
     Ack {
         #[arg(long)]
-        run_id: Uuid,
+        terminal_id: Uuid,
         #[arg(long)]
         attention_id: Uuid,
-    },
-    /// Select the exact managed agent in an existing registered client.
-    Focus {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-        #[arg(long)]
-        run_id: Uuid,
     },
 }
 
@@ -335,8 +310,6 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
         PlatformCommand::Attach {
             mut common,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            claim_workspace,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             move_tab,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             to_workspace,
@@ -366,7 +339,6 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
                 let mut options = common.into_attach_options(workspace, workspace_directory);
                 options.restore_cwd = restore_cwd;
                 options.escape_delay = Duration::from_millis(escape_delay_ms);
-                options.claim_workspaces = claim_workspace;
                 options.move_tab = move_tab.zip(to_workspace);
                 options
             };

@@ -2,28 +2,26 @@ use std::time::Duration;
 
 use crate::runtime::executor::Instant;
 use crate::runtime::executor::time::{sleep_until, timeout};
+use crate::runtime::identity::Identity;
 use crate::runtime::platform::{FrameReader, FrameWriter, ReadHalf, Stream, WriteHalf};
+use crate::server::incoming::Incoming;
+use crate::sync::metadata::{MetadataView, Recovery, SaveState};
+use crate::sync::snapshot::{self, LiveWatch};
+use crate::workspaces::{ControllerCommand, Workspaces};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::{ACK_CAPABILITY, FOCUS_CAPABILITY, PAIR_CAPABILITY};
-use corvid_protocol::snapshot::{HISTORY_CAPABILITY, SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
+use corvid_protocol::controller::ACK_CAPABILITY;
+use corvid_protocol::snapshot::{SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     ConnectionStatus, Envelope, HostInfo, LayoutRecovery, PersistenceState, Pong, TabInfo,
     WorkspaceInfo, WorkspaceList,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_REGISTRY_CAPABILITY, PeerRole, ProtocolFault, Session,
-    WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
+    CAPABILITY_QUERY, COMMAND_TIMEOUT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, WORKSPACE_MEDIATION_CAPABILITY,
+    accept_hello_with_compatibility,
 };
-use prost::Message;
-
-use crate::runtime::identity::Identity;
-use crate::server::incoming::Incoming;
-use crate::sync::metadata::{MetadataView, Recovery, SaveState};
-use crate::sync::snapshot::{self, LiveWatch};
-use crate::workspaces::{ControllerCommand, Workspaces};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPABILITIES: &[&str] = &[
@@ -32,20 +30,13 @@ const CAPABILITIES: &[&str] = &[
     "ping.v1",
     "connection_status.v1",
     "list.v1",
-    "list_agents.v1",
     "list_clients.v1",
     SNAPSHOT_CAPABILITY,
     WATCH_CAPABILITY,
-    HISTORY_CAPABILITY,
-    PROVIDER_REGISTRY_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    PAIR_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     ACK_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    FOCUS_CAPABILITY,
 ];
 
 pub(crate) async fn serve(
@@ -85,9 +76,9 @@ struct Control<'a> {
 impl Control<'_> {
     async fn run(mut self, mut reader: FrameReader<ReadHalf>) -> Result<()> {
         while let Some(request) = timeout(IDLE_TIMEOUT, reader.next_envelope()).await?? {
-            let (watch, include_history) = match self.session.validate_request(&request) {
-                Ok(Body::GetSnapshot(options)) => (false, options.include_history),
-                Ok(Body::SnapshotWatch(options)) => (true, options.include_history),
+            let watch = match self.session.validate_request(&request) {
+                Ok(Body::GetSnapshot(_)) => false,
+                Ok(Body::SnapshotWatch(_)) => true,
                 _ => {
                     self.respond(request).await?;
                     continue;
@@ -95,10 +86,8 @@ impl Control<'_> {
             };
             match self.workspaces.snapshot(watch).await {
                 Ok(capture) => {
-                    let history = include_history.then(|| self.metadata.history());
                     let live = snapshot::transfer(
                         capture,
-                        history,
                         request.request_id,
                         &self.session,
                         &mut self.writer,
@@ -132,17 +121,13 @@ impl Control<'_> {
                 Body::ConnectionStatus(status(self.metadata, self.workspaces).await)
             }
             Ok(Body::ListWorkspaces(_)) => Body::WorkspaceList(inventory(self.metadata)),
-            Ok(Body::ListAgents(_)) => Body::AgentList(self.workspaces.agents().await),
             Ok(Body::ListClients(_)) => Body::ClientList(self.workspaces.clients().await),
-            Ok(
-                body @ (Body::RegisterClientBinding(_)
-                | Body::UnregisterClientBinding(_)
-                | Body::AcknowledgeAttention(_)
-                | Body::FocusAgent(_)),
-            ) => match self.controller(&request, body).await {
-                Ok(body) => body,
-                Err(fault) => Body::Error(fault.into_wire()),
-            },
+            Ok(body @ Body::AcknowledgeAttention(_)) => {
+                match self.controller(&request, body).await {
+                    Ok(body) => body,
+                    Err(fault) => Body::Error(fault.into_wire()),
+                }
+            }
             Ok(Body::WorkspaceReadFileRequest(req)) => {
                 if !self.mediation_negotiated {
                     Body::Error(
@@ -246,11 +231,7 @@ impl Control<'_> {
     }
 
     async fn reply(&mut self, request_id: Option<String>, body: Body) -> Result<()> {
-        let mut reply = self.session.envelope(request_id, body);
-        if matches!(&reply.body, Some(Body::AgentList(_))) && reply.encoded_len() >= CONTROL_LIMIT {
-            let fault = ProtocolFault::new("InventoryTooLarge", "read agents from a snapshot");
-            reply.body = Some(Body::Error(fault.into_wire()));
-        }
+        let reply = self.session.envelope(request_id, body);
         timeout(COMMAND_TIMEOUT, self.writer.envelope(&reply)).await??;
         Ok(())
     }
@@ -434,13 +415,10 @@ async fn handshake_inner(
 ) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
     let (read, write) = crate::runtime::platform::split(stream);
     let (input, output) = match role {
-        PeerRole::Control
-        | PeerRole::Presentation
-        | PeerRole::Upgrade
-        | PeerRole::Hub
-        | PeerRole::Extension => (FrameRole::StructuredOnly, FrameRole::StructuredOnly),
+        PeerRole::Control | PeerRole::Upgrade | PeerRole::Hub | PeerRole::Extension => {
+            (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
+        }
         PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),
-        PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
     };
     let mut writer = FrameWriter::start(write, output).await?;
     let mut reader = FrameReader::start(read, input).await?;
@@ -449,14 +427,12 @@ async fn handshake_inner(
         .await?
         .context("missing control Hello")?;
     let mediation_requested = requests_workspace_mediation(&request);
-    let profiles = &[];
     match accept_hello_with_compatibility(
         &request,
         role,
         &identity.host_id,
         &identity.epoch,
         capabilities,
-        profiles,
         Some(env!("CARGO_PKG_VERSION")),
         Some(MIN_COMPATIBLE_CLIENT_VERSION),
     ) {

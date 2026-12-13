@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{
-    AgentRestoreMode, PaneRestoreResult, PaneRestoreStatus, ProgramResumeInfo, RestoreWorkspace,
+    PaneRestoreResult, PaneRestoreStatus, ProgramResumeInfo, RestoreWorkspace, SessionRestoreMode,
     WorkspaceRestored,
 };
 use futures_util::future::join_all;
@@ -50,8 +50,8 @@ impl Workspaces {
             .as_deref()
             .map(|id| parse_id(id).ok_or_else(invalid))
             .transpose()?;
-        let mode = AgentRestoreMode::try_from(request.mode).map_err(|_| invalid())?;
-        if mode == AgentRestoreMode::Unspecified {
+        let mode = SessionRestoreMode::try_from(request.mode).map_err(|_| invalid())?;
+        if mode == SessionRestoreMode::Unspecified {
             return Err(invalid());
         }
         let request_id = request_id.to_owned();
@@ -77,15 +77,15 @@ impl Workspaces {
                     .is_some_and(|attempt| attempt.request == request_id);
                 let start = !duplicate
                     && match mode {
-                        AgentRestoreMode::Resume => status == PaneRestoreStatus::Available,
-                        AgentRestoreMode::Retry => matches!(
+                        SessionRestoreMode::Resume => status == PaneRestoreStatus::Available,
+                        SessionRestoreMode::Retry => matches!(
                             status,
                             PaneRestoreStatus::Available | PaneRestoreStatus::Failed
                         ),
                         _ => false,
                     };
                 if start {
-                    if mode == AgentRestoreMode::Retry {
+                    if mode == SessionRestoreMode::Retry {
                         registry.metadata.clear_auto_restore_guard(location.pane);
                     }
                     let resume_info = result.resume_info.clone();
@@ -526,7 +526,6 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
-    use corvid_core::agent::ProviderId;
     use corvid_core::layout::Layout;
     use corvid_protocol::wire::UserVar;
 
@@ -560,7 +559,6 @@ mod tests {
             cwd_required: true,
             owner_uid: None,
             reported_unix_secs: 1_795_543_200,
-            provider_id: Some(ProviderId::parse("claude").unwrap()),
         };
         let (launch, cwd_required) = prepare_program_resume_launch(&valid).unwrap();
         assert!(cwd_required);
@@ -644,19 +642,6 @@ mod tests {
         assert!(metadata.pane_resume_summaries().is_empty());
 
         let snap = workspaces.snapshot(false).await.unwrap();
-        let agent_info = snap
-            .entities
-            .iter()
-            .find_map(|entity| match entity.body.as_ref() {
-                Some(EntityBody::Agent(agent)) => agent.summary.clone(),
-                _ => None,
-            })
-            .expect("AgentState snapshot entry");
-        assert_eq!(
-            agent_info.provider_session_id.as_deref(),
-            Some("ses_7501_obs")
-        );
-
         let term_state = snap
             .entities
             .iter()
@@ -783,7 +768,7 @@ mod tests {
             let p1 = layout.primary().unwrap();
             let p2 = layout.split_pane(p1, corvid_core::layout::Axis::Vertical)?;
             let p3 = layout.split_pane(p2, corvid_core::layout::Axis::Vertical)?;
-            metadata.update(Some(Arc::new(layout)), std::iter::empty());
+            metadata.update(Arc::new(layout));
 
             let my_uid = nix::unistd::geteuid().as_raw();
             metadata.observe_program_resume(
@@ -798,7 +783,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             metadata.observe_program_resume(
@@ -809,7 +793,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             metadata.observe_program_resume(
@@ -820,7 +803,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid.wrapping_add(1)),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
@@ -845,7 +827,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: None,
-                    mode: AgentRestoreMode::Inspect as i32,
+                    mode: SessionRestoreMode::Inspect as i32,
                 },
                 "inspect-7577",
             )
@@ -875,7 +857,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: None,
-                    mode: AgentRestoreMode::Resume as i32,
+                    mode: SessionRestoreMode::Resume as i32,
                 },
                 "resume-7577",
             )
@@ -887,7 +869,7 @@ mod tests {
                     &RestoreWorkspace {
                         workspace_id: ws_id.to_string(),
                         pane_id: None,
-                        mode: AgentRestoreMode::Inspect as i32,
+                        mode: SessionRestoreMode::Inspect as i32,
                     },
                     "poll-7577",
                 )
@@ -931,7 +913,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: Some(ok_pane.to_string()),
-                    mode: AgentRestoreMode::Resume as i32,
+                    mode: SessionRestoreMode::Resume as i32,
                 },
                 "resume-7577-again",
             )
@@ -946,7 +928,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: Some(missing_cwd_pane.to_string()),
-                    mode: AgentRestoreMode::Retry as i32,
+                    mode: SessionRestoreMode::Retry as i32,
                 },
                 "retry-7577",
             )
@@ -957,7 +939,7 @@ mod tests {
                     &RestoreWorkspace {
                         workspace_id: ws_id.to_string(),
                         pane_id: Some(missing_cwd_pane.to_string()),
-                        mode: AgentRestoreMode::Inspect as i32,
+                        mode: SessionRestoreMode::Inspect as i32,
                     },
                     "poll-retry-7577",
                 )
@@ -1041,7 +1023,6 @@ mod tests {
             let (mut view, metadata, store_task) = metadata::start(directory, lock)?;
             let workspaces = Workspaces::new(metadata.clone());
 
-            let (focus_tx, _focus_rx) = corvid_async::mpsc::channel(1);
             let active = workspaces
                 .attach(
                     Uuid::new_v4(),
@@ -1053,10 +1034,7 @@ mod tests {
                         workspace_directory: None,
                         fallback_directory: Some(work_dir.clone()),
                         new_tab: None,
-                        keymap: crate::workspaces::Keymap {
-                            pane_writer: true,
-                            ..Default::default()
-                        },
+                        keymap: crate::workspaces::Keymap::default(),
                         viewport: crate::workspaces::TuiViewport {
                             outer: Viewport::new(80, 24).unwrap(),
                             status_bar: false,
@@ -1072,12 +1050,11 @@ mod tests {
                         take_over: false,
                         expected_terminal: None,
                         resume_token: None,
-                        agent_run: None,
+                        terminal_id: None,
                         issue_resume_token: false,
                         offer_recovery: false,
                         terminal_colors: None,
                     },
-                    focus_tx,
                     None,
                 )
                 .await
@@ -1205,7 +1182,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: Some(pane_id.to_string()),
-                    mode: AgentRestoreMode::Resume as i32,
+                    mode: SessionRestoreMode::Resume as i32,
                 },
                 "resume-live-pty",
             )
@@ -1295,7 +1272,7 @@ mod tests {
             let (mut view, metadata, store_task) = metadata::start(directory, lock)?;
             let layout = Layout::empty_terminal();
             let loc = layout.primary().unwrap();
-            metadata.update(Some(Arc::new(layout)), std::iter::empty());
+            metadata.update(Arc::new(layout));
             metadata.observe_program_resume(
                 loc,
                 Some(SavedProgramResume {
@@ -1304,7 +1281,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(nix::unistd::geteuid().as_raw()),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
@@ -1365,15 +1341,13 @@ mod tests {
             }
 
             let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir.clone());
-            let mut client = endpoint
-                .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
-                .await?;
+            let mut client = endpoint.interactive(Vec::new()).await?;
             let inspected = loop {
                 let reply = client
                     .restore_workspace(RestoreWorkspace {
                         workspace_id: ws_id.to_string(),
                         pane_id: Some(pane_id.to_string()),
-                        mode: AgentRestoreMode::Inspect as i32,
+                        mode: SessionRestoreMode::Inspect as i32,
                     })
                     .await?;
                 if reply.panes[0].status() == PaneRestoreStatus::Failed {
@@ -1397,7 +1371,7 @@ mod tests {
                 .restore_workspace(RestoreWorkspace {
                     workspace_id: ws_id.to_string(),
                     pane_id: Some(pane_id.to_string()),
-                    mode: AgentRestoreMode::Retry as i32,
+                    mode: SessionRestoreMode::Retry as i32,
                 })
                 .await?;
             while std::fs::read_to_string(&counter_file)?.lines().count() < 3 {
@@ -1437,7 +1411,7 @@ mod tests {
         let (view, metadata, store_task) = metadata::start(directory, lock)?;
         let layout = Layout::empty_terminal();
         let osc_pane = layout.primary().unwrap();
-        metadata.update(Some(Arc::new(layout)), std::iter::empty());
+        metadata.update(Arc::new(layout));
         metadata.observe_program_resume(
             osc_pane,
             Some(SavedProgramResume {
@@ -1446,7 +1420,6 @@ mod tests {
                 cwd_required: true,
                 owner_uid: Some(nix::unistd::geteuid().as_raw()),
                 reported_unix_secs: 1_795_543_200,
-                provider_id: None,
             }),
         );
 
@@ -1461,7 +1434,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: osc_pane.workspace.to_string(),
                     pane_id: None,
-                    mode: AgentRestoreMode::Inspect as i32,
+                    mode: SessionRestoreMode::Inspect as i32,
                 },
                 "inspect-off",
             )
@@ -1477,7 +1450,7 @@ mod tests {
                 &RestoreWorkspace {
                     workspace_id: osc_pane.workspace.to_string(),
                     pane_id: None,
-                    mode: AgentRestoreMode::Inspect as i32,
+                    mode: SessionRestoreMode::Inspect as i32,
                 },
                 "inspect-osc-only",
             )

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use corvid_async::io::{AsyncRead, AsyncWrite};
+use compio::io::util::Splittable;
 use corvid_async::mpsc;
 use corvid_async::time::{Instant, timeout};
 use corvid_protocol::snapshot::WATCH_CAPABILITY;
@@ -15,7 +15,7 @@ use corvid_protocol::wire::{
     Envelope, LayoutNodeState, Ping, SnapshotBegin, SnapshotChunk, SnapshotDelta, SnapshotEnd,
     SnapshotEntity, TabState, WatchReady, WorkspaceState,
 };
-use corvid_protocol::{FrameReader, FrameRole, FrameWriter, PeerRole, accept_hello};
+use corvid_protocol::{CompioFrameReader, CompioFrameWriter, FrameRole, PeerRole, accept_hello};
 use uuid::Uuid;
 
 use super::super::super::{Destination, session_runtime};
@@ -145,7 +145,7 @@ async fn serve(
 ) -> Result<()> {
     #[cfg(windows)]
     let mut listener = corvid_protocol::windows::DaemonPipe::Control
-        .bind(&corvid_protocol::windows::StateDirectory::create_all(path)?)?;
+        .bind_compio(&corvid_protocol::windows::StateDirectory::create_all(path)?)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let directory = corvid_protocol::unix::RuntimeDir::create_all(path)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -162,18 +162,22 @@ async fn serve(
         let stream = listener.accept().await?.context("rejected test peer")?;
         model.connections.fetch_add(1, Ordering::SeqCst);
         // Disconnects and identity rejection are expected fixture operations.
-        let _ = serve_watch(corvid_async::io::adapt(stream), &mut model, &mut updates).await;
+        let _ = serve_watch(stream, &mut model, &mut updates).await;
     }
 }
 
-async fn serve_watch(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+async fn serve_watch<S: Splittable>(
+    stream: S,
     model: &mut Model,
     updates: &mut mpsc::UnboundedReceiver<Update>,
-) -> Result<()> {
-    let (read, write) = corvid_async::io::split(stream);
-    let mut writer = FrameWriter::start(write, FrameRole::StructuredOnly).await?;
-    let mut reader = FrameReader::start(read, FrameRole::StructuredOnly).await?;
+) -> Result<()>
+where
+    S::ReadHalf: compio::io::AsyncRead,
+    S::WriteHalf: compio::io::AsyncWrite,
+{
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
     let greeting = reader.next_envelope().await?.context("missing hello")?;
     let (session, reply) = accept_hello(
         &greeting,

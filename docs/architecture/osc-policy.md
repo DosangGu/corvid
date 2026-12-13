@@ -1,7 +1,7 @@
 # Native Terminal OSC Policy & OSC 7577 (Program Resume Protocol)
 
 > See [Architecture Overview](overview.md) for state ownership, [Terminal Runtime](terminal-runtime.md) for VT/PTY bounds,
-> [Providers and Exact Focus](providers-and-focus.md) for `OscAgents`, and [Plugins & SDK](../guides/plugins.md) for Hub/ExtensionHost permissions.
+> [Providers and Exact Focus](providers-and-focus.md) for `TerminalAttentionTracker`, and [Plugins & SDK](../guides/plugins.md) for Hub/ExtensionHost permissions.
 
 ## 1. Core Architectural Policy
 
@@ -31,15 +31,15 @@ Every supported OSC sequence belongs to one of four trust tiers that define what
 | `OSC 8` | Hyperlinks | Tier 0 | Bounded URI/ID in VT engine | Cleared | Rendered frame / Desktop link clicks |
 | `OSC 7` | Working directory (`file://host/path`) | Tier 1 | 4 KiB; host/path validated; cross-checked against OS namespace | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |
 | `OSC 9;9` | ConEmu / Windows Terminal CWD | Tier 1 | 4 KiB; absolute path validated | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |
-| `OSC 9;4` | ConEmu progress indicator | Tier 1 | State `0..=4`, progress `0..=100`; fallback when `OSC 7501` inactive | Cleared (restores fallback eligibility) | `TerminalState.program_status`, `OscAgents`, `HubTerminalRecord.program_status` |
-| `OSC 9`, `OSC 777;notify`, `OSC 99` | Terminal notifications | Tier 1 | 4 KiB; sanitized & rate-limited; suppressed when `OSC 7501` active | Cleared | `terminal_notifications.v1`, `OscAgents` transient attention |
+| `OSC 9;4` | ConEmu progress indicator | Tier 1 | State `0..=4`, progress `0..=100`; fallback when `OSC 7501` inactive | Cleared (restores fallback eligibility) | `TerminalState.program_status`, `TerminalAttentionTracker`, `HubTerminalRecord.program_status` |
+| `OSC 9`, `OSC 777;notify`, `OSC 99` | Terminal notifications | Tier 1 | 4 KiB; sanitized & rate-limited; suppressed when `OSC 7501` active | Cleared | `terminal_notifications.v1`, `TerminalAttentionTracker` transient attention |
 | `OSC 133`, `OSC 633` | Shell integration & command boundaries | Tier 1 | Up to 256 anchors on primary screen; `633;P;Cwd` accepted; untrusted `633;E` & arbitrary `633;P` discarded | Cleared | `command_history.v1`, `reported_directory` |
 | `OSC 1337;SetUserVar` | Key/value user variables | Tier 1 | Bounded map; base64 value decoded & UTF-8 validated | Cleared | `TerminalState.user_vars`, `HubTerminalRecord.user_vars` (gated by `read.user_vars`); consumed by `corvid.ai-agents` for AI session hints |
 | `OSC 3008` | Execution context stack (SSH, container, sudo) | Tier 1 | Bounded context stack in `corvid-vt` | Cleared | `TerminalState.execution_context`, `HubTerminalRecord.execution_context`; suppresses nested-remote `OSC 7577` |
-| `OSC 7501` | Program Status Protocol | Tier 1 | 4 KiB; structured `state`, `kind`, `app`, `message`, `session` | Cleared | `TerminalState.program_status`, `OscAgents` (`provider_session_id` & `HistoricalRun`), `HubAgentRecord`, `HubTerminalRecord.program_status`; consumed by `corvid.ai-agents` for AI session tracking |
+| `OSC 7501` | Program Status Protocol | Tier 1 | 4 KiB; structured `state`, `kind`, `app`, `message`, `session` | Cleared | `TerminalState.program_status`, `TerminalAttentionTracker`, `HubTerminalRecord.program_status`, `HubAttentionRecord`; consumed by `corvid.ai-agents` for AI session tracking |
 | `OSC 52` | Clipboard write | Tier 2 | Up to 64 KiB decoded UTF-8; write-only (read disabled); active writer route + client policy | Transient | `clipboard_write.v1` interactive stream event |
 | `OSC 72` | Kitty drag-and-drop | Tier 2 | Registrations `t=a`/`t=A`; payload up to 16 MiB | Cleared | `kitty_dnd.v1` interactive stream events |
-| `OSC 7577` | Program Resume Protocol (rev 0.6) | Tier 3 | 4096 B raw payload; max 64 `argv` items; SHA-256 MAC + ±60 s monotonic `time` + same UID + non-root + non-remote | **Immune** (token & authenticated records survive `RIS`) | `TerminalState.program_resume`, `LayoutNodeState.resume_info`, `HubAgentRecord.program_resume`, `HubTerminalRecord.program_resume`, `state.json` `program_resumes` |
+| `OSC 7577` | Program Resume Protocol (rev 0.6) | Tier 3 | 4096 B raw payload; max 64 `argv` items; SHA-256 MAC + ±60 s monotonic `time` + same UID + non-root + non-remote | **Immune** (token & authenticated records survive `RIS`) | `TerminalState.program_resume`, `LayoutNodeState.resume_info`, `HubTerminalRecord.program_resume`, `state.json` `program_resumes` |
 
 ## 4. Plugin Surface & Permission Enforcement
 
@@ -50,7 +50,7 @@ Plugins consume normalized OSC state through `HubTopic::Terminals` and `ListHubT
   - `read.terminals`: Required for `ListHubTerminals` and `SubscribeHubEvents([HubTopic::Terminals])`.
   - `read.user_vars`: Required *in addition to* `read.terminals` to receive `OSC 1337;SetUserVar` entries. When a plugin holds `read.terminals` without `read.user_vars`, `ExtensionServer` strips `user_vars` from both query responses and replay/live `TerminalUpserted` event batches.
   - `storage.private`: Grants isolated per-plugin private key-value persistence on `ExtensionServer` without exposing filesystem paths outside the host store.
-  - `action.restore_session`: Allows a plugin (such as `corvid.ai-agents`) to ask Desktop to invoke `workspace.restore_agents.v1` for a `(workspace_id, pane_id?, mode)` without ever learning or supplying raw `argv`.
+  - `action.restore_session`: Allows a plugin (such as `corvid.ai-agents`) to ask Desktop to invoke `RestoreAgents` for a `(workspace_id, pane_id?, mode)` without ever learning or supplying raw `argv`.
 - **Bundled `corvid.ai-agents` service (`ai.sessions.v1`)**: Subscribes to `HubTopic::Terminals` with `read.terminals` + `read.user_vars` and uses `storage.private` to maintain AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar corvid_session_id` / `agent_session_id` / `corvid_provider_id`) and provider `resume_args` templates completely outside `corvidd`. Exposes `list_resumable_sessions` (combining native `OSC 7577` panes with verified `SavedSession` fallbacks), `list_saved_sessions`, `resolve_pane_resume`, `resolve_resume_spec`, and `forget_saved_session` so UI surfaces can inspect live and post-reboot sessions uniformly.
 - **Secret-free projection invariant**: Neither `Snapshot`, `corvid-hub`, nor `corvid-plugin-sdk` ever expose `OSC7577_TOKEN` or raw `OSC 7577` `argv` strings. Only the sanitized `ProgramResumeInfo` summary (`program` executable basename/display token, `cwd`, `reported_unix_secs`, `provider_id`, `arg_count`, `osc_7577`) crosses IPC boundaries.
 
@@ -80,7 +80,7 @@ Corvid implements the Program Resume Protocol (`OSC 7577`, rev 0.6) natively acr
 - **UID & process-tree ownership**: On Unix, `inspect_program_owner(pid)` verifies the emitting PID's UID matches the daemon's UID. When multiple PIDs report in one PTY, the daemon prefers the highest valid process-tree ancestor (or most recent report when unrelated). If `cwd` is omitted in the OSC report, the daemon falls back to OS process `cwd` inspection.
 - **Liveness sweep & clean exit**: A 1-second sweep checks owner PID liveness with a 2-second grace window so exec/wrapper handoffs do not drop valid records. A clean PTY exit (`ExitStatus::success()`) clears persisted `OSC 7577` state for that pane; an unplanned daemon crash or OS reboot leaves `state.json` intact for recovery.
 - **Priority & `clear=1` synchronization with plugins**:
-  - Native daemon recovery (`corvidd` `state.json`, startup auto-restore, and `workspace.restore_agents.v1`) relies exclusively on authenticated `OSC 7577` (`program_resumes[pane]`), keeping `corvid-daemon` program- and agent-agnostic. Legacy `state.json` files carrying a pre-migration `resumes` field load cleanly and ignore it.
+  - Native daemon recovery (`corvidd` `state.json`, startup auto-restore, and `RestoreAgents`) relies exclusively on authenticated `OSC 7577` (`program_resumes[pane]`), keeping `corvid-daemon` program- and agent-agnostic. Legacy `state.json` files carrying a pre-migration `resumes` field load cleanly and ignore it.
   - Inside `corvid.ai-agents`, authenticated `OSC 7577` (`program_resume.osc_7577 = true`) always takes precedence over plugin-tracked `SavedSession` metadata in both `list_resumable_sessions` and `resolve_pane_resume`, and observing a live `OSC 7577` `clear=1` transition clears the plugin-side `SavedSession` for that pane as well.
 
 ### 5.4 Persistence & Shell-Free Restoration
@@ -89,7 +89,7 @@ Corvid implements the Program Resume Protocol (`OSC 7577`, rev 0.6) natively acr
 - **Daemon startup auto-restore**: On unplanned daemon restart or OS reboot (whenever panes are empty after `handoff::recover`), `corvidd` automatically attempts to restore eligible empty panes with authenticated `OSC 7577` records in bounded concurrent batches (4 at a time):
   - **Policy control**: `CORVID_AUTO_RESTORE` accepts `osc7577` (default; `all`, `1`, `true`, `on` are accepted as backward-compatible aliases) or `off`; `corvid daemon --no-auto-restore` / `corvidd --no-auto-restore` disables startup auto-restore while keeping client on-demand recovery active.
   - **Crash-loop circuit breaker**: Before spawning any child process, the daemon flushes `auto_restore_guards` (`last_attempt_unix_secs`, `consecutive_attempts`) to `state.json`. If a pane is auto-restored more than 2 times within 60 seconds, automatic launch pauses with `AutoRestorePaused` until fresh session metadata arrives or the user triggers an explicit Retry (`corvid restore --retry` or Desktop **Retry**).
-- Restored via startup auto-restore or the existing interactive restore protocol (`workspace.restore_agents.v1` / `attach.recovery.v1`), `corvid restore`, Desktop empty-pane restore buttons, or plugin `action.restore_session`:
+- Restored via startup auto-restore or the existing interactive restore protocol (`RestoreAgents` / `attach.recovery.v1`), `corvid restore`, Desktop empty-pane restore buttons, or plugin `action.restore_session`:
   - Rejects mismatched `owner_uid` or root execution.
   - Enforces `cwd_required` (`need=cwd`): if the saved directory no longer exists, restoration fails cleanly with `ResumeDirectoryUnavailable` instead of falling back to another directory.
   - Executes `argv[0]` directly with `argv[1..]` **without invoking a shell** (`/bin/sh -c` is never used). Bare command names resolve via the user's probed shell `PATH` (`Launch.use_shell_env`) so arguments containing shell metacharacters are always passed literally.

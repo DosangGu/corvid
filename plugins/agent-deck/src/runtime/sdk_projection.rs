@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use corvid_ai_agents::intelligence::{AgentSnapshot, NormalizedAttention, NormalizedAvailability};
-use corvid_companion::{MAX_SLOTS, PRESENTATION_PAGE_SIZE};
-use corvid_plugin_sdk::{AgentBadge, AgentKey, AttentionReason, HostConnection, HostInfo};
-use corvid_presentation::ipc::Link;
-use corvid_presentation::model::Snapshot;
-use corvid_protocol::wire::{
-    AgentBadge as WireAgentBadge, AgentCollection, AgentProvider,
-    AttentionReason as WireAttentionReason, CompanionConnection, EvidenceConfidence,
-    LayoutRecovery, PresentationAttention, PresentationSlots, PresentedAttention, PresentedRun,
-    PresentedRunKey, PresentedSlot, RunAvailability,
+use corvid_agent_deck_ui::deck_core::model::{
+    ConnectionState, DeckAttention, DeckAttentionItem, DeckRun, DeckRunKey, DeckSlot, DeckSlots,
+    Link, MAX_SLOTS, PRESENTATION_PAGE_SIZE, RunAvailability, Snapshot,
 };
+use corvid_ai_agents::intelligence::{
+    AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
+};
+use corvid_plugin_sdk::{AttentionReason, HostConnection, HostInfo};
+use corvid_protocol::wire::AttentionReason as WireAttentionReason;
 use uuid::Uuid;
 
 use crate::runtime::catalog::Host;
@@ -19,7 +17,7 @@ use crate::runtime::catalog::Host;
 pub(crate) struct SdkProjection {
     pub hosts: BTreeMap<Uuid, Arc<Host>>,
     pub host_labels: BTreeMap<Uuid, String>,
-    pub attentions: Vec<(Uuid, PresentationAttention)>,
+    pub attentions: Vec<(Uuid, DeckAttention)>,
     pub pane_ids: HashMap<AgentKey, Uuid>,
 }
 
@@ -69,6 +67,15 @@ pub(crate) fn project_agent_snapshot(
     }
 }
 
+fn to_connection_state(connection: HostConnection) -> ConnectionState {
+    match connection {
+        HostConnection::Connecting => ConnectionState::Connecting,
+        HostConnection::Ready => ConnectionState::Ready,
+        HostConnection::Offline => ConnectionState::Offline,
+        HostConnection::Incompatible => ConnectionState::Incompatible,
+    }
+}
+
 fn project_host(
     host: &HostInfo,
     agents: &[corvid_ai_agents::intelligence::NormalizedAgent],
@@ -82,12 +89,7 @@ fn project_host(
         HostConnection::Offline => Link::Unavailable,
         HostConnection::Incompatible => Link::Incompatible,
     };
-    let connection = match host.connection {
-        HostConnection::Connecting => CompanionConnection::Connecting as i32,
-        HostConnection::Ready => CompanionConnection::Ready as i32,
-        HostConnection::Offline => CompanionConnection::Offline as i32,
-        HostConnection::Incompatible => CompanionConnection::Incompatible as i32,
-    };
+    let connection = to_connection_state(host.connection);
     let is_ready = host.connection == HostConnection::Ready && host.epoch.is_some();
     let control_generation = is_ready.then(|| sdk_generation.to_string());
     let controller_id = sdk_controller.to_string();
@@ -102,43 +104,37 @@ fn project_host(
 
     let mut slots = Vec::with_capacity(host_agents.len().min(MAX_SLOTS as usize));
     for (idx, agent) in host_agents.iter().take(MAX_SLOTS as usize).enumerate() {
-        slots.push(PresentedSlot {
+        slots.push(DeckSlot {
             slot_id: idx as u32 + 1,
             revision: 1,
             pinned: agent.pinned,
-            run: Some(to_presented_run(agent)),
+            run: Some(to_deck_run(agent)),
         });
     }
     if slots.is_empty() {
-        slots.push(PresentedSlot {
+        slots.push(DeckSlot {
             slot_id: 1,
             revision: 1,
             ..Default::default()
         });
     }
 
-    let overflow_runs: Vec<PresentedRun> = host_agents
+    let overflow_runs: Vec<DeckRun> = host_agents
         .iter()
         .skip(MAX_SLOTS as usize)
-        .map(|agent| to_presented_run(agent))
+        .map(|agent| to_deck_run(agent))
         .collect();
 
     let page_size = PRESENTATION_PAGE_SIZE as usize;
-    let base_slots = PresentationSlots {
+    let base_slots = DeckSlots {
         controller_id,
         connection,
-        issue_code: None,
         remote_epoch,
         remote_sequence,
         control_generation,
-        layout_recovery: LayoutRecovery::Normal as i32,
         slots,
         overflow: Vec::new(),
-        recent_ended: Vec::new(),
-        suppressed: Vec::new(),
-        bindings: Vec::new(),
         overflow_count,
-        suppressed_count: 0,
     };
 
     let mut pages = Vec::new();
@@ -148,8 +144,6 @@ fn project_host(
             host: host.host_id,
             page: 0,
             data: base_slots,
-            #[cfg(windows)]
-            can_pair_wezterm: false,
         }));
     } else {
         for (page_idx, chunk) in overflow_runs.chunks(page_size).enumerate() {
@@ -160,8 +154,6 @@ fn project_host(
                 host: host.host_id,
                 page: page_idx as u32,
                 data,
-                #[cfg(windows)]
-                can_pair_wezterm: false,
             }));
         }
     }
@@ -174,34 +166,26 @@ fn project_host_attention(
     attention: &[NormalizedAttention],
     sdk_controller: Uuid,
     sdk_generation: Uuid,
-) -> PresentationAttention {
-    let connection = match host.connection {
-        HostConnection::Connecting => CompanionConnection::Connecting as i32,
-        HostConnection::Ready => CompanionConnection::Ready as i32,
-        HostConnection::Offline => CompanionConnection::Offline as i32,
-        HostConnection::Incompatible => CompanionConnection::Incompatible as i32,
-    };
+) -> DeckAttention {
+    let connection = to_connection_state(host.connection);
     let is_ready = host.connection == HostConnection::Ready && host.epoch.is_some();
     let entries = attention
         .iter()
         .filter(|att| att.key.host_id == host.host_id)
-        .map(|att| PresentedAttention {
-            run: Some(PresentedRunKey {
+        .map(|att| DeckAttentionItem {
+            run: Some(DeckRunKey {
                 host_id: att.key.host_id.to_string(),
                 remote_epoch: att.key.epoch.to_string(),
-                agent_run_id: att.key.agent_run_id.to_string(),
+                terminal_id: att.key.terminal_id.to_string(),
             }),
             attention_id: att.key.attention_id.clone(),
-            reason: to_wire_attention_reason(att.reason) as i32,
+            reason: to_wire_attention_reason(att.reason),
             created_unix_ms: att.created_unix_ms,
-            provider: to_wire_provider(&att.provider_id) as i32,
             provider_id: Some(att.provider_id.clone()),
-            request_status: None,
-            request_kind: None,
             session_title: att.session_title.clone(),
         })
         .collect();
-    PresentationAttention {
+    DeckAttention {
         controller_id: sdk_controller.to_string(),
         connection,
         remote_epoch: host.epoch.map(|e| e.to_string()),
@@ -212,24 +196,21 @@ fn project_host_attention(
     }
 }
 
-fn to_presented_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> PresentedRun {
-    PresentedRun {
-        key: Some(PresentedRunKey {
+fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckRun {
+    DeckRun {
+        key: Some(DeckRunKey {
             host_id: agent.key.host_id.to_string(),
             remote_epoch: agent.key.epoch.to_string(),
-            agent_run_id: agent.key.agent_run_id.to_string(),
+            terminal_id: agent.key.terminal_id.to_string(),
         }),
         availability: match agent.availability {
-            NormalizedAvailability::Available => RunAvailability::Available as i32,
-            NormalizedAvailability::Historical => RunAvailability::Historical as i32,
-            NormalizedAvailability::Offline => RunAvailability::Offline as i32,
-            NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded as i32,
+            NormalizedAvailability::Available => RunAvailability::Available,
+            NormalizedAvailability::Historical => RunAvailability::Historical,
+            NormalizedAvailability::Offline => RunAvailability::Offline,
+            NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded,
         },
-        last_badge: to_wire_badge(agent.badge) as i32,
-        provider: to_wire_provider(&agent.provider_id) as i32,
+        last_badge: agent.badge,
         provider_id: Some(agent.provider_id.clone()),
-        confidence: EvidenceConfidence::Confirmed as i32,
-        collection: AgentCollection::Healthy as i32,
         pending_requests: agent.pending_requests,
         unverified_requests: agent.unverified_requests,
         unseen_attention: agent.unseen_attention,
@@ -238,19 +219,6 @@ fn to_presented_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> 
         last_observed_unix_ms: agent.last_observed_unix_ms,
         session_title: agent.session_title.clone(),
         ..Default::default()
-    }
-}
-
-fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
-    match badge {
-        AgentBadge::Unknown => WireAgentBadge::Unspecified,
-        AgentBadge::Ended => WireAgentBadge::Ended,
-        AgentBadge::NeedsInput => WireAgentBadge::NeedsInput,
-        AgentBadge::Working => WireAgentBadge::Working,
-        AgentBadge::Ready => WireAgentBadge::Ready,
-        AgentBadge::ResponseObserved => WireAgentBadge::ResponseObserved,
-        AgentBadge::Interrupted => WireAgentBadge::Interrupted,
-        AgentBadge::Error => WireAgentBadge::Error,
     }
 }
 
@@ -263,26 +231,17 @@ fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
     }
 }
 
-fn to_wire_provider(provider_id: &str) -> AgentProvider {
-    match provider_id.trim().to_ascii_lowercase().as_str() {
-        "claude" => AgentProvider::Claude,
-        "codex" => AgentProvider::Codex,
-        "antigravity" => AgentProvider::Antigravity,
-        _ => AgentProvider::Terminal,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_ai_agents::intelligence::NormalizedAgent;
+    use corvid_ai_agents::intelligence::{AgentBadge, NormalizedAgent};
 
     fn sample_agent(host_id: Uuid, epoch: Uuid, id: u128, pinned: bool) -> NormalizedAgent {
         NormalizedAgent {
             key: AgentKey {
                 host_id,
                 epoch,
-                agent_run_id: Uuid::from_u128(id),
+                terminal_id: Uuid::from_u128(id),
             },
             terminal_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
@@ -350,7 +309,7 @@ mod tests {
                 key: corvid_plugin_sdk::AttentionKey {
                     host_id: host_ready,
                     epoch: epoch_ready,
-                    agent_run_id: Uuid::from_u128(1),
+                    terminal_id: Uuid::from_u128(1),
                     attention_id: att_id.clone(),
                 },
                 reason: AttentionReason::Input,
@@ -386,7 +345,7 @@ mod tests {
             projected.pane_ids[&AgentKey {
                 host_id: host_ready,
                 epoch: epoch_ready,
-                agent_run_id: Uuid::from_u128(1),
+                terminal_id: Uuid::from_u128(1),
             }],
             Uuid::from_u128(1001)
         );

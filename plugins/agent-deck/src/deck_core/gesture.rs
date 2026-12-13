@@ -35,27 +35,25 @@ impl Gesture {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::Arc;
 
-    use corvid_presentation::model::Snapshot;
-    use corvid_protocol::wire::PresentedRunKey;
     use uuid::Uuid;
 
+    use super::*;
+    use crate::deck_core::model::{DeckRunKey, Snapshot};
+
     fn action(run: &str) -> FocusAction {
-        FocusAction::Desktop(
+        FocusAction(
             Arc::new(Snapshot {
                 link: Uuid::nil(),
                 host: Uuid::nil(),
                 page: 0,
                 data: Default::default(),
-                #[cfg(windows)]
-                can_pair_wezterm: false,
             }),
-            PresentedRunKey {
+            DeckRunKey {
                 host_id: "host".into(),
                 remote_epoch: "epoch".into(),
-                agent_run_id: run.into(),
+                terminal_id: run.into(),
             },
         )
     }
@@ -65,10 +63,10 @@ mod tests {
         let mut gesture = Gesture::default();
         gesture.press(Input::Keyboard, 0, action("original"));
         gesture.press(Input::Keyboard, 0, action("replacement"));
-        let Some(FocusAction::Desktop(_, key)) = gesture.release(Input::Keyboard, 0) else {
+        let Some(FocusAction(_, key)) = gesture.release(Input::Keyboard, 0) else {
             panic!("the original press should activate");
         };
-        assert_eq!(key.agent_run_id, "original");
+        assert_eq!(key.terminal_id, "original");
         assert!(gesture.release(Input::Keyboard, 0).is_none());
     }
 

@@ -744,7 +744,7 @@ mod tests {
                 "scope": ["remote"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "sample" },
-                "permissions": ["read.agents", "ui.toolbar"]
+                "permissions": ["read.terminals", "ui.toolbar"]
             }"#,
         )
         .unwrap();
@@ -760,9 +760,9 @@ mod tests {
         let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
         assert!(text.contains("Target host: Local"));
         assert!(text.contains("DosangGu/sample (v1.0.0)"));
-        assert!(text.contains("read.agents, ui.toolbar"));
+        assert!(text.contains("read.terminals, ui.toolbar"));
         assert!(text.contains(&"a".repeat(64)));
-        let _ = PluginPermission::ReadAgents;
+        let _ = PluginPermission::ReadTerminals;
     }
 
     #[test]
@@ -779,7 +779,7 @@ mod tests {
                 "scope": ["remote"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "sample" },
-                "permissions": ["read.agents"]
+                "permissions": ["read.terminals"]
             }"#,
         )
         .unwrap();

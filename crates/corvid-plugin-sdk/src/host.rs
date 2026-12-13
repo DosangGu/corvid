@@ -7,13 +7,13 @@ use compio::time::timeout;
 use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, CallService, FocusDesktopTarget, HubAcknowledgeAttention, HubFocusAgent,
-    ListHubAgents, ListHubAttention, ListHubHosts, ListHubTerminals, PluginHttpHeader,
-    PluginHttpRequest, PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet,
-    PluginStorageSet, PluginSurfaceOpened, PresentPluginLauncher, PublishServiceEvent,
-    RegisterPlugin, RegisterService, RemoveToolbarItem, RequestSessionRestore,
-    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SubscribeHubEvents,
-    SubscribeService, UpsertToolbarItem, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    CallService, FocusDesktopTarget, HubAcknowledgeAttention, ListHubAttention, ListHubHosts,
+    ListHubTerminals, PluginHttpHeader, PluginHttpRequest, PluginLauncherItem, PluginRetired,
+    PluginStorageDelete, PluginStorageGet, PluginStorageSet, PresentPluginLauncher,
+    PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem, RequestSessionRestore,
+    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SessionRestoreMode,
+    SubscribeHubEvents, SubscribeService, UpsertToolbarItem,
+    WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
@@ -27,8 +27,8 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    AgentInfo, AgentKey, AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader,
-    HttpRequest, HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
+    AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
+    HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
     RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
     TerminalInfo, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
     WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
@@ -287,7 +287,7 @@ impl HostClient {
         Body::FocusDesktopTarget(FocusDesktopTarget {
             host_id: target.host_id.to_string(),
             remote_epoch: target.remote_epoch.to_string(),
-            agent_run_id: target.agent_run_id.map(|u| u.to_string()),
+            terminal_id: target.terminal_id.map(|u| u.to_string()),
             pane_id: target.pane_id.map(|u| u.to_string()),
         })
     }
@@ -548,9 +548,9 @@ impl HostClient {
             workspace_id: request.workspace_id,
             pane_id: request.pane_id,
             mode: match request.mode {
-                RestoreSessionMode::Inspect => AgentRestoreMode::Inspect as i32,
-                RestoreSessionMode::Resume => AgentRestoreMode::Resume as i32,
-                RestoreSessionMode::Retry => AgentRestoreMode::Retry as i32,
+                RestoreSessionMode::Inspect => SessionRestoreMode::Inspect as i32,
+                RestoreSessionMode::Resume => SessionRestoreMode::Resume as i32,
+                RestoreSessionMode::Retry => SessionRestoreMode::Retry as i32,
             },
         })
     }
@@ -769,7 +769,6 @@ impl HostClient {
                     id: i.id,
                     label: i.label,
                     detail: i.detail,
-                    provider_id: i.provider_id,
                     argv: i.argv,
                 })
                 .collect(),
@@ -795,28 +794,6 @@ impl HostClient {
     pub async fn list_hosts_async(&self) -> Result<Vec<HostInfo>, SdkError> {
         self.call_rpc_async(Body::ListHubHosts(ListHubHosts {}), decode_hub_hosts)
             .await
-    }
-
-    pub fn list_agents(&self, host_id: Option<Uuid>) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_rpc_sync(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-    }
-
-    pub async fn list_agents_async(
-        &self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_rpc_async(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-        .await
     }
 
     pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
@@ -893,25 +870,6 @@ impl HostClient {
         self.call_rpc_async(
             Self::subscribe_hub_events_body(topics, replay_initial),
             decode_hub_events,
-        )
-        .await
-    }
-
-    pub fn hub_focus_agent(&self, key: AgentKey) -> Result<(), SdkError> {
-        self.call_rpc_sync(
-            Body::HubFocusAgent(HubFocusAgent {
-                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
-            }),
-            decode_unit,
-        )
-    }
-
-    pub async fn hub_focus_agent_async(&self, key: AgentKey) -> Result<(), SdkError> {
-        self.call_rpc_async(
-            Body::HubFocusAgent(HubFocusAgent {
-                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
-            }),
-            decode_unit,
         )
         .await
     }
@@ -1079,19 +1037,6 @@ pub(crate) fn decode_hub_hosts(body: Body) -> Result<Vec<HostInfo>, SdkError> {
             .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(SdkError::from_anyhow),
         other => Err(unexpected_reply("HubHostList", other)),
-    }
-}
-
-pub(crate) fn decode_hub_agents(body: Body) -> Result<Vec<AgentInfo>, SdkError> {
-    match body {
-        Body::HubAgentList(list) => list
-            .agents
-            .iter()
-            .map(corvid_hub::wire::agent_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubAgentList", other)),
     }
 }
 
@@ -1295,39 +1240,13 @@ async fn run_host_session(
                             },
                         );
                     }
-                    Some(Body::OpenPluginSurface(open)) => {
-                        let ack = session.envelope(
-                            env.request_id.clone(),
-                            Body::PluginSurfaceOpened(PluginSurfaceOpened {}),
-                        );
-                        let _ = writer.envelope(&ack).await;
-                        stage_event(
-                            &event_tx,
-                            &event_rx,
-                            HostEvent::OpenSurface {
-                                host_id: open.host_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                                controller_id: open
-                                    .controller_id
-                                    .and_then(|s| Uuid::parse_str(&s).ok()),
-                                register_desktop: open.register_desktop,
-                            },
-                        );
-                    }
-                    Some(Body::RetirePlugin(retire)) => {
+                    Some(Body::RetirePlugin(_)) => {
                         let ack = session.envelope(
                             env.request_id.clone(),
                             Body::PluginRetired(PluginRetired {}),
                         );
                         let _ = writer.envelope(&ack).await;
-                        stage_event(
-                            &event_tx,
-                            &event_rx,
-                            HostEvent::Retire {
-                                controller_id: retire
-                                    .controller_id
-                                    .and_then(|s| Uuid::parse_str(&s).ok()),
-                            },
-                        );
+                        stage_event(&event_tx, &event_rx, HostEvent::Retire);
                         break;
                     }
                     Some(Body::ServiceCallRequest(req)) => {
@@ -1443,7 +1362,7 @@ fn stage_event(
     event: HostEvent,
 ) {
     if let Err(async_channel::TrySendError::Full(ev)) = tx.try_send(event)
-        && matches!(ev, HostEvent::Retire { .. })
+        && matches!(ev, HostEvent::Retire)
     {
         let _ = rx.try_recv();
         let _ = tx.try_send(ev);

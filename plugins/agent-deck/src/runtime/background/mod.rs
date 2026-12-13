@@ -9,11 +9,11 @@ use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_async::time::sleep;
 use corvid_async::{mpsc, oneshot, watch};
 use corvid_plugin_sdk::FocusTarget;
-use corvid_protocol::wire::PresentationAttention;
 use uuid::Uuid;
 
 use crate::platform::Callbacks;
 use crate::runtime::ai_agents_client::AiAgentsBridge;
+use corvid_agent_deck_ui::deck_core::model::{ConnectionState, DeckAttention};
 use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, Event, NativeError, NativeServices, Status,
 };
@@ -275,7 +275,7 @@ struct HostStatus {
 
 pub(crate) enum Update {
     Hosts(BTreeMap<Uuid, String>),
-    Snapshot(Uuid, Result<PresentationAttention, String>),
+    Snapshot(Uuid, Result<DeckAttention, String>),
 }
 
 impl<N: NativeServices> Monitor<N> {
@@ -333,7 +333,7 @@ impl<N: NativeServices> Monitor<N> {
                     .map(|notice| NotificationKey {
                         host_id: notice.key.host,
                         epoch: notice.key.epoch,
-                        agent_run_id: notice.key.run,
+                        terminal_id: notice.key.run,
                         attention_id: notice.key.attention.to_string(),
                     })
                     .collect();
@@ -348,7 +348,7 @@ impl<N: NativeServices> Monitor<N> {
                                     set.contains(&NotificationKey {
                                         host_id: notice.key.host,
                                         epoch: notice.key.epoch,
-                                        agent_run_id: notice.key.run,
+                                        terminal_id: notice.key.run,
                                         attention_id: notice.key.attention.to_string(),
                                     })
                                 })
@@ -377,9 +377,8 @@ impl<N: NativeServices> Monitor<N> {
         if observation.changed {
             save(&self.storage, &self.ledger)?;
         }
-        let connected = snapshot.connection
-            == corvid_protocol::wire::CompanionConnection::Ready as i32
-            && snapshot.control_generation.is_some();
+        let connected =
+            snapshot.connection == ConnectionState::Ready && snapshot.control_generation.is_some();
         let issue = if snapshot.omitted_count > 0 {
             format!(
                 "{} older notifications exceed the bounded feed.",
@@ -480,9 +479,6 @@ impl<N: NativeServices> Monitor<N> {
         if next.sound != self.ledger.settings.sound && !self.capabilities.sound.ready() {
             next.sound = self.ledger.settings.sound;
         }
-        if !self.capabilities.login_startup.ready() {
-            next.start_at_login = self.ledger.settings.start_at_login;
-        }
 
         let previous = std::mem::replace(&mut self.ledger.settings, next);
         if let Err(error) = save(&self.storage, &self.ledger) {
@@ -520,7 +516,7 @@ impl<N: NativeServices> Monitor<N> {
                 let target = FocusTarget {
                     host_id: notice.key.host,
                     remote_epoch: notice.key.epoch,
-                    agent_run_id: Some(notice.key.run),
+                    terminal_id: Some(notice.key.run),
                     pane_id: None,
                 };
                 let outcome = corvid_async::task::spawn_blocking(move || ai.focus_target(target))
@@ -603,7 +599,7 @@ fn claim_in_memory(seen: &mut BTreeSet<NotificationKey>, notices: Vec<Notice>) -
             seen.insert(NotificationKey {
                 host_id: notice.key.host,
                 epoch: notice.key.epoch,
-                agent_run_id: notice.key.run,
+                terminal_id: notice.key.run,
                 attention_id: notice.key.attention.to_string(),
             })
         })

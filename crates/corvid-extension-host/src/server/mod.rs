@@ -47,7 +47,6 @@ pub struct PluginLauncherItemState {
     pub label: String,
     pub detail: Option<String>,
     pub argv: Vec<String>,
-    pub provider_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +84,7 @@ pub enum ExtensionHostEvent {
         plugin_id: String,
         host_id: Uuid,
         remote_epoch: Uuid,
-        agent_run_id: Option<Uuid>,
+        terminal_id: Option<Uuid>,
         pane_id: Option<Uuid>,
         peer_pid: Option<u32>,
     },
@@ -94,14 +93,7 @@ pub enum ExtensionHostEvent {
 }
 
 pub(super) enum OutboundCommand {
-    InvokeAction {
-        action_id: String,
-    },
-    OpenSurface {
-        host_id: Option<String>,
-        controller_id: Option<String>,
-        register_desktop: bool,
-    },
+    InvokeAction { action_id: String },
     ServiceCall(ServiceCallRequest),
     ServiceEvents(ServiceEventBatch),
     HubEvents(HubEventBatch),
@@ -119,7 +111,7 @@ pub(super) type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
 pub(super) struct PeerEntry {
     generation: Uuid,
     tx: async_channel::Sender<OutboundCommand>,
-    retire_tx: async_channel::Sender<(Option<String>, bool)>,
+    retire_tx: async_channel::Sender<bool>,
     pub(super) reply_tx: async_channel::Sender<ReplyCommand>,
 }
 

@@ -6,9 +6,7 @@ use compio::time::timeout;
 use corvid_hub::HubHandle;
 use corvid_protocol::local::{AcceptOptions, accept_session};
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    InvokePluginAction, OpenPluginSurface, PluginRegistered, RetirePlugin,
-};
+use corvid_protocol::wire::{InvokePluginAction, PluginRegistered, RetirePlugin};
 use corvid_protocol::{
     COMMAND_TIMEOUT, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_HOST_CAPABILITY,
     EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
@@ -101,7 +99,7 @@ pub(super) async fn serve_peer(
     let plugin_id = reg.plugin_id.clone();
     let generation = Uuid::new_v4();
     let (cmd_tx, cmd_rx) = async_channel::bounded(OUTBOUND_QUEUE_LIMIT);
-    let (retire_tx, retire_rx) = async_channel::bounded::<(Option<String>, bool)>(4);
+    let (retire_tx, retire_rx) = async_channel::bounded::<bool>(4);
     let (reply_tx, reply_rx) = async_channel::unbounded::<ReplyCommand>();
     enum RegistrationDecision {
         Accepted {
@@ -109,7 +107,7 @@ pub(super) async fn serve_peer(
             pending_actions: Vec<String>,
             cleanup_outbound: Vec<OutboundPair>,
             cleanup_replies: Vec<ReplyPair>,
-            replaced_peer_retire_tx: Option<async_channel::Sender<(Option<String>, bool)>>,
+            replaced_peer_retire_tx: Option<async_channel::Sender<bool>>,
         },
         Unauthorized,
         Disabled,
@@ -251,7 +249,7 @@ pub(super) async fn serve_peer(
         let _ = tx.try_send(rep);
     }
     if let Some(old_retire_tx) = replaced_peer_retire_tx {
-        let _ = old_retire_tx.try_send((None, true));
+        let _ = old_retire_tx.try_send(true);
         old_retire_tx.close();
     }
 
@@ -290,15 +288,11 @@ pub(super) async fn serve_peer(
         corvid_async::select! {
             biased;
             retire = retire_rx.recv() => {
-                let (controller_id, close_session) = match retire {
-                    Ok(pair) => pair,
-                    Err(_) => (None, true),
-                };
+                let close_session = retire.unwrap_or(true);
                 let req_id = format!("ext-host-{next_server_req}");
                 next_server_req += 1;
                 let body = Body::RetirePlugin(RetirePlugin {
                     plugin_id: plugin_id.clone(),
-                    controller_id,
                 });
                 let _ = send_reply(&session, &mut writer, Some(req_id), body).await;
                 if close_session {
@@ -309,10 +303,7 @@ pub(super) async fn serve_peer(
                 let Ok(Some(envelope)) = incoming else {
                     break;
                 };
-                if matches!(
-                    envelope.body,
-                    Some(Body::PluginSurfaceOpened(_) | Body::PluginRetired(_))
-                ) {
+                if matches!(envelope.body, Some(Body::PluginRetired(_))) {
                     session.validate_scope(&envelope)?;
                     continue;
                 }
@@ -367,16 +358,6 @@ pub(super) async fn serve_peer(
                             action_id,
                         })
                     }
-                    OutboundCommand::OpenSurface {
-                        host_id,
-                        controller_id,
-                        register_desktop,
-                    } => Body::OpenPluginSurface(OpenPluginSurface {
-                        plugin_id: plugin_id.clone(),
-                        host_id,
-                        controller_id,
-                        register_desktop,
-                    }),
                     OutboundCommand::ServiceCall(req) => Body::ServiceCallRequest(req),
                     OutboundCommand::ServiceEvents(batch) => Body::ServiceEventBatch(batch),
                     OutboundCommand::HubEvents(batch) => Body::HubEventBatch(batch),

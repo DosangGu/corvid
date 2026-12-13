@@ -22,16 +22,17 @@ use corvid_core::layout::{CloseTarget, CwdObservation, CwdSource, Layout, Locati
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentList, ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalState,
-    TuiInputMode, Viewport as WireViewport, WriterLeaseState,
+    ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalState, TuiInputMode,
+    Viewport as WireViewport,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use uuid::Uuid;
 
-use crate::agents::Agents;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::process::{self, ProbeBudget};
+use crate::process::ProbeBudget;
+use crate::programs::attention::TerminalAttentionTracker;
+use crate::programs::resume::ProgramResumeTracker;
 use crate::sync::metadata::MetadataUpdates;
 use crate::sync::projection;
 use crate::sync::publication::{Capture, Group, Projection, Publication};
@@ -45,7 +46,7 @@ pub(crate) use actor::WeakRegistry;
 pub(crate) use close::Closed;
 pub(crate) use controllers::ControllerCommand;
 use controllers::Controllers;
-pub(crate) use focus::{FocusDispatch, FocusRecovery};
+pub(crate) use focus::FocusRecovery;
 use leases::{Claim, Slot, SlotReservation};
 pub(crate) use resolver::Destination;
 use resolver::{
@@ -59,7 +60,7 @@ const WORKSPACE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 type Reply<T> = Result<T, ProtocolFault>;
 
 pub(crate) struct AttachTarget {
-    pub(crate) agent_run: Option<Uuid>,
+    pub(crate) terminal_id: Option<Uuid>,
     pub(crate) workspace: Option<Uuid>,
     pub(crate) tab: Option<Uuid>,
     pub(crate) pane: Option<Uuid>,
@@ -145,15 +146,13 @@ pub(crate) struct Workspaces {
     registry: RegistryActor,
     metadata: MetadataUpdates,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    boot_id: Option<Uuid>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
     plugins: crate::plugins::PluginBridge,
 }
 
 pub(crate) struct Registry {
-    pub(crate) agents: Agents,
+    pub(crate) attention: TerminalAttentionTracker,
     metadata: MetadataUpdates,
     publication: Publication,
     titles: Arc<HashMap<Uuid, String>>,
@@ -162,14 +161,12 @@ pub(crate) struct Registry {
     clients: HashMap<Uuid, Client>,
     controllers: Controllers,
     generation: u64,
-    claims: HashMap<Uuid, Claim>,
     pane_claims: HashMap<Uuid, Claim>,
     closing: Vec<CloseTarget>,
     slots: HashMap<Uuid, Slot>,
     retired: Vec<Task>,
     restores: HashMap<Uuid, restore::Attempt>,
-    program_resumes: crate::agents::program_resume::ProgramResumeTracker,
-    epoch: Uuid,
+    program_resumes: ProgramResumeTracker,
 }
 
 struct Client {
@@ -180,7 +177,6 @@ struct Client {
     view: Option<ClientView>,
     tabs: HashMap<Uuid, Location>,
     workspaces: HashMap<Uuid, Location>,
-    focuses: mpsc::Sender<FocusDispatch>,
     disconnect: Option<oneshot::Sender<()>>,
 }
 
@@ -235,12 +231,7 @@ impl Workspaces {
             })
             .await
     }
-    #[cfg(test)]
     pub(crate) fn new(metadata: MetadataUpdates) -> Self {
-        Self::new_with_epoch(metadata, Uuid::new_v4())
-    }
-
-    pub(crate) fn new_with_epoch(metadata: MetadataUpdates, epoch: Uuid) -> Self {
         let initial_resumes = metadata.pane_resume_summaries();
         let publication = Publication::seed(projection::named_layout_with_resumes(
             &metadata.layout(),
@@ -249,32 +240,32 @@ impl Workspaces {
         ));
         Self {
             registry: RegistryActor::start(Registry {
-                agents: Agents::default(),
+                attention: TerminalAttentionTracker::default(),
                 metadata: metadata.clone(),
                 publication,
-                epoch,
                 titles: Arc::default(),
                 terminals: HashMap::new(),
                 terminal_hosts: HashMap::new(),
                 clients: HashMap::new(),
                 controllers: Controllers::default(),
                 generation: 0,
-                claims: HashMap::new(),
                 pane_claims: HashMap::new(),
                 closing: Vec::new(),
                 slots: HashMap::new(),
                 retired: Vec::new(),
                 restores: HashMap::new(),
-                program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
+                program_resumes: ProgramResumeTracker::default(),
             }),
             metadata,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            boot_id: process::boot_id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
             plugins: crate::plugins::PluginBridge::default(),
         }
+    }
+
+    pub(crate) fn new_with_epoch(metadata: MetadataUpdates, _epoch: Uuid) -> Self {
+        Self::new(metadata)
     }
 
     pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
@@ -291,7 +282,6 @@ impl Workspaces {
             .request(move |registry| {
                 registry.sweep();
                 registry.clients.is_empty()
-                    && registry.claims.is_empty()
                     && registry.pane_claims.is_empty()
                     && registry.slots.is_empty()
                     && registry.retired.is_empty()
@@ -378,8 +368,6 @@ impl Workspaces {
             metadata: self.metadata.clone(),
             registry: self.registry.downgrade(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            boot_id: self.boot_id,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::clone(&self.probes),
             host: self.host.clone(),
             plugins: self.plugins.clone(),
@@ -393,12 +381,6 @@ impl Workspaces {
         let workspaces = self.clone();
         self.registry
             .request(move |registry| apply(registry, &workspaces))
-            .await
-    }
-
-    pub(crate) async fn agents(&self) -> AgentList {
-        self.registry
-            .request(|registry| registry.agents.inventory())
             .await
     }
 
@@ -449,7 +431,6 @@ impl Workspaces {
         &self,
         client: Uuid,
         mut target: AttachTarget,
-        focuses: mpsc::Sender<FocusDispatch>,
         disconnect: Option<oneshot::Sender<()>>,
     ) -> Result<Active, AttachFailure> {
         let mut checked = None;
@@ -525,9 +506,9 @@ impl Workspaces {
                 }
                 match opened {
                     Ok((active, _))
-                        if target.agent_run.is_some_and(|run| {
+                        if target.terminal_id.is_some_and(|tid| {
                             !registry
-                                .agent_terminal(run)
+                                .live_terminal(tid)
                                 .is_ok_and(|found| found == (location, active.route.terminal_id))
                         }) =>
                     {
@@ -537,18 +518,12 @@ impl Workspaces {
                         active.resume_token = resume_token;
                         if let Some(previous) = previous {
                             registry.pane_claims.remove(&location.pane);
-                            registry.claims.remove(&location.workspace);
-                            registry.insert_claim(location, target.keymap, client, generation);
+                            registry.insert_claim(location, client, generation);
                             if let Some(client) = registry.clients.get_mut(&previous.client_id) {
                                 client.view = None;
                                 disconnect_client(&mut client.disconnect);
                             }
                         }
-                        registry.resize_hidden(
-                            client,
-                            active.viewport.content(),
-                            Some(active.location.pane),
-                        );
                         registry.clients.insert(
                             client,
                             Client {
@@ -559,7 +534,6 @@ impl Workspaces {
                                 view: None,
                                 tabs: HashMap::new(),
                                 workspaces: HashMap::new(),
-                                focuses,
                                 disconnect,
                             },
                         );
@@ -576,7 +550,7 @@ impl Workspaces {
                         Ok((active, false))
                     }
                     Err(fault) => {
-                        registry.release_claims(client);
+                        registry.release_pane_claims(client);
                         if (target.new_workspace.is_some() || target.new_tab.is_some())
                             && !registry.has_live_at(location)
                         {
@@ -622,15 +596,10 @@ impl Workspaces {
     ) -> Reservation<ReservedAttach> {
         registry.sweep();
         let mut layout = self.metadata.layout();
-        let mut location = if let Some(run) = target.agent_run {
-            registry.agent_terminal(run)?.0
+        let mut location = if let Some(tid) = target.terminal_id {
+            registry.live_terminal(tid)?.0
         } else {
-            resolve(
-                registry,
-                &mut layout,
-                target,
-                target.keymap.pane_writer && !target.take_over,
-            )?
+            resolve(registry, &mut layout, target, !target.take_over)?
         };
         if target.take_over
             && target.tab.is_none()
@@ -662,7 +631,7 @@ impl Workspaces {
             None
         };
         if previous.is_none() {
-            registry.check_attach(location, target.keymap)?;
+            registry.check_attach(location)?;
         }
         if target.offer_recovery
             && let Some(pane) = registry.attach_recovery(location)
@@ -694,7 +663,7 @@ impl Workspaces {
             registry.publish_layout(layout, Vec::new());
         }
         if previous.is_none() {
-            registry.insert_claim(location, target.keymap, client, generation);
+            registry.insert_claim(location, client, generation);
         }
         Ok(ReservedAttach {
             location,
@@ -705,9 +674,7 @@ impl Workspaces {
             reservation: SlotReservation {
                 registry: self.registry.clone(),
                 pane: location.pane,
-                release_pane_claim: None,
-                release_all_claims: previous.is_none().then_some(client),
-                release_workspace_claim: None,
+                release_pane_claim: previous.is_none().then_some(client),
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
@@ -743,12 +710,6 @@ impl Workspaces {
                 let source_workspace = active.location.workspace;
                 let client = active.route.client_id;
                 registry.require_pane_writer(client, active.location)?;
-                let pane_writer = registry.clients[&client].keymap.pane_writer;
-                if pane_writer {
-                    registry.check_workspace_writer(client, destination)?;
-                } else {
-                    registry.require_writer(client, destination)?;
-                }
 
                 let mut layout = registry.metadata.layout();
                 let source = layout
@@ -777,36 +738,12 @@ impl Workspaces {
                     .expect("validated terminal slot")
                     .workspace = destination;
                 registry.terminals.insert(terminal, location);
-                registry.agents.relocate_terminal(terminal, location);
-                let display = registry.metadata.display();
-                let status = display.program_statuses.get(&location.pane).cloned();
-                let resume = display.program_resumes.get(&location.pane).cloned();
-                let directory = display.reported_directories.get(&location.pane).cloned();
-                let context = display.execution_contexts.get(&location.pane).cloned();
-                let user_vars = display
-                    .user_vars
-                    .get(&location.pane)
-                    .cloned()
-                    .unwrap_or_default();
-                let (host_version, host_outdated) = registry
-                    .terminal_hosts
-                    .get(&terminal)
-                    .cloned()
-                    .unwrap_or_default();
-                registry.publish_layout(
-                    layout,
-                    vec![terminal_projection(
-                        terminal,
-                        location,
-                        status,
-                        resume,
-                        directory,
-                        context,
-                        user_vars,
-                        host_version,
-                        host_outdated,
-                    )],
-                );
+                registry.attention.relocate_terminal(terminal, location);
+                let terminal_proj = registry
+                    .terminal_projection_for(terminal)
+                    .into_iter()
+                    .collect();
+                registry.publish_layout(layout, terminal_proj);
                 Ok(TabMoved {
                     location: Some(projection::selection(location)),
                     commit_sequence: registry.publication.sequence()?,
@@ -820,15 +757,10 @@ impl Workspaces {
         client_id: Uuid,
         target: Location,
     ) -> Reply<(Uuid, Option<InputRoute>)> {
-        let (handle, cwd, old_view, pane_writer, client_resume_token, mut reservation) = self
+        let (handle, cwd, old_view, client_resume_token, mut reservation) = self
             .transaction(move |registry, workspaces| {
                 let client = registry.clients.get(&client_id).ok_or_else(target_gone)?;
-                let pane_writer = client.keymap.pane_writer;
-                if pane_writer {
-                    registry.require_pane_writer(client_id, target)?;
-                } else {
-                    registry.require_writer(client_id, target.workspace)?;
-                }
+                registry.require_pane_writer(client_id, target)?;
                 let layout = registry.metadata.layout();
                 if !layout.contains(target) {
                     return Err(target_gone());
@@ -860,7 +792,6 @@ impl Workspaces {
                     slot.terminal.clone(),
                     cwd,
                     old_view,
-                    pane_writer,
                     client_resume_token,
                     SlotReservation::for_pane(workspaces.registry.clone(), target.pane),
                 ))
@@ -885,15 +816,13 @@ impl Workspaces {
                     viewport,
                     input_mode,
                 });
-                if pane_writer {
-                    registry.pane_claims.insert(
-                        target.pane,
-                        Claim {
-                            client: client_id,
-                            generation: route.writer_lease_generation,
-                        },
-                    );
-                }
+                registry.pane_claims.insert(
+                    target.pane,
+                    Claim {
+                        client: client_id,
+                        generation: route.writer_lease_generation,
+                    },
+                );
                 if let Some(slot) = registry.slots.get_mut(&target.pane) {
                     slot.resume_token = client_resume_token.map(|token| (new_id, token));
                 }
@@ -916,15 +845,10 @@ impl Workspaces {
             .await
     }
 
-    pub(crate) async fn resize_hidden(&self, active: &Active) {
+    pub(crate) async fn record_view(&self, active: &Active) {
         let active = active.view();
         self.registry
             .request(move |registry| {
-                registry.resize_hidden(
-                    active.route.client_id,
-                    active.viewport.content(),
-                    Some(active.location.pane),
-                );
                 registry.record_view(&active);
             })
             .await
@@ -981,14 +905,6 @@ impl Workspaces {
                 registry.record_view(&switched.active.view());
             } else {
                 registry.remove_pane_claim(location.pane, client);
-                if registry
-                    .claims
-                    .get(&location.workspace)
-                    .is_some_and(|claim| claim.client == client)
-                    && !workspaces.metadata.layout().contains(location)
-                {
-                    registry.claims.remove(&location.workspace);
-                }
                 if created_layout && !registry.has_live_at(location) {
                     if let Some(slot) = registry.slots.remove(&location.pane) {
                         registry.retired.push(slot.task);
@@ -999,18 +915,6 @@ impl Workspaces {
                         .is_ok()
                     {
                         registry.publish_layout(current, Vec::new());
-                    }
-                    if registry
-                        .claims
-                        .get(&location.workspace)
-                        .is_some_and(|claim| claim.client == client)
-                        && workspaces
-                            .metadata
-                            .layout()
-                            .locate(Some(location.workspace), None)
-                            .is_none()
-                    {
-                        registry.claims.remove(&location.workspace);
                     }
                 }
             }
@@ -1039,22 +943,10 @@ impl Workspaces {
                 return Ok(None);
             }
             let client = old.route.client_id;
-            let creates_workspace = workspaces
-                .metadata
-                .layout()
-                .locate(Some(location.workspace), None)
-                .is_none();
-            let pane_writer = registry.clients[&client].keymap.pane_writer;
-            let lease_generation = if pane_writer {
-                registry.check_pane_available(client, location)?;
-                old.route.writer_lease_generation
-            } else if creates_workspace {
-                registry.next_generation()?
-            } else {
-                registry.require_writer(client, location.workspace)?
-            };
+            registry.check_pane_available(client, location)?;
+            let lease_generation = old.route.writer_lease_generation;
             let existed = workspaces.metadata.layout().contains(location);
-            let mut reserved = workspaces.reserve_view(
+            let reserved = workspaces.reserve_view(
                 registry,
                 &old,
                 location,
@@ -1062,16 +954,6 @@ impl Workspaces {
                 launch,
                 !existed,
             )?;
-            if creates_workspace && !pane_writer {
-                registry.claims.insert(
-                    location.workspace,
-                    Claim {
-                        client,
-                        generation: lease_generation,
-                    },
-                );
-                reserved.reservation.release_workspace_claim = Some((location.workspace, client));
-            }
             if reserved.spec.launch.is_some() {
                 registry.publish_layout(layout, Vec::new());
             }
@@ -1202,15 +1084,32 @@ impl Registry {
 
     fn commit(&mut self, mut projections: Vec<Projection>, layout: Option<Arc<Layout>>) {
         let layout_changed = layout.is_some();
-        self.metadata.update(layout, std::iter::empty());
+        if let Some(layout) = layout {
+            self.metadata.update(layout);
+        }
         if layout_changed {
             self.metadata.publish_display(&self.titles);
         }
-        let previous = projections.len();
-        projections.extend(self.agents.take_projections());
-        if projections.len() != previous {
+        let dirty = self.attention.take_dirty_terminals();
+        let attention_changed = !dirty.is_empty();
+        for tid in dirty {
+            let already_projected = projections
+                .iter()
+                .any(|(group, _)| *group == Group::Terminal(tid));
+            if !already_projected
+                && self.terminals.contains_key(&tid)
+                && let Some(projection) = self.terminal_projection_for(tid)
+            {
+                projections.push(projection);
+            }
+        }
+        if attention_changed
+            || projections
+                .iter()
+                .any(|(group, _)| matches!(group, Group::Terminal(_)))
+        {
             self.metadata
-                .publish_pending_input_panes(self.agents.pending_input_panes());
+                .publish_pending_input_panes(self.attention.pending_input_panes());
         }
         self.publication.commit(projections);
     }
@@ -1233,18 +1132,10 @@ impl Registry {
         }
         self.terminals.insert(id, location);
         self.terminal_hosts
-            .insert(id, (host_version.clone(), host_outdated));
-        self.publish(vec![terminal_projection(
-            id,
-            location,
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
-            host_version,
-            host_outdated,
-        )]);
+            .insert(id, (host_version, host_outdated));
+        if let Some(projection) = self.terminal_projection_for(id) {
+            self.publish(vec![projection]);
+        }
     }
 
     pub(crate) fn record_terminal_observation(&mut self, id: Uuid, obs: RegistryObservation) {
@@ -1266,15 +1157,8 @@ impl Registry {
         }
 
         let display = self.metadata.display();
-        let mut status = display.program_statuses.get(&location.pane).cloned();
-        let mut program_resume = display.program_resumes.get(&location.pane).cloned();
-        let mut directory = display.reported_directories.get(&location.pane).cloned();
+        let program_resume = display.program_resumes.get(&location.pane).cloned();
         let mut context = display.execution_contexts.get(&location.pane).cloned();
-        let mut user_vars = display
-            .user_vars
-            .get(&location.pane)
-            .cloned()
-            .unwrap_or_default();
 
         if let Some(ctx) = obs.execution_context {
             self.metadata
@@ -1285,25 +1169,21 @@ impl Registry {
 
         if !obs.program_status_transitions.is_empty() {
             for item in &obs.program_status_transitions {
-                self.agents
+                self.attention
                     .record_program_status(id, location, item.as_ref());
             }
-            status = obs.program_status_transitions.into_iter().last().flatten();
-            self.metadata
-                .publish_program_status(location.pane, status.clone());
+            let status = obs.program_status_transitions.into_iter().last().flatten();
+            self.metadata.publish_program_status(location.pane, status);
             emit_terminal = true;
         }
 
         if let Some(dir) = obs.reported_directory {
-            self.metadata
-                .publish_reported_directory(location.pane, dir.clone());
-            directory = dir;
+            self.metadata.publish_reported_directory(location.pane, dir);
             emit_terminal = true;
         }
 
         if let Some(vars) = obs.user_vars {
-            self.metadata.publish_user_vars(location.pane, vars.clone());
-            user_vars = vars;
+            self.metadata.publish_user_vars(location.pane, vars);
             emit_terminal = true;
         }
 
@@ -1325,7 +1205,6 @@ impl Registry {
                 .and_then(|obs| crate::runtime::platform::decode_os_string(&obs.path))
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute());
-            let terminal_provider = self.agents.provider_id_for_terminal(id);
             let now = std::time::Instant::now();
             let mut next_resume: Option<Option<crate::sync::metadata::SavedProgramResume>> = None;
             let mut explicit_clear = false;
@@ -1336,7 +1215,6 @@ impl Registry {
                     event,
                     is_nested_remote,
                     fallback_cwd.as_ref(),
-                    terminal_provider.as_ref(),
                     now,
                 ) {
                     if is_clear && updated.is_none() {
@@ -1361,8 +1239,7 @@ impl Registry {
                 };
                 if next_summary != program_resume {
                     self.metadata
-                        .publish_program_resume(location.pane, next_summary.clone());
-                    program_resume = next_summary;
+                        .publish_program_resume(location.pane, next_summary);
                     emit_terminal = true;
                 }
                 if meta_changed {
@@ -1373,7 +1250,7 @@ impl Registry {
 
         let notif_changed = !obs.notifications.is_empty()
             && self
-                .agents
+                .attention
                 .record_terminal_notifications(id, location, &obs.notifications);
 
         if emit_layout || emit_terminal || notif_changed {
@@ -1381,20 +1258,8 @@ impl Registry {
             if emit_layout {
                 projections.push(self.layout_projection());
             }
-            if emit_terminal {
-                let (host_version, host_outdated) =
-                    self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-                projections.push(terminal_projection(
-                    id,
-                    location,
-                    status,
-                    program_resume,
-                    directory,
-                    context,
-                    user_vars,
-                    host_version,
-                    host_outdated,
-                ));
+            if emit_terminal && let Some(projection) = self.terminal_projection_for(id) {
+                projections.push(projection);
             }
             self.publish(projections);
         }
@@ -1421,39 +1286,20 @@ impl Registry {
         let Some(&location) = self.terminals.get(&id) else {
             return;
         };
-        let display = self.metadata.display();
-        let directory = display.reported_directories.get(&location.pane).cloned();
-        let context = display.execution_contexts.get(&location.pane).cloned();
-        let user_vars = display
-            .user_vars
-            .get(&location.pane)
-            .cloned()
-            .unwrap_or_default();
         for status in &transitions {
-            self.agents
+            self.attention
                 .record_program_status(id, location, status.as_ref());
         }
         let final_status = transitions.into_iter().last().flatten();
         self.metadata
-            .publish_program_status(location.pane, final_status.clone());
-        let (host_version, host_outdated) =
-            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-        let program_resume = display.program_resumes.get(&location.pane).cloned();
-        self.publish(vec![terminal_projection(
-            id,
-            location,
-            final_status,
-            program_resume,
-            directory,
-            context,
-            user_vars,
-            host_version,
-            host_outdated,
-        )]);
+            .publish_program_status(location.pane, final_status);
+        if let Some(projection) = self.terminal_projection_for(id) {
+            self.publish(vec![projection]);
+        }
     }
 
     pub(crate) fn record_terminal_input(&mut self, id: Uuid) {
-        if self.terminals.contains_key(&id) && self.agents.record_terminal_input(id) {
+        if self.terminals.contains_key(&id) && self.attention.record_terminal_input(id) {
             self.publish(Vec::new());
         }
     }
@@ -1467,26 +1313,10 @@ impl Registry {
         let Some(&location) = self.terminals.get(&id) else {
             return;
         };
-        let display = self.metadata.display();
-        let status = display.program_statuses.get(&location.pane).cloned();
-        let program_resume = display.program_resumes.get(&location.pane).cloned();
-        let directory = display.reported_directories.get(&location.pane).cloned();
-        let context = display.execution_contexts.get(&location.pane).cloned();
-        self.metadata
-            .publish_user_vars(location.pane, user_vars.clone());
-        let (host_version, host_outdated) =
-            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-        self.publish(vec![terminal_projection(
-            id,
-            location,
-            status,
-            program_resume,
-            directory,
-            context,
-            user_vars,
-            host_version,
-            host_outdated,
-        )]);
+        self.metadata.publish_user_vars(location.pane, user_vars);
+        if let Some(projection) = self.terminal_projection_for(id) {
+            self.publish(vec![projection]);
+        }
     }
 
     pub(crate) fn record_cwd(&self, terminal: Uuid, cwd: &Path, source: CwdSource) {
@@ -1514,7 +1344,7 @@ impl Registry {
             .record_cwd(location, observation)
             .is_ok()
         {
-            self.metadata.update(Some(layout), std::iter::empty());
+            self.metadata.update(layout);
             self.metadata.publish_display(&self.titles);
         }
     }
@@ -1530,9 +1360,7 @@ impl Registry {
         _association: Option<Uuid>,
         clean_exit: bool,
     ) {
-        if let Some(record) = self.agents.retire_osc_terminal(id, self.epoch) {
-            self.metadata.update(None, std::iter::once(record));
-        }
+        self.attention.retire_terminal(id);
         let clear_resume = self.program_resumes.terminal_closed(id, clean_exit);
         self.terminal_hosts.remove(&id);
         if let Some(location) = self.terminals.remove(&id) {
@@ -1647,16 +1475,6 @@ impl Registry {
     fn client_state(&self, id: Uuid) -> Option<ClientState> {
         let client = self.clients.get(&id)?;
         let view = client.view.as_ref();
-        let mut writer_leases: Vec<_> = self
-            .claims
-            .iter()
-            .filter(|(_, claim)| claim.client == id)
-            .map(|(workspace, claim)| WriterLeaseState {
-                workspace_id: workspace.to_string(),
-                generation: claim.generation,
-            })
-            .collect();
-        writer_leases.sort_by(|first, second| first.workspace_id.cmp(&second.workspace_id));
         let viewport = |view: &ClientView| WireViewport {
             cols: u32::from(view.viewport.cols.get()),
             rows: u32::from(view.viewport.rows.get()),
@@ -1667,47 +1485,22 @@ impl Registry {
             InputMode::Passthrough => TuiInputMode::Passthrough as i32,
             InputMode::Command => TuiInputMode::Command as i32,
         };
-        let legacy = view.filter(|_| !client.keymap.pane_writer);
         Some(ClientState {
             client_id: id.to_string(),
             connection_generation: client.generation,
-            terminal_id: legacy.map(|view| view.route.terminal_id.to_string()),
-            selection: legacy.map(|view| projection::selection(view.location)),
-            view_revision: legacy.map(|view| view.route.view_revision),
-            viewport: legacy.map(viewport),
-            writer_leases,
-            bindings: self.controllers.bindings(id),
-            input_mode: legacy.map(mode),
             keymap: Some(ClientKeymap {
                 tabs: client.keymap.tabs,
-                pairing: client.keymap.pairing,
                 panes: client.keymap.panes,
             }),
-            pane_writer_view: view.filter(|_| client.keymap.pane_writer).map(|view| {
-                PaneWriterView {
-                    terminal_id: view.route.terminal_id.to_string(),
-                    selection: Some(projection::selection(view.location)),
-                    view_revision: view.route.view_revision,
-                    viewport: Some(viewport(view)),
-                    input_mode: mode(view),
-                    lease_generation: view.route.writer_lease_generation,
-                }
+            pane_writer_view: view.map(|view| PaneWriterView {
+                terminal_id: view.route.terminal_id.to_string(),
+                selection: Some(projection::selection(view.location)),
+                view_revision: view.route.view_revision,
+                viewport: Some(viewport(view)),
+                input_mode: mode(view),
+                lease_generation: view.route.writer_lease_generation,
             }),
         })
-    }
-
-    fn resize_hidden(&self, client: Uuid, viewport: Viewport, visible: Option<Uuid>) {
-        for (pane, slot) in &self.slots {
-            if Some(*pane) != visible
-                && !slot.reserved
-                && self
-                    .claims
-                    .get(&slot.workspace)
-                    .is_some_and(|claim| claim.client == client)
-            {
-                slot.terminal.resize_hidden(viewport);
-            }
-        }
     }
 
     pub(crate) fn live_tab(&self, layout: &Layout, workspace: Uuid, tab: Uuid) -> Option<Location> {
@@ -1745,33 +1538,42 @@ impl RegistryObservation {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn terminal_projection(
-    id: Uuid,
-    location: Location,
-    program_status: Option<corvid_protocol::wire::ProgramStatus>,
-    program_resume: Option<corvid_protocol::wire::ProgramResumeInfo>,
-    reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
-    execution_context: Option<corvid_protocol::wire::ExecutionContext>,
-    user_vars: Vec<corvid_protocol::wire::UserVar>,
-    host_version: Option<String>,
-    host_outdated: bool,
-) -> Projection {
-    let state = TerminalState {
-        terminal_id: id.to_string(),
-        location: Some(projection::selection(location)),
-        program_status,
-        program_resume,
-        reported_directory,
-        execution_context,
-        user_vars,
-        host_version,
-        host_outdated,
-    };
-    (
-        Group::Terminal(id),
-        vec![projection::entry(EntityBody::Terminal(state))],
-    )
+impl Registry {
+    fn terminal_projection_for(&self, id: Uuid) -> Option<Projection> {
+        let &location = self.terminals.get(&id)?;
+        let display = self.metadata.display();
+        let (host_version, host_outdated) =
+            self.terminal_hosts.get(&id).cloned().unwrap_or_default();
+        let (program_observed_unix_ms, response_observed_unix_ms, response_pending) =
+            self.attention.observation(id);
+        let state = TerminalState {
+            terminal_id: id.to_string(),
+            location: Some(projection::selection(location)),
+            program_status: display.program_statuses.get(&location.pane).cloned(),
+            program_resume: display.program_resumes.get(&location.pane).cloned(),
+            reported_directory: display.reported_directories.get(&location.pane).cloned(),
+            execution_context: display.execution_contexts.get(&location.pane).cloned(),
+            user_vars: display
+                .user_vars
+                .get(&location.pane)
+                .cloned()
+                .unwrap_or_default(),
+            host_version,
+            host_outdated,
+            program_observed_unix_ms,
+            response_observed_unix_ms,
+            response_pending,
+        };
+        let attention_records = self.attention.attention_records(id);
+        let mut entities = Vec::with_capacity(1 + attention_records.len());
+        entities.push(projection::entry(EntityBody::Terminal(state)));
+        for record in &attention_records {
+            entities.push(projection::entry(EntityBody::Attention(
+                projection::attention(record, id),
+            )));
+        }
+        Some((Group::Terminal(id), entities))
+    }
 }
 
 async fn open_pane(
@@ -1883,8 +1685,8 @@ mod observation_tests {
     use uuid::Uuid;
 
     use super::{
-        Agents, Controllers, MetadataUpdates, Publication, Registry, RegistryObservation,
-        projection,
+        Controllers, MetadataUpdates, ProgramResumeTracker, Publication, Registry,
+        RegistryObservation, TerminalAttentionTracker, projection,
     };
 
     #[test]
@@ -1893,7 +1695,7 @@ mod observation_tests {
         let location = layout.primary().expect("primary");
         let metadata = MetadataUpdates::in_memory(layout.clone());
         let mut registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata: metadata.clone(),
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -1902,14 +1704,12 @@ mod observation_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let terminal_id = Uuid::new_v4();
         registry.terminal_started(terminal_id, location, None, false);
@@ -1988,7 +1788,10 @@ mod restart_tests {
     use corvid_core::layout::Layout;
     use uuid::Uuid;
 
-    use super::{Agents, Controllers, MetadataUpdates, Publication, Registry, projection};
+    use super::{
+        Controllers, MetadataUpdates, ProgramResumeTracker, Publication, Registry,
+        TerminalAttentionTracker, projection,
+    };
 
     #[test]
     fn registry_terminal_started_projects_host_version_and_outdated_flag() {
@@ -1996,7 +1799,7 @@ mod restart_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory(layout.clone());
         let mut registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -2005,14 +1808,12 @@ mod restart_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old_id = Uuid::new_v4();
         registry.terminal_started(old_id, initial, Some("0.8.2".into()), true);
@@ -2047,7 +1848,6 @@ mod restart_tests {
         let metadata = MetadataUpdates::in_memory(layout);
         let workspaces = Workspaces::new(metadata);
         let client_id = Uuid::new_v4();
-        let (focus_tx, _focus_rx) = corvid_async::mpsc::channel(1);
         let active = workspaces
             .attach(
                 client_id,
@@ -2059,10 +1859,7 @@ mod restart_tests {
                     workspace_directory: None,
                     new_tab: None,
                     fallback_directory: None,
-                    keymap: Keymap {
-                        pane_writer: true,
-                        ..Default::default()
-                    },
+                    keymap: Keymap::default(),
                     viewport: super::TuiViewport {
                         outer: Viewport::new(80, 24).unwrap(),
                         status_bar: false,
@@ -2073,12 +1870,11 @@ mod restart_tests {
                     take_over: false,
                     resume_token: None,
                     expected_terminal: None,
-                    agent_run: None,
+                    terminal_id: None,
                     issue_resume_token: true,
                     offer_recovery: false,
                     terminal_colors: None,
                 },
-                focus_tx,
                 None,
             )
             .await

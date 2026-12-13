@@ -16,9 +16,7 @@ use corvid_protocol::wire::{
     Attach, AttachRole, BrowseDirectories, CreateView, FrameApplied, LaunchCommand,
     PersistenceState, RouteToken, SplitAxis, ViewSelection, Viewport, WorkspaceCreation,
 };
-use corvid_protocol::{
-    CREATE_VIEW_CAPABILITY, Frame, WORKSPACE_DIRECTORY_CAPABILITY, decode_envelope,
-};
+use corvid_protocol::{CREATE_VIEW_CAPABILITY, Frame, decode_envelope};
 
 const WAIT: Duration = Duration::from_secs(18);
 
@@ -173,10 +171,7 @@ async fn start(runtime: &Path, state: &Path, endpoint: &ControlEndpoint) -> Resu
 
 async fn open(endpoint: &ControlEndpoint) -> Result<InteractiveConnection> {
     endpoint
-        .interactive(vec![
-            CREATE_VIEW_CAPABILITY.into(),
-            WORKSPACE_DIRECTORY_CAPABILITY.into(),
-        ])
+        .interactive(vec![CREATE_VIEW_CAPABILITY.into()])
         .await
 }
 
@@ -191,13 +186,9 @@ fn attach_request(label: Option<String>, directory: Option<String>) -> Attach {
             cell_height_px: None,
         }),
         requested_role: AttachRole::Writer as i32,
-        terminal_capabilities: [
-            "legacy_vt.v1",
-            CREATE_VIEW_CAPABILITY,
-            corvid_protocol::PANE_WRITERS_CAPABILITY,
-        ]
-        .map(str::to_owned)
-        .into(),
+        terminal_capabilities: ["legacy_vt.v1", CREATE_VIEW_CAPABILITY]
+            .map(str::to_owned)
+            .into(),
         launch: Some(LaunchCommand::default()),
         ..Default::default()
     }

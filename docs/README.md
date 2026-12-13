@@ -5,10 +5,10 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 ## User & Operator Guides
 
 - [Daemon Guide](guides/daemon.md) — Local Linux/Windows daemon usage, session restoration, systemd setup, and SSH notifications
-- [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, terminal preferences, and WezTerm pairing
+- [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, and terminal preferences
 - [Corvid Agent Deck](guides/agent-deck.md) — Built-in Agents window, layouts, slot queue, tray/menu-bar items, and notifications
 - [Corvid Plugins & SDK](guides/plugins.md) — Out-of-process `plugin.json` manifests, `corvid-plugin-sdk` (sync + runtime-agnostic async), and `corvid hub --json` CLI bridge
-- [Provider Hooks and Observers](guides/providers.md) — Claude Code, Codex CLI, and Antigravity CLI hook setup and Corvid Collector
+- [Terminal OSC Agent Integration](guides/providers.md) — Native terminal OSC observation (`OSC 7501`, `OSC 9;4`, notifications)
 - [Release Distribution, Installation, and Updates](guides/release-and-install.md) — Installers, Cargo install, macOS DMG, Windows Setup, updates, and publishing
 
 ## Architecture & Specifications
@@ -17,7 +17,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [IPC, Protocol, and Snapshot Consistency](architecture/protocol.md) — Discovery, SSH transport, Public Protocol v1, framing, schema evolution, and atomic barriers
 - [Terminal Runtime, Rendering, and Input](architecture/terminal-runtime.md) — PTY/screen pipeline, writer ownership, input protocols, and overload bounds
 - [Native OSC Policy & OSC 7577](architecture/osc-policy.md) — Four-tier OSC trust model, native-vs-plugin boundary, `HubTopic::Terminals`, and Program Resume Protocol (`OSC 7577`)
-- [Provider Adapters and Exact Focus](architecture/providers-and-focus.md) — Adapter contracts, observation-only hooks, foreground detection, and FocusAgent/WezTerm registration
+- [Provider Adapters and Exact Focus](architecture/providers-and-focus.md) — OSC observation contract, provenance boundaries, and Desktop/TUI focus routing
 
 ## Contributors & AI Agents
 
@@ -32,7 +32,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Terminal Qualification](qualification/terminal.md) — Phase 0 terminal benchmarks, `libghostty-vt` runtime measurements, and Kitty graphics notes
 - [Daemon and Runtime Qualification](qualification/daemon-and-runtime.md) — Compio runtime benchmarks, backpressure/latency measurements, and daemon verification logs
 - [Provider Qualification](qualification/providers.md) — Captured provider traces, working-activity qualification, and local reproduction scripts
-- [Platform Verification and Qualification](qualification/platforms.md) — Desktop/companion verification, ARM64/release boundaries, Agent Deck checks, macOS validation, and remaining device qualification
+- [Platform Verification and Qualification](qualification/platforms.md) — Desktop/Agent Deck verification, ARM64/release boundaries, macOS validation, and remaining device qualification
 
 ## Where to Place Documentation
 

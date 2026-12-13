@@ -26,11 +26,10 @@ anyhow.workspace = true
 compio.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
-corvid-companion.workspace = true
 corvid-core.workspace = true
 corvid-extension-host.workspace = true
 corvid-hub.workspace = true
-corvid-protocol = { workspace = true, features = ["ansi-screen", "compio", "borrowed-io"] }
+corvid-protocol = { workspace = true, features = ["ansi-screen", "compio"] }
 corvid-tui.workspace = true
 corvid-update.workspace = true
 corvid-vt.workspace = true

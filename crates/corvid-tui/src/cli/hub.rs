@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use corvid_plugin_sdk::{AgentKey, AttentionKey, HubClient, HubEvent, HubTopic};
+use corvid_plugin_sdk::{AttentionKey, HubClient, HubEvent, HubTopic, TerminalTarget};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -19,13 +19,6 @@ pub(crate) struct Options {
 enum HubCommand {
     /// List connected hosts known to the local Hub.
     Hosts {
-        #[arg(long)]
-        json: bool,
-    },
-    /// List live coding agents across hosts.
-    Agents {
-        #[arg(long)]
-        host: Option<Uuid>,
         #[arg(long)]
         json: bool,
     },
@@ -45,7 +38,7 @@ enum HubCommand {
     },
     /// Stream Hub events (one JSON object per line with --json).
     Events {
-        /// Comma-separated topics: hosts, agents, attention, terminals.
+        /// Comma-separated topics: hosts, attention, terminals.
         #[arg(long, value_delimiter = ',')]
         topics: Vec<String>,
         /// Skip replaying current Hub state on subscribe.
@@ -54,14 +47,14 @@ enum HubCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Focus an agent's terminal pane in Corvid Desktop.
+    /// Focus a terminal pane in Corvid Desktop.
     Focus {
         #[arg(long)]
         host: Uuid,
         #[arg(long)]
         epoch: Uuid,
         #[arg(long)]
-        run: Uuid,
+        terminal: Uuid,
     },
     /// Acknowledge an attention record.
     Ack {
@@ -70,7 +63,7 @@ enum HubCommand {
         #[arg(long)]
         epoch: Uuid,
         #[arg(long)]
-        run: Uuid,
+        terminal: Uuid,
         #[arg(long)]
         attention: String,
     },
@@ -110,31 +103,6 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                 }
             }
         }
-        HubCommand::Agents { host, json } => {
-            let agents = client.list_agents(host)?;
-            if json {
-                serde_json::to_writer(&mut stdout, &agents)?;
-                writeln!(stdout)?;
-            } else {
-                for agent in agents {
-                    let title = agent
-                        .session_title
-                        .as_deref()
-                        .map(corvid_core::layout::clean_title)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "-".to_owned());
-                    writeln!(
-                        stdout,
-                        "{}  {}  {:?}  pending={}  {}",
-                        agent.key.agent_run_id,
-                        corvid_core::layout::clean_title(&agent.provider_id),
-                        agent.badge,
-                        agent.pending_requests,
-                        title
-                    )?;
-                }
-            }
-        }
         HubCommand::Attention { host, json } => {
             let records = client.list_attention(host)?;
             if json {
@@ -142,11 +110,17 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                 writeln!(stdout)?;
             } else {
                 for record in records {
+                    let app = record
+                        .app_id
+                        .as_deref()
+                        .map(corvid_core::layout::clean_title)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "terminal".to_owned());
                     writeln!(
                         stdout,
                         "{}  {}  {:?}  ack={}",
                         corvid_core::layout::clean_title(&record.key.attention_id),
-                        corvid_core::layout::clean_title(&record.provider_id),
+                        app,
                         record.reason,
                         record.acknowledged
                     )?;
@@ -204,23 +178,27 @@ pub(crate) fn run(options: Options) -> Result<u32> {
                 stdout.flush()?;
             }
         }
-        HubCommand::Focus { host, epoch, run } => {
-            client.focus_agent(AgentKey {
+        HubCommand::Focus {
+            host,
+            epoch,
+            terminal,
+        } => {
+            client.focus_terminal(TerminalTarget {
                 host_id: host,
                 epoch,
-                agent_run_id: run,
+                terminal_id: terminal,
             })?;
         }
         HubCommand::Ack {
             host,
             epoch,
-            run,
+            terminal,
             attention,
         } => {
             client.acknowledge_attention(AttentionKey {
                 host_id: host,
                 epoch,
-                agent_run_id: run,
+                terminal_id: terminal,
                 attention_id: attention,
             })?;
         }
@@ -233,7 +211,6 @@ fn parse_topics(raw: &[String]) -> Result<Vec<HubTopic>> {
     if raw.is_empty() {
         return Ok(vec![
             HubTopic::Hosts,
-            HubTopic::Agents,
             HubTopic::Attention,
             HubTopic::Terminals,
         ]);
@@ -242,12 +219,11 @@ fn parse_topics(raw: &[String]) -> Result<Vec<HubTopic>> {
     for item in raw {
         match item.trim().to_ascii_lowercase().as_str() {
             "hosts" => topics.push(HubTopic::Hosts),
-            "agents" => topics.push(HubTopic::Agents),
             "attention" => topics.push(HubTopic::Attention),
             "terminals" => topics.push(HubTopic::Terminals),
-            other => bail!(
-                "unknown Hub topic '{other}' (expected hosts, agents, attention, or terminals)"
-            ),
+            other => {
+                bail!("unknown Hub topic '{other}' (expected hosts, attention, or terminals)")
+            }
         }
     }
     Ok(topics)
@@ -272,16 +248,11 @@ mod tests {
     fn parses_hub_topics_and_rejects_unknown() {
         assert_eq!(
             parse_topics(&[]).unwrap(),
-            vec![
-                HubTopic::Hosts,
-                HubTopic::Agents,
-                HubTopic::Attention,
-                HubTopic::Terminals,
-            ]
+            vec![HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals]
         );
         assert_eq!(
-            parse_topics(&["hosts".into(), "Agents".into(), "Terminals".into()]).unwrap(),
-            vec![HubTopic::Hosts, HubTopic::Agents, HubTopic::Terminals]
+            parse_topics(&["hosts".into(), "Terminals".into()]).unwrap(),
+            vec![HubTopic::Hosts, HubTopic::Terminals]
         );
         assert!(parse_topics(&["unknown".into()]).is_err());
     }

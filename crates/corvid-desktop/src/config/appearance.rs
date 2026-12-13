@@ -81,6 +81,7 @@ impl UiTheme {
                 muted: 0x8b8b95,
                 accent: 0x6ca9ec,
                 attention: 0xeb777d,
+                navigation_highlight: 0xe5a93c,
             },
             Self::WarmGraphite => ThemePalette {
                 terminal_bg: 0x141312,
@@ -95,6 +96,7 @@ impl UiTheme {
                 muted: 0x948d83,
                 accent: 0xd99b52,
                 attention: 0xe06c58,
+                navigation_highlight: 0xd99b52,
             },
             Self::CorvidInk => ThemePalette {
                 terminal_bg: 0x0e1014,
@@ -109,6 +111,7 @@ impl UiTheme {
                 muted: 0x8892a2,
                 accent: 0x7aa2d4,
                 attention: 0xe2a856,
+                navigation_highlight: 0xe2a856,
             },
         }
     }
@@ -128,6 +131,7 @@ pub struct ThemePalette {
     pub muted: u32,
     pub accent: u32,
     pub attention: u32,
+    pub navigation_highlight: u32,
 }
 
 impl ThemePalette {

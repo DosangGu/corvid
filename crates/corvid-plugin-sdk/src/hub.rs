@@ -2,17 +2,14 @@ use std::path::{Path, PathBuf};
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubAcknowledgeAttention, HubFocusAgent, ListHubAgents, ListHubAttention, ListHubHosts,
-    ListHubTerminals, Ping,
+    HubAcknowledgeAttention, ListHubAttention, ListHubHosts, ListHubTerminals, Ping,
 };
 use uuid::Uuid;
 
 use crate::error::SdkError;
-use crate::host::{
-    decode_hub_agents, decode_hub_attention, decode_hub_hosts, decode_hub_terminals, decode_unit,
-};
+use crate::host::{decode_hub_attention, decode_hub_hosts, decode_hub_terminals, decode_unit};
 use crate::types::{
-    AgentInfo, AgentKey, AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic, TerminalInfo,
+    AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic, TerminalInfo, TerminalTarget,
 };
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
@@ -134,28 +131,6 @@ impl HubClient {
             .await
     }
 
-    pub fn list_agents(&self, host_id: Option<Uuid>) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_sync(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-    }
-
-    pub async fn list_agents_async(
-        &self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_async(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-        .await
-    }
-
     pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
         self.call_sync(
             Body::ListHubAttention(ListHubAttention {
@@ -200,20 +175,16 @@ impl HubClient {
         .await
     }
 
-    pub fn focus_agent(&self, key: AgentKey) -> Result<(), SdkError> {
+    pub fn focus_terminal(&self, target: TerminalTarget) -> Result<(), SdkError> {
         self.call_sync(
-            Body::HubFocusAgent(HubFocusAgent {
-                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
-            }),
+            Body::HubFocusTerminal(corvid_hub::wire::focus_terminal_to_wire(target.into())),
             decode_unit,
         )
     }
 
-    pub async fn focus_agent_async(&self, key: AgentKey) -> Result<(), SdkError> {
+    pub async fn focus_terminal_async(&self, target: TerminalTarget) -> Result<(), SdkError> {
         self.call_async(
-            Body::HubFocusAgent(HubFocusAgent {
-                key: Some(corvid_hub::wire::agent_key_to_wire(key.into())),
-            }),
+            Body::HubFocusTerminal(corvid_hub::wire::focus_terminal_to_wire(target.into())),
             decode_unit,
         )
         .await
