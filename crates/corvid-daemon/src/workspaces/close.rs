@@ -35,12 +35,8 @@ impl Workspaces {
                 let old = &source;
                 registry.require_route(old.route)?;
                 registry.require_pane_writer(client, old.location)?;
-                let shared = registry.clients[&client].keymap.pane_writer;
-                if shared && target.workspace() != old.location.workspace {
+                if target.workspace() != old.location.workspace {
                     return Err(writer_required());
-                }
-                if !shared {
-                    registry.require_writer(client, target.workspace())?;
                 }
                 let previous = registry.metadata.layout();
                 let mut layout = Arc::clone(&previous);
@@ -64,12 +60,14 @@ impl Workspaces {
                 let reserved = registry
                     .close_destination(&previous, &layout, old)
                     .map(|location| {
-                        let generation = if shared {
-                            old.route.writer_lease_generation
-                        } else {
-                            registry.require_writer(client, location.workspace)?
-                        };
-                        workspaces.reserve_view(registry, old, location, generation, None, false)
+                        workspaces.reserve_view(
+                            registry,
+                            old,
+                            location,
+                            old.route.writer_lease_generation,
+                            None,
+                            false,
+                        )
                     })
                     .transpose()?;
                 registry.closing.push(target);
@@ -188,33 +186,18 @@ impl Registry {
             .iter()
             .find(|workspace| workspace.id == here.workspace)?;
         let index = workspace.tabs.iter().position(|tab| tab.id == here.tab)?;
-        let neighbor = (1..workspace.tabs.len())
+        (1..workspace.tabs.len())
             .flat_map(|distance| [Some(index + distance), index.checked_sub(distance)])
             .flatten()
             .filter_map(|index| workspace.tabs.get(index))
-            .find_map(|tab| available_pane(here.workspace, tab.id));
-        if neighbor.is_some() || self.clients[&client].keymap.pane_writer {
-            return neighbor;
-        }
-        layout
-            .workspaces
-            .iter()
-            .filter(|workspace| {
-                workspace.id != here.workspace && self.require_writer(client, workspace.id).is_ok()
-            })
-            .find_map(|workspace| {
-                workspace
-                    .tabs
-                    .iter()
-                    .find_map(|tab| available_pane(workspace.id, tab.id))
-            })
+            .find_map(|tab| available_pane(here.workspace, tab.id))
     }
 
     fn commit_close(
         &mut self,
         layout: Arc<Layout>,
         removed: &[Location],
-        target: CloseTarget,
+        _target: CloseTarget,
         client: Uuid,
         moved: bool,
         next: Option<&super::View>,
@@ -242,9 +225,6 @@ impl Registry {
         });
         if !retired_records.is_empty() {
             self.metadata.update(None, retired_records.into_iter());
-        }
-        if layout.locate(Some(target.workspace()), None).is_none() {
-            self.claims.remove(&target.workspace());
         }
         if let Some(next) = next {
             self.set_view(next);

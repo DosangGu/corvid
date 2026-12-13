@@ -7,7 +7,7 @@ use corvid_protocol::wire::{InputChunk, PasteBegin, PasteChunk, PasteEnd, Resize
 use uuid::Uuid;
 
 use super::INPUT_CHUNK;
-use super::negotiate::{check_viewport_support, wire_viewport};
+use super::negotiate::wire_viewport;
 use super::pump::Interactive;
 use super::tty_ui::PendingResize;
 use crate::attach::keys::Input;
@@ -90,7 +90,6 @@ impl Interactive {
         if viewport == self.viewport || self.keys.capturing_paste() {
             return Ok(());
         }
-        check_viewport_support(self.connection.session(), viewport)?;
         self.keys.retire();
         let request_id = self
             .send(Body::ResizeViewport(ResizeViewport {

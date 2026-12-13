@@ -5,20 +5,17 @@ use crate::runtime::platform::{FrameWriter, Stream, WriteHalf};
 use anyhow::Result;
 use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::RESPONSE_NOTIFICATION_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab, TabMoved,
     TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
-    WorkspaceClientsDisconnected, WorkspaceRestored, WriterClaimed,
+    WorkspaceClientsDisconnected, WorkspaceRestored,
 };
 use corvid_protocol::{
-    ADAPTIVE_VIEWPORT_CAPABILITY, CLAIM_WORKSPACE_CAPABILITY, CLIPBOARD_WRITE_CAPABILITY,
-    CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY,
-    DEFAULT_SHELL_CAPABILITY, LEGACY_DEFAULT_LAUNCH_CAPABILITY, MOVE_TAB_CAPABILITY,
-    PANE_PREVIEW_CAPABILITY, PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session,
-    TERMINAL_HISTORY_CAPABILITY, WRITER_RESUME_CAPABILITY,
+    CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT,
+    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, MOVE_TAB_CAPABILITY, PANE_PREVIEW_CAPABILITY,
+    PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session, TERMINAL_HISTORY_CAPABILITY,
+    WRITER_RESUME_CAPABILITY,
 };
 use uuid::Uuid;
 
@@ -30,28 +27,22 @@ use crate::terminal::{Action, Event};
 use crate::workspaces::{Active, AttachFailure, Closed, Destination, FocusRecovery, Workspaces};
 
 const CAPABILITIES: &[&str] = &[
-    corvid_protocol::RESTORE_AGENTS_CAPABILITY,
     corvid_protocol::ATTACH_RECOVERY_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     corvid_protocol::VIEW_TITLES_CAPABILITY,
     "attach.v1",
-    corvid_protocol::PANE_WRITERS_CAPABILITY,
     corvid_protocol::SESSION_CLIENTS_CAPABILITY,
     WRITER_RESUME_CAPABILITY,
     corvid_protocol::GRACEFUL_DETACH_CAPABILITY,
     corvid_protocol::PARK_TERMINAL_CAPABILITY,
-    corvid_protocol::ATTACH_AGENT_CAPABILITY,
     corvid_protocol::RESUME_ATTACH_CAPABILITY,
     "render.v1",
     "ping.v1",
     "paste.v1",
     "tabs.v1",
     "select_view.v1",
-    CLAIM_WORKSPACE_CAPABILITY,
     CREATE_VIEW_CAPABILITY,
-    corvid_protocol::CREATE_VIEW_AGENT_CAPABILITY,
     corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
-    corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY,
     CLOSE_VIEW_CAPABILITY,
     PANE_PREVIEW_CAPABILITY,
     corvid_protocol::TAB_PREVIEW_CAPABILITY,
@@ -62,20 +53,12 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::REORDER_TAB_CAPABILITY,
     STATUS_BAR_CAPABILITY,
     corvid_protocol::WORKSPACE_UI_CAPABILITY,
-    ADAPTIVE_VIEWPORT_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    RESPONSE_NOTIFICATION_CAPABILITY,
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
     corvid_protocol::KITTY_DND_CAPABILITY,
     corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
-    LEGACY_DEFAULT_LAUNCH_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    "agent_launch.v1",
-    #[cfg(windows)]
-    corvid_protocol::PROCESS_AGENT_LAUNCH_CAPABILITY,
 ];
 
 mod pane_stream;
@@ -268,7 +251,6 @@ async fn serve_active(
         client_id: route.client_id.to_string(),
         connection_generation: route.connection_generation,
         route_token: Some(wire_route(route)),
-        writer_leases: vec![active.location.workspace.to_string()],
         selection: Some(selection(active.location)),
         writer_resume_token: active.resume_token.map(|token| token.as_bytes().to_vec()),
     };
@@ -389,7 +371,6 @@ impl TuiConnection<'_> {
                     view.expected_view_revision,
                     self.active.route.view_revision,
                 ) {
-                    Ok(()) if view.pane => Err(invalid("pane titles follow the terminal")),
                     Ok(()) => {
                         self.workspaces
                             .rename_tab(&self.active, view.name.clone())
@@ -477,27 +458,6 @@ impl TuiConnection<'_> {
                     self.active.route.view_revision,
                 ) {
                     Ok(()) => self.disconnect_others(request.request_id).await?,
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
-            }
-            Body::ClaimWorkspaceWriter(claim) => {
-                let workspace = parse_id(&claim.workspace_id);
-                let result = match workspace {
-                    Ok(workspace) => {
-                        self.workspaces
-                            .claim(client, workspace, self.active.viewport.content())
-                            .await
-                    }
-                    Err(fault) => Err(fault),
-                };
-                match result {
-                    Ok(generation) => {
-                        let reply = Body::WriterClaimed(WriterClaimed {
-                            workspace_id: claim.workspace_id.clone(),
-                            generation,
-                        });
-                        self.send(request.request_id, reply).await?
-                    }
                     Err(fault) => self.fault(request.request_id, fault).await?,
                 }
             }
@@ -619,7 +579,7 @@ impl TuiConnection<'_> {
                 self.active.viewport.outer = viewport;
                 self.active.viewport.cell_width_px = cell_width_px;
                 self.active.viewport.cell_height_px = cell_height_px;
-                self.workspaces.resize_hidden(&self.active).await;
+                self.workspaces.record_view(&self.active).await;
                 self.view_changed(None, false).await?;
             }
             Event::Exited {

@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
+use compio::runtime::fd::AsyncFd;
 use corvid_async::io::{AsyncReadExt, AsyncWriteExt};
 use corvid_async::time::timeout;
 use corvid_protocol::snapshot::{SnapshotAssembler, WATCH_CAPABILITY};
@@ -17,8 +18,8 @@ use corvid_protocol::wire::{
     SnapshotWatch, Viewport,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, FRAME_PREAMBLE, Frame, FrameReader, FrameRole,
-    FrameWriter, PROTOCOL_MAJOR, PeerRole, check_hello_result, hello,
+    CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, CompioFrameReader, CompioFrameWriter,
+    FRAME_PREAMBLE, Frame, FrameRole, PROTOCOL_MAJOR, PeerRole, check_hello_result, hello,
 };
 use uuid::Uuid;
 
@@ -37,10 +38,12 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut writer = FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly)
+        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap()).unwrap();
+        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap()).unwrap();
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader = FrameReader::start(relay.stdout.take().unwrap(), FrameRole::TuiOutput)
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::TuiOutput)
             .await
             .unwrap();
         let greeting = hello(
@@ -229,13 +232,18 @@ async fn relays_real_control_session_over_binary_stdio() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut writer = FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly)
+        let stdin =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
+                .unwrap();
+        let stdout =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
+                .unwrap();
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly)
-                .await
-                .unwrap();
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
 
         let hello = hello(
             "greeting".into(),
@@ -306,13 +314,18 @@ async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut writer = FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly)
+        let stdin =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
+                .unwrap();
+        let stdout =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
+                .unwrap();
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly)
-                .await
-                .unwrap();
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
         let greeting = hello(
             "hello".into(),
             Some("watch-controller".into()),
@@ -366,13 +379,18 @@ async fn relay_reports_unavailable_without_creating_runtime_directory() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut writer = FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly)
+        let stdin =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
+                .unwrap();
+        let stdout =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
+                .unwrap();
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly)
-                .await
-                .unwrap();
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
         let greeting = hello(
             "unavailable".into(),
             Some("test-controller".into()),
@@ -427,13 +445,18 @@ async fn incompatible_daemon_framing_is_reported_locally_and_through_the_relay()
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut writer = FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly)
+        let stdin =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
+                .unwrap();
+        let stdout =
+            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
+                .unwrap();
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
             .await
             .unwrap();
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly)
-                .await
-                .unwrap();
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
         let greeting = hello("legacy".into(), Some("test-controller".into()), vec![]);
         writer.envelope(&greeting).await.unwrap();
         let reply = reader.next_envelope().await.unwrap().unwrap();

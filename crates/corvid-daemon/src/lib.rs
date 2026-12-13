@@ -77,23 +77,6 @@ impl AutoRestorePolicy {
     }
 }
 
-/// Run the daemon on the current Compio runtime. The caller owns shutdown signals.
-pub async fn run_native(
-    runtime_path: &std::path::Path,
-    state_path: &std::path::Path,
-    autostarted: bool,
-    shutdown: impl std::future::Future<Output = ()>,
-) -> anyhow::Result<()> {
-    run_native_with_policy(
-        runtime_path,
-        state_path,
-        autostarted,
-        AutoRestorePolicy::from_env(),
-        shutdown,
-    )
-    .await
-}
-
 /// Run the daemon on the current Compio runtime with an explicit [`AutoRestorePolicy`].
 pub async fn run_native_with_policy(
     runtime_path: &std::path::Path,
@@ -110,12 +93,6 @@ pub async fn run_native_with_policy(
         shutdown,
     )
     .await
-}
-
-/// Read an existing daemon identity without creating state.
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub fn stored_host_id(state_path: &std::path::Path) -> anyhow::Result<Option<uuid::Uuid>> {
-    corvid_client::daemon_control::identity::stored_host_id(state_path)
 }
 
 // Keep room for ordinary requests when the snapshot watch limit is full.

@@ -3,24 +3,17 @@ use std::time::Duration;
 
 use semver::Version;
 
-use crate::RESTORE_AGENTS_CAPABILITY;
 use crate::framing::CONTROL_LIMIT;
-use crate::schema::provider::{valid_profiles, valid_provider_descriptors};
 use crate::wire::envelope::Body;
-use crate::wire::{AttachRole, Envelope, Hello, HelloResult, Limits, ProviderProfile, RpcError};
+use crate::wire::{AttachRole, Envelope, Hello, HelloResult, Limits, RpcError};
 
 pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CAPABILITY_QUERY: &str = "capabilities.v1";
-pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.1.4";
-pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.1.4";
+pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.17.0";
+pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.17.0";
 pub const CLIENT_UPGRADE_REQUIRED_CODE: &str = "ClientUpgradeRequired";
-
-// Legacy clients released before `Hello.client_version` was added (<= 0.10.1) omit
-// `client_version`. They remain accepted until `min_compatible_client_version` is
-// raised past this version.
-const LEGACY_CLIENT_CUTOFF_VERSION: &str = "0.10.1";
 
 const MAX_CAPABILITIES: usize = 64;
 const MAX_MAJOR_VERSIONS: usize = 16;
@@ -30,7 +23,6 @@ const WRITER_POLICY: &str = "exclusive_or_reject";
 pub enum PeerRole {
     Tui,
     Control,
-    Collector,
     Upgrade,
     Hub,
     Extension,
@@ -207,7 +199,6 @@ pub struct Session {
     pub server_epoch: String,
     pub controller_id: Option<String>,
     pub capabilities: Vec<String>,
-    pub provider_profiles: Vec<ProviderProfile>,
     pub daemon_version: Option<String>,
     pub client_version: Option<String>,
     pub min_compatible_client_version: Option<String>,
@@ -222,10 +213,8 @@ impl Session {
                 command_timeout_ms: COMMAND_TIMEOUT.as_millis() as u32,
             }),
             writer_policy: WRITER_POLICY.to_owned(),
-            provider_profiles: self.provider_profiles.clone(),
             daemon_version: self.daemon_version.clone(),
             min_compatible_client_version: self.min_compatible_client_version.clone(),
-            providers: Vec::new(),
         }
     }
 
@@ -273,20 +262,7 @@ impl Session {
                     ))
                 }
             }
-            (PeerRole::Tui, Body::RestoreWorkspace(_)) => {
-                if self
-                    .capabilities
-                    .iter()
-                    .any(|cap| cap == crate::RESTORE_AGENTS_CAPABILITY)
-                {
-                    Ok(body)
-                } else {
-                    Err(ProtocolFault::new(
-                        "UnsupportedCapability",
-                        "agent session restoration was not negotiated",
-                    ))
-                }
-            }
+            (PeerRole::Tui, Body::RestoreWorkspace(_)) => Ok(body),
             (
                 PeerRole::Tui | PeerRole::Control | PeerRole::Hub | PeerRole::Extension,
                 Body::Ping(_),
@@ -380,7 +356,6 @@ impl Session {
                 | Body::UpdateTerminalColors(_)
                 | Body::ReadTerminalHistory(_)
                 | Body::DisconnectWorkspaceClients(_)
-                | Body::ClaimWorkspaceWriter(_)
                 | Body::MoveTab(_)
                 | Body::RedrawView(_)
                 | Body::GracefulDetach(_)
@@ -435,49 +410,23 @@ pub fn accept_hello(
     server_epoch: &str,
     capabilities: &[&str],
 ) -> Result<(Session, Envelope), ProtocolFault> {
-    accept_hello_with_profiles(
-        request,
-        role,
-        host_id,
-        server_epoch,
-        capabilities,
-        &[],
-        None,
-    )
-}
-
-pub fn accept_hello_with_profiles(
-    request: &Envelope,
-    role: PeerRole,
-    host_id: &str,
-    server_epoch: &str,
-    capabilities: &[&str],
-    provider_profiles: &[ProviderProfile],
-    daemon_version: Option<&str>,
-) -> Result<(Session, Envelope), ProtocolFault> {
     accept_hello_with_compatibility(
         request,
         role,
         host_id,
         server_epoch,
         capabilities,
-        provider_profiles,
-        daemon_version,
+        None,
         None,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit compatibility parameters keep protocol negotiation self-contained"
-)]
 pub fn accept_hello_with_compatibility(
     request: &Envelope,
     role: PeerRole,
     host_id: &str,
     server_epoch: &str,
     capabilities: &[&str],
-    provider_profiles: &[ProviderProfile],
     daemon_version: Option<&str>,
     min_compatible_client_version: Option<&str>,
 ) -> Result<(Session, Envelope), ProtocolFault> {
@@ -496,7 +445,6 @@ pub fn accept_hello_with_compatibility(
         server_epoch: server_epoch.to_owned(),
         controller_id: hello.controller_id.clone(),
         capabilities: capabilities.iter().map(ToString::to_string).collect(),
-        provider_profiles: provider_profiles.to_vec(),
         daemon_version: daemon_version.map(str::to_owned),
         client_version: hello.client_version.clone(),
         min_compatible_client_version: min_compatible_client_version.map(str::to_owned),
@@ -529,19 +477,10 @@ fn check_client_compatibility(
             }
             Ok(())
         }
-        None => {
-            // Clients built before `Hello.client_version` was introduced omit it.
-            // Reject omitted versions only when the daemon requires a version newer than 0.10.1.
-            let legacy_cutoff = Version::parse(LEGACY_CLIENT_CUTOFF_VERSION)
-                .expect("valid legacy client cutoff version");
-            if min_client.cmp_precedence(&legacy_cutoff).is_gt() {
-                return Err(ProtocolFault::client_upgrade_required(
-                    daemon_version,
-                    min_compatible_client_version,
-                ));
-            }
-            Ok(())
-        }
+        None => Err(ProtocolFault::client_upgrade_required(
+            daemon_version,
+            min_compatible_client_version,
+        )),
     }
 }
 
@@ -564,23 +503,15 @@ pub fn evaluate_compatibility(
         };
     }
 
-    let running = match session.daemon_version.as_deref() {
-        Some(version) => Version::parse(version).ok(),
-        // v0.1.5 introduced agent restoration. It is the last release without daemon_version in HelloResult.
-        None if session
-            .capabilities
-            .iter()
-            .any(|cap| cap == RESTORE_AGENTS_CAPABILITY) =>
-        {
-            Some(Version::new(0, 1, 5))
-        }
-        None => Some(Version::new(0, 1, 4)),
-    };
+    let running = session
+        .daemon_version
+        .as_deref()
+        .and_then(|version| Version::parse(version).ok());
 
     if let Ok(min_daemon) = Version::parse(min_compatible_daemon_version)
         && running
             .as_ref()
-            .is_some_and(|version| version.cmp_precedence(&min_daemon).is_lt())
+            .is_none_or(|version| version.cmp_precedence(&min_daemon).is_lt())
     {
         return CompatibilityStatus::IncompatibleDaemonTooOld {
             running_version: session.daemon_version.clone(),
@@ -622,8 +553,6 @@ pub fn check_hello_result(
         return Err(ProtocolFault::invalid("expected HelloResult"));
     };
     if !valid_capabilities(&result.capabilities)
-        || !valid_profiles(&result.provider_profiles)
-        || !valid_provider_descriptors(&result.providers)
         || result
             .daemon_version
             .as_deref()
@@ -654,7 +583,6 @@ pub fn check_hello_result(
         server_epoch: server_epoch.to_owned(),
         controller_id: hello.controller_id.clone(),
         capabilities: result.capabilities.clone(),
-        provider_profiles: result.provider_profiles.clone(),
         daemon_version: result.daemon_version.clone(),
         client_version: hello.client_version.clone(),
         min_compatible_client_version: result.min_compatible_client_version.clone(),
@@ -801,7 +729,6 @@ mod tests {
             server_epoch: "epoch-1".into(),
             controller_id: None,
             capabilities: Vec::new(),
-            provider_profiles: Vec::new(),
             daemon_version: None,
             client_version: None,
             min_compatible_client_version: None,

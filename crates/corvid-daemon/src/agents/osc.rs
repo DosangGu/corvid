@@ -42,14 +42,10 @@ struct OscRun {
 
 impl OscRun {
     fn info(&self) -> AgentInfo {
-        let (process, exit_code) = projection::process(self.run.process.value);
+        let process = projection::process(self.run.process.value);
         let (badge, pending_requests) = wire_badge(self.run.badge());
         let collection = match self.run.collection.value {
             Collection::Healthy => AgentCollection::Healthy,
-            Collection::NotRegistered => AgentCollection::NotRegistered,
-            Collection::Degraded => AgentCollection::Degraded,
-            Collection::GapDetected => AgentCollection::GapDetected,
-            Collection::Unsupported => AgentCollection::Unsupported,
         };
         AgentInfo {
             agent_run_id: self.run.identity.id.to_string(),
@@ -57,30 +53,18 @@ impl OscRun {
             location: Some(projection::selection(self.location)),
             provider: projection::wire_provider(self.run.identity.provider_id.as_ref()) as i32,
             process: process as i32,
-            process_identity: None,
             process_observed_unix_ms: self.run.process.evidence.observed_unix_ms,
-            exit_code,
             badge: badge as i32,
             pending_requests,
             terminal_available: self.terminal_available && process == AgentProcessState::Running,
             provider_session_id: self.run.identity.provider_session.clone(),
             collection: collection as i32,
-            unverified_requests: 0,
-            resolved_requests: 0,
             response_observed_unix_ms: self
                 .run
                 .recent_response
                 .as_ref()
                 .map(|response| response.evidence.observed_unix_ms),
             end_reason: projection::end_reason(self.run.lifecycle.value) as i32,
-            prompt_observation: corvid_protocol::wire::PromptObservation::Unspecified as i32,
-            prompt_observed_unix_ms: None,
-            qualified_provider_version: None,
-            cancelled_requests: 0,
-            adapter: None,
-            parent_run_id: None,
-            actor_id: None,
-            child_coverage_gap: false,
             provider_id: self
                 .run
                 .identity
@@ -389,12 +373,10 @@ fn to_osc_phase(raw: i32) -> Option<OscPhase> {
 fn wire_badge(badge: Badge) -> (AgentBadge, u32) {
     let badge = match badge {
         Badge::NeedsInput(count) => return (AgentBadge::NeedsInput, count as u32),
-        Badge::Unknown => AgentBadge::Unknown,
         Badge::Ended => AgentBadge::Ended,
         Badge::Working => AgentBadge::Working,
         Badge::Ready => AgentBadge::Ready,
         Badge::ResponseObserved => AgentBadge::ResponseObserved,
-        Badge::Interrupted => AgentBadge::Interrupted,
         Badge::Error => AgentBadge::Error,
     };
     (badge, 0)
@@ -405,11 +387,7 @@ fn osc_evidence() -> Evidence {
         source: Source::TerminalOsc,
         source_version: env!("CARGO_PKG_VERSION").to_owned(),
         observed_unix_ms: unix_ms(),
-        provider_unix_ms: None,
-        provider_event_id: None,
         confidence: Confidence::Confirmed,
-        uncertainty: None,
-        coverage_generation: 0,
     }
 }
 

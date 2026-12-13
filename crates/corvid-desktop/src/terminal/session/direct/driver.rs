@@ -427,15 +427,7 @@ impl DirectDriver {
     }
 
     fn direct_capabilities() -> DriverCapabilities {
-        DriverCapabilities {
-            close_supported: true,
-            naming_supported: true,
-            reorder_supported: true,
-            split_target_supported: true,
-            command_history_supported: true,
-            tab_preview_supported: true,
-            ..Default::default()
-        }
+        DriverCapabilities::default()
     }
 }
 
@@ -774,12 +766,11 @@ async fn run(
                             }
                         }
                         Action::Rename(rename) => {
-                            if !rename.pane
-                                && let Some((index, tab)) = workspace
-                                    .tabs
-                                    .iter_mut()
-                                    .enumerate()
-                                    .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
+                            if let Some((index, tab)) = workspace
+                                .tabs
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
                             {
                                 let cleaned = corvid_core::layout::clean_title(&rename.name);
                                 let trimmed = cleaned.trim();

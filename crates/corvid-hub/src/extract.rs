@@ -56,7 +56,7 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 provider_id: projected_agent.summary.provider_id,
                 badge: projected_agent.summary.badge,
                 pending_requests: projected_agent.summary.pending_requests,
-                unverified_requests: projected_agent.summary.unverified_requests,
+                unverified_requests: 0,
                 terminal_available: projected_agent.summary.terminal_available,
                 session_title: projected_agent.session_title,
                 program_status: projected_agent.program_status,
@@ -197,7 +197,6 @@ mod tests {
             source_version: "osc".into(),
             observed_unix_ms: 500,
             confidence: EvidenceConfidence::Confirmed as i32,
-            ..Default::default()
         };
         let location = ViewSelection {
             workspace_id: ws_id.to_string(),
@@ -216,7 +215,6 @@ mod tests {
                         manual_name: Some("Custom Tab".into()),
                         nodes: vec![LayoutNodeState {
                             title: "Inner".into(),
-                            manual_name: None,
                             body: Some(NodeBody::PaneId(pane_id.to_string())),
                             resume_info: None,
                         }],
@@ -275,7 +273,6 @@ mod tests {
                     reason: AttentionReason::Response as i32,
                     created_unix_ms: 400,
                     acknowledged_unix_ms: Some(450),
-                    ..Default::default()
                 })),
             },
         ];

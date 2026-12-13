@@ -24,7 +24,7 @@ clap.workspace = true
 corvid-ai-agents.workspace = true
 corvid-core.workspace = true
 corvid-plugin-sdk.workspace = true
-corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
+corvid-protocol = { workspace = true, features = ["compio"] }
 uuid.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

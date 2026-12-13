@@ -52,7 +52,6 @@ fn validate_socket_path(path: &Path) -> Result<()> {
 pub enum SocketRole {
     Client,
     Control,
-    Collector,
     Upgrade,
     TerminalHost,
     Hub,
@@ -65,7 +64,6 @@ impl SocketRole {
         match self {
             Self::Client => "client.sock",
             Self::Control => "control.sock",
-            Self::Collector => "collector.sock",
             Self::Upgrade => "upgrade.sock",
             Self::TerminalHost => "pty.sock",
             Self::Hub => "hub.sock",

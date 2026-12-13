@@ -7,9 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use compio::time::{sleep_until, timeout};
 use corvid_core::Viewport;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    ClaimWorkspaceWriter, Detach, Envelope, FrameApplied, MoveTab, RouteToken, ViewChanged,
-};
+use corvid_protocol::wire::{Detach, Envelope, FrameApplied, MoveTab, RouteToken, ViewChanged};
 use corvid_protocol::{
     COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT, Frame, FrameError, ProtocolFault, RenderFrame,
 };
@@ -17,7 +15,7 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use super::tty_ui::{
-    PendingResize, ResponseNotification, TuiTerminalModes, clipboard_write_enabled,
+    PendingResize, TerminalNotificationMode, TuiTerminalModes, clipboard_write_enabled,
     format_tty_notification, wrap_synchronized_frame,
 };
 use super::{INPUT_CHUNK, RESIZE_INTERVAL};
@@ -37,7 +35,7 @@ pub(super) struct Interactive {
     pub(super) applied: Option<(u64, u64)>,
     pub(super) restoring: bool,
     pub(super) pending_redraw_id: Option<String>,
-    pub(super) notification: Option<ResponseNotification>,
+    pub(super) notification: Option<TerminalNotificationMode>,
     pub(super) clipboard_write: bool,
     pub(super) command_history: bool,
     pub(super) kitty_graphics: Option<crate::attach::kitty_graphics::TuiKittyGraphics>,
@@ -54,7 +52,7 @@ impl Interactive {
         viewport: Viewport,
         route: RouteToken,
         escape_delay: Duration,
-        notification: Option<ResponseNotification>,
+        notification: Option<TerminalNotificationMode>,
         kitty_graphics: bool,
         kitty_dnd: bool,
         kitty_keyboard: bool,
@@ -96,21 +94,8 @@ impl Interactive {
     pub(super) async fn configure_layout(
         &mut self,
         tty: &Tty,
-        claims: Vec<Uuid>,
         move_tab: Option<(Uuid, Uuid)>,
     ) -> Result<()> {
-        for workspace in claims {
-            let workspace_id = workspace.to_string();
-            let request = Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                workspace_id: workspace_id.clone(),
-            });
-            let reply = self.layout_request(tty, request).await?;
-            ensure!(
-                matches!(reply, Body::WriterClaimed(claim) if claim.workspace_id == workspace_id && claim.generation > 0),
-                "unexpected workspace claim reply"
-            );
-        }
-
         if let Some((tab, destination)) = move_tab {
             let tab_id = tab.to_string();
             let destination_workspace_id = destination.to_string();
@@ -295,14 +280,6 @@ impl Interactive {
                     timeout(COMMAND_TIMEOUT, tty.write_all(osc.as_bytes())).await??;
                 }
             }
-            Some(Body::AgentResponded(response)) => {
-                if let Some(bytes) = self
-                    .notification
-                    .and_then(|notification| notification.signal(response.provider))
-                {
-                    timeout(COMMAND_TIMEOUT, tty.write_all(bytes)).await??;
-                }
-            }
             Some(Body::TerminalNotification(notification)) => {
                 if notification.route_token.as_ref() == Some(&self.route)
                     && self.pending_resize.is_none()
@@ -312,10 +289,10 @@ impl Interactive {
                     && let Some(kind) = self.notification
                 {
                     match kind {
-                        ResponseNotification::Bell => {
+                        TerminalNotificationMode::Bell => {
                             timeout(COMMAND_TIMEOUT, tty.write_all(b"\x07")).await??;
                         }
-                        ResponseNotification::Osc9 => {
+                        TerminalNotificationMode::Osc9 => {
                             let summary = format_tty_notification(&notification);
                             if !summary.is_empty() {
                                 let osc = format!("\x1b]9;Corvid: {summary}\x1b\\");
@@ -353,12 +330,7 @@ impl Interactive {
             Some(Body::Error(error))
                 if matches!(
                     error.code.as_str(),
-                    "StaleRoute"
-                        | "WorkspaceBusy"
-                        | "WriterRequired"
-                        | "TargetGone"
-                        | "NoTerminal"
-                        | "ObserverRequired"
+                    "StaleRoute" | "WorkspaceBusy" | "WriterRequired" | "TargetGone" | "NoTerminal"
                 ) =>
             {
                 if self.pending_resize.as_ref().is_some_and(|resize| {

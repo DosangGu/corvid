@@ -7,9 +7,8 @@ use crate::snapshot::SynchronizedSnapshot;
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
-    AgentBadge, AgentEndReason, AgentInfo, AgentLifecycle, AgentProcessState, AttentionReason,
-    EvidenceConfidence, EvidenceState, ExecutionContext, InputRequestStatus, ProgramResumeInfo,
-    ProgramStatus, ReportedDirectory, RequestState, SnapshotEntity, UserVar,
+    AgentBadge, AgentInfo, AgentLifecycle, AgentProcessState, AttentionReason, EvidenceState,
+    ExecutionContext, ProgramResumeInfo, ProgramStatus, ReportedDirectory, SnapshotEntity, UserVar,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +33,6 @@ pub struct ProjectedAgent {
     pub summary: AgentInfo,
     pub lifecycle: i32,
     pub activity: i32,
-    pub prompt_observation: i32,
     pub activity_evidence: Option<EvidenceState>,
     pub response_evidence: Option<EvidenceState>,
     pub ended: bool,
@@ -49,21 +47,9 @@ pub struct ProjectedAttention {
     pub reason: i32,
     pub created_unix_ms: u64,
     pub acknowledged_unix_ms: Option<u64>,
-    pub request_id: Option<String>,
-    pub request_status: Option<i32>,
-    pub request_kind: Option<i32>,
-    pub request_pending_confirmed: bool,
     pub provider: i32,
     pub provider_id: Option<String>,
     pub session_title: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectedRequestEvidence {
-    pub agent_run_id: Uuid,
-    pub pending_confirmed: bool,
-    pub observed_unix_ms: u64,
-    pub confidence: i32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +75,6 @@ pub struct SnapshotProjection {
     pub terminals: BTreeMap<Uuid, ProjectedTerminal>,
     pub agents: BTreeMap<Uuid, ProjectedAgent>,
     pub attention: Vec<ProjectedAttention>,
-    pub requests: Vec<ProjectedRequestEvidence>,
 }
 
 impl SnapshotProjection {
@@ -106,7 +91,7 @@ impl SnapshotProjection {
                 let rank = (
                     agent.navigable,
                     !agent.ended,
-                    agent.summary.badge != AgentBadge::Unknown as i32,
+                    agent.summary.badge != AgentBadge::Unspecified as i32,
                     agent.created_sequence.unwrap_or(0),
                     run_id,
                 );
@@ -149,8 +134,6 @@ pub fn project_entities<'a>(
     let mut program_statuses = BTreeMap::new();
     let mut program_resumes = BTreeMap::new();
     let mut raw_agents = Vec::new();
-    let mut raw_requests: BTreeMap<(&str, &str), &RequestState> = BTreeMap::new();
-    let mut requests = Vec::new();
 
     for entry in &entities {
         match &entry.body {
@@ -216,22 +199,8 @@ pub fn project_entities<'a>(
                     );
                 }
             }
-            Some(Body::Agent(agent)) if agent.parent_run_id.is_none() => {
+            Some(Body::Agent(agent)) => {
                 raw_agents.push(agent);
-            }
-            Some(Body::Request(request)) => {
-                raw_requests.insert(
-                    (request.agent_run_id.as_str(), request.request_id.as_str()),
-                    request,
-                );
-                if let Some(evidence) = &request.evidence {
-                    requests.push(ProjectedRequestEvidence {
-                        agent_run_id: parse_id(&request.agent_run_id)?,
-                        pending_confirmed: is_pending_confirmed(request),
-                        observed_unix_ms: evidence.observed_unix_ms,
-                        confidence: evidence.confidence,
-                    });
-                }
             }
             _ => {}
         }
@@ -313,10 +282,9 @@ pub fn project_entities<'a>(
         .filter(|ms| *ms != 0);
 
         let process_exited = summary.process == AgentProcessState::Exited as i32;
-        let context_replaced = summary.end_reason == AgentEndReason::ContextReplaced as i32;
         let ended = agent.lifecycle == AgentLifecycle::Ended as i32 || process_exited;
         let navigable = summary.terminal_available && !ended;
-        let retire = process_exited || context_replaced;
+        let retire = process_exited;
 
         agents.insert(
             agent_run_id,
@@ -334,7 +302,6 @@ pub fn project_entities<'a>(
                 summary,
                 lifecycle: agent.lifecycle,
                 activity: agent.activity,
-                prompt_observation: agent.prompt_observation,
                 activity_evidence: agent.activity_evidence.clone(),
                 response_evidence: agent.response_evidence.clone(),
                 ended,
@@ -351,20 +318,12 @@ pub fn project_entities<'a>(
             let Some(agent) = agents.get(&agent_run_id) else {
                 continue;
             };
-            let request = alert
-                .request_id
-                .as_deref()
-                .and_then(|id| raw_requests.get(&(alert.agent_run_id.as_str(), id)));
             attention.push(ProjectedAttention {
                 agent_run_id,
                 attention_id: alert.attention_id.clone(),
                 reason: alert.reason,
                 created_unix_ms: alert.created_unix_ms,
                 acknowledged_unix_ms: alert.acknowledged_unix_ms,
-                request_id: alert.request_id.clone(),
-                request_status: request.map(|req| req.status),
-                request_kind: request.map(|req| req.kind),
-                request_pending_confirmed: request.is_some_and(|req| is_pending_confirmed(req)),
                 provider: agent.summary.provider,
                 provider_id: agent.summary.provider_id.clone(),
                 session_title: agent.session_title.clone(),
@@ -381,21 +340,11 @@ pub fn project_entities<'a>(
         terminals,
         agents,
         attention,
-        requests,
     })
-}
-
-pub fn is_pending_confirmed(request: &RequestState) -> bool {
-    request.status == InputRequestStatus::Pending as i32
-        && request
-            .evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.confidence == EvidenceConfidence::Confirmed as i32)
 }
 
 pub fn is_attention_unlinked_input(alert: &ProjectedAttention, last_badge: i32) -> bool {
     alert.reason == AttentionReason::Input as i32
-        && alert.request_id.is_none()
         && last_badge == AgentBadge::NeedsInput as i32
         && alert.created_unix_ms != 0
 }
@@ -524,7 +473,6 @@ mod tests {
                     reason: AttentionReason::Input as i32,
                     created_unix_ms: 100,
                     acknowledged_unix_ms: None,
-                    ..Default::default()
                 })),
             },
             SnapshotEntity {
@@ -534,7 +482,6 @@ mod tests {
                     reason: AttentionReason::Response as i32,
                     created_unix_ms: 200,
                     acknowledged_unix_ms: Some(210),
-                    ..Default::default()
                 })),
             },
         ];
@@ -596,7 +543,6 @@ mod tests {
                                     osc_7577: true,
                                 }),
                                 body: Some(NodeBody::PaneId(empty_resumable_pane.to_string())),
-                                ..Default::default()
                             },
                             LayoutNodeState {
                                 title: "Empty".into(),

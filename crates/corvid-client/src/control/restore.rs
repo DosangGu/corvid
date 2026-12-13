@@ -7,10 +7,7 @@ use corvid_protocol::wire::{
     AgentRestoreMode, Attach, PaneRestoreResult, PaneRestoreStatus, RestoreWorkspace,
     ViewSelection, WorkspaceRestored,
 };
-use corvid_protocol::{
-    ATTACH_RECOVERY_CAPABILITY, Frame, ProtocolFault, RESTORE_AGENTS_CAPABILITY, Session,
-    decode_envelope,
-};
+use corvid_protocol::{ATTACH_RECOVERY_CAPABILITY, Frame, ProtocolFault, Session, decode_envelope};
 use uuid::Uuid;
 
 use crate::InteractiveConnection;
@@ -34,9 +31,10 @@ impl AttachRecovery {
     }
 
     pub fn supported(session: &Session) -> bool {
-        [ATTACH_RECOVERY_CAPABILITY, RESTORE_AGENTS_CAPABILITY]
+        session
+            .capabilities
             .iter()
-            .all(|cap| session.capabilities.iter().any(|name| name == cap))
+            .any(|name| name == ATTACH_RECOVERY_CAPABILITY)
     }
 
     pub fn should_resume(&self) -> bool {
@@ -100,16 +98,6 @@ impl InteractiveConnection {
         &mut self,
         mut request: RestoreWorkspace,
     ) -> Result<WorkspaceRestored> {
-        ensure!(
-            self.session()
-                .capabilities
-                .iter()
-                .any(|cap| cap == RESTORE_AGENTS_CAPABILITY),
-            ProtocolFault::new(
-                "UnsupportedCapability",
-                "daemon does not support agent session restoration"
-            )
-        );
         let wait = request.mode != AgentRestoreMode::Inspect as i32;
         timeout(Duration::from_secs(45), async {
             loop {

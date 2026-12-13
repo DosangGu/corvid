@@ -98,24 +98,22 @@ only if it fences old generations and reconstructs all outer-terminal state.
 
 ### 7.3 Writer ownership and canonical sizes
 
-Clients using `pane_writers.v1` hold a writer lease on their selected pane.
-Clients can select and write to different panes in the same workspace. Selecting
-a pane owned by another client returns `WorkspaceBusy`. An attach without takeover prefers a live pane with no writer. A successful switch releases the source
-pane. Bound agent focus can switch to an available pane in the writer's current
-workspace. Older clients retain exclusive workspace claims. A legacy claim and
-pane writers cannot coexist in the same workspace.
+Interactive clients hold a writer lease on their selected pane and can select and
+write to different panes in the same workspace. Selecting a pane owned by another
+client returns `WorkspaceBusy`. An attach without takeover prefers a live pane with
+no writer. A successful switch releases the source pane. Bound agent focus can switch
+to an available pane in the writer's current workspace.
 
 The writer's viewport and Corvid chrome determine layout dimensions and each PTY's
 canonical rows/columns. The child process sees exactly one size. Retain the last valid
 size when the writer disconnects; use a documented initial size (80×24 before layout
 chrome) only for a terminal that has never had a writer. Reject invalid dimensions.
 
-The `status_bar.v1` capability reserves the bottom row when the outer viewport
-has at least three rows. The daemon composes the workspace, tabs, and input
-mode into the render stream and sets the selected PTY to the remaining size.
-Other panes keep their last size until they have a writer. Peers without the
-capability use the full viewport. A legacy workspace writer still sizes its
-hidden panes.
+Interactive TUI clients reserve the header row when the outer viewport has at least
+three rows and advertise `workspace_ui.v1`. The daemon composes the workspace, tabs,
+and overlays into the render stream and sets each selected PTY to the remaining body
+size. Other panes keep their last size until they have a writer. Non-UI attachments
+(such as Desktop panes) omit `workspace_ui.v1` and use the full pane viewport.
 
 Desktop and TUI connections are interactive. With `attach.resume.v1`, ordinary
 user-initiated attaches use the `session_clients.v1` takeover option to resume an existing

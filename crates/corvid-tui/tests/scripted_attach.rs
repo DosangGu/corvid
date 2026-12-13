@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_process::{Child, Command};
+use compio::io::util::Splittable;
 use compio::net::UnixStream;
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Attached, ClipboardWrite, RenderHeader, RouteToken, TerminalExited};
 use corvid_protocol::{
-    CLIPBOARD_WRITE_CAPABILITY, COMMAND_HISTORY_CAPABILITY, FrameReader, FrameRole, FrameWriter,
-    PeerRole, RenderFrame, accept_hello,
+    CLIPBOARD_WRITE_CAPABILITY, COMMAND_HISTORY_CAPABILITY, CompioFrameReader, CompioFrameWriter,
+    FrameRole, PeerRole, RenderFrame, accept_hello,
 };
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{Winsize, openpty};
@@ -117,9 +118,9 @@ async fn serve(
     allow_clipboard: bool,
     user_initiated_copy: bool,
 ) -> Result<()> {
-    let (read, write) = corvid_async::io::split_native(stream);
-    let mut writer = FrameWriter::start(write, FrameRole::TuiOutput).await?;
-    let mut reader = FrameReader::start(read, FrameRole::StructuredOnly).await?;
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::TuiOutput).await?;
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
     let hello = reader.next_envelope().await?.context("missing Hello")?;
     let (session, hello_reply) = accept_hello(
         &hello,
@@ -169,7 +170,7 @@ async fn serve(
         .envelope(&session.envelope(request.request_id, Body::Attached(attached)))
         .await?;
     writer
-        .render(&RenderFrame {
+        .render(RenderFrame {
             header: RenderHeader {
                 host_id: session.host_id.clone(),
                 server_epoch: session.server_epoch.clone(),
@@ -221,7 +222,7 @@ async fn serve(
             .await?;
     }
     writer
-        .render(&RenderFrame {
+        .render(RenderFrame {
             header: RenderHeader {
                 host_id: session.host_id.clone(),
                 server_epoch: session.server_epoch.clone(),

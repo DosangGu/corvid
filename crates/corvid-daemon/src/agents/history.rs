@@ -2,12 +2,11 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use corvid_core::agent::{
-    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, ProviderId, RequestKind,
-    RequestStatus,
+    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, ProviderId,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::snapshot::MAX_HISTORICAL_RUNS;
-use corvid_protocol::wire::{HistoricalRequest, HistoricalRun};
+use corvid_protocol::wire::HistoricalRun;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -26,20 +25,11 @@ pub(crate) struct RunRecord {
     #[serde(default, alias = "provider")]
     provider_id: Option<ProviderId>,
     session: Option<String>,
-    parent: Option<Uuid>,
     lifecycle: Lifecycle,
     process: ProcessLiveness,
     activity: Activity,
     evidence: Evidence,
-    requests: Vec<RequestRecord>,
     attention: Vec<Attention>,
-}
-
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
-struct RequestRecord {
-    id: Uuid,
-    kind: RequestKind,
-    status: RequestStatus,
 }
 
 impl History {
@@ -75,13 +65,12 @@ impl History {
 impl RunRecord {
     fn active_in(&self, epoch: Uuid) -> bool {
         self.epoch == epoch
-            && self.parent.is_none()
             && !matches!(self.lifecycle, Lifecycle::Ended(_))
             && self.process == ProcessLiveness::Running
     }
 
     pub(crate) fn capture(epoch: Uuid, run: &AgentRun, location: Location) -> Self {
-        let mut evidence = [
+        let evidence = [
             &run.lifecycle.evidence,
             &run.process.evidence,
             &run.activity.evidence,
@@ -96,8 +85,6 @@ impl RunRecord {
         .max_by_key(|evidence| evidence.observed_unix_ms)
         .expect("a run has lifecycle evidence")
         .clone();
-        evidence.provider_event_id = None;
-        evidence.uncertainty = None;
 
         let attention = run.attention.values().cloned().collect();
 
@@ -108,12 +95,10 @@ impl RunRecord {
             location,
             provider_id: run.identity.provider_id.clone(),
             session: run.identity.provider_session.clone(),
-            parent: None,
             lifecycle: run.lifecycle.value,
             process: run.process.value,
             activity: run.activity.value,
             evidence,
-            requests: Vec::new(),
             attention,
         }
     }
@@ -128,66 +113,37 @@ impl RunRecord {
         ]
         .into_iter()
         .all(|id| !id.is_nil())
-            && self
-                .parent
-                .is_none_or(|parent| !parent.is_nil() && parent != self.run)
             && self.session.as_deref().is_none_or(valid_label)
             && valid_label(&self.evidence.source_version)
-            && self.evidence.provider_event_id.is_none()
-            && self.evidence.uncertainty.is_none()
-            && self.requests.len() <= 256
             && self.attention.len() <= 256
-            && distinct_ids(self.requests.iter().map(|request| request.id))
             && distinct_ids(self.attention.iter().map(|attention| attention.id))
-            && self.attention.iter().all(|attention| {
-                attention
-                    .request_id
-                    .is_none_or(|id| self.requests.iter().any(|request| request.id == id))
-            })
     }
 
     fn wire(&self) -> HistoricalRun {
         let run_id = self.run.to_string();
-        let (last_process, last_exit_code) = projection::process(self.process);
+        let last_process = projection::process(self.process);
         HistoricalRun {
             server_epoch: self.epoch.to_string(),
             terminal_id: self.terminal.to_string(),
             last_location: Some(projection::selection(self.location)),
             provider: crate::sync::projection::wire_provider(self.provider_id.as_ref()) as i32,
             provider_session_id: self.session.clone(),
-            parent_run_id: self.parent.map(|id| id.to_string()),
             last_lifecycle: projection::lifecycle(self.lifecycle) as i32,
             last_process: last_process as i32,
             last_activity: projection::activity(self.activity) as i32,
             last_end_reason: projection::end_reason(self.lifecycle) as i32,
             last_evidence: Some(projection::evidence(&self.evidence)),
-            requests: self.requests.iter().map(RequestRecord::wire).collect(),
             attention: self
                 .attention
                 .iter()
                 .map(|attention| projection::attention(attention, &run_id))
                 .collect(),
             agent_run_id: run_id,
-            last_exit_code,
             provider_id: self
                 .provider_id
                 .as_ref()
                 .filter(|id| id.as_str() != ProviderId::TERMINAL)
                 .map(|id| id.as_str().to_owned()),
-        }
-    }
-}
-
-impl RequestRecord {
-    fn wire(&self) -> HistoricalRequest {
-        let status = match self.status {
-            RequestStatus::Pending => RequestStatus::Unverified,
-            status => status,
-        };
-        HistoricalRequest {
-            request_id: self.id.to_string(),
-            kind: projection::request_kind(self.kind) as i32,
-            status: projection::request_status(status) as i32,
         }
     }
 }
@@ -217,7 +173,6 @@ mod tests {
                 "pane": Uuid::new_v4()
             },
             "session": "ses_1",
-            "parent": null,
             "lifecycle": "live",
             "process": "running",
             "activity": "working",
@@ -225,13 +180,8 @@ mod tests {
                 "source": "terminal_osc",
                 "source_version": "1",
                 "observed_unix_ms": 1,
-                "provider_unix_ms": null,
-                "confidence": "confirmed",
-                "uncertainty": null,
-                "coverage_generation": 0,
-                "provider_event_id": null
+                "confidence": "confirmed"
             },
-            "requests": [],
             "attention": []
         });
 

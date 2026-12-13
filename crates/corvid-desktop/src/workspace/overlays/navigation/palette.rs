@@ -15,8 +15,7 @@ impl WorkspaceView {
             if self.session.as_ref().is_some_and(|session| {
                 !session.ui().direct_mode
                     && session.ui().connected
-                    && (session.ui().create_view_launch_supported
-                        || session.ui().create_view_agent_supported)
+                    && session.ui().create_view_launch_supported
             }) {
                 for entry in self.extensions.leader_commands() {
                     if let Some(key) = &entry.leader_key {
@@ -29,9 +28,11 @@ impl WorkspaceView {
                     }
                 }
             }
-            if self.session.as_ref().is_some_and(|session| {
-                session.ui().naming_supported && session.ui().inventory_ready
-            }) {
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.ui().inventory_ready)
+            {
                 items.push(LeaderEntry::Core(WorkspaceCommand::RenameTab));
             }
             items.extend([
@@ -166,24 +167,12 @@ impl WorkspaceView {
             Workspace(WorkspaceCommand::PreviousTab) => self.cycle_tab(true, window, cx),
             Workspace(WorkspaceCommand::NextTab) => self.cycle_tab(false, window, cx),
             PreviousPrompt => {
-                if !self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.ui().command_history_supported)
-                {
-                    self.error = Some("This daemon does not support command history.".into());
-                } else if let Some(terminal) = &self.terminal {
+                if let Some(terminal) = &self.terminal {
                     terminal.update(cx, |view, cx| view.jump_previous_command(cx));
                 }
             }
             CopyLastOutput => {
-                if !self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.ui().command_history_supported)
-                {
-                    self.error = Some("This daemon does not support command history.".into());
-                } else if let Some(terminal) = &self.terminal {
+                if let Some(terminal) = &self.terminal {
                     terminal.update(cx, |view, cx| view.copy_command_output(cx));
                 }
             }

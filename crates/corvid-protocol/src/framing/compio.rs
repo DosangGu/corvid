@@ -6,9 +6,9 @@ use ::compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 
 use super::{
-    COMMAND_TIMEOUT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER, RENDER_HEADER_LIMIT,
-    RenderFrame, STRUCTURED, as_envelope, check_render_header, decode_render_header,
-    frame_body_length, frame_length, frame_prefix, render_header_length,
+    COMMAND_TIMEOUT, CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER,
+    RENDER_HEADER_LIMIT, RenderFrame, STRUCTURED, as_envelope, check_render_header,
+    decode_render_header, frame_body_length, frame_length, frame_prefix, render_header_length,
 };
 use crate::wire::Envelope;
 
@@ -119,7 +119,7 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
     }
 
     pub async fn envelope(&mut self, envelope: &Envelope) -> Result<(), FrameError> {
-        if envelope.encoded_len() >= self.role.structured_limit() {
+        if envelope.encoded_len() >= CONTROL_LIMIT {
             return Err(FrameError::TooLarge);
         }
         self.opaque_envelope(envelope.encode_to_vec()).await

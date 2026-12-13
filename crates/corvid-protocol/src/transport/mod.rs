@@ -41,7 +41,6 @@ pub mod local {
     pub enum LocalRole {
         Client,
         Control,
-        Collector,
         Upgrade,
         TerminalHost,
         Hub,
@@ -54,7 +53,6 @@ pub mod local {
             match self {
                 Self::Client => crate::unix::SocketRole::Client,
                 Self::Control => crate::unix::SocketRole::Control,
-                Self::Collector => crate::unix::SocketRole::Collector,
                 Self::Upgrade => crate::unix::SocketRole::Upgrade,
                 Self::TerminalHost => crate::unix::SocketRole::TerminalHost,
                 Self::Hub => crate::unix::SocketRole::Hub,
@@ -67,7 +65,6 @@ pub mod local {
             match self {
                 Self::Client => crate::windows::DaemonPipe::Client,
                 Self::Control => crate::windows::DaemonPipe::Control,
-                Self::Collector => crate::windows::DaemonPipe::Collector,
                 Self::Upgrade => crate::windows::DaemonPipe::Upgrade,
                 Self::TerminalHost => crate::windows::DaemonPipe::TerminalHost,
                 Self::Hub => crate::windows::DaemonPipe::Hub,
@@ -229,7 +226,6 @@ pub mod local {
     pub fn server_frame_roles(role: PeerRole) -> (FrameRole, FrameRole) {
         match role {
             PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),
-            PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
             PeerRole::Control | PeerRole::Upgrade | PeerRole::Hub | PeerRole::Extension => {
                 (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
             }
@@ -280,7 +276,6 @@ pub mod local {
                 options.host_id,
                 options.server_epoch,
                 options.capabilities,
-                &[],
                 options.daemon_version,
                 options.min_compatible_client_version,
             );

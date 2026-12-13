@@ -27,7 +27,7 @@ impl WorkspaceView {
             return;
         };
         let (ui, revision) = session.ui_with_revision();
-        if !ui.can_write() || !ui.naming_supported || ui.changing || !ui.inventory_ready {
+        if !ui.can_write() || ui.changing || !ui.inventory_ready {
             return;
         }
         let Some(selected) = ui.selected.as_ref() else {

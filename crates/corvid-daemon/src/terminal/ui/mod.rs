@@ -6,5 +6,4 @@ pub(super) mod navigation;
 pub(super) mod paste;
 pub(super) mod rename;
 pub(super) mod status;
-pub(super) mod tabs;
 pub(super) mod title_motion;

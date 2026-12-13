@@ -1,17 +1,15 @@
-#![cfg(feature = "borrowed-io")]
 #![cfg(all(
     feature = "compio",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
 use anyhow::{Context, Result};
-use compio::io::{AsyncRead, AsyncWrite};
-use corvid_async::io::{AsyncRead as BorrowedRead, AsyncWrite as BorrowedWrite};
+use compio::io::{AsyncRead, AsyncWrite, util::Splittable};
 use corvid_async::oneshot;
 use corvid_protocol::wire::{Ping, Pong, envelope::Body};
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameReader, FrameRole, FrameWriter,
-    PeerRole, accept_hello, check_hello_result, hello,
+    COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, PeerRole, accept_hello,
+    check_hello_result, hello,
 };
 
 async fn server(read: impl AsyncRead, write: impl AsyncWrite) -> Result<()> {
@@ -30,10 +28,10 @@ async fn server(read: impl AsyncRead, write: impl AsyncWrite) -> Result<()> {
     Ok(())
 }
 
-async fn client(read: impl BorrowedRead + Unpin, write: impl BorrowedWrite + Unpin) -> Result<()> {
+async fn client(read: impl AsyncRead, write: impl AsyncWrite) -> Result<()> {
     let role = FrameRole::StructuredOnly;
-    let mut writer = FrameWriter::start(write, role).await?;
-    let mut reader = FrameReader::start(read, role).await?;
+    let mut writer = CompioFrameWriter::start(write, role).await?;
+    let mut reader = CompioFrameReader::start(read, role).await?;
     let greeting = hello(
         "hello".into(),
         Some("controller".into()),
@@ -56,8 +54,7 @@ async fn client(read: impl BorrowedRead + Unpin, write: impl BorrowedWrite + Unp
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[compio::test]
-async fn accepts_borrowed_codec_clients_on_a_private_unix_socket() -> Result<()> {
-    use compio::io::util::Splittable;
+async fn accepts_compio_codec_clients_on_a_private_unix_socket() -> Result<()> {
     use corvid_protocol::unix::{RuntimeDir, SocketRole};
 
     let fixture = tempfile::tempdir_in(std::env::home_dir().context("home directory")?)?;
@@ -70,9 +67,6 @@ async fn accepts_borrowed_codec_clients_on_a_private_unix_socket() -> Result<()>
             async {
                 let runtime = RuntimeDir::create(&server_path)?;
                 let instance = runtime.lock_instance()?;
-                let collector = instance.bind_compio(SocketRole::Collector).await?;
-                assert!(instance.bind_compio(SocketRole::Collector).await.is_err());
-                drop(collector);
                 let listener = instance.bind_compio(SocketRole::Control).await?;
                 listening.send(()).ok();
                 for _ in 0..2 {
@@ -91,9 +85,8 @@ async fn accepts_borrowed_codec_clients_on_a_private_unix_socket() -> Result<()>
     corvid_async::time::timeout(COMMAND_TIMEOUT, ready).await??;
     let runtime = RuntimeDir::open(&path)?;
     for _ in 0..2 {
-        let (read, write) =
-            corvid_async::io::split_native(runtime.connect(SocketRole::Control).await?);
-        corvid_async::time::timeout(COMMAND_TIMEOUT, client(read, write)).await??;
+        let (read, write) = Splittable::split(runtime.connect_compio(SocketRole::Control).await?);
+        compio::time::timeout(COMMAND_TIMEOUT, client(read, write)).await??;
     }
     runner.await??;
     assert!(!path.join("control.sock").exists());
@@ -102,7 +95,7 @@ async fn accepts_borrowed_codec_clients_on_a_private_unix_socket() -> Result<()>
 
 #[cfg(windows)]
 #[compio::test]
-async fn accepts_borrowed_codec_clients_on_a_private_named_pipe() -> Result<()> {
+async fn accepts_compio_codec_clients_on_a_private_named_pipe() -> Result<()> {
     use corvid_protocol::windows::{DaemonPipe, StateDirectory};
 
     let fixture = tempfile::tempdir()?;
@@ -128,9 +121,9 @@ async fn accepts_borrowed_codec_clients_on_a_private_named_pipe() -> Result<()> 
 
     corvid_async::time::timeout(COMMAND_TIMEOUT, ready).await??;
     for _ in 0..2 {
-        let (read, write) =
-            corvid_async::io::split_native(DaemonPipe::Control.connect(&path).await?);
-        corvid_async::time::timeout(COMMAND_TIMEOUT, client(read, write)).await??;
+        let stream = DaemonPipe::Control.connect_compio(&path).await?;
+        let (read, write) = Splittable::split(stream);
+        compio::time::timeout(COMMAND_TIMEOUT, client(read, write)).await??;
     }
     runner.await??;
     Ok(())

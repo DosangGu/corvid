@@ -146,14 +146,9 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn create_with_launch(
-        &self,
-        target: Target,
-        argv: Vec<String>,
-        legacy_provider_id: Option<String>,
-    ) {
+    pub(super) fn create_with_launch(&self, target: Target, argv: Vec<String>) {
         if let Some(session) = &self.session {
-            session.create_with_launch(target, argv, legacy_provider_id);
+            session.create_with_launch(target, argv);
         }
     }
 

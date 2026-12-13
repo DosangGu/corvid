@@ -1,31 +1,19 @@
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    Attach, AttachRole, GetCapabilities, InputChunk, Ping, ProviderAdapter, ProviderExecutionMode,
-    ProviderProfile, UpgradeDaemon,
-};
-use corvid_protocol::{
-    PeerRole, accept_hello, accept_hello_with_profiles, check_hello_result, decode_envelope, hello,
-};
+use corvid_protocol::wire::{Attach, AttachRole, GetCapabilities, InputChunk, Ping, UpgradeDaemon};
+use corvid_protocol::{PeerRole, accept_hello, check_hello_result, decode_envelope, hello};
 use prost::Message;
 use prost::encoding::{WireType, encode_key, encode_varint};
 
 #[test]
-fn agent_restore_requires_interactive_role_capability_and_current_epoch() {
+fn agent_restore_requires_interactive_role_and_current_epoch() {
     let greeting = hello("hello".into(), Some("controller".into()), vec![]);
     let body = Body::RestoreWorkspace(corvid_protocol::wire::RestoreWorkspace {
         workspace_id: "workspace".into(),
         mode: corvid_protocol::wire::AgentRestoreMode::Resume as i32,
         ..Default::default()
     });
-    for role in [PeerRole::Control, PeerRole::Collector, PeerRole::Upgrade] {
-        let (session, _) = accept_hello(
-            &greeting,
-            role,
-            "host",
-            "epoch",
-            &[corvid_protocol::RESTORE_AGENTS_CAPABILITY],
-        )
-        .unwrap();
+    for role in [PeerRole::Control, PeerRole::Upgrade] {
+        let (session, _) = accept_hello(&greeting, role, "host", "epoch", &[]).unwrap();
         assert_eq!(
             session
                 .validate_request(&session.envelope(Some("restore".into()), body.clone()))
@@ -35,19 +23,6 @@ fn agent_restore_requires_interactive_role_capability_and_current_epoch() {
         );
     }
     let (session, _) = accept_hello(&greeting, PeerRole::Tui, "host", "epoch", &[]).unwrap();
-    assert!(
-        session
-            .validate_request(&session.envelope(Some("restore".into()), body.clone()))
-            .is_err()
-    );
-    let (session, _) = accept_hello(
-        &greeting,
-        PeerRole::Tui,
-        "host",
-        "epoch",
-        &[corvid_protocol::RESTORE_AGENTS_CAPABILITY],
-    )
-    .unwrap();
     let mut request = session.envelope(Some("restore".into()), body);
     assert!(session.validate_request(&request).is_ok());
     request.server_epoch = Some("previous".into());
@@ -126,50 +101,9 @@ fn a_hello_result_above_the_offered_minor_is_rejected() {
 }
 
 #[test]
-fn hello_preserves_an_additive_profile_and_rejects_duplicate_profile_identity() {
-    let request = hello("hello".into(), Some("controller".into()), vec![]);
-    let profile = ProviderProfile {
-        provider: 101,
-        version: "1.2.3".into(),
-        adapter: Some(ProviderAdapter {
-            mode: ProviderExecutionMode::InteractiveCli as i32,
-            schema_revision: 1,
-            ..Default::default()
-        }),
-    };
-    let (_, mut reply) = accept_hello_with_profiles(
-        &request,
-        PeerRole::Control,
-        "host",
-        "epoch",
-        &[],
-        std::slice::from_ref(&profile),
-        Some("1.2.3"),
-    )
-    .unwrap();
-    let session = check_hello_result(&request, &reply, PeerRole::Control).unwrap();
-    assert_eq!(session.daemon_version.as_deref(), Some("1.2.3"));
-    assert_eq!(
-        session.provider_profiles.as_slice(),
-        std::slice::from_ref(&profile)
-    );
-
-    let Some(Body::HelloResult(description)) = &mut reply.body else {
-        unreachable!()
-    };
-    description.provider_profiles.push(profile);
-    assert_eq!(
-        check_hello_result(&request, &reply, PeerRole::Control)
-            .unwrap_err()
-            .code,
-        "InvalidMessage"
-    );
-}
-
-#[test]
 fn only_the_control_role_can_query_capabilities() {
     let request = hello("hello".into(), Some("controller".into()), vec![]);
-    for role in [PeerRole::Control, PeerRole::Tui, PeerRole::Collector] {
+    for role in [PeerRole::Control, PeerRole::Tui] {
         let (session, _) = accept_hello(&request, role, "host", "epoch", &[]).unwrap();
         let request = session.envelope(
             Some("query".into()),
@@ -265,12 +199,7 @@ fn control_session_cannot_attach_submit_input_or_close_views() {
 #[test]
 fn only_the_local_upgrade_role_accepts_daemon_upgrade() {
     let request = hello("hello".into(), Some("controller".into()), vec![]);
-    for role in [
-        PeerRole::Upgrade,
-        PeerRole::Control,
-        PeerRole::Tui,
-        PeerRole::Collector,
-    ] {
+    for role in [PeerRole::Upgrade, PeerRole::Control, PeerRole::Tui] {
         let (session, _) = accept_hello(&request, role, "host", "epoch", &[]).unwrap();
         let request = session.envelope(
             Some("upgrade".into()),
@@ -296,7 +225,6 @@ fn handshake_exchanges_client_version_and_min_compatible_client_version() {
         PeerRole::Control,
         "host",
         "epoch",
-        &[],
         &[],
         Some("0.11.0"),
         Some("0.10.0"),
@@ -327,7 +255,6 @@ fn daemon_rejects_client_below_min_compatible_version() {
         "host",
         "epoch",
         &[],
-        &[],
         Some("0.11.0"),
         Some("0.10.0"),
     )
@@ -344,33 +271,22 @@ fn daemon_rejects_client_below_min_compatible_version() {
 }
 
 #[test]
-fn legacy_client_omitting_client_version_respects_cutoff() {
+fn legacy_client_omitting_client_version_is_always_rejected() {
     let legacy = corvid_protocol::hello_with_version("hello".into(), None, vec![], None);
 
-    let accepted = corvid_protocol::accept_hello_with_compatibility(
-        &legacy,
-        PeerRole::Tui,
-        "host",
-        "epoch",
-        &[],
-        &[],
-        Some("0.10.1"),
-        Some("0.1.4"),
-    );
-    assert!(accepted.is_ok());
-
-    let rejected = corvid_protocol::accept_hello_with_compatibility(
-        &legacy,
-        PeerRole::Tui,
-        "host",
-        "epoch",
-        &[],
-        &[],
-        Some("0.12.0"),
-        Some("0.11.0"),
-    )
-    .unwrap_err();
-    assert_eq!(rejected.code, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE);
+    for (daemon_version, min_client) in [("0.10.1", "0.1.4"), ("0.17.0", "0.17.0")] {
+        let rejected = corvid_protocol::accept_hello_with_compatibility(
+            &legacy,
+            PeerRole::Tui,
+            "host",
+            "epoch",
+            &[],
+            Some(daemon_version),
+            Some(min_client),
+        )
+        .unwrap_err();
+        assert_eq!(rejected.code, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE);
+    }
 }
 
 #[test]
@@ -378,6 +294,15 @@ fn evaluate_compatibility_covers_all_four_outcomes() {
     let base_request = hello("hello".into(), None, vec![]);
     let (mut session, _) =
         accept_hello(&base_request, PeerRole::Tui, "host", "epoch", &[]).unwrap();
+
+    // Missing daemon_version (legacy pre-version daemon) -> IncompatibleDaemonTooOld
+    assert_eq!(
+        corvid_protocol::evaluate_compatibility("0.17.0", "0.17.0", &session),
+        corvid_protocol::CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version: None,
+            min_compatible_version: "0.17.0".into(),
+        }
+    );
 
     // 1. Same version or newer daemon -> CompatibleCurrent (no downgrade)
     session.daemon_version = Some("0.10.1".into());

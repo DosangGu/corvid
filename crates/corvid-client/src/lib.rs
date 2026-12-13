@@ -10,11 +10,9 @@ pub mod view_state;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use attach::{AttachOptions, attach, check_tty};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use compio_connection::{compio_host, compio_ping};
+pub use compio_connection::compio_ping;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use compio_relay::{compio_relay, compio_relay_tui};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use compio_relay::{compio_relay as relay, compio_relay_tui as relay_tui};
 pub use control::restore::AttachRecovery;
 pub use control::snapshot::SnapshotWatch;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -22,7 +20,7 @@ pub use control::snapshot::{snapshot, watch_snapshot};
 #[cfg(windows)]
 pub use control::upgrade::UpgradeTarget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use control::upgrade::{UpgradeTarget, prepare_upgrade, prepare_upgrade_for};
+pub use control::upgrade::{UpgradeTarget, prepare_upgrade_for};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use control::upgrade::{prepare_daemon_handoff, prepare_daemon_upgrade};
 pub use control::{ControllerRequest, ControllerScope};

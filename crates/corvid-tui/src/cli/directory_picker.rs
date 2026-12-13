@@ -134,9 +134,7 @@ pub(crate) async fn pick(runtime: &Path) -> Result<Option<String>> {
 }
 
 async fn connect(endpoint: &ControlEndpoint) -> Result<InteractiveConnection> {
-    endpoint
-        .interactive(vec![corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY.into()])
-        .await
+    endpoint.interactive(Vec::new()).await
 }
 
 async fn query(

@@ -22,9 +22,6 @@ pub(in crate::terminal) struct Client {
     pub(in crate::terminal) pid: Option<u32>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::terminal) host_pid: Option<u32>,
-    #[cfg(windows)]
-    #[allow(dead_code)]
-    pub(in crate::terminal) process_key: Option<crate::process::ProcessKey>,
     pub(in crate::terminal) host_version: Option<String>,
     #[cfg_attr(windows, allow(dead_code))]
     host_capabilities: Vec<String>,
@@ -234,8 +231,6 @@ impl Client {
             pid: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             host_pid: None,
-            #[cfg(windows)]
-            process_key: None,
             host_version: None,
             host_capabilities: Vec::new(),
             paste_pending: false,
@@ -256,10 +251,6 @@ impl Client {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             client.host_pid = response.host_pid;
-        }
-        #[cfg(windows)]
-        if let Some((pid, created)) = response.pid.zip(response.process_created) {
-            client.process_key = Some(crate::process::ProcessKey { pid, created });
         }
         client.host_version = (!response.host_version.is_empty()).then_some(response.host_version);
         client.host_capabilities = response.host_capabilities;

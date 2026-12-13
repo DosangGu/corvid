@@ -332,9 +332,9 @@ pub(super) fn resolve(
             .flat_map(|tab| layout.panes(location.workspace, tab.id))
             .filter(|location| registry.has_live_at(*location));
         if let Some(first) = live.next() {
-            if prefer_available && registry.check_attach(first, target.keymap).is_err() {
+            if prefer_available && registry.check_attach(first).is_err() {
                 return Ok(live
-                    .find(|location| registry.check_attach(*location, target.keymap).is_ok())
+                    .find(|location| registry.check_attach(*location).is_ok())
                     .unwrap_or(first));
             }
             return Ok(first);
@@ -563,7 +563,6 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
@@ -634,7 +633,6 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
@@ -698,7 +696,6 @@ mod title_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),

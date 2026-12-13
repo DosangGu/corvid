@@ -28,29 +28,30 @@ const COLS: u16 = 100;
 async fn compio_stdio_relay_exits_when_daemon_closes_first() -> Result<()> {
     use corvid_async::io::AsyncReadExt;
     use corvid_async::time::timeout;
+    use corvid_protocol::windows::child_stdio_pipe;
     use corvid_protocol::wire::{Ping, envelope::Body};
     use corvid_protocol::{
-        FrameReader, FrameRole, FrameWriter, PeerRole, check_hello_result, hello,
+        CompioFrameReader, CompioFrameWriter, FrameRole, PeerRole, check_hello_result, hello,
     };
 
     let fixture = tempfile::tempdir()?;
     let runtime = fixture.path().join("run");
     ensure_daemon(&runtime, &fixture.path().join("state")).await?;
     let daemon = BackgroundDaemon::open(&runtime).await?;
+    let (stdin, child_stdin) = child_stdio_pipe(true).await?;
+    let (stdout, child_stdout) = child_stdio_pipe(false).await?;
     let mut relay = async_process::Command::new(CORVID)
         .arg("--runtime-dir")
         .arg(&runtime)
         .args(["control", "--stdio"])
         .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(child_stdin)
+        .stdout(child_stdout)
         .stderr(Stdio::piped())
         .spawn()?;
     timeout(WAIT, async {
-        let mut writer =
-            FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly).await?;
-        let mut reader =
-            FrameReader::start(relay.stdout.take().unwrap(), FrameRole::StructuredOnly).await?;
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly).await?;
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly).await?;
         let greeting = hello(
             "relay-hello".into(),
             Some("compio-relay-test".into()),
@@ -102,12 +103,12 @@ async fn tui_reopens_its_last_workspace_tab_and_pane_without_restarting_the_shel
         .map(OsString::from),
     )?;
     first.wait_for("PS ")?;
-    first.send(b"\x1dt")?;
-    first.wait_for("[2:")?;
+    first.send(b"\x1dtn")?;
+    first.wait_for("[2 ")?;
     first.send(b"[Console]::WriteLine(('BEFORE_' + 'SPLIT'))\r")?;
     first.wait_for("BEFORE_SPLIT")?;
     first.send(b"\x1d%")?;
-    first.wait_without("BEFORE_SPLIT")?;
+    first.wait_for("│")?;
     // Observe the newly selected pane before sending input through its fresh route.
     let selected = corvid_async::time::timeout(WAIT, async {
         loop {
@@ -188,7 +189,7 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     wait_for_title(&runtime, "이름 🐦", "AUTO_TWO").await?;
 
     tui.send(b"\x1d%")?;
-    tui.wait_without("TITLE_UPDATED")?;
+    tui.wait_for("│")?;
     tui.send(b"[Console]::Title='SPLIT_AUTO'\r")?;
     wait_for_title(&runtime, "이름 🐦", "SPLIT_AUTO").await?;
     tui.send(b"\x1d.")?;
@@ -207,7 +208,7 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     wait_for_title(&runtime, "Tab 1", "SPLIT_AUTO").await?;
     tui.wait_for("Tab 1")?;
 
-    tui.send(b"\x1dX")?;
+    tui.send(b"\x1dpx")?;
     tui.wait_without("SPLIT_AUTO")?;
     wait_for_title(&runtime, "AUTO_TWO", "AUTO_TWO").await?;
     tui.send(b"exit\r")?;
@@ -259,7 +260,7 @@ async fn command_menu_consumes_input_and_paste_without_resizing_the_terminal() -
     tui.wait_for("BEFORE_29x100")?;
     tui.send(b"\x1d?")?;
     tui.wait_for("CORVID COMMANDS")?;
-    tui.wait_for("CORVID CMD  Main")?;
+    tui.wait_for("Search:")?;
     tui.send(b"QQQ")?;
     tui.send(b"\x1b[200~$env:CORVID_MENU_LEAK='yes'\r\x1b[201~")?;
     corvid_async::time::sleep(Duration::from_millis(2200)).await;
@@ -267,7 +268,8 @@ async fn command_menu_consumes_input_and_paste_without_resizing_the_terminal() -
     tui.wait_for("CORVID COMMANDS")?;
     tui.send(b"\x1b")?;
     // A ConPTY repaint can erase the menu before it finishes redrawing it.
-    tui.wait_for("CORVID  Main")?;
+    tui.wait_without("CORVID COMMANDS")?;
+    tui.wait_for("[1 ")?;
     tui.send(b"if (!$env:CORVID_MENU_LEAK) { [Console]::WriteLine(('MENU_' + 'CLEAN')) }; [Console]::WriteLine(('AFTER_' + [Console]::WindowHeight + 'x' + [Console]::WindowWidth))\r")?;
     tui.wait_for("MENU_CLEAN")?;
     tui.wait_for("AFTER_29x100")?;
@@ -339,7 +341,7 @@ async fn two_windows_clients_write_to_different_tabs_in_the_same_workspace() -> 
     )?;
     second.wait_for("PS ")?;
     second.resize(72, 22)?;
-    second.wait_for("CORVID")?;
+    second.wait_for("Ctrl+] commands")?;
     first.send(b"[Console]::WriteLine(('FIRST_' + [Console]::WindowWidth))\r")?;
     second.send(b"[Console]::WriteLine(('SECOND_' + [Console]::WindowWidth))\r")?;
     first.wait_for("FIRST_100")?;
@@ -850,36 +852,36 @@ async fn retains_the_windows_shell_across_tui_detach() -> Result<()> {
     second.send(b"[Console]::WriteLine(('CORVID_' + [Console]::WindowWidth + 'x' + [Console]::WindowHeight))\r")?;
     second.wait_for("CORVID_92x25")?;
 
-    second.send(b"\x1dt")?;
+    second.send(b"\x1dtn")?;
     wait_for_layout(&runtime, 2, &original, false).await?;
-    second.wait_for("[2:")?;
+    second.wait_for("[2 ")?;
     second.send(b"[Console]::WriteLine(('SPLIT_' + 'SOURCE'))\r")?;
     second.wait_for("SPLIT_SOURCE")?;
     second.send(b"\x1d%")?;
     wait_for_layout(&runtime, 3, &original, false).await?;
-    second.wait_without("SPLIT_SOURCE")?;
+    second.wait_for("│")?;
     second.send(b"\x1d1")?;
     wait_for_layout(&runtime, 3, &original, true).await?;
-    second.wait_for("[1:")?;
+    second.wait_for("[1 ")?;
 
     second.send(b"\x1d2")?;
     wait_for_layout(&runtime, 3, &original, false).await?;
-    second.wait_for("[2:")?;
+    second.wait_for("[2 ")?;
     second.send(b"[Console]::WriteLine(('CLOSE_' + 'SOURCE'))\r")?;
     second.wait_for("CLOSE_SOURCE")?;
-    second.send(b"\x1dX")?;
+    second.send(b"\x1dpx")?;
     wait_for_layout(&runtime, 2, &original, false).await?;
     second.wait_without("CLOSE_SOURCE")?;
-    second.send(b"\x1dT")?;
+    second.send(b"\x1dtx")?;
     wait_for_layout(&runtime, 1, &original, true).await?;
-    second.wait_for("[1:")?;
+    second.wait_for("[1 ")?;
 
     second.send(b"exit 7\r")?;
     second.expect_exit(7)?;
 
     let mut third = Tui::open(&runtime, shell)?;
     third.wait_for("PS ")?;
-    third.send(b"\x1dS")?;
+    third.send(b"\x1dtx")?;
     third
         .expect_exit(0)
         .context("stopping the daemon from the TUI")?;
@@ -1286,7 +1288,6 @@ impl Tui {
             }
         });
         let mut command = CommandBuilder::new(CORVID);
-        command.env("CORVID_LEGACY_TUI", "1");
         command.env("CORVID_VIEW_STATE_DIR", state_runtime.join("client-views"));
         command.env_remove("CORVID_RUNTIME_DIR");
         if let Some(runtime) = runtime {
@@ -1359,23 +1360,22 @@ impl Tui {
     fn wait_for_resized_status_bar(&mut self, cols: u16, rows: u16) -> Result<()> {
         let deadline = Instant::now() + WAIT;
         loop {
-            let resized = {
-                let console = self.console.lock().unwrap();
-                console
-                    .screen
-                    .screen()
-                    .rows(0, cols)
-                    .nth(usize::from(rows - 1))
-                    .is_some_and(|line| {
-                        line.starts_with("CORVID") && line.ends_with("Ctrl-] commands")
-                    })
-            };
+            let resized =
+                {
+                    let console = self.console.lock().unwrap();
+                    let screen = console.screen.screen();
+                    screen.rows(0, cols).next().is_some_and(|line| {
+                        line.contains("[1 ") && line.ends_with("Ctrl+] commands")
+                    }) && screen
+                        .cell(0, cols - 1)
+                        .is_some_and(|cell| cell.contents() == "s")
+                };
             if resized {
                 return Ok(());
             }
             self.read(deadline).with_context(|| {
                 format!(
-                    "waiting for the TUI status bar on row {rows} at width {cols}; screen: {:?}",
+                    "waiting for the TUI header bar at width {cols}×{rows}; screen: {:?}",
                     self.console.lock().unwrap().screen.screen().contents()
                 )
             })?;

@@ -10,8 +10,7 @@
 
 Corvid observes AI coding agents and interactive terminal programs through
 terminal **OSC escape sequences** parsed by the daemon's terminal runtime on
-every live PTY. There is no separate provider hook subsystem, shell wrapper, or
-`collector.sock`.
+every live PTY. There is no separate provider hook subsystem or shell wrapper.
 
 1. **Primary (`OSC 7501` `ProgramStatus`)**:
    - Parsed by `terminal/worker.rs` and forwarded to `OscAgents`.
@@ -45,8 +44,7 @@ per-CLI hook configuration.
 - Tier 3 `OSC 7577` (Program Resume Protocol) requires per-PTY cryptographic
   authentication (`OSC7577_TOKEN` + SHA-256 MAC + ±60 s monotonic `time` + same
   UID + non-root + non-remote) and authorizes only shell-free pane restoration
-  when explicitly invoked through `workspace.restore_agents.v1` /
-  `attach.recovery.v1`.
+  when explicitly invoked through `RestoreAgents` / `attach.recovery.v1`.
 - Exact in-Desktop focus routes through `FocusDesktopTarget` (`PeerRole::Extension`)
   and `FocusViewAgent` (`PeerRole::Tui`), targeting a live `terminal_id` /
   `agent_run_id` resolved by the daemon coordinator without external terminal

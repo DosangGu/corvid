@@ -11,9 +11,9 @@ use corvid_protocol::wire::{
     Attach, AttachRole, Attached, LaunchCommand, RouteToken, ViewSelection,
 };
 use corvid_protocol::{
-    CLAIM_WORKSPACE_CAPABILITY, CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT,
-    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, Frame, PANE_PREVIEW_CAPABILITY,
-    ProtocolFault, SESSION_CLIENTS_CAPABILITY, WRITER_RESUME_CAPABILITY, decode_envelope,
+    CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
+    Frame, PANE_PREVIEW_CAPABILITY, ProtocolFault, SESSION_CLIENTS_CAPABILITY,
+    WRITER_RESUME_CAPABILITY, decode_envelope,
 };
 use uuid::Uuid;
 
@@ -248,14 +248,12 @@ pub(super) async fn attach_session(
     parked: &ParkedConnections,
     shared: &Arc<Shared>,
 ) -> Result<AttachOutcome> {
-    // Older daemons can attach without supporting agent conversation restoration.
     let mut capabilities: Vec<_> = [
         "attach.v1",
         "render.v1",
         "paste.v1",
         "select_view.v1",
         CREATE_VIEW_CAPABILITY,
-        CLAIM_WORKSPACE_CAPABILITY,
         PANE_PREVIEW_CAPABILITY,
         DEFAULT_SHELL_CAPABILITY,
     ]
@@ -264,7 +262,6 @@ pub(super) async fn attach_session(
     .collect();
     if matches!(target, AttachTarget::Takeover { .. }) {
         capabilities.push(SESSION_CLIENTS_CAPABILITY.into());
-        capabilities.push(corvid_protocol::PANE_WRITERS_CAPABILITY.into());
     }
     let known_host = match &target {
         AttachTarget::Workspace { host_id, .. }
@@ -498,7 +495,7 @@ pub(super) async fn attach_session(
         && shared.snapshot().ui.restore_results.is_empty();
     let record_navigation = !matches!(target, AttachTarget::Agent { .. });
     let attached = match &target {
-        AttachTarget::Agent { run, .. } => attach_agent(&endpoint, &mut link, grid, run).await?,
+        AttachTarget::Agent { run, .. } => attach_agent(&mut link, grid, run).await?,
         AttachTarget::Restore(_)
         | AttachTarget::OpenPane { .. }
         | AttachTarget::Reconnect { .. } => {
@@ -696,77 +693,20 @@ pub(super) async fn attach_session(
 }
 
 async fn attach_agent(
-    endpoint: &ControlEndpoint,
     link: &mut InteractiveConnection,
     grid: Grid,
     run: &super::super::focus::FocusRunKey,
 ) -> Result<Attached> {
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::ATTACH_AGENT_CAPABILITY)
-    {
-        return attach(
-            link,
-            grid,
-            false,
-            Attach {
-                agent_run_id: Some(run.agent_run_id.clone()),
-                ..Default::default()
-            },
-        )
-        .await;
-    }
-    // Verify the exact pane and run on both sides of attach on older daemons.
-    let (view, terminal) = agent_location(endpoint, run).await?;
-    let attached = attach(
+    attach(
         link,
         grid,
         false,
         Attach {
-            workspace_id: Some(view.workspace_id.clone()),
-            tab_id: Some(view.tab_id.clone()),
-            pane_id: Some(view.pane_id.clone()),
+            agent_run_id: Some(run.agent_run_id.clone()),
             ..Default::default()
         },
     )
-    .await?;
-    ensure!(
-        attached.selection.as_ref() == Some(&view)
-            && attached
-                .route_token
-                .as_ref()
-                .is_some_and(|route| route.terminal_id == terminal)
-            && agent_location(endpoint, run).await? == (view, terminal),
-        ProtocolFault::new("TargetGone", "The agent pane is no longer available.")
-    );
-    Ok(attached)
-}
-
-async fn agent_location(
-    endpoint: &ControlEndpoint,
-    run: &super::super::focus::FocusRunKey,
-) -> Result<(ViewSelection, String)> {
-    let snapshot = endpoint
-        .view_snapshot(&run.host_id, &run.remote_epoch)
-        .await?;
-    let inventory = Inventory::read(&snapshot);
-    inventory
-        .agents
-        .into_iter()
-        .find(|agent| agent.agent_run_id == run.agent_run_id && agent.terminal_available)
-        .and_then(|agent| {
-            let view = agent.location?;
-            let terminal = inventory
-                .terminals
-                .iter()
-                .find(|terminal| terminal.location.as_ref() == Some(&view))?;
-            Some((view, terminal.terminal_id.clone()))
-        })
-        .ok_or_else(|| {
-            ProtocolFault::new("TargetGone", "The agent pane is no longer available.").into()
-        })
+    .await
 }
 
 pub(super) async fn attach(
@@ -775,20 +715,7 @@ pub(super) async fn attach(
     resume: bool,
     mut request: Attach,
 ) -> Result<Attached> {
-    if request.workspace_directory.is_some() {
-        ensure!(
-            link.session()
-                .capabilities
-                .iter()
-                .any(|name| name == corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY),
-            ProtocolFault::new(
-                "UnsupportedCapability",
-                "Update Corvid on this host to choose a workspace folder."
-            )
-        );
-    }
     let supports_resume = [
-        corvid_protocol::PANE_WRITERS_CAPABILITY,
         SESSION_CLIENTS_CAPABILITY,
         corvid_protocol::RESUME_ATTACH_CAPABILITY,
     ]
@@ -877,16 +804,6 @@ pub(super) async fn attach(
             .any(|name| name == corvid_protocol::VIEW_TITLES_CAPABILITY)
     {
         request.create_tab = Some(String::new());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|name| name == corvid_protocol::PANE_WRITERS_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::PANE_WRITERS_CAPABILITY.into());
     }
     if link
         .session()

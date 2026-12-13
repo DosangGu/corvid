@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 20, 25, 26, 27, 28, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 114, 116, 117, 118, 119, 124, 131, 137, 139, 140, 144, 145;
-  reserved "focus_agent", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "request_writer_handoff", "stop_agent_monitor", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed";
+  reserved 20, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145;
+  reserved "focus_agent", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -40,8 +40,6 @@ message Envelope {
     Detach detach = 39;
     TerminalExited terminal_exited = 40;
     SelectView select_view = 41;
-    ClaimWorkspaceWriter claim_workspace_writer = 42;
-    WriterClaimed writer_claimed = 43;
     RedrawView redraw_view = 46;
     MoveTab move_tab = 47;
     TabMoved tab_moved = 48;
@@ -59,14 +57,9 @@ message Envelope {
     UpgradeDaemon upgrade_daemon = 80;
     DaemonUpgradeReady daemon_upgrade_ready = 81;
     RpcError error = 90;
-    AgentResponded agent_responded = 111;
     CreateView create_view = 112;
     FocusViewAgent focus_view_agent = 113;
     CloseView close_view = 115;
-    OpenAgentDeck open_agent_deck = 120;
-    AgentDeckOpened agent_deck_opened = 121;
-    RetireAgentDeck retire_agent_deck = 135;
-    AgentDeckRetired agent_deck_retired = 136;
     ClipboardWrite clipboard_write = 138;
     ReorderTab reorder_tab = 141;
     TabReordered tab_reordered = 142;
@@ -195,18 +188,15 @@ message Hello {
 }
 
 message HelloResult {
+  reserved 4, 7;
+  reserved "provider_profiles", "providers";
   repeated string capabilities = 1;
   Limits limits = 2;
   string writer_policy = 3;
-  // Profiles describe exact releases qualified by this daemon build.
-  // Each run reports its own adapter and live collection state separately.
-  repeated ProviderProfile provider_profiles = 4;
   // Version of the running daemon. Older daemons omit this field.
   optional string daemon_version = 5;
   // Minimum client version compatible with this daemon. Older daemons omit this field.
   optional string min_compatible_client_version = 6;
-  // Extensible provider registry entries advertised by this daemon.
-  repeated ProviderDescriptor providers = 7;
 }
 
 message Limits {
@@ -297,18 +287,11 @@ message ClientList {
 }
 
 message ClientState {
-  reserved 8;
-  reserved "bindings";
+  reserved 3, 4, 5, 6, 7, 8, 9;
+  reserved "terminal_id", "selection", "view_revision", "viewport", "writer_leases", "bindings", "input_mode";
   string client_id = 1;
   uint64 connection_generation = 2;
-  optional string terminal_id = 3;
-  ViewSelection selection = 4;
-  optional uint64 view_revision = 5;
-  Viewport viewport = 6;
-  repeated WriterLeaseState writer_leases = 7;
-  optional TuiInputMode input_mode = 9;
   ClientKeymap keymap = 10;
-  // Kept separate from legacy exclusive workspace leases.
   PaneWriterView pane_writer_view = 11;
 }
 
@@ -334,11 +317,6 @@ message ClientKeymap {
   bool panes = 3;
 }
 
-message AgentResponded {
-  AgentProvider provider = 1;
-  optional string provider_id = 2;
-}
-
 message RedrawView {
   optional uint64 view_revision = 1;
 }
@@ -354,27 +332,6 @@ message AttentionAcknowledged {
   string attention_id = 2;
   uint64 acknowledged_unix_ms = 3;
   uint64 commit_sequence = 4;
-}
-
-// Private plugin endpoint; unavailable on daemon connections.
-message OpenAgentDeck {
-  string host_id = 1;
-  string controller_id = 2;
-  bool register_desktop = 3;
-}
-
-message AgentDeckOpened {}
-
-// Private Agent Deck endpoint. Requests a graceful exit of this controller.
-message RetireAgentDeck {
-  string controller_id = 1;
-}
-
-message AgentDeckRetired {}
-
-message WriterLeaseState {
-  string workspace_id = 1;
-  uint64 generation = 2;
 }
 
 message GetSnapshot {
@@ -399,29 +356,21 @@ message SnapshotChunk {
 }
 
 message HistoricalRun {
+  reserved 7, 13, 15;
+  reserved "parent_run_id", "requests", "last_exit_code";
   string server_epoch = 1;
   string agent_run_id = 2;
   string terminal_id = 3;
   ViewSelection last_location = 4;
   AgentProvider provider = 5;
   optional string provider_session_id = 6;
-  optional string parent_run_id = 7;
   AgentLifecycle last_lifecycle = 8;
   AgentProcessState last_process = 9;
   AgentActivity last_activity = 10;
   AgentEndReason last_end_reason = 11;
   EvidenceState last_evidence = 12;
-  repeated HistoricalRequest requests = 13;
   repeated AttentionState attention = 14;
-  optional uint32 last_exit_code = 15;
   optional string provider_id = 16;
-}
-
-message HistoricalRequest {
-  string request_id = 1;
-  InputRequestKind kind = 2;
-  // An unresolved prior-epoch request is Unverified.
-  InputRequestStatus status = 3;
 }
 
 message SnapshotEnd {}
@@ -433,29 +382,31 @@ message SnapshotDelta {
 }
 
 enum EntityKind {
+  reserved 5;
+  reserved "ENTITY_KIND_REQUEST";
   ENTITY_KIND_UNSPECIFIED = 0;
   ENTITY_KIND_WORKSPACE = 1;
   ENTITY_KIND_TERMINAL = 2;
   ENTITY_KIND_CLIENT = 3;
   ENTITY_KIND_AGENT = 4;
-  ENTITY_KIND_REQUEST = 5;
   ENTITY_KIND_ATTENTION = 6;
 }
 
 message EntityRef {
   EntityKind kind = 1;
   string id = 2;
-  // Request and attention entries are scoped to their agent run.
+  // Attention entries are scoped to their agent run.
   optional string agent_run_id = 3;
 }
 
 message SnapshotEntity {
+  reserved 5;
+  reserved "request";
   oneof body {
     WorkspaceState workspace = 1;
     TerminalState terminal = 2;
     ClientState client = 3;
     AgentState agent = 4;
-    RequestState request = 5;
     AttentionState attention = 6;
   }
 }
@@ -475,9 +426,9 @@ message TabState {
 }
 
 message LayoutNodeState {
+  reserved 4;
+  reserved "manual_name";
   string title = 3;
-  // Legacy pane override, omitted by daemons that synchronize all pane titles.
-  optional string manual_name = 4;
   // Sanitized summary of a persisted resumable program/session for this pane.
   ProgramResumeInfo resume_info = 5;
   oneof body {
@@ -577,6 +528,8 @@ enum ProgramWaitKind {
 }
 
 message AgentState {
+  reserved 9, 10, 12, 14;
+  reserved "active_turns", "active_work_items", "parent_run_id", "prompt_observation";
   AgentInfo summary = 1;
   AgentLifecycle lifecycle = 2;
   AgentActivity activity = 3;
@@ -585,105 +538,66 @@ message AgentState {
   EvidenceState activity_evidence = 6;
   EvidenceState collection_evidence = 7;
   EvidenceState response_evidence = 8;
-  uint32 active_turns = 9;
-  uint32 active_work_items = 10;
   AgentResponse response = 11;
-  optional string parent_run_id = 12;
   optional uint64 created_sequence = 13;
-  // Last hook observation for this prompt. A submission can still be blocked.
-  PromptObservation prompt_observation = 14;
-}
-
-enum PromptObservation {
-  PROMPT_OBSERVATION_UNSPECIFIED = 0;
-  PROMPT_OBSERVATION_SUBMITTED = 1;
-  PROMPT_OBSERVATION_RESPONDED = 2;
-  PROMPT_OBSERVATION_MODEL_REQUESTED = 3;
-  PROMPT_OBSERVATION_MODEL_ATTEMPT_FINISHED = 4;
-  PROMPT_OBSERVATION_TOOL_EXECUTED = 5;
 }
 
 enum AgentLifecycle {
+  reserved 1;
+  reserved "AGENT_LIFECYCLE_UNKNOWN";
   AGENT_LIFECYCLE_UNSPECIFIED = 0;
-  AGENT_LIFECYCLE_UNKNOWN = 1;
   AGENT_LIFECYCLE_LIVE = 2;
   AGENT_LIFECYCLE_ENDED = 3;
 }
 
 enum AgentActivity {
+  reserved 1, 4;
+  reserved "AGENT_ACTIVITY_UNKNOWN", "AGENT_ACTIVITY_INTERRUPTED";
   AGENT_ACTIVITY_UNSPECIFIED = 0;
-  AGENT_ACTIVITY_UNKNOWN = 1;
   AGENT_ACTIVITY_WORKING = 2;
   AGENT_ACTIVITY_AWAITING_PROMPT = 3;
-  AGENT_ACTIVITY_INTERRUPTED = 4;
   AGENT_ACTIVITY_ERROR = 5;
 }
 
 enum AgentResponse {
+  reserved 2;
+  reserved "AGENT_RESPONSE_INTERRUPTED";
   AGENT_RESPONSE_UNSPECIFIED = 0;
   AGENT_RESPONSE_OBSERVED = 1;
-  AGENT_RESPONSE_INTERRUPTED = 2;
   AGENT_RESPONSE_FAILED = 3;
 }
 
 message EvidenceState {
+  reserved 4, 6, 7;
+  reserved "provider_unix_ms", "uncertainty", "coverage_generation";
   EvidenceSource source = 1;
   string source_version = 2;
   uint64 observed_unix_ms = 3;
-  optional uint64 provider_unix_ms = 4;
   EvidenceConfidence confidence = 5;
-  optional string uncertainty = 6;
-  uint64 coverage_generation = 7;
 }
 
 enum EvidenceSource {
+  reserved 1, 2, 3, 4, 5, 6;
+  reserved "EVIDENCE_SOURCE_LAUNCH", "EVIDENCE_SOURCE_PROVIDER_HOOK", "EVIDENCE_SOURCE_PROVIDER_NOTIFY", "EVIDENCE_SOURCE_PROCESS_PROBE", "EVIDENCE_SOURCE_CHILD_EXIT", "EVIDENCE_SOURCE_COLLECTOR";
   EVIDENCE_SOURCE_UNSPECIFIED = 0;
-  EVIDENCE_SOURCE_LAUNCH = 1;
-  EVIDENCE_SOURCE_PROVIDER_HOOK = 2;
-  EVIDENCE_SOURCE_PROVIDER_NOTIFY = 3;
-  EVIDENCE_SOURCE_PROCESS_PROBE = 4;
-  EVIDENCE_SOURCE_CHILD_EXIT = 5;
-  EVIDENCE_SOURCE_COLLECTOR = 6;
   EVIDENCE_SOURCE_TERMINAL_OSC = 7;
 }
 
 enum EvidenceConfidence {
+  reserved 2, 3;
+  reserved "EVIDENCE_CONFIDENCE_INFERRED", "EVIDENCE_CONFIDENCE_UNKNOWN";
   EVIDENCE_CONFIDENCE_UNSPECIFIED = 0;
   EVIDENCE_CONFIDENCE_CONFIRMED = 1;
-  EVIDENCE_CONFIDENCE_INFERRED = 2;
-  EVIDENCE_CONFIDENCE_UNKNOWN = 3;
-}
-
-message RequestState {
-  string agent_run_id = 1;
-  string request_id = 2;
-  InputRequestKind kind = 3;
-  InputRequestStatus status = 4;
-  EvidenceState evidence = 5;
-}
-
-enum InputRequestKind {
-  INPUT_REQUEST_KIND_UNSPECIFIED = 0;
-  INPUT_REQUEST_KIND_QUESTION = 1;
-  INPUT_REQUEST_KIND_PLAN_APPROVAL = 2;
-  INPUT_REQUEST_KIND_PERMISSION = 3;
-}
-
-enum InputRequestStatus {
-  INPUT_REQUEST_STATUS_UNSPECIFIED = 0;
-  INPUT_REQUEST_STATUS_PENDING = 1;
-  INPUT_REQUEST_STATUS_RESOLVED = 2;
-  INPUT_REQUEST_STATUS_CANCELLED = 3;
-  INPUT_REQUEST_STATUS_UNVERIFIED = 4;
 }
 
 message AttentionState {
+  reserved 6;
+  reserved "request_id";
   string agent_run_id = 1;
   string attention_id = 2;
   AttentionReason reason = 3;
   uint64 created_unix_ms = 4;
   optional uint64 acknowledged_unix_ms = 5;
-  optional string request_id = 6;
 }
 
 enum AttentionReason {
@@ -702,171 +616,56 @@ enum AgentProvider {
 }
 
 enum AgentProcessState {
+  reserved 3;
+  reserved "AGENT_PROCESS_STATE_UNKNOWN";
   AGENT_PROCESS_STATE_UNSPECIFIED = 0;
   AGENT_PROCESS_STATE_RUNNING = 1;
   AGENT_PROCESS_STATE_EXITED = 2;
-  AGENT_PROCESS_STATE_UNKNOWN = 3;
 }
 
 enum AgentBadge {
+  reserved 1, 7;
+  reserved "AGENT_BADGE_UNKNOWN", "AGENT_BADGE_INTERRUPTED";
   AGENT_BADGE_UNSPECIFIED = 0;
-  AGENT_BADGE_UNKNOWN = 1;
   AGENT_BADGE_ENDED = 2;
   AGENT_BADGE_NEEDS_INPUT = 3;
   AGENT_BADGE_WORKING = 4;
   AGENT_BADGE_READY = 5;
   AGENT_BADGE_RESPONSE_OBSERVED = 6;
-  AGENT_BADGE_INTERRUPTED = 7;
   AGENT_BADGE_ERROR = 8;
 }
 
-message ProcessIdentity {
-  uint32 pid = 1;
-  string boot_id = 2;
-  uint64 start_ticks = 3;
-  optional int32 foreground_group = 4;
-}
-
 message AgentInfo {
+  reserved 6, 8, 14, 15, 18, 19, 20, 21, 22, 23, 24, 25;
+  reserved "process_identity", "exit_code", "unverified_requests", "resolved_requests", "qualified_provider_version", "cancelled_requests", "adapter", "parent_run_id", "actor_id", "child_coverage_gap", "prompt_observation", "prompt_observed_unix_ms";
   string agent_run_id = 1;
   string terminal_id = 2;
   ViewSelection location = 3;
   AgentProvider provider = 4;
   AgentProcessState process = 5;
-  ProcessIdentity process_identity = 6;
   uint64 process_observed_unix_ms = 7;
-  optional uint32 exit_code = 8;
   AgentBadge badge = 9;
   uint32 pending_requests = 10;
   bool terminal_available = 11;
   optional string provider_session_id = 12;
   AgentCollection collection = 13;
-  uint32 unverified_requests = 14;
-  uint32 resolved_requests = 15;
   optional uint64 response_observed_unix_ms = 16;
   AgentEndReason end_reason = 17;
-  optional string qualified_provider_version = 18;
-  uint32 cancelled_requests = 19;
-  ProviderAdapter adapter = 20;
-  optional string parent_run_id = 21;
-  optional string actor_id = 22;
-  bool child_coverage_gap = 23;
-  PromptObservation prompt_observation = 24;
-  optional uint64 prompt_observed_unix_ms = 25;
   optional string provider_id = 26;
 }
 
-message ProviderDescriptor {
-  string id = 1;
-  string display_name = 2;
-  repeated string osc_app_names = 3;
-  repeated string command_names = 4;
-  bool launchable = 5;
-  optional string icon_hint = 6;
-  optional string accent_color = 7;
-}
-
-message ProviderProfile {
-  AgentProvider provider = 1;
-  string version = 2;
-  ProviderAdapter adapter = 3;
-}
-
-message ProviderAdapter {
-  ProviderExecutionMode mode = 1;
-  uint32 schema_revision = 2;
-  repeated HookEvent qualified_events = 3;
-  repeated ProviderCorrelation correlation = 4;
-  repeated ProviderCapability capabilities = 5;
-}
-
-enum ProviderExecutionMode {
-  PROVIDER_EXECUTION_MODE_UNSPECIFIED = 0;
-  PROVIDER_EXECUTION_MODE_INTERACTIVE_CLI = 1;
-  PROVIDER_EXECUTION_MODE_PROCESS_ONLY = 2;
-  PROVIDER_EXECUTION_MODE_NOTIFY_ONLY = 3;
-}
-
-enum ProviderCorrelation {
-  PROVIDER_CORRELATION_UNSPECIFIED = 0;
-  PROVIDER_CORRELATION_PROCESS_INCARNATION = 1;
-  PROVIDER_CORRELATION_DIRECT_CHILD = 2;
-  PROVIDER_CORRELATION_SESSION = 3;
-  PROVIDER_CORRELATION_TURN = 4;
-  PROVIDER_CORRELATION_TOOL = 5;
-  PROVIDER_CORRELATION_MANAGED_CODEX_BROKER = 6;
-  PROVIDER_CORRELATION_ACTOR = 7;
-}
-
-message ProviderCapability {
-  ProviderCapabilityKind kind = 1;
-  ProviderQualification qualification = 2;
-  string reason = 3;
-}
-
-enum ProviderCapabilityKind {
-  PROVIDER_CAPABILITY_KIND_UNSPECIFIED = 0;
-  PROVIDER_CAPABILITY_KIND_TURN_START = 1;
-  PROVIDER_CAPABILITY_KIND_RESPONSE_BOUNDARY = 2;
-  PROVIDER_CAPABILITY_KIND_EXPLICIT_QUESTION = 3;
-  PROVIDER_CAPABILITY_KIND_PERMISSION_REQUEST = 4;
-  PROVIDER_CAPABILITY_KIND_REQUEST_RESOLUTION = 5;
-  PROVIDER_CAPABILITY_KIND_SUBAGENT_IDENTITY = 6;
-  PROVIDER_CAPABILITY_KIND_REVALIDATE_CURRENT_STATE = 7;
-  PROVIDER_CAPABILITY_KIND_CONTEXT_REPLACEMENT = 8;
-}
-
-enum ProviderQualification {
-  PROVIDER_QUALIFICATION_UNSPECIFIED = 0;
-  PROVIDER_QUALIFICATION_EXACT = 1;
-  PROVIDER_QUALIFICATION_PARTIAL = 2;
-  PROVIDER_QUALIFICATION_UNAVAILABLE = 3;
-}
-
 enum AgentCollection {
+  reserved 1, 3, 4, 5;
+  reserved "AGENT_COLLECTION_NOT_REGISTERED", "AGENT_COLLECTION_DEGRADED", "AGENT_COLLECTION_GAP_DETECTED", "AGENT_COLLECTION_UNSUPPORTED";
   AGENT_COLLECTION_UNSPECIFIED = 0;
-  AGENT_COLLECTION_NOT_REGISTERED = 1;
   AGENT_COLLECTION_HEALTHY = 2;
-  AGENT_COLLECTION_DEGRADED = 3;
-  AGENT_COLLECTION_GAP_DETECTED = 4;
-  AGENT_COLLECTION_UNSUPPORTED = 5;
 }
 
 enum AgentEndReason {
+  reserved 2, 3;
+  reserved "AGENT_END_REASON_CONTEXT_ENDED", "AGENT_END_REASON_CONTEXT_REPLACED";
   AGENT_END_REASON_UNSPECIFIED = 0;
   AGENT_END_REASON_PROCESS_EXITED = 1;
-  AGENT_END_REASON_CONTEXT_ENDED = 2;
-  AGENT_END_REASON_CONTEXT_REPLACED = 3;
-}
-
-enum HookEvent {
-  HOOK_EVENT_UNSPECIFIED = 0;
-  HOOK_EVENT_STARTUP = 1;
-  HOOK_EVENT_RESUME = 2;
-  HOOK_EVENT_CLEAR = 3;
-  HOOK_EVENT_COMPACT = 4;
-  HOOK_EVENT_PROMPT_SUBMITTED = 5;
-  HOOK_EVENT_QUESTION_STARTED = 6;
-  HOOK_EVENT_QUESTION_RESULT = 7;
-  HOOK_EVENT_PERMISSION_REQUESTED = 8;
-  HOOK_EVENT_RESPONSE_OBSERVED = 9;
-  HOOK_EVENT_CONTEXT_ENDED = 10;
-  HOOK_EVENT_CONTEXT_REPLACED = 11;
-  HOOK_EVENT_DELIVERY_GAP = 12;
-  HOOK_EVENT_TOOL_STARTED = 13;
-  HOOK_EVENT_TOOL_FINISHED = 14;
-  HOOK_EVENT_TURN_INTERRUPTED = 15;
-  HOOK_EVENT_RESUME_CONTEXT_ENDED = 16;
-  HOOK_EVENT_PLAN_APPROVAL_STARTED = 17;
-  HOOK_EVENT_PLAN_APPROVAL_RESULT = 18;
-  HOOK_EVENT_SUBAGENT_STARTED = 19;
-  HOOK_EVENT_SUBAGENT_RESPONSE_OBSERVED = 20;
-  HOOK_EVENT_SUBAGENT_LINKED = 21;
-  HOOK_EVENT_INPUT_BATCH_FINISHED = 22;
-  HOOK_EVENT_NESTED_SUBAGENT_LINKED = 23;
-  HOOK_EVENT_MODEL_REQUESTED = 24;
-  HOOK_EVENT_MODEL_ATTEMPT_FINISHED = 25;
-  HOOK_EVENT_RESPONSE_FAILED = 26;
 }
 
 enum AttachRole {
@@ -947,10 +746,10 @@ message WorkspaceCreation {
 }
 
 message LaunchCommand {
+  reserved 3, 4;
+  reserved "agent_provider", "agent_provider_id";
   repeated bytes argv = 1;
   optional bytes cwd = 2;
-  optional AgentProvider agent_provider = 3;
-  optional string agent_provider_id = 4;
 }
 
 message ViewSelection {
@@ -960,10 +759,11 @@ message ViewSelection {
 }
 
 message Attached {
+  reserved 4;
+  reserved "writer_leases";
   string client_id = 1;
   uint64 connection_generation = 2;
   RouteToken route_token = 3;
-  repeated string writer_leases = 4;
   ViewSelection selection = 5;
   optional bytes writer_resume_token = 6;
 }
@@ -1042,6 +842,8 @@ message SelectView {
 }
 
 message CreateView {
+  reserved 8, 9;
+  reserved "agent_provider", "agent_provider_id";
   optional uint64 expected_view_revision = 1;
   oneof target {
     string workspace_label = 2;
@@ -1051,8 +853,6 @@ message CreateView {
     WorkspaceCreation workspace = 6;
     SplitPane split_pane = 7;
   }
-  optional AgentProvider agent_provider = 8;
-  optional string agent_provider_id = 9;
   optional LaunchCommand launch = 10;
 }
 
@@ -1090,10 +890,10 @@ message SetPreviewTab {
 }
 
 message RenameView {
+  reserved 2;
+  reserved "pane";
   // Requires view_titles.v1 and the writer's current selected view.
   optional uint64 expected_view_revision = 1;
-  // Legacy pane target. Daemons that synchronize all pane titles reject true.
-  bool pane = 2;
   // Empty restores automatic naming for the selected tab.
   string name = 3;
 }
@@ -1161,15 +961,6 @@ message HistoryStyle {
   uint32 offset = 2;
   // SGR parameters only, without CSI or the final m.
   string sgr = 3;
-}
-
-message ClaimWorkspaceWriter {
-  string workspace_id = 1;
-}
-
-message WriterClaimed {
-  string workspace_id = 1;
-  uint64 generation = 2;
 }
 
 message MoveTab {

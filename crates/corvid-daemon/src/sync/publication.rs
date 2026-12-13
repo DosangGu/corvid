@@ -341,7 +341,7 @@ mod tests {
     fn agent_creation_sequence_survives_later_publications() {
         let mut state = Publication::seed(layout("before".to_owned()));
         let run = Uuid::new_v4();
-        let agent = |active_turns| {
+        let agent = |activity| {
             (
                 Group::Agent(run),
                 vec![SnapshotEntity {
@@ -350,16 +350,16 @@ mod tests {
                             agent_run_id: run.to_string(),
                             ..Default::default()
                         }),
-                        active_turns,
+                        activity,
                         ..Default::default()
                     }))),
                 }],
             )
         };
         state.commit(vec![layout("after".to_owned())]);
-        state.commit(vec![agent(0)]);
         state.commit(vec![agent(1)]);
-        state.commit(vec![agent(1)]);
+        state.commit(vec![agent(2)]);
+        state.commit(vec![agent(2)]);
 
         let capture = state.capture(false).unwrap();
         assert_eq!(capture.sequence, 3);

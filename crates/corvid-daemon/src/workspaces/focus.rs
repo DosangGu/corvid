@@ -270,16 +270,12 @@ impl Registry {
         if location != expected {
             return Err(target_gone());
         }
-        let lease = if client.keymap.pane_writer {
-            let view = client.view.as_ref().expect("validated client view");
-            if view.location.workspace != location.workspace {
-                return Err(super::writer_required());
-            }
-            self.check_pane_available(target.client, location)?;
-            view.route.writer_lease_generation
-        } else {
-            self.require_writer(target.client, location.workspace)?
-        };
+        let view = client.view.as_ref().expect("validated client view");
+        if view.location.workspace != location.workspace {
+            return Err(super::writer_required());
+        }
+        self.check_pane_available(target.client, location)?;
+        let lease = view.route.writer_lease_generation;
         debug_assert_eq!(client.view.as_ref().unwrap().route.client_id, target.client);
         Ok(FocusDestination {
             location,
@@ -483,7 +479,10 @@ mod tests {
             .unwrap();
         old.terminal.freeze(old.route).await.unwrap();
         assert_eq!(
-            workspaces.clients().await.clients[0].input_mode,
+            workspaces.clients().await.clients[0]
+                .pane_writer_view
+                .as_ref()
+                .map(|view| view.input_mode),
             Some(TuiInputMode::Command as i32)
         );
         next.terminal
@@ -507,15 +506,10 @@ mod tests {
         assert_eq!(restored.terminal_id, old.route.terminal_id);
         assert_eq!(restored.view_revision, old.route.view_revision + 1);
         let client_state = workspaces.clients().await.clients.pop().unwrap();
-        assert_eq!(client_state.view_revision, Some(restored.view_revision));
-        assert_eq!(
-            client_state.input_mode,
-            Some(TuiInputMode::Passthrough as i32)
-        );
-        assert_eq!(
-            client_state.terminal_id.as_deref(),
-            Some(restored.terminal_id.to_string().as_str())
-        );
+        let pane_view = client_state.pane_writer_view.as_ref().unwrap();
+        assert_eq!(pane_view.view_revision, restored.view_revision);
+        assert_eq!(pane_view.input_mode, TuiInputMode::Passthrough as i32);
+        assert_eq!(pane_view.terminal_id, restored.terminal_id.to_string());
 
         old.terminal
             .action(

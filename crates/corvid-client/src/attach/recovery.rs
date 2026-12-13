@@ -20,7 +20,6 @@ pub(super) fn can_use_saved_focus(options: &AttachOptions) -> bool {
         && options.new_workspace.is_none()
         && options.workspace_directory.is_none()
         && options.new_tab.is_none()
-        && options.claim_workspaces.is_empty()
         && options.move_tab.is_none()
 }
 
@@ -59,7 +58,7 @@ pub(super) async fn restore_pane(
     view: &ViewSelection,
 ) -> Result<PaneRestoreResult> {
     let mut link = ControlEndpoint::Local(runtime.to_owned())
-        .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
+        .interactive(Vec::new())
         .await?;
     check_recovery_scope(scope, link.session())?;
     let result = link

@@ -39,7 +39,6 @@ the last tab removes its workspace. When the active pane closes, the daemon
 prefers an available live pane in the same tab. It then searches nearby tabs
 in the same workspace, using the order before removal and preferring the
 right tab at equal distance. Closing a background tab preserves focus.
-A legacy writer can also fall back to another workspace it claimed.
 If none is available, the client detaches.
 Closing the final workspace leaves a fresh layout without a running shell.
 Closing the GUI window releases its writer lease while the daemon keeps its PTYs

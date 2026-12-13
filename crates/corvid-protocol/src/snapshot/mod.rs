@@ -14,21 +14,18 @@ impl crate::wire::ClientState {
         self.pane_writer_view
             .as_ref()
             .and_then(|view| view.selection.as_ref())
-            .or(self.selection.as_ref())
     }
 
     pub fn active_terminal(&self) -> Option<&str> {
         self.pane_writer_view
             .as_ref()
             .map(|view| view.terminal_id.as_str())
-            .or(self.terminal_id.as_deref())
     }
 
     pub fn active_viewport(&self) -> Option<&crate::wire::Viewport> {
         self.pane_writer_view
             .as_ref()
             .and_then(|view| view.viewport.as_ref())
-            .or(self.viewport.as_ref())
     }
 }
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -38,9 +35,8 @@ pub const MAX_HISTORICAL_RUNS: usize = 128;
 
 pub use cache::{Snapshot, SnapshotAssembler, SynchronizedSnapshot};
 pub use project::{
-    ProjectedAgent, ProjectedAttention, ProjectedLocation, ProjectedRequestEvidence,
-    ProjectedTerminal, SnapshotProjection, is_attention_unlinked_input, is_pending_confirmed,
-    project_entities, project_snapshot,
+    ProjectedAgent, ProjectedAttention, ProjectedLocation, ProjectedTerminal, SnapshotProjection,
+    is_attention_unlinked_input, project_entities, project_snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,11 +56,6 @@ impl EntityKey {
                 EntityKind::Agent,
                 &item.summary.as_ref()?.agent_run_id,
                 None,
-            ),
-            Body::Request(item) => (
-                EntityKind::Request,
-                &item.request_id,
-                Some(&item.agent_run_id),
             ),
             Body::Attention(item) => (
                 EntityKind::Attention,

@@ -145,26 +145,23 @@ impl WorkspaceView {
                                         ))
                                     })
                             })
-                            .when(
-                                !preview_only && ui.connected && ui.close_supported,
-                                |header| {
-                                    header.child(
-                                        div()
-                                            .id(SharedString::from(format!("pane-header-{pane}")))
-                                            .child(Self::close_button(
-                                                "close-pane",
-                                                "Close this pane?",
-                                                CloseView {
-                                                    workspace_id: target.workspace_id.clone(),
-                                                    tab_id: Some(target.tab_id.clone()),
-                                                    pane_id: Some(target.pane_id.clone()),
-                                                    ..Default::default()
-                                                },
-                                                cx,
-                                            )),
-                                    )
-                                },
-                            ),
+                            .when(!preview_only && ui.connected, |header| {
+                                header.child(
+                                    div()
+                                        .id(SharedString::from(format!("pane-header-{pane}")))
+                                        .child(Self::close_button(
+                                            "close-pane",
+                                            "Close this pane?",
+                                            CloseView {
+                                                workspace_id: target.workspace_id.clone(),
+                                                tab_id: Some(target.tab_id.clone()),
+                                                pane_id: Some(target.pane_id.clone()),
+                                                ..Default::default()
+                                            },
+                                            cx,
+                                        )),
+                                )
+                            }),
                     );
                 if preview_only {
                     return region.child(self.read_only_pane(pane, ui, live));
@@ -362,9 +359,6 @@ impl WorkspaceView {
         if let Some(tab) =
             preview_tab.and_then(|id| workspace?.tabs.iter().find(|tab| tab.tab_id == id))
         {
-            if !ui.tab_preview_supported {
-                return self.preview_status("Tab preview requires a newer Corvid daemon");
-            }
             if let [node] = tab.nodes.as_slice()
                 && let Some(Node::PaneId(pane)) = &node.body
             {
