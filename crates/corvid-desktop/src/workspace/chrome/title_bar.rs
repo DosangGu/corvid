@@ -1,6 +1,5 @@
 use super::super::*;
 use super::banners::{active_outdated_terminal, outdated_locations_in_workspace};
-use corvid_protocol::wire::AgentBadge;
 use gpui::{Anchor, MouseButton, anchored, deferred, px};
 
 #[cfg(windows)]
@@ -550,13 +549,13 @@ impl WorkspaceView {
             };
             let attention = ui.connected
                 && ui.inventory_ready
-                && inventory?.agents.iter().any(|agent| {
-                    agent.terminal_available
-                        && agent.badge == AgentBadge::NeedsInput as i32
-                        && agent
-                            .location
-                            .as_ref()
-                            .is_some_and(|location| location.tab_id == tab.tab_id)
+                && inventory?.terminals.iter().any(|terminal| {
+                    terminal.program_status.as_ref().is_some_and(|status| {
+                        status.phase == corvid_protocol::wire::ProgramPhase::Blocked as i32
+                    }) && terminal
+                        .location
+                        .as_ref()
+                        .is_some_and(|location| location.tab_id == tab.tab_id)
                 });
             let program_summary = (ui.connected && ui.inventory_ready && !attention)
                 .then(|| {

@@ -4,13 +4,10 @@ use super::EntityKey;
 use super::cache::{Entries, resync};
 use crate::ProtocolFault;
 use crate::framing::session::valid_id;
-use crate::schema::provider::valid_provider_id;
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
-    AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentLifecycle, AgentProcessState,
-    AgentResponse, AgentState, AttentionReason, ClientState, EntityKind, EvidenceConfidence,
-    EvidenceSource, EvidenceState, HistoricalRun, LayoutNodeState, SnapshotEntity, SplitAxis,
+    AttentionReason, ClientState, EntityKind, LayoutNodeState, SnapshotEntity, SplitAxis,
     TuiInputMode, ViewSelection, WorkspaceState,
 };
 
@@ -19,7 +16,7 @@ type Result<T> = std::result::Result<T, ProtocolFault>;
 pub(super) fn key(item: &SnapshotEntity) -> Result<EntityKey> {
     let key = EntityKey::from_entity(item).ok_or_else(|| resync("unknown snapshot entity"))?;
     require(
-        valid_id(&key.id) && key.agent_run_id.as_deref().is_none_or(valid_id),
+        valid_id(&key.id) && key.terminal_id.as_deref().is_none_or(valid_id),
         "invalid entity ID",
     )?;
     Ok(key)
@@ -54,43 +51,6 @@ pub(super) fn all(entries: &Entries) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn historical_run(record: &HistoricalRun, current_epoch: &str) -> Result<()> {
-    require(
-        record.server_epoch != current_epoch
-            && valid_id(&record.server_epoch)
-            && valid_id(&record.agent_run_id)
-            && valid_id(&record.terminal_id)
-            && record.last_location.as_ref().is_some_and(valid_location)
-            && record.provider_session_id.as_deref().is_none_or(valid_id)
-            && record.provider_id.as_deref().is_none_or(valid_provider_id),
-        "invalid historical run scope",
-    )?;
-    let ended = record.last_lifecycle == AgentLifecycle::Ended as i32;
-    require(
-        known_state::<AgentLifecycle>(record.last_lifecycle)
-            && known_state::<AgentProcessState>(record.last_process)
-            && known_state::<AgentActivity>(record.last_activity)
-            && matches!(AgentEndReason::try_from(record.last_end_reason), Ok(value) if ended == (value != AgentEndReason::Unspecified))
-            && evidence(record.last_evidence.as_ref()),
-        "invalid historical observation",
-    )?;
-    require(
-        record.attention.len() <= 256,
-        "too many historical observations",
-    )?;
-    let mut attention = BTreeSet::new();
-    for item in &record.attention {
-        require(
-            item.agent_run_id == record.agent_run_id
-                && valid_id(&item.attention_id)
-                && attention.insert(&item.attention_id)
-                && known_state::<AttentionReason>(item.reason),
-            "invalid historical attention",
-        )?;
-    }
-    Ok(())
-}
-
 pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
     match item
         .body
@@ -113,10 +73,9 @@ pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
             )
         }
         Body::Client(client) => client_state(entries, client),
-        Body::Agent(agent) => agent_state(entries, agent),
         Body::Attention(attention) => {
             require(
-                lookup(entries, EntityKind::Agent, &attention.agent_run_id, None).is_some(),
+                lookup(entries, EntityKind::Terminal, &attention.terminal_id).is_some(),
                 "attention owner is missing",
             )?;
             require(
@@ -150,56 +109,6 @@ fn client_state(entries: &Entries, client: &ClientState) -> Result<()> {
                     .as_ref()
                     .is_some_and(|location| terminal_matches(entries, &view.terminal_id, location)),
             "invalid pane writer view",
-        )?;
-    }
-    Ok(())
-}
-
-fn agent_state(entries: &Entries, agent: &AgentState) -> Result<()> {
-    let summary = agent
-        .summary
-        .as_ref()
-        .ok_or_else(|| resync("missing agent summary"))?;
-    require(valid_id(&summary.terminal_id), "invalid agent terminal ID")?;
-    require(
-        known_state::<AgentBadge>(summary.badge)
-            && known_state::<AgentCollection>(summary.collection)
-            && known_state::<AgentProcessState>(summary.process)
-            && AgentEndReason::try_from(summary.end_reason).is_ok()
-            && known_state::<AgentLifecycle>(agent.lifecycle)
-            && known_state::<AgentActivity>(agent.activity)
-            && AgentResponse::try_from(agent.response).is_ok(),
-        "invalid agent observation state",
-    )?;
-    require(
-        summary.provider_session_id.as_deref().is_none_or(valid_id)
-            && summary.provider_id.as_deref().is_none_or(valid_provider_id),
-        "invalid provider identity",
-    )?;
-    for field in [
-        &agent.lifecycle_evidence,
-        &agent.process_evidence,
-        &agent.activity_evidence,
-        &agent.collection_evidence,
-    ] {
-        require(evidence(field.as_ref()), "missing agent evidence")?;
-    }
-    if agent.response != 0 {
-        require(
-            evidence(agent.response_evidence.as_ref()),
-            "missing response evidence",
-        )?;
-    }
-    if let Some(location) = &summary.location {
-        require(valid_location(location), "invalid agent location")?;
-    }
-    if summary.terminal_available {
-        require(
-            summary
-                .location
-                .as_ref()
-                .is_some_and(|location| terminal_matches(entries, &summary.terminal_id, location)),
-            "agent location refers to an unavailable terminal",
         )?;
     }
     Ok(())
@@ -286,7 +195,7 @@ fn validate_tree<'a>(nodes: &'a [LayoutNodeState], ids: &mut BTreeSet<&'a str>) 
 }
 
 fn workspace<'a>(entries: &'a Entries, id: &str) -> Option<&'a WorkspaceState> {
-    match lookup(entries, EntityKind::Workspace, id, None)? {
+    match lookup(entries, EntityKind::Workspace, id)? {
         Body::Workspace(workspace) => Some(workspace),
         _ => None,
     }
@@ -299,38 +208,21 @@ fn pane_exists(entries: &Entries, location: &ViewSelection) -> bool {
 }
 
 fn terminal_matches(entries: &Entries, id: &str, location: &ViewSelection) -> bool {
-    matches!(lookup(entries, EntityKind::Terminal, id, None),
+    matches!(lookup(entries, EntityKind::Terminal, id),
         Some(Body::Terminal(terminal)) if terminal.location.as_ref() == Some(location))
 }
 
-fn lookup<'a>(
-    entries: &'a Entries,
-    kind: EntityKind,
-    id: &str,
-    agent_run_id: Option<&str>,
-) -> Option<&'a Body> {
+fn lookup<'a>(entries: &'a Entries, kind: EntityKind, id: &str) -> Option<&'a Body> {
     let key = EntityKey {
         kind: kind as i32,
         id: id.to_owned(),
-        agent_run_id: agent_run_id.map(str::to_owned),
+        terminal_id: None,
     };
     entries.get(&key)?.body.as_ref()
 }
 
-fn evidence(evidence: Option<&EvidenceState>) -> bool {
-    evidence.is_some_and(|value| {
-        known_state::<EvidenceSource>(value.source)
-            && known_state::<EvidenceConfidence>(value.confidence)
-            && valid_display(&value.source_version)
-    })
-}
-
 fn known_state<E: TryFrom<i32>>(value: i32) -> bool {
     value != 0 && E::try_from(value).is_ok()
-}
-
-fn valid_location(location: &ViewSelection) -> bool {
-    valid_id(&location.workspace_id) && valid_id(&location.tab_id) && valid_id(&location.pane_id)
 }
 
 fn valid_display(value: &str) -> bool {

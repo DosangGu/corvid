@@ -153,7 +153,10 @@ def prepare_handoff(command, runtime, schema):
 
 
 def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control):
-    previous = {line.split()[0] for line in control("agents").splitlines() if line}
+    previous = {
+        line.split()[0] for line in control("terminals").splitlines()
+        if line and "phase=None" not in line
+    }
     assert len(previous) == 2, previous
     identity = prepare_handoff([corvid, "--runtime-dir", str(runtime)], runtime,
                                REPOSITORY / "crates/corvid-protocol/proto/corvid.proto")
@@ -168,20 +171,16 @@ def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control)
         if host.get("server_epoch") == identity["server_epoch"]:
             return None
         assert host["host_id"] == identity["host_id"], host
-        agents = [line for line in control("agents").splitlines() if line]
-        current = {line.split()[0] for line in agents if "process=Running" in line}
-        history = {
-            fields(line)["run"] for line in control("history").splitlines()
-            if "run=" in line
-        }
-        if len(current) != 2 or not previous <= history or not previous.isdisjoint(current):
-            return None
-        by_terminal = {fields(line)["terminal"]: line.split()[0] for line in agents}
-        if set(by_terminal) != set(terminals.values()):
+        active = [
+            line for line in control("terminals").splitlines()
+            if line and "phase=None" not in line
+        ]
+        by_terminal = {line.split()[0]: line for line in active}
+        if len(by_terminal) != 2 or set(by_terminal) != set(terminals.values()):
             return None
         return by_terminal
 
-    until("two recovered agents and both prior runs in history", recovered)
+    until("two recovered terminals after daemon handoff", recovered)
 
 
 def main(build, screenshot, tooltip_screenshot, failure_screenshot):
@@ -209,8 +208,11 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
             launch_agent(corvid, env, root, name)
 
             def new_terminal():
-                seen = {fields(line).get("terminal") for line in control("agents").splitlines() if line}
-                added = seen - set(terminals.values()) - {None}
+                seen = {
+                    line.split()[0] for line in control("terminals").splitlines()
+                    if line and "phase=None" not in line
+                }
+                added = seen - set(terminals.values())
                 if len(added) == 1:
                     return added.pop()
 
@@ -232,10 +234,13 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
         try:
             until(
                 "two running agents",
-                lambda: sum(1 for line in control("agents").splitlines() if "process=Running" in line) == 2,
+                lambda: sum(
+                    1 for line in control("terminals").splitlines()
+                    if line and "phase=None" not in line
+                ) == 2,
             )
         except AssertionError as error:
-            raise AssertionError(f"{error}\n{control('agents')}") from error
+            raise AssertionError(f"{error}\n{control('terminals')}") from error
         until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
         deck = open_deck(desktop)
         run("xdotool", "windowactivate", "--sync", deck)

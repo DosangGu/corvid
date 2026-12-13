@@ -25,7 +25,7 @@ pub use control::upgrade::{UpgradeTarget, prepare_upgrade_for};
 pub use control::upgrade::{prepare_daemon_handoff, prepare_daemon_upgrade};
 pub use control::{ControllerRequest, ControllerScope};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use control::{agents, clients, controller, host, ping, status, workspaces};
+pub use control::{clients, controller, host, ping, status, workspaces};
 #[cfg(windows)]
 pub use transport::endpoint::check_system_openssh;
 pub use transport::endpoint::{

@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
-use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_ai_agents::intelligence::{
-    AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse, PinAgentRequest,
-    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
+    AgentKey, AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse,
+    NotificationKey, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
+    TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::watch;
 use corvid_plugin_sdk::{
-    AgentKey, AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
+    AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
 };
 
 use crate::app::signal::UiSignal;
@@ -531,9 +531,10 @@ mod tests {
         ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
     };
     use corvid_hub::{
-        HostConnectionState, HostSnapshot, HubAgentKey, HubAgentRecord, HubAttentionKey,
-        HubAttentionRecord, HubServer, UnavailableActions,
+        HostConnectionState, HostSnapshot, HubAttentionKey, HubAttentionRecord, HubServer,
+        HubTerminalKey, HubTerminalRecord, HubTerminalTarget, UnavailableActions,
     };
+    use corvid_protocol::wire::{ProgramPhase, ProgramStatus};
     use uuid::Uuid;
 
     use super::*;
@@ -589,39 +590,48 @@ mod tests {
 
         let host_a = Uuid::new_v4();
         let epoch_a = Uuid::new_v4();
-        let run_a = Uuid::new_v4();
-        let key_a = HubAgentKey {
+        let term_a = Uuid::new_v4();
+        let term_a_key = HubTerminalKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            pane_id: Uuid::new_v4(),
         };
-        let agent_a = HubAgentRecord {
-            key: key_a,
-            terminal_id: Uuid::new_v4(),
+        let key_a = AgentKey {
+            host_id: host_a,
+            epoch: epoch_a,
+            terminal_id: term_a,
+        };
+        let rec_a = HubTerminalRecord {
+            key: term_a_key,
+            terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
-            pane_id: Uuid::new_v4(),
-            provider_id: Some("aider".to_owned()),
-            badge: 3,
-            pending_requests: 1,
-            unverified_requests: 0,
-            terminal_available: true,
-            session_title: Some("Aider".to_owned()),
-            program_status: None,
+            pane_title: Some("Aider".to_owned()),
+            is_live: true,
+            program_status: Some(ProgramStatus {
+                phase: ProgramPhase::Blocked as i32,
+                app: "aider".into(),
+                osc_7501: true,
+                ..Default::default()
+            }),
             program_resume: None,
-            last_observed_unix_ms: Some(1_000_000),
+            reported_directory: None,
+            execution_context: None,
+            user_vars: Vec::new(),
+            program_observed_unix_ms: Some(1_000_000),
             response_observed_unix_ms: None,
+            response_pending: false,
         };
         let att_a = HubAttentionRecord {
             key: HubAttentionKey {
                 host_id: host_a,
                 epoch: epoch_a,
-                agent_run_id: run_a,
+                terminal_id: term_a,
                 attention_id: "att-1".to_owned(),
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider_id: Some("aider".to_owned()),
+            app_id: Some("aider".to_owned()),
             session_title: Some("Aider".to_owned()),
             acknowledged: false,
         };
@@ -631,9 +641,8 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                agents: BTreeMap::from([(key_a, agent_a)]),
                 attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
-                terminals: BTreeMap::new(),
+                terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
 
@@ -688,11 +697,16 @@ mod tests {
         // Live Hub update streams through corvid.ai-agents -> agents.updated.
         let host_b = Uuid::new_v4();
         let epoch_b = Uuid::new_v4();
-        let run_b = Uuid::new_v4();
-        let key_b = HubAgentKey {
+        let term_b = Uuid::new_v4();
+        let term_b_key = HubTerminalKey {
             host_id: host_b,
             epoch: epoch_b,
-            agent_run_id: run_b,
+            pane_id: Uuid::new_v4(),
+        };
+        let key_b = AgentKey {
+            host_id: host_b,
+            epoch: epoch_b,
+            terminal_id: term_b,
         };
         hub_handle.upsert_host_snapshot(
             host_b,
@@ -700,28 +714,31 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_b,
                 sequence: 1,
-                agents: BTreeMap::from([(
-                    key_b,
-                    HubAgentRecord {
-                        key: key_b,
-                        terminal_id: Uuid::new_v4(),
+                attention: BTreeMap::new(),
+                terminals: BTreeMap::from([(
+                    term_b_key,
+                    HubTerminalRecord {
+                        key: term_b_key,
+                        terminal_id: Some(term_b),
                         workspace_id: Uuid::new_v4(),
                         tab_id: Uuid::new_v4(),
-                        pane_id: Uuid::new_v4(),
-                        provider_id: Some("claude".to_owned()),
-                        badge: 4,
-                        pending_requests: 0,
-                        unverified_requests: 0,
-                        terminal_available: true,
-                        session_title: Some("Claude".to_owned()),
-                        program_status: None,
+                        pane_title: Some("Claude".to_owned()),
+                        is_live: true,
+                        program_status: Some(ProgramStatus {
+                            phase: ProgramPhase::Working as i32,
+                            app: "claude".into(),
+                            osc_7501: true,
+                            ..Default::default()
+                        }),
                         program_resume: None,
-                        last_observed_unix_ms: Some(1_000_000),
+                        reported_directory: None,
+                        execution_context: None,
+                        user_vars: Vec::new(),
+                        program_observed_unix_ms: Some(1_000_000),
                         response_observed_unix_ms: None,
+                        response_pending: false,
                     },
                 )]),
-                attention: BTreeMap::new(),
-                terminals: BTreeMap::new(),
             },
         );
         while session.snapshot().hosts.len() < 2 || session.snapshot().agents.len() < 2 {
@@ -733,16 +750,16 @@ mod tests {
         }
 
         // Pinning agent B moves it to index 0; unpinning succeeds cleanly.
-        assert!(session.pin_agent(key_b.into()).unwrap());
-        while session.snapshot().agents[0].key != key_b.into() {
+        assert!(session.pin_agent(key_b).unwrap());
+        while session.snapshot().agents[0].key != key_b {
             assert!(
                 session
                     .next_event_within(Duration::from_secs(15))
                     .expect("pin agents.updated event")
             );
         }
-        assert!(session.unpin_agent(key_b.into()).unwrap());
-        while session.snapshot().agents[0].key != key_a.into() {
+        assert!(session.unpin_agent(key_b).unwrap());
+        while session.snapshot().agents[0].key != key_a {
             assert!(
                 session
                     .next_event_within(Duration::from_secs(15))
@@ -754,7 +771,7 @@ mod tests {
         let nkey = NotificationKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            terminal_id: term_a,
             attention_id: "att-1".to_owned(),
         };
         assert_eq!(
@@ -910,7 +927,7 @@ mod tests {
         let nkey = NotificationKey {
             host_id: Uuid::new_v4(),
             epoch: Uuid::new_v4(),
-            agent_run_id: Uuid::new_v4(),
+            terminal_id: Uuid::new_v4(),
             attention_id: "att-bridge".to_owned(),
         };
         assert_eq!(
@@ -942,7 +959,10 @@ mod tests {
     }
 
     impl corvid_hub::HubActionHandler for RecordingHubActions {
-        fn focus_agent(&self, _key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+        fn focus_terminal(
+            &self,
+            _target: HubTerminalTarget,
+        ) -> std::result::Result<(), (String, String)> {
             Ok(())
         }
 
@@ -1012,41 +1032,45 @@ mod tests {
 
         let host_a = Uuid::new_v4();
         let epoch_a = Uuid::new_v4();
-        let run_a = Uuid::new_v4();
+        let term_a = Uuid::new_v4();
         let pane_a = Uuid::new_v4();
         let att_uuid = Uuid::new_v4().to_string();
-        let key_a = HubAgentKey {
+        let term_a_key = HubTerminalKey {
             host_id: host_a,
             epoch: epoch_a,
-            agent_run_id: run_a,
+            pane_id: pane_a,
         };
-        let agent_a = HubAgentRecord {
-            key: key_a,
-            terminal_id: Uuid::new_v4(),
+        let rec_a = HubTerminalRecord {
+            key: term_a_key,
+            terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
-            pane_id: pane_a,
-            provider_id: Some("aider".to_owned()),
-            badge: 3,
-            pending_requests: 1,
-            unverified_requests: 0,
-            terminal_available: true,
-            session_title: Some("Aider SDK Session".to_owned()),
-            program_status: None,
+            pane_title: Some("Aider SDK Session".to_owned()),
+            is_live: true,
+            program_status: Some(ProgramStatus {
+                phase: ProgramPhase::Blocked as i32,
+                app: "aider".into(),
+                osc_7501: true,
+                ..Default::default()
+            }),
             program_resume: None,
-            last_observed_unix_ms: Some(1_000_000),
+            reported_directory: None,
+            execution_context: None,
+            user_vars: Vec::new(),
+            program_observed_unix_ms: Some(1_000_000),
             response_observed_unix_ms: None,
+            response_pending: false,
         };
         let att_a = HubAttentionRecord {
             key: HubAttentionKey {
                 host_id: host_a,
                 epoch: epoch_a,
-                agent_run_id: run_a,
+                terminal_id: term_a,
                 attention_id: att_uuid.clone(),
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider_id: Some("aider".to_owned()),
+            app_id: Some("aider".to_owned()),
             session_title: Some("Aider SDK Session".to_owned()),
             acknowledged: false,
         };
@@ -1056,9 +1080,8 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                agents: BTreeMap::from([(key_a, agent_a)]),
                 attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
-                terminals: BTreeMap::new(),
+                terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
 
@@ -1156,7 +1179,7 @@ mod tests {
                 plugin_id,
                 host_id,
                 remote_epoch,
-                agent_run_id,
+                terminal_id,
                 pane_id,
                 peer_pid: _,
             }) = ext_events.try_recv()
@@ -1164,7 +1187,7 @@ mod tests {
                 assert_eq!(plugin_id, "corvid.agent-deck");
                 assert_eq!(host_id, host_a);
                 assert_eq!(remote_epoch, epoch_a);
-                assert_eq!(agent_run_id, Some(run_a));
+                assert_eq!(terminal_id, Some(term_a));
                 assert_eq!(pane_id, Some(pane_a));
                 break;
             }
@@ -1215,7 +1238,7 @@ mod tests {
             .expect("hub acknowledge_attention event");
         assert_eq!(acked.host_id, host_a);
         assert_eq!(acked.epoch, epoch_a);
-        assert_eq!(acked.agent_run_id, run_a);
+        assert_eq!(acked.terminal_id, term_a);
         assert_eq!(acked.attention_id, att_uuid);
 
         // 5. invoke_or_queue_action("open_surface") triggers signal.take_presentation() == Open.

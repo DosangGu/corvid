@@ -11,23 +11,26 @@ def fields(line):
     return dict(field.split("=", 1) for field in line.split() if "=" in field)
 
 
-def agents_by_run(cli, env):
-    agents = subprocess.check_output([cli, "control", "agents"], env=env, text=True, timeout=5)
-    return {line.split()[0]: fields(line) for line in agents.splitlines() if line}
+def terminals_by_id(cli, env):
+    terminals = subprocess.check_output([cli, "control", "terminals"], env=env, text=True, timeout=5)
+    return {
+        line.split()[0]: fields(line)
+        for line in terminals.splitlines()
+        if line and "phase=None" not in line
+    }
 
 
 def available_agents(cli, env):
-    by_run = agents_by_run(cli, env)
-    running = [run for run in by_run.values() if run.get("process") == "Running"]
-    return running if len(running) == 2 else None
+    by_term = terminals_by_id(cli, env)
+    return list(by_term.values()) if len(by_term) == 2 else None
 
 
 def launch_agents(cli, env, root, daemon):
     names = {}
 
     def new_terminal():
-        terminals = {agent.get("terminal") for agent in agents_by_run(cli, env).values()}
-        new = terminals - names.keys() - {None}
+        terminals = set(terminals_by_id(cli, env))
+        new = terminals - names.keys()
         if len(new) == 1:
             return new.pop()
 
@@ -47,10 +50,10 @@ def occupied_cards(cli, env, reader):
     if len(cards) != 2:
         return None
 
-    by_run = agents_by_run(cli, env)
-    runs = [card["run"].rsplit("/", 1)[-1] for card in cards]
-    if all(run in by_run for run in runs):
-        return [by_run[run] for run in runs]
+    by_term = terminals_by_id(cli, env)
+    ids = [card["run"].rsplit("/", 1)[-1] for card in cards]
+    if all(tid in by_term for tid in ids):
+        return [by_term[tid] for tid in ids]
 
 
 def open_deck(ui, desktop, deck_pid, expanded):

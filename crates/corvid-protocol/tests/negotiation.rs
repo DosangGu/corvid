@@ -9,7 +9,7 @@ fn agent_restore_requires_interactive_role_and_current_epoch() {
     let greeting = hello("hello".into(), Some("controller".into()), vec![]);
     let body = Body::RestoreWorkspace(corvid_protocol::wire::RestoreWorkspace {
         workspace_id: "workspace".into(),
-        mode: corvid_protocol::wire::AgentRestoreMode::Resume as i32,
+        mode: corvid_protocol::wire::SessionRestoreMode::Resume as i32,
         ..Default::default()
     });
     for role in [PeerRole::Control, PeerRole::Upgrade] {
@@ -387,7 +387,7 @@ fn hub_role_accepts_hub_queries_and_rejects_tui_input_and_attach() {
             .validate_request(&session.envelope(
                 Some("sub1".into()),
                 Body::SubscribeHubEvents(corvid_protocol::wire::SubscribeHubEvents {
-                    topics: vec![corvid_protocol::wire::HubTopic::Agents as i32],
+                    topics: vec![corvid_protocol::wire::HubTopic::Terminals as i32],
                     replay_initial: true,
                 }),
             ))

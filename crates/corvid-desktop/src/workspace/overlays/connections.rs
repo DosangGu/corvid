@@ -308,20 +308,20 @@ impl WorkspaceView {
                             .filter(|known| known.live)
                             .and_then(|known| known.inventory.as_ref()),
                         |row, inventory| {
-                            let agents = inventory
-                                .agents
-                                .iter()
-                                .filter(|agent| agent.terminal_available)
-                                .count();
-                            row.when(agents > 0, |row| {
+                            let terminals = inventory.terminals.len();
+                            row.when(terminals > 0, |row| {
                                 row.child(
                                     div()
                                         .flex_none()
                                         .text_xs()
                                         .text_color(rgb(theme.muted))
                                         .child(format!(
-                                            "{agents} {}",
-                                            if agents == 1 { "agent" } else { "agents" }
+                                            "{terminals} {}",
+                                            if terminals == 1 {
+                                                "terminal"
+                                            } else {
+                                                "terminals"
+                                            }
                                         )),
                                 )
                             })

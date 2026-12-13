@@ -18,7 +18,7 @@ pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod upgrade;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use local::{agents, clients, controller, host, ping, status, workspaces};
+pub use local::{clients, controller, host, ping, status, workspaces};
 
 pub struct ControllerScope {
     pub controller_id: String,
@@ -27,7 +27,7 @@ pub struct ControllerScope {
 }
 
 pub enum ControllerRequest {
-    Acknowledge { run: Uuid, attention: Uuid },
+    Acknowledge { terminal: Uuid, attention: Uuid },
 }
 
 impl ControlEndpoint {
@@ -109,11 +109,14 @@ impl ControlEndpoint {
 impl ControllerRequest {
     fn body(self, controller_id: String) -> (&'static str, Body) {
         match self {
-            ControllerRequest::Acknowledge { run, attention } => (
+            ControllerRequest::Acknowledge {
+                terminal,
+                attention,
+            } => (
                 ACK_CAPABILITY,
                 Body::AcknowledgeAttention(AcknowledgeAttention {
                     controller_id,
-                    agent_run_id: run.to_string(),
+                    terminal_id: terminal.to_string(),
                     attention_id: attention.to_string(),
                 }),
             ),

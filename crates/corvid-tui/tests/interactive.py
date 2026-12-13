@@ -559,7 +559,10 @@ def verify_shell_with_agents(binary, directory, providers):
         with OuterTerminal(command, env=client_env) as terminal:
             terminal.expect(b"CORVID-SHELL>")
             assert not agent_log.exists(), "startup ran a provider"
-            assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"app=- phase=None" in terminals, terminals
+            for provider in providers:
+                assert f"app={provider}".encode() not in terminals, terminals
             terminal.send(b"\x1dd")
             terminal.wait(0)
 
@@ -570,9 +573,9 @@ def verify_shell_with_agents(binary, directory, providers):
                 terminal.send(b"\x1dd")
                 terminal.wait(0)
 
-        agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
+        terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
         for provider in providers:
-            assert f"provider={provider.title()} process=Running".encode() in agents, agents
+            assert f"app={provider} phase=Working".encode() in terminals, terminals
     finally:
         stop(daemon)
 
@@ -641,16 +644,17 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
         wait_for_daemon(command, daemon)
         with OuterTerminal(attach, env=client_env) as terminal:
             terminal.expect(b"NOTIFY-SHELL>")
-            assert not subprocess.check_output([*command, "control", "agents"], timeout=3)
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"phase=None " in terminals, terminals
             terminal.send(b"printf '\\033]7501;state=working:app=claude\\007WORKING-osc\\n'\n")
             terminal.expect(b"WORKING-osc")
-            agents = subprocess.check_output([*command, "control", "agents"], timeout=3)
-            assert b"provider=Claude process=Running" in agents, agents
-            run_ids = [
-                line.split()[0] for line in agents.splitlines()
-                if b"provider=Claude " in line
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            assert b"app=claude phase=Working" in terminals, terminals
+            term_ids = [
+                line.split()[0] for line in terminals.splitlines()
+                if b"app=claude phase=Working" in line
             ]
-            assert len(run_ids) == 1, agents
+            assert len(term_ids) == 1, terminals
 
             terminal.output.clear()
             terminal.send(b"printf '\\033]7501;state=done:app=claude\\007DONE-osc\\n'\n")
@@ -659,7 +663,7 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
             attention = subprocess.check_output([*command, "control", "attention"], timeout=3)
             responses = [
                 line for line in attention.splitlines()
-                if b"run_id=" + run_ids[0] + b" " in line and b"reason=Response " in line
+                if b"terminal_id=" + term_ids[0] + b" " in line and b"reason=Response " in line
             ]
             assert responses, attention
             terminal.send(b"exit\n")

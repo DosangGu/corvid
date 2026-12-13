@@ -13,7 +13,7 @@ impl DesktopWindows {
         &self,
         host_id: Uuid,
         remote_epoch: Uuid,
-        agent_run_id: Uuid,
+        terminal_id: Uuid,
         peer_pid: Option<u32>,
         cx: &mut App,
     ) {
@@ -29,7 +29,7 @@ impl DesktopWindows {
             return;
         };
         let (request, done) =
-            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, peer_pid);
+            build_plugin_focus_request(host_id, remote_epoch, terminal_id, peer_pid);
         cx.background_executor()
             .spawn(async move {
                 let _ = done.await;
@@ -95,7 +95,7 @@ impl DesktopWindows {
 fn build_plugin_focus_request(
     host_id: Uuid,
     remote_epoch: Uuid,
-    agent_run_id: Uuid,
+    terminal_id: Uuid,
     peer_pid: Option<u32>,
 ) -> (FocusRequest, oneshot::Receiver<Result<(), FocusFailure>>) {
     let (result, done) = oneshot::channel();
@@ -104,7 +104,7 @@ fn build_plugin_focus_request(
             run: crate::terminal::session::focus::FocusRunKey {
                 host_id: host_id.to_string(),
                 remote_epoch: remote_epoch.to_string(),
-                agent_run_id: agent_run_id.to_string(),
+                terminal_id: terminal_id.to_string(),
             },
             result: FocusReply::with_peer_pid(result, peer_pid),
         },
@@ -120,15 +120,15 @@ mod tests {
     fn plugin_focus_request_keeps_reply_channel_open_while_receiver_lives() {
         let host_id = Uuid::new_v4();
         let remote_epoch = Uuid::new_v4();
-        let agent_run_id = Uuid::new_v4();
+        let terminal_id = Uuid::new_v4();
         let (request, done) =
-            build_plugin_focus_request(host_id, remote_epoch, agent_run_id, Some(42));
+            build_plugin_focus_request(host_id, remote_epoch, terminal_id, Some(42));
 
         assert!(!request.result.is_closed());
         assert_eq!(request.result.peer_pid(), Some(42));
         assert_eq!(request.run.host_id, host_id.to_string());
         assert_eq!(request.run.remote_epoch, remote_epoch.to_string());
-        assert_eq!(request.run.agent_run_id, agent_run_id.to_string());
+        assert_eq!(request.run.terminal_id, terminal_id.to_string());
         drop(done);
         assert!(request.result.is_closed());
     }

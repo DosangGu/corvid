@@ -23,7 +23,6 @@
   "requires": [],
   "permissions": [
     "read.hosts",
-    "read.agents",
     "read.attention",
     "read.terminals",
     "read.user_vars",

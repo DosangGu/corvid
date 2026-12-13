@@ -7,7 +7,7 @@ use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab, TabMoved,
+    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, Pong, ReorderTab, TabMoved,
     TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
     WorkspaceClientsDisconnected, WorkspaceRestored,
 };
@@ -433,9 +433,9 @@ impl TuiConnection<'_> {
                     Err(fault) => self.fault(request.request_id, fault).await?,
                 }
             }
-            Body::FocusViewAgent(agent) => {
+            Body::FocusViewTerminal(target) => {
                 return self
-                    .focus_own_agent(agent, request.request_id.clone())
+                    .focus_own_terminal(target, request.request_id.clone())
                     .await;
             }
             Body::SetPreviewTab(preview) => {
@@ -665,25 +665,25 @@ impl TuiConnection<'_> {
         }
     }
 
-    async fn focus_own_agent(
+    async fn focus_own_terminal(
         &mut self,
-        agent: &FocusViewAgent,
+        target: &FocusViewTerminal,
         request_id: Option<String>,
     ) -> Result<bool> {
         let target = (|| {
             require_view(
-                agent.expected_view_revision,
+                target.expected_view_revision,
                 self.active.route.view_revision,
             )?;
-            let run = parse_id(&agent.agent_run_id)?;
-            let view = agent
+            let terminal = parse_id(&target.terminal_id)?;
+            let view = target
                 .expected_location
                 .as_ref()
-                .ok_or_else(|| invalid("missing agent location"))?;
+                .ok_or_else(|| invalid("missing terminal location"))?;
             let location = parse_selection(view)?;
-            Ok((run, location))
+            Ok((terminal, location))
         })();
-        let (run, location) = match target {
+        let (terminal, location) = match target {
             Ok(target) => target,
             Err(fault) => {
                 self.fault(request_id, fault).await?;
@@ -692,7 +692,7 @@ impl TuiConnection<'_> {
         };
         match self
             .workspaces
-            .focus_own_agent(&self.active, run, location)
+            .focus_own_terminal(&self.active, terminal, location)
             .await
         {
             Ok(focused) => {

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use corvid_core::agent::valid_session_id;
 use corvid_core::layout::clean_title;
 use corvid_plugin_sdk::{
     ExecutionContextEntrySummary, ProgramResumeSummary, ReportedDirectorySummary, TerminalInfo,
@@ -9,7 +8,7 @@ use corvid_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::providers::{ProviderCatalog, ProviderId};
+use crate::providers::{ProviderCatalog, ProviderId, valid_session_id};
 
 pub const SAVED_SESSIONS_STORAGE_KEY: &str = "saved_sessions.v1";
 
@@ -509,6 +508,9 @@ mod tests {
                 arg_count: 3,
                 osc_7577: true,
             }),
+            program_observed_unix_ms: None,
+            response_observed_unix_ms: None,
+            response_pending: false,
             reported_directory: cwd.map(|path| ReportedDirectorySummary {
                 host: None,
                 path: path.to_owned(),

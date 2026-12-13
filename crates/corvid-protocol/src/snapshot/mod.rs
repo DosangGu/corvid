@@ -7,7 +7,6 @@ use crate::wire::{EntityKind, EntityRef, SnapshotEntity};
 
 pub const SNAPSHOT_CAPABILITY: &str = "snapshot.v1";
 pub const WATCH_CAPABILITY: &str = "snapshot_watch.v1";
-pub const HISTORY_CAPABILITY: &str = "snapshot_history.v1";
 
 impl crate::wire::ClientState {
     pub fn active_selection(&self) -> Option<&crate::wire::ViewSelection> {
@@ -31,42 +30,36 @@ impl crate::wire::ClientState {
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_ENTITIES: usize = 256;
 pub const MAX_SNAPSHOT_CHUNKS: u32 = 4096;
-pub const MAX_HISTORICAL_RUNS: usize = 128;
 
 pub use cache::{Snapshot, SnapshotAssembler, SynchronizedSnapshot};
 pub use project::{
-    ProjectedAgent, ProjectedAttention, ProjectedLocation, ProjectedTerminal, SnapshotProjection,
-    is_attention_unlinked_input, project_entities, project_snapshot,
+    ProjectedAttention, ProjectedLocation, ProjectedTerminal, SnapshotProjection, project_entities,
+    project_snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntityKey {
     pub kind: i32,
     pub id: String,
-    pub agent_run_id: Option<String>,
+    pub terminal_id: Option<String>,
 }
 
 impl EntityKey {
     pub fn from_entity(entity: &SnapshotEntity) -> Option<Self> {
-        let (kind, id, agent_run_id) = match entity.body.as_ref()? {
+        let (kind, id, terminal_id) = match entity.body.as_ref()? {
             Body::Workspace(item) => (EntityKind::Workspace, &item.workspace_id, None),
             Body::Terminal(item) => (EntityKind::Terminal, &item.terminal_id, None),
             Body::Client(item) => (EntityKind::Client, &item.client_id, None),
-            Body::Agent(item) => (
-                EntityKind::Agent,
-                &item.summary.as_ref()?.agent_run_id,
-                None,
-            ),
             Body::Attention(item) => (
                 EntityKind::Attention,
                 &item.attention_id,
-                Some(&item.agent_run_id),
+                Some(&item.terminal_id),
             ),
         };
         Some(Self {
             kind: kind as i32,
             id: id.clone(),
-            agent_run_id: agent_run_id.cloned(),
+            terminal_id: terminal_id.cloned(),
         })
     }
 
@@ -74,7 +67,7 @@ impl EntityKey {
         Self {
             kind: reference.kind,
             id: reference.id.clone(),
-            agent_run_id: reference.agent_run_id.clone(),
+            terminal_id: reference.terminal_id.clone(),
         }
     }
 
@@ -82,7 +75,7 @@ impl EntityKey {
         EntityRef {
             kind: self.kind,
             id: self.id.clone(),
-            agent_run_id: self.agent_run_id.clone(),
+            terminal_id: self.terminal_id.clone(),
         }
     }
 }

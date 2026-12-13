@@ -153,9 +153,9 @@ fn matching_host(ui: &Ui, run: &FocusRunKey) -> bool {
 fn agent_view<'a>(ui: &'a Ui, run: &FocusRunKey) -> Option<&'a ViewSelection> {
     let inventory = ui.inventory.as_ref().filter(|_| ui.inventory_ready)?;
     inventory
-        .agents
+        .terminals
         .iter()
-        .find(|agent| agent.agent_run_id == run.agent_run_id && agent.terminal_available)?
+        .find(|terminal| terminal.terminal_id == run.terminal_id)?
         .location
         .as_ref()
 }

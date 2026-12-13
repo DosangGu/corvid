@@ -2,14 +2,13 @@ mod start;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
-use corvid_protocol::snapshot::{HISTORY_CAPABILITY, SynchronizedSnapshot};
+use corvid_protocol::snapshot::SynchronizedSnapshot;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentInfo, AgentLifecycle,
-    AgentProcessState, AttentionReason, HelloResult, LayoutRecovery, PersistenceState,
+    AttentionReason, HelloResult, LayoutRecovery, PersistenceState, ProgramPhase, TerminalState,
     TuiInputMode,
 };
 use uuid::Uuid;
@@ -61,15 +60,9 @@ pub(crate) async fn run_control_request(runtime: PathBuf, request: ControlReques
             }
             Ok(0)
         }
-        ControlRequest::Agents => {
-            let list = corvid_client::agents(&runtime).await?;
-            for agent in list.agents {
-                print_agent(agent);
-            }
-            Ok(0)
-        }
-        ControlRequest::History => {
-            print_history(&corvid_client::snapshot(&runtime).await?)?;
+        ControlRequest::Terminals => {
+            let cache = corvid_client::snapshot(&runtime).await?;
+            print_terminals(&cache);
             Ok(0)
         }
         ControlRequest::Attention => {
@@ -142,8 +135,8 @@ fn print_attention(cache: &SynchronizedSnapshot) {
         let reason =
             AttentionReason::try_from(alert.reason).unwrap_or(AttentionReason::Unspecified);
         println!(
-            "run_id={} attention_id={} reason={reason:?} acknowledged={}",
-            alert.agent_run_id,
+            "terminal_id={} attention_id={} reason={reason:?} acknowledged={}",
+            alert.terminal_id,
             alert.attention_id,
             alert.acknowledged_unix_ms.is_some(),
         );
@@ -158,10 +151,10 @@ pub(crate) async fn controller_action(
 ) -> Result<u32> {
     let command = match action {
         ControllerAction::Ack {
-            run_id,
+            terminal_id,
             attention_id,
         } => ControllerRequest::Acknowledge {
-            run: run_id,
+            terminal: terminal_id,
             attention: attention_id,
         },
     };
@@ -180,86 +173,64 @@ fn print_snapshot(cache: &SynchronizedSnapshot) {
     let mut workspaces = 0;
     let mut terminals = 0;
     let mut clients = 0;
-    let mut agents = 0;
     let mut attention = 0;
     for entry in cache.snapshot().entities() {
         match &entry.body {
             Some(EntityBody::Workspace(_)) => workspaces += 1,
             Some(EntityBody::Terminal(_)) => terminals += 1,
             Some(EntityBody::Client(_)) => clients += 1,
-            Some(EntityBody::Agent(_)) => agents += 1,
             Some(EntityBody::Attention(_)) => attention += 1,
             None => {}
         }
     }
     println!(
-        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients} agents={agents} attention={attention}",
+        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients} attention={attention}",
         cache.session().host_id,
         cache.session().server_epoch,
         cache.snapshot().sequence(),
     );
 }
 
-fn print_history(cache: &SynchronizedSnapshot) -> Result<()> {
-    ensure!(
-        cache
-            .snapshot()
-            .capabilities()
-            .iter()
-            .any(|item| item == HISTORY_CAPABILITY),
-        "daemon does not expose historical runs"
-    );
-    for run in cache.snapshot().history() {
-        let provider = run.provider_id.as_deref().unwrap_or("terminal");
-        let lifecycle = AgentLifecycle::try_from(run.last_lifecycle)?;
-        let process = AgentProcessState::try_from(run.last_process)?;
-        let activity = AgentActivity::try_from(run.last_activity)?;
-        let evidence = run
-            .last_evidence
-            .as_ref()
-            .context("historical evidence is missing")?;
-        println!(
-            "{} epoch={} run={} terminal={} provider={provider} state=Historical last_lifecycle={lifecycle:?} last_process={process:?} last_activity={activity:?} observed_unix_ms={}",
-            cache.session().host_id,
-            run.server_epoch,
-            run.agent_run_id,
-            run.terminal_id,
-            evidence.observed_unix_ms,
-        );
-        for attention in &run.attention {
-            let reason = AttentionReason::try_from(attention.reason)?;
-            print!("  attention={} reason={reason:?}", attention.attention_id);
-            if let Some(time) = attention.acknowledged_unix_ms {
-                print!(" acknowledged_unix_ms={time}");
-            }
-            println!();
-        }
+fn print_terminals(cache: &SynchronizedSnapshot) {
+    for entry in cache.snapshot().entities() {
+        let Some(EntityBody::Terminal(terminal)) = &entry.body else {
+            continue;
+        };
+        print_terminal(terminal);
     }
-    Ok(())
 }
 
-/// Prints a single agent inventory line to stdout for `corvid control agents`.
-///
-/// This command is an explicit, local, UID-authenticated CLI query rather than
-/// routine daemon logging; `session=<provider_session_id>` is included on stdout
-/// for local diagnostics and qualification parsers.
-fn print_agent(agent: AgentInfo) {
-    let provider = agent.provider_id.as_deref().unwrap_or("terminal");
-    let process =
-        AgentProcessState::try_from(agent.process).unwrap_or(AgentProcessState::Unspecified);
-    let badge = AgentBadge::try_from(agent.badge).unwrap_or(AgentBadge::Unspecified);
-    let collection =
-        AgentCollection::try_from(agent.collection).unwrap_or(AgentCollection::Unspecified);
-    let end = AgentEndReason::try_from(agent.end_reason).unwrap_or(AgentEndReason::Unspecified);
+/// Prints a single terminal inventory line to stdout for `corvid control terminals`.
+fn print_terminal(terminal: &TerminalState) {
+    let location = terminal.location.as_ref();
+    let workspace = location.map_or("-", |loc| loc.workspace_id.as_str());
+    let tab = location.map_or("-", |loc| loc.tab_id.as_str());
+    let pane = location.map_or("-", |loc| loc.pane_id.as_str());
+    let app = terminal
+        .program_status
+        .as_ref()
+        .map(|status| status.app.trim())
+        .filter(|app| !app.is_empty())
+        .unwrap_or("-");
+    let phase = terminal.program_status.as_ref().map_or("None", |status| {
+        match ProgramPhase::try_from(status.phase).unwrap_or(ProgramPhase::Unspecified) {
+            ProgramPhase::Idle => "Idle",
+            ProgramPhase::Working => "Working",
+            ProgramPhase::Blocked => "Blocked",
+            ProgramPhase::Done => "Done",
+            ProgramPhase::Error => "Error",
+            ProgramPhase::Unspecified => "Unspecified",
+        }
+    });
     print!(
-        "{} terminal={} provider={provider} process={process:?} badge={badge:?} collection={collection:?} end={end:?} pending={} response={}",
-        agent.agent_run_id,
-        agent.terminal_id,
-        agent.pending_requests,
-        agent.response_observed_unix_ms.is_some(),
+        "{} pane={pane} workspace={workspace} tab={tab} app={app} phase={phase} response_pending={}",
+        terminal.terminal_id, terminal.response_pending,
     );
-    if let Some(session) = agent.provider_session_id {
-        // Explicit local CLI inventory output (not routine daemon logs).
+    if let Some(session) = terminal
+        .program_status
+        .as_ref()
+        .and_then(|status| status.session_id.as_deref())
+    {
         print!(" session={session}");
     }
     println!();

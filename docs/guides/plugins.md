@@ -30,7 +30,7 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
     "windows": "needs-input-badge.exe",
     "args": []
   },
-  "permissions": ["read.agents", "ui.toolbar"]
+  "permissions": ["read.terminals", "read.attention", "ui.toolbar"]
 }
 ```
 
@@ -89,10 +89,9 @@ Non-Rust plugins (Python, Node/Bun, Go, Shell) can consume the exact same Hub DT
 
 ```bash
 corvid hub hosts --json
-corvid hub agents --json
 corvid hub attention --json
 corvid hub terminals --json
-corvid hub events --topics hosts,agents,attention,terminals --json
-corvid hub focus --host <UUID> --epoch <UUID> --run <UUID>
-corvid hub ack --host <UUID> --epoch <UUID> --run <UUID> --attention <ID>
+corvid hub events --topics hosts,terminals,attention --json
+corvid hub focus --host <UUID> --epoch <UUID> --terminal <UUID>
+corvid hub ack --host <UUID> --epoch <UUID> --terminal <UUID> --attention <ID>
 ```

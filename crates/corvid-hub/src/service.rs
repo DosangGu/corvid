@@ -9,8 +9,7 @@ use compio::time::timeout;
 use corvid_protocol::local::{AcceptOptions, accept_session, ensure_runtime_dir};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubActionResult, HubAgentList, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList,
-    HubTopic, Pong,
+    HubActionResult, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList, HubTopic, Pong,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
@@ -20,8 +19,8 @@ use uuid::Uuid;
 
 use crate::extract::HostSnapshot;
 use crate::state::{
-    HostConnectionState, HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey,
-    HubAttentionRecord, HubEvent, HubState, HubTerminalRecord,
+    HostConnectionState, HostRecord, HubAttentionKey, HubAttentionRecord, HubEvent, HubState,
+    HubTerminalRecord, HubTerminalTarget,
 };
 use crate::transport::{self, ServerStream};
 use crate::wire;
@@ -32,7 +31,10 @@ pub const MAX_HUB_EVENTS_PER_BATCH: usize = 256;
 const MAX_HUB_LIST_ITEMS: usize = 1024;
 
 pub trait HubActionHandler: Send + Sync {
-    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)>;
+    fn focus_terminal(
+        &self,
+        target: HubTerminalTarget,
+    ) -> std::result::Result<(), (String, String)>;
     fn acknowledge_attention(
         &self,
         key: HubAttentionKey,
@@ -42,7 +44,10 @@ pub trait HubActionHandler: Send + Sync {
 pub struct UnavailableActions;
 
 impl HubActionHandler for UnavailableActions {
-    fn focus_agent(&self, _key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+    fn focus_terminal(
+        &self,
+        _target: HubTerminalTarget,
+    ) -> std::result::Result<(), (String, String)> {
         Err((
             "Unavailable".to_owned(),
             "no action handler configured".to_owned(),
@@ -148,10 +153,6 @@ impl HubHandle {
         self.inner.lock().unwrap().state.hosts()
     }
 
-    pub fn agents(&self, host_id: Option<Uuid>) -> Vec<HubAgentRecord> {
-        self.inner.lock().unwrap().state.agents(host_id)
-    }
-
     pub fn attention(&self, host_id: Option<Uuid>) -> Vec<HubAttentionRecord> {
         self.inner.lock().unwrap().state.attention(host_id)
     }
@@ -168,7 +169,6 @@ impl HubHandle {
         let topic_set: BTreeSet<i32> = if topics.is_empty() {
             [
                 HubTopic::Hosts as i32,
-                HubTopic::Agents as i32,
                 HubTopic::Attention as i32,
                 HubTopic::Terminals as i32,
             ]
@@ -191,15 +191,6 @@ impl HubHandle {
                         .hosts()
                         .into_iter()
                         .map(HubEvent::HostStateChanged),
-                );
-            }
-            if topic_set.contains(&(HubTopic::Agents as i32)) {
-                batch.extend(
-                    inner
-                        .state
-                        .agents(None)
-                        .into_iter()
-                        .map(HubEvent::AgentUpserted),
                 );
             }
             if topic_set.contains(&(HubTopic::Attention as i32)) {
@@ -276,7 +267,6 @@ fn broadcast(subscribers: &mut HashMap<u64, Subscriber>, events: &[HubEvent]) {
 fn event_topic(event: &HubEvent) -> i32 {
     match event {
         HubEvent::HostStateChanged(_) => HubTopic::Hosts as i32,
-        HubEvent::AgentUpserted(_) | HubEvent::AgentRemoved(_) => HubTopic::Agents as i32,
         HubEvent::AttentionAdded(_) | HubEvent::AttentionRemoved(_) => HubTopic::Attention as i32,
         HubEvent::TerminalUpserted(_) | HubEvent::TerminalRemoved(_) => HubTopic::Terminals as i32,
     }
@@ -402,42 +392,6 @@ async fn serve_peer(
                 )
                 .await?;
             }
-            Body::ListHubAgents(query) => {
-                let filter = match query.host_id.as_deref() {
-                    Some(raw) => match Uuid::parse_str(raw) {
-                        Ok(id) => Some(id),
-                        Err(_) => {
-                            let fault = ProtocolFault::new("InvalidArgument", "invalid host_id");
-                            send_reply(
-                                &session,
-                                &mut writer,
-                                request_id,
-                                Body::Error(fault.into_wire()),
-                            )
-                            .await?;
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                let raw_agents: Vec<_> = handle
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .state
-                    .agents(filter)
-                    .iter()
-                    .map(wire::agent_to_wire)
-                    .collect();
-                let agents = wire::budget_agent_list(raw_agents, MAX_HUB_LIST_ITEMS);
-                send_reply(
-                    &session,
-                    &mut writer,
-                    request_id,
-                    Body::HubAgentList(HubAgentList { agents }),
-                )
-                .await?;
-            }
             Body::ListHubAttention(query) => {
                 let filter = match query.host_id.as_deref() {
                     Some(raw) => match Uuid::parse_str(raw) {
@@ -510,13 +464,9 @@ async fn serve_peer(
                 )
                 .await?;
             }
-            Body::HubFocusAgent(req) => {
-                let result = match req
-                    .key
-                    .as_ref()
-                    .and_then(|k| wire::agent_key_from_wire(k).ok())
-                {
-                    Some(key) => match actions.focus_agent(key) {
+            Body::HubFocusTerminal(req) => {
+                let result = match wire::focus_terminal_from_wire(req) {
+                    Ok(target) => match actions.focus_terminal(target) {
                         Ok(()) => HubActionResult {
                             ok: true,
                             error_code: None,
@@ -528,10 +478,10 @@ async fn serve_peer(
                             error_message: Some(msg),
                         },
                     },
-                    None => HubActionResult {
+                    Err(_) => HubActionResult {
                         ok: false,
                         error_code: Some("InvalidArgument".to_owned()),
-                        error_message: Some("invalid HubAgentKey".to_owned()),
+                        error_message: Some("invalid HubFocusTerminal target".to_owned()),
                     },
                 };
                 send_reply(

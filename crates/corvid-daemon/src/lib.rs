@@ -1,11 +1,11 @@
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod agents;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod command;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod plugins;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod process;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) mod programs;
 mod runtime;
 mod server;
 mod sync;

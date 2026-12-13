@@ -5,8 +5,8 @@ use compio::io::util::Splittable;
 use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubAcknowledgeAttention, HubFocusAgent, HubTopic, ListHubAgents, ListHubAttention,
-    ListHubHosts, ListHubTerminals, SubscribeHubEvents,
+    HubAcknowledgeAttention, HubTopic, ListHubAttention, ListHubHosts, ListHubTerminals,
+    SubscribeHubEvents,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, HUB_ACTIONS_CAPABILITY,
@@ -15,8 +15,7 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use crate::state::{
-    HostRecord, HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubEvent,
-    HubTerminalRecord,
+    HostRecord, HubAttentionKey, HubAttentionRecord, HubEvent, HubTerminalRecord, HubTerminalTarget,
 };
 use crate::transport::{self, ClientStream};
 use crate::wire;
@@ -66,18 +65,6 @@ impl HubClient {
         }
     }
 
-    pub async fn list_agents(&mut self, host_id: Option<Uuid>) -> Result<Vec<HubAgentRecord>> {
-        match self
-            .call(Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }))
-            .await?
-        {
-            Body::HubAgentList(list) => list.agents.iter().map(wire::agent_from_wire).collect(),
-            other => anyhow::bail!("unexpected Hub reply: {other:?}"),
-        }
-    }
-
     pub async fn list_attention(
         &mut self,
         host_id: Option<Uuid>,
@@ -116,11 +103,9 @@ impl HubClient {
         }
     }
 
-    pub async fn focus_agent(&mut self, key: HubAgentKey) -> Result<()> {
+    pub async fn focus_terminal(&mut self, target: HubTerminalTarget) -> Result<()> {
         match self
-            .call(Body::HubFocusAgent(HubFocusAgent {
-                key: Some(wire::agent_key_to_wire(key)),
-            }))
+            .call(Body::HubFocusTerminal(wire::focus_terminal_to_wire(target)))
             .await?
         {
             Body::HubActionResult(res) if res.ok => Ok(()),

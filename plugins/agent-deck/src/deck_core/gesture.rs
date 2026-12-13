@@ -53,7 +53,7 @@ mod tests {
             DeckRunKey {
                 host_id: "host".into(),
                 remote_epoch: "epoch".into(),
-                agent_run_id: run.into(),
+                terminal_id: run.into(),
             },
         )
     }
@@ -66,7 +66,7 @@ mod tests {
         let Some(FocusAction(_, key)) = gesture.release(Input::Keyboard, 0) else {
             panic!("the original press should activate");
         };
-        assert_eq!(key.agent_run_id, "original");
+        assert_eq!(key.terminal_id, "original");
         assert!(gesture.release(Input::Keyboard, 0).is_none());
     }
 

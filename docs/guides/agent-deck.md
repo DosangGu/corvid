@@ -195,7 +195,7 @@ the outcome of a request is uncertain and current execution is confirmed,
 the card shows an amber **Check terminal** border and a blue dot. Hover for
 the last prompt event and its age. The **Hosts** list and cards use the same
 status for each run. Process-only sessions stay gray. On Linux
-and macOS they are also available from `corvid control agents`.
+and macOS live terminals and their observed program status are also available from `corvid control terminals`.
 
 ![Agent Deck showing Working, Check terminal with a blue working dot, and an observed response](../images/agent-deck/working-with-unverified-input.png)
 

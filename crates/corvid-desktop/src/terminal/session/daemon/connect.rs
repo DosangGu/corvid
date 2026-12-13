@@ -428,9 +428,9 @@ pub(super) async fn attach_session(
         });
         let automatic = automatic_epoch.is_some();
         let mode = explicit_mode.unwrap_or(if automatic {
-            corvid_protocol::wire::AgentRestoreMode::Resume
+            corvid_protocol::wire::SessionRestoreMode::Resume
         } else {
-            corvid_protocol::wire::AgentRestoreMode::Retry
+            corvid_protocol::wire::SessionRestoreMode::Retry
         });
         let mut result = link
             .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
@@ -461,12 +461,12 @@ pub(super) async fn attach_session(
                     .clone()
                     .context("missing recovered terminal")?,
             );
-        } else if *pane_only && mode != corvid_protocol::wire::AgentRestoreMode::Inspect {
+        } else if *pane_only && mode != corvid_protocol::wire::SessionRestoreMode::Inspect {
             result = link
                 .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
                     workspace_id: view.workspace_id.clone(),
                     pane_id: None,
-                    mode: corvid_protocol::wire::AgentRestoreMode::Inspect as i32,
+                    mode: corvid_protocol::wire::SessionRestoreMode::Inspect as i32,
                 })
                 .await?;
         }
@@ -702,7 +702,7 @@ async fn attach_agent(
         grid,
         false,
         Attach {
-            agent_run_id: Some(run.agent_run_id.clone()),
+            terminal_id: Some(run.terminal_id.clone()),
             ..Default::default()
         },
     )

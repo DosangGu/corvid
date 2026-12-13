@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::snapshot::{SynchronizedSnapshot, project_entities};
@@ -6,15 +6,14 @@ use corvid_protocol::wire::SnapshotEntity;
 use uuid::Uuid;
 
 use crate::state::{
-    HubAgentKey, HubAgentRecord, HubAttentionKey, HubAttentionRecord, HubTerminalKey,
-    HubTerminalRecord, MAX_ATTENTION_PER_HOST, MAX_RUNS_PER_HOST, MAX_TERMINALS_PER_HOST,
+    HubAttentionKey, HubAttentionRecord, HubTerminalKey, HubTerminalRecord, MAX_ATTENTION_PER_HOST,
+    MAX_TERMINALS_PER_HOST,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostSnapshot {
     pub epoch: Uuid,
     pub sequence: u64,
-    pub agents: BTreeMap<HubAgentKey, HubAgentRecord>,
     pub attention: BTreeMap<HubAttentionKey, HubAttentionRecord>,
     pub terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
@@ -33,78 +32,16 @@ pub fn extract_host_snapshot_from_entities<'a>(
     entities: impl IntoIterator<Item = &'a SnapshotEntity>,
 ) -> Result<HostSnapshot, ProtocolFault> {
     let projected = project_entities(host_id, epoch, sequence, entities)?;
-    let mut agents = BTreeMap::new();
-    for (agent_run_id, projected_agent) in projected.agents {
-        if agents.len() >= MAX_RUNS_PER_HOST {
-            break;
-        }
-        let loc = projected_agent.location.as_ref().ok_or_else(invalid)?;
-        let key = HubAgentKey {
-            host_id,
-            epoch,
-            agent_run_id,
-        };
-        agents.insert(
-            key,
-            HubAgentRecord {
-                key,
-                terminal_id: projected_agent.terminal_id,
-                workspace_id: loc.workspace_id,
-                tab_id: loc.tab_id,
-                pane_id: loc.pane_id,
-                provider_id: projected_agent.summary.provider_id,
-                badge: projected_agent.summary.badge,
-                pending_requests: projected_agent.summary.pending_requests,
-                unverified_requests: 0,
-                terminal_available: projected_agent.summary.terminal_available,
-                session_title: projected_agent.session_title,
-                program_status: projected_agent.program_status,
-                program_resume: projected_agent.program_resume,
-                last_observed_unix_ms: projected_agent.activity_observed_unix_ms,
-                response_observed_unix_ms: projected_agent.summary.response_observed_unix_ms,
-            },
-        );
-    }
-
-    let mut attention = BTreeMap::new();
-    for alert in projected.attention {
-        if attention.len() >= MAX_ATTENTION_PER_HOST {
-            break;
-        }
-        if alert.acknowledged_unix_ms.is_some() {
-            continue;
-        }
-        let agent_key = HubAgentKey {
-            host_id,
-            epoch,
-            agent_run_id: alert.agent_run_id,
-        };
-        if !agents.contains_key(&agent_key) {
-            continue;
-        }
-        let key = HubAttentionKey {
-            host_id,
-            epoch,
-            agent_run_id: alert.agent_run_id,
-            attention_id: alert.attention_id,
-        };
-        attention.insert(
-            key.clone(),
-            HubAttentionRecord {
-                key,
-                reason: alert.reason,
-                created_unix_ms: alert.created_unix_ms,
-                provider_id: alert.provider_id,
-                session_title: alert.session_title,
-                acknowledged: false,
-            },
-        );
-    }
-
     let mut terminals = BTreeMap::new();
+    let mut live_terminal_ids = BTreeSet::new();
     for (pane_id, projected_terminal) in projected.terminals {
         if terminals.len() >= MAX_TERMINALS_PER_HOST {
             break;
+        }
+        if projected_terminal.is_live
+            && let Some(terminal_id) = projected_terminal.terminal_id
+        {
+            live_terminal_ids.insert(terminal_id);
         }
         let key = HubTerminalKey {
             host_id,
@@ -125,6 +62,36 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 reported_directory: projected_terminal.reported_directory,
                 execution_context: projected_terminal.execution_context,
                 user_vars: projected_terminal.user_vars,
+                program_observed_unix_ms: projected_terminal.program_observed_unix_ms,
+                response_observed_unix_ms: projected_terminal.response_observed_unix_ms,
+                response_pending: projected_terminal.response_pending,
+            },
+        );
+    }
+
+    let mut attention = BTreeMap::new();
+    for alert in projected.attention {
+        if attention.len() >= MAX_ATTENTION_PER_HOST {
+            break;
+        }
+        if alert.acknowledged_unix_ms.is_some() || !live_terminal_ids.contains(&alert.terminal_id) {
+            continue;
+        }
+        let key = HubAttentionKey {
+            host_id,
+            epoch,
+            terminal_id: alert.terminal_id,
+            attention_id: alert.attention_id,
+        };
+        attention.insert(
+            key.clone(),
+            HubAttentionRecord {
+                key,
+                reason: alert.reason,
+                created_unix_ms: alert.created_unix_ms,
+                app_id: alert.app_id,
+                session_title: alert.session_title,
+                acknowledged: false,
             },
         );
     }
@@ -132,7 +99,6 @@ pub fn extract_host_snapshot_from_entities<'a>(
     Ok(HostSnapshot {
         epoch,
         sequence,
-        agents,
         attention,
         terminals,
     })
@@ -156,25 +122,22 @@ mod tests {
     use corvid_protocol::wire::layout_node_state::Body as NodeBody;
     use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
     use corvid_protocol::wire::{
-        AgentActivity, AgentBadge, AgentCollection, AgentInfo, AgentLifecycle, AgentProcessState,
-        AgentState, AttentionReason, AttentionState, EvidenceConfidence, EvidenceSource,
-        EvidenceState, LayoutNodeState, ProgramPhase, ProgramStatus, SnapshotBegin, SnapshotChunk,
-        SnapshotEnd, SnapshotEntity, TabState, TerminalState, ViewSelection, WatchReady,
-        WorkspaceState,
+        AttentionReason, AttentionState, LayoutNodeState, ProgramPhase, ProgramStatus,
+        SnapshotBegin, SnapshotChunk, SnapshotEnd, SnapshotEntity, TabState, TerminalState,
+        ViewSelection, WatchReady, WorkspaceState,
     };
     use corvid_protocol::{PeerRole, accept_hello, hello};
 
     use super::*;
 
     #[test]
-    fn extracts_agents_attention_titles_and_program_status_from_snapshot() {
+    fn extracts_terminals_attention_titles_and_program_status_from_snapshot() {
         let host_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let ws_id = Uuid::new_v4();
         let tab_id = Uuid::new_v4();
         let pane_id = Uuid::new_v4();
         let term_id = Uuid::new_v4();
-        let run_id = Uuid::new_v4();
 
         let greeting = hello(
             "h".into(),
@@ -190,12 +153,6 @@ mod tests {
         )
         .unwrap();
 
-        let evidence = EvidenceState {
-            source: EvidenceSource::TerminalOsc as i32,
-            source_version: "osc".into(),
-            observed_unix_ms: 500,
-            confidence: EvidenceConfidence::Confirmed as i32,
-        };
         let location = ViewSelection {
             workspace_id: ws_id.to_string(),
             tab_id: tab_id.to_string(),
@@ -222,41 +179,22 @@ mod tests {
             SnapshotEntity {
                 body: Some(EntityBody::Terminal(TerminalState {
                     terminal_id: term_id.to_string(),
-                    location: Some(location.clone()),
+                    location: Some(location),
                     program_status: Some(ProgramStatus {
                         phase: ProgramPhase::Working as i32,
                         app: "aider".into(),
                         osc_7501: true,
                         ..Default::default()
                     }),
+                    program_observed_unix_ms: Some(500),
+                    response_observed_unix_ms: None,
+                    response_pending: false,
                     ..Default::default()
                 })),
             },
             SnapshotEntity {
-                body: Some(EntityBody::Agent(Box::new(AgentState {
-                    summary: Some(AgentInfo {
-                        agent_run_id: run_id.to_string(),
-                        terminal_id: term_id.to_string(),
-                        location: Some(location),
-                        provider_id: Some("aider".into()),
-                        process: AgentProcessState::Running as i32,
-                        badge: AgentBadge::Working as i32,
-                        collection: AgentCollection::Healthy as i32,
-                        terminal_available: true,
-                        ..Default::default()
-                    }),
-                    lifecycle: AgentLifecycle::Live as i32,
-                    activity: AgentActivity::Working as i32,
-                    lifecycle_evidence: Some(evidence.clone()),
-                    process_evidence: Some(evidence.clone()),
-                    activity_evidence: Some(evidence.clone()),
-                    collection_evidence: Some(evidence),
-                    ..Default::default()
-                }))),
-            },
-            SnapshotEntity {
                 body: Some(EntityBody::Attention(AttentionState {
-                    agent_run_id: run_id.to_string(),
+                    terminal_id: term_id.to_string(),
                     attention_id: "unseen".into(),
                     reason: AttentionReason::Input as i32,
                     created_unix_ms: 510,
@@ -265,7 +203,7 @@ mod tests {
             },
             SnapshotEntity {
                 body: Some(EntityBody::Attention(AttentionState {
-                    agent_run_id: run_id.to_string(),
+                    terminal_id: term_id.to_string(),
                     attention_id: "acked".into(),
                     reason: AttentionReason::Response as i32,
                     created_unix_ms: 400,
@@ -288,11 +226,7 @@ mod tests {
 
         let mut chunk = session.envelope(
             Some("req".into()),
-            Body::SnapshotChunk(SnapshotChunk {
-                index: 0,
-                entities,
-                history: Vec::new(),
-            }),
+            Body::SnapshotChunk(SnapshotChunk { index: 0, entities }),
         );
         chunk.subscription_id = Some("sub".into());
         chunk.sequence = Some(42);
@@ -311,17 +245,19 @@ mod tests {
         let extracted = extract_host_snapshot(&cache).unwrap();
         assert_eq!(extracted.epoch, epoch);
         assert_eq!(extracted.sequence, 42);
-        assert_eq!(extracted.agents.len(), 1);
-        let agent = extracted.agents.values().next().unwrap();
-        assert_eq!(agent.provider_id.as_deref(), Some("aider"));
-        assert_eq!(agent.session_title.as_deref(), Some("Custom Tab"));
+        assert_eq!(extracted.terminals.len(), 1);
+        let terminal = extracted.terminals.values().next().unwrap();
+        assert_eq!(terminal.terminal_id, Some(term_id));
+        assert_eq!(terminal.pane_title.as_deref(), Some("Custom Tab"));
+        assert_eq!(terminal.program_observed_unix_ms, Some(500));
         assert_eq!(
-            agent.program_status.as_ref().map(|s| s.app.as_str()),
+            terminal.program_status.as_ref().map(|s| s.app.as_str()),
             Some("aider")
         );
         assert_eq!(extracted.attention.len(), 1);
         let att = extracted.attention.values().next().unwrap();
         assert_eq!(att.key.attention_id, "unseen");
-        assert_eq!(att.provider_id.as_deref(), Some("aider"));
+        assert_eq!(att.app_id.as_deref(), Some("aider"));
+        assert_eq!(att.session_title.as_deref(), Some("Custom Tab"));
     }
 }

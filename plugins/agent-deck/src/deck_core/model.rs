@@ -1,7 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
-use corvid_protocol::wire::{AgentBadge, AttentionReason, ProgramStatus};
+use corvid_ai_agents::intelligence::AgentBadge;
+use corvid_protocol::wire::{AttentionReason, ProgramStatus};
 use uuid::Uuid;
 
 pub const MAX_SLOTS: u32 = 64;
@@ -31,7 +32,7 @@ impl From<RunKey> for DeckRunKey {
         Self {
             host_id: value.host.to_string(),
             remote_epoch: value.epoch.to_string(),
-            agent_run_id: value.run.to_string(),
+            terminal_id: value.run.to_string(),
         }
     }
 }
@@ -43,7 +44,7 @@ impl TryFrom<&DeckRunKey> for RunKey {
         let key = Self {
             host: Uuid::parse_str(&value.host_id)?,
             epoch: Uuid::parse_str(&value.remote_epoch)?,
-            run: Uuid::parse_str(&value.agent_run_id)?,
+            run: Uuid::parse_str(&value.terminal_id)?,
         };
         ensure!(
             !key.host.is_nil() && !key.epoch.is_nil() && !key.run.is_nil(),
@@ -53,12 +54,12 @@ impl TryFrom<&DeckRunKey> for RunKey {
     }
 }
 
-/// String-encoded agent run key projected into the Deck UI and notification ledger.
+/// String-encoded terminal run key projected into the Deck UI and notification ledger.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DeckRunKey {
     pub host_id: String,
     pub remote_epoch: String,
-    pub agent_run_id: String,
+    pub terminal_id: String,
 }
 
 /// Connection health for a projected host catalog entry.
@@ -219,7 +220,7 @@ impl Snapshot {
             return None;
         }
         Uuid::parse_str(&key.remote_epoch).ok()?;
-        Uuid::parse_str(&key.agent_run_id).ok()?;
+        Uuid::parse_str(&key.terminal_id).ok()?;
         Some(())
     }
 }
