@@ -443,7 +443,7 @@ fn extension_role_accepts_extension_rpcs_and_rejects_pty_input_and_attach() {
                 Body::RegisterPlugin(corvid_protocol::wire::RegisterPlugin {
                     plugin_id: "corvid.agent-deck".into(),
                     plugin_version: "0.13.3".into(),
-                    requested_permissions: vec!["ui.toolbar".into()],
+                    requested_permissions: vec!["action.focus".into()],
                     auth_token: None,
                 }),
             ))
@@ -452,14 +452,12 @@ fn extension_role_accepts_extension_rpcs_and_rejects_pty_input_and_attach() {
     assert!(
         session
             .validate_request(&session.envelope(
-                Some("tb-1".into()),
-                Body::UpsertToolbarItem(corvid_protocol::wire::UpsertToolbarItem {
-                    plugin_id: "corvid.agent-deck".into(),
-                    item_id: "agents".into(),
-                    label: "Agents".into(),
-                    badge_count: 1,
-                    highlighted: true,
-                    action_id: "open_surface".into(),
+                Some("focus-1".into()),
+                Body::FocusDesktopTarget(corvid_protocol::wire::FocusDesktopTarget {
+                    host_id: "h".into(),
+                    remote_epoch: "e".into(),
+                    terminal_id: Some("t".into()),
+                    pane_id: None,
                 }),
             ))
             .is_ok()

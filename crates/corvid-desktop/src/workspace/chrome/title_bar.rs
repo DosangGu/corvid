@@ -439,36 +439,6 @@ impl WorkspaceView {
                     ),
                 )
             })
-            .when(
-                ui.is_some_and(|ui| ui.connected && !ui.direct_mode),
-                |bar| {
-                    bar.children(self.extensions.toolbar_items().iter().map(|item| {
-                        let plugin_id = item.plugin_id.clone();
-                        let action_id = item.action_id.clone();
-                        let highlighted = item.highlighted || item.badge_count > 0;
-                        button(
-                            format!("plugin-toolbar-{}-{}", item.plugin_id, item.item_id),
-                            item.label.clone(),
-                            highlighted,
-                            theme,
-                        )
-                        .when(highlighted, |btn| {
-                            btn.text_color(rgb(theme.navigation_highlight))
-                        })
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.invoke_plugin_action(
-                                    &plugin_id,
-                                    &action_id,
-                                    corvid_extension_host::ActionOrigin::Toolbar,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
-                    }))
-                },
-            )
             .child(
                 div()
                     .relative()

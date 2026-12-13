@@ -26,7 +26,6 @@ pub use env::{
 #[cfg(feature = "plugin-runtime")]
 pub use host::{
     ActionOrigin, CommandEntryState, DependencyPlan, ExtensionRegistry, SettingsEntryState,
-    ToolbarItemState,
 };
 #[cfg(feature = "installer")]
 pub use installer::{
@@ -38,7 +37,7 @@ pub use installer::{
 pub use manifest::{
     CommandContribution, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginContributions, PluginEntrypoint,
     PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig,
-    SandboxProfile, SettingsContribution, ToolbarContribution,
+    SandboxProfile, SettingsContribution,
 };
 pub use permissions::PluginPermission;
 #[cfg(feature = "plugin-runtime")]

@@ -15,7 +15,6 @@ pub use types::{
     ProgramPhase, ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind,
     ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
     ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey, TerminalTarget,
-    ToolbarItem, UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest,
-    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };

@@ -49,14 +49,6 @@ pub struct PluginEntrypoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolbarContribution {
-    pub id: String,
-    pub default_label: String,
-    pub position: String,
-    pub action: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsContribution {
     pub category: String,
     pub description: String,
@@ -77,8 +69,6 @@ pub struct CommandContribution {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginContributions {
-    #[serde(default)]
-    pub toolbar: Vec<ToolbarContribution>,
     #[serde(default)]
     pub settings: Option<SettingsContribution>,
     #[serde(default)]
@@ -341,30 +331,6 @@ impl PluginManifest {
     }
 
     fn validate_contributions(&self) -> Result<()> {
-        ensure!(
-            self.contributions.toolbar.len() <= 4,
-            "too many toolbar contributions"
-        );
-        if !self.contributions.toolbar.is_empty() {
-            ensure!(
-                self.permissions.contains(&PluginPermission::UiToolbar),
-                "toolbar contributions require ui.toolbar permission"
-            );
-        }
-        for item in &self.contributions.toolbar {
-            ensure!(valid_item_id(&item.id), "invalid toolbar item id");
-            ensure!(
-                valid_bounded_text(&item.default_label, 64),
-                "invalid toolbar default_label"
-            );
-            ensure!(
-                matches!(item.position.as_str(), "left" | "right"),
-                "invalid toolbar position '{}'",
-                item.position
-            );
-            ensure!(valid_item_id(&item.action), "invalid toolbar action id");
-        }
-
         if let Some(settings) = &self.contributions.settings {
             ensure!(
                 self.permissions.contains(&PluginPermission::UiSettings),
@@ -479,15 +445,11 @@ pub(crate) mod tests {
                 "read.attention",
                 "action.focus",
                 "action.ack_attention",
-                "ui.toolbar",
                 "ui.settings",
                 "ui.commands",
                 "ui.surface"
             ],
             "contributions": {
-                "toolbar": [
-                    { "id": "agents-button", "default_label": "Agents", "position": "right", "action": "open_surface" }
-                ],
                 "settings": {
                     "category": "Agents",
                     "description": "Manage the floating Agent Deck window.",
@@ -529,7 +491,7 @@ pub(crate) mod tests {
         std::fs::write(&p2, traversal).unwrap();
         assert!(PluginManifest::load_from_file(&p2, PluginTrust::User).is_err());
 
-        let missing_perm = sample_agent_deck_json().replace(r#""ui.toolbar","#, "");
+        let missing_perm = sample_agent_deck_json().replace(r#""ui.settings","#, "");
         let p3 = dir.path().join("missing-perm.json");
         std::fs::write(&p3, missing_perm).unwrap();
         assert!(PluginManifest::load_from_file(&p3, PluginTrust::User).is_err());

@@ -42,8 +42,6 @@ pub enum PluginPermission {
     ServiceProvide,
     #[serde(rename = "service.consume")]
     ServiceConsume,
-    #[serde(rename = "ui.toolbar")]
-    UiToolbar,
     #[serde(rename = "ui.settings")]
     UiSettings,
     #[serde(rename = "ui.commands")]
@@ -71,7 +69,6 @@ impl PluginPermission {
             Self::NetHttp => "net.http",
             Self::ServiceProvide => "service.provide",
             Self::ServiceConsume => "service.consume",
-            Self::UiToolbar => "ui.toolbar",
             Self::UiSettings => "ui.settings",
             Self::UiCommands => "ui.commands",
             Self::UiSurface => "ui.surface",
@@ -96,7 +93,6 @@ impl PluginPermission {
             "net.http" => Some(Self::NetHttp),
             "service.provide" => Some(Self::ServiceProvide),
             "service.consume" => Some(Self::ServiceConsume),
-            "ui.toolbar" => Some(Self::UiToolbar),
             "ui.settings" => Some(Self::UiSettings),
             "ui.commands" => Some(Self::UiCommands),
             "ui.surface" => Some(Self::UiSurface),

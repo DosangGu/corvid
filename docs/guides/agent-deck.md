@@ -7,9 +7,8 @@ For Apple Silicon paths, native behavior, building, and distribution, see
 
 Corvid Agent Deck is Corvid Desktop's built-in **Agents** surface. It ships and
 updates with Desktop and extends the former Agent Board. Agent status, cards,
-notifications, and navigation live in this separate app; the terminal toolbar
-provides a compact **Agents** entry point with an input-request count when needed.
-**Settings → Agents** provides access and explains notification preferences.
+notifications, and navigation live in this separate app; **⋯ → Plugins…**,
+**Ctrl+] Commands**, and **Settings → Agents** provide access and explain notification preferences.
 
 The executable and its UI, launch, background, notification, and OS integration
 code remain in [`plugins/agent-deck`](../../plugins/agent-deck/) for source and package
@@ -33,7 +32,7 @@ this pass.
 
 ## Launch and lifetime
 
-Open **Agents** in the top bar, via **Command Palette → Agents**, or in
+Open **Agents** via **⋯ → Plugins… → Open Agents**, **Command Palette → Agents**, or
 **Settings → Agents → Open Agents** inside Desktop. Build source installations
 with `cargo build --locked -p corvid-agent-deck-ui`; Desktop discovers
 `corvid.agent-deck` from `plugins/agent-deck/` beside itself or in the workspace.

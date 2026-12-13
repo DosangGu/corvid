@@ -418,15 +418,6 @@ impl From<corvid_hub::HubEvent> for HubEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolbarItem {
-    pub item_id: String,
-    pub label: String,
-    pub badge_count: u32,
-    pub highlighted: bool,
-    pub action_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusTarget {
     pub host_id: Uuid,
     pub remote_epoch: Uuid,

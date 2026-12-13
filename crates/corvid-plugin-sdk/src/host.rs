@@ -10,10 +10,9 @@ use corvid_protocol::wire::{
     CallService, FocusDesktopTarget, HubAcknowledgeAttention, ListHubAttention, ListHubHosts,
     ListHubTerminals, PluginHttpHeader, PluginHttpRequest, PluginLauncherItem, PluginRetired,
     PluginStorageDelete, PluginStorageGet, PluginStorageSet, PresentPluginLauncher,
-    PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem, RequestSessionRestore,
+    PublishServiceEvent, RegisterPlugin, RegisterService, RequestSessionRestore,
     ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SessionRestoreMode,
-    SubscribeHubEvents, SubscribeService, UpsertToolbarItem,
-    WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
@@ -30,9 +29,8 @@ use crate::types::{
     AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
     HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
     RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
-    TerminalInfo, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
-    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -245,42 +243,6 @@ impl HostClient {
             .await
             .map_err(|_| SdkError::Closed)?;
         reply_rx.recv().await.map_err(|_| SdkError::Closed)?
-    }
-
-    fn upsert_toolbar_body(&self, item: ToolbarItem) -> Body {
-        Body::UpsertToolbarItem(UpsertToolbarItem {
-            plugin_id: self.plugin_id.clone(),
-            item_id: item.item_id,
-            label: item.label,
-            badge_count: item.badge_count,
-            highlighted: item.highlighted,
-            action_id: item.action_id,
-        })
-    }
-
-    pub fn upsert_toolbar_item(&self, item: ToolbarItem) -> Result<(), SdkError> {
-        self.call_rpc_sync(self.upsert_toolbar_body(item), decode_unit)
-    }
-
-    pub async fn upsert_toolbar_item_async(&self, item: ToolbarItem) -> Result<(), SdkError> {
-        self.call_rpc_async(self.upsert_toolbar_body(item), decode_unit)
-            .await
-    }
-
-    fn remove_toolbar_body(&self, item_id: &str) -> Body {
-        Body::RemoveToolbarItem(RemoveToolbarItem {
-            plugin_id: self.plugin_id.clone(),
-            item_id: item_id.to_owned(),
-        })
-    }
-
-    pub fn remove_toolbar_item(&self, item_id: &str) -> Result<(), SdkError> {
-        self.call_rpc_sync(self.remove_toolbar_body(item_id), decode_unit)
-    }
-
-    pub async fn remove_toolbar_item_async(&self, item_id: &str) -> Result<(), SdkError> {
-        self.call_rpc_async(self.remove_toolbar_body(item_id), decode_unit)
-            .await
     }
 
     fn focus_target_body(&self, target: FocusTarget) -> Body {

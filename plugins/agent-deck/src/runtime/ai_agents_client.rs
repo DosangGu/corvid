@@ -21,7 +21,6 @@ pub(crate) const AGENT_DECK_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceConsume,
     PluginPermission::ActionFocus,
     PluginPermission::ActionAckAttention,
-    PluginPermission::UiToolbar,
     PluginPermission::UiSettings,
     PluginPermission::UiCommands,
     PluginPermission::UiSurface,
