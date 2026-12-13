@@ -45,7 +45,7 @@ pub(crate) use actor::WeakRegistry;
 pub(crate) use close::Closed;
 pub(crate) use controllers::ControllerCommand;
 use controllers::Controllers;
-pub(crate) use focus::{FocusDispatch, FocusRecovery};
+pub(crate) use focus::FocusRecovery;
 use leases::{Claim, Slot, SlotReservation};
 pub(crate) use resolver::Destination;
 use resolver::{
@@ -180,7 +180,6 @@ struct Client {
     view: Option<ClientView>,
     tabs: HashMap<Uuid, Location>,
     workspaces: HashMap<Uuid, Location>,
-    focuses: mpsc::Sender<FocusDispatch>,
     disconnect: Option<oneshot::Sender<()>>,
 }
 
@@ -449,7 +448,6 @@ impl Workspaces {
         &self,
         client: Uuid,
         mut target: AttachTarget,
-        focuses: mpsc::Sender<FocusDispatch>,
         disconnect: Option<oneshot::Sender<()>>,
     ) -> Result<Active, AttachFailure> {
         let mut checked = None;
@@ -559,7 +557,6 @@ impl Workspaces {
                                 view: None,
                                 tabs: HashMap::new(),
                                 workspaces: HashMap::new(),
-                                focuses,
                                 disconnect,
                             },
                         );
@@ -1676,11 +1673,9 @@ impl Registry {
             view_revision: legacy.map(|view| view.route.view_revision),
             viewport: legacy.map(viewport),
             writer_leases,
-            bindings: self.controllers.bindings(id),
             input_mode: legacy.map(mode),
             keymap: Some(ClientKeymap {
                 tabs: client.keymap.tabs,
-                pairing: client.keymap.pairing,
                 panes: client.keymap.panes,
             }),
             pane_writer_view: view.filter(|_| client.keymap.pane_writer).map(|view| {
@@ -2047,7 +2042,6 @@ mod restart_tests {
         let metadata = MetadataUpdates::in_memory(layout);
         let workspaces = Workspaces::new(metadata);
         let client_id = Uuid::new_v4();
-        let (focus_tx, _focus_rx) = corvid_async::mpsc::channel(1);
         let active = workspaces
             .attach(
                 client_id,
@@ -2078,7 +2072,6 @@ mod restart_tests {
                     offer_recovery: false,
                     terminal_colors: None,
                 },
-                focus_tx,
                 None,
             )
             .await

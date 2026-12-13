@@ -598,16 +598,10 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&public, root.join("macos-app")).unwrap();
-        let daemon = contents.join("MacOS/corvid");
-        fs::write(&daemon, b"daemon").unwrap();
         for binary in ["corvid", "corvid-desktop"] {
             let executable = public.join("Contents/MacOS").join(binary);
             let installation = Installation::at(&executable).unwrap();
             assert_eq!(installation.root.as_deref(), Some(root));
-            assert_eq!(
-                layout::local_daemon_executable(&executable).unwrap(),
-                daemon
-            );
         }
     }
 

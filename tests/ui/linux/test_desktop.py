@@ -20,7 +20,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/ui"))
-import monitor_fixture
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("assets", type=Path, nargs="?", help="directory containing the Desktop archive")
@@ -64,7 +63,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
     environment = dict(os.environ, HOME=str(root), CORVID_RUNTIME_DIR=str(runtime / "corvid"),
                        CORVID_VIEW_STATE_DIR=str(root / "views"), XDG_STATE_HOME=str(root / "state"),
                        SHELL="/bin/sh", ENV=str(shell_init), XDG_RUNTIME_DIR=str(runtime))
-    monitor_state = root / "state/corvid/companion"
     # A foreground process keeps this test in control of the daemon lifecycle.
     daemon_command = [str(root / "corvid"), "daemon"]
     if args.standalone_daemon:
@@ -115,7 +113,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             raise AssertionError(f"{title} did not open with its app identity and icon:\n{windows}")
 
         window = wait_for_icon("Corvid Desktop")
-        reader, monitor_epoch = monitor_fixture.ready(root / "corvid", monitor_state, environment)
 
         def open_deck():
             # Open Deck after the monitor already synchronized. Only this isolated,
@@ -141,7 +138,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
                 break
             else:
                 raise AssertionError("Agent Deck did not open")
-            monitor_fixture.assert_same(reader, monitor_epoch, environment)
             if screenshot := os.environ.get("CORVID_AGENT_DECK_SCREENSHOT"):
                 subprocess.run(["xdotool", "windowactivate", "--sync", deck_window], check=True, timeout=10)
                 time.sleep(1)
@@ -381,7 +377,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
                     tui = subprocess.Popen(
                         [str(root / "corvid"), "attach", *arguments],
                         stdin=slave, stdout=slave, stderr=slave,
-                        env=dict(environment, TERM="xterm-256color", CORVID_AGENT_MONITOR="0"),
+                        env=dict(environment, TERM="xterm-256color"),
                     )
                     try:
                         yield tui, master
@@ -764,7 +760,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         assert wait_for_writer() == retired
         command(first_window, "Quit Corvid Desktop")
         assert previous.wait(timeout=15) == 0, "The original Desktop failed while quitting"
-        monitor_fixture.assert_same(reader, monitor_epoch, environment)
 
         desktop = subprocess.Popen([str(root / "corvid-desktop")], env=environment, start_new_session=True)
         restored = wait_for_icon("Corvid Desktop")
@@ -827,4 +822,3 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             if process is not None and process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=15)
-        monitor_fixture.stop(root / "corvid", monitor_state, environment)

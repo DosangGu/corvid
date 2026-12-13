@@ -107,8 +107,6 @@ class OuterTerminal:
         self.output = bytearray()
         self.resize(cols, rows)
         env = dict(os.environ if env is None else env)
-        # Dedicated monitor/SSH fixtures exercise background monitoring and clean it up.
-        env.setdefault("CORVID_AGENT_MONITOR", "0")
         env.setdefault("CORVID_LEGACY_TUI", "1")
         # Crossterm must measure this PTY, not an inherited terminal's dimensions.
         env.pop("COLUMNS", None)
@@ -213,7 +211,6 @@ def verify(command, directory):
         pid, tick = int(initial[1]), int(initial[2])
         first.send(b"a")
         first.expect("한글 e\u0301".encode())
-        verify_pairing(command, first, pid)
         verify_command_menu(first, progress, pid)
 
         with OuterTerminal([*command, "attach", "--new"], cols=110, rows=31) as busy:
@@ -257,26 +254,6 @@ def verify(command, directory):
         second.send(b"q")
         second.expect(b"TERMINAL-EXIT")
         second.wait(7)
-
-
-def verify_pairing(command, outer, pid):
-    outer.send(b"\x1dr")
-    outer.expect(b"Controller pairing code")
-    code = outer.expect(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")[0].decode()
-    host = subprocess.check_output([*command, "control", "host"], text=True, timeout=3)
-    identity = dict(field.split("=", 1) for field in host.split())
-    paired = subprocess.run(
-        [*command, "controller", "--controller-id", "tty-fixture", "--host-id", identity["host_id"],
-         "--server-epoch", identity["server_epoch"], "pair"],
-        input=code + "\n", text=True, capture_output=True, timeout=3, check=True,
-    )
-    assert "binding_revision=1" in paired.stdout
-    clients = subprocess.check_output([*command, "control", "clients"], text=True, timeout=3)
-    assert "binding=tty-fixture/1" in clients and code not in clients
-    outer.output.clear()
-    outer.send(b"\r")
-    restored = outer.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
-    assert int(restored[1]) == pid
 
 
 def verify_command_menu(outer, progress, pid):
@@ -723,7 +700,7 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
         client_env["SSH_TTY"] = "/dev/pts/fixture"
         attach = command
     else:
-        attach = [*ssh, "-tt", shlex.join(map(os.fspath, ["env", "CORVID_AGENT_MONITOR=0", *command]))]
+        attach = [*ssh, "-tt", shlex.join(map(os.fspath, command))]
     daemon = subprocess.Popen([*command, "daemon", "--state-dir", root / "state"], env=env)
     try:
         wait_for_daemon(command, daemon)
@@ -1095,7 +1072,7 @@ def run(binary, *, tty_only=False):
         finally:
             stop(daemon)
         verify_resume(binary, directory)
-        print("PASS live TTY input, paste, resize, redraw, pairing, menu isolation, tabs, detach, resume, and TTY restoration.", flush=True)
+        print("PASS live TTY input, paste, resize, redraw, menu isolation, tabs, detach, resume, and TTY restoration.", flush=True)
         if tty_only:
             return
         verify_default_start(binary, directory)

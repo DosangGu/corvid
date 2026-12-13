@@ -1,4 +1,5 @@
 use super::*;
+use corvid_agent_deck_ui::deck_core::model::DeckRun;
 use gpui::{Animation, AnimationExt, TextRun, linear_color_stop, linear_gradient, svg};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,8 +10,8 @@ impl DeckView {
     pub(super) fn focus_action(
         &self,
         snapshot: &Arc<Snapshot>,
-        _slot: Option<&PresentedSlot>,
-        run: Option<&PresentedRun>,
+        _slot: Option<&DeckSlot>,
+        run: Option<&DeckRun>,
     ) -> Option<FocusAction> {
         if !self.ready(snapshot) {
             return None;
@@ -18,13 +19,13 @@ impl DeckView {
         let run = run?;
         let key = snapshot.live_key(run)?;
         snapshot.desktop_run_target(key)?;
-        Some(FocusAction::Desktop(snapshot.clone(), key.clone()))
+        Some(FocusAction(snapshot.clone(), key.clone()))
     }
 
     pub(super) fn card(
         &self,
         snapshot: &Arc<Snapshot>,
-        slot: &PresentedSlot,
+        slot: &DeckSlot,
         index: usize,
         width: f32,
         window: &Window,
@@ -45,8 +46,8 @@ impl DeckView {
     pub(super) fn run_card(
         &self,
         snapshot: &Arc<Snapshot>,
-        run: Option<&PresentedRun>,
-        slot: Option<&PresentedSlot>,
+        run: Option<&DeckRun>,
+        slot: Option<&DeckSlot>,
         index: usize,
         width: f32,
         window: &Window,
@@ -74,7 +75,7 @@ impl DeckView {
             card = card.when(self.menu.is_none(), |card| {
                 RunDetails::attach(card, run, cx)
             });
-            let mut captured = slot.cloned().unwrap_or_else(|| PresentedSlot {
+            let mut captured = slot.cloned().unwrap_or_else(|| DeckSlot {
                 run: Some(run.clone()),
                 ..Default::default()
             });
@@ -133,7 +134,7 @@ impl Colors {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn card_face(
         self,
-        run: Option<&PresentedRun>,
+        run: Option<&DeckRun>,
         cached: bool,
         selected: bool,
         index: usize,
@@ -195,21 +196,7 @@ impl Colors {
                     title_color,
                     window,
                 ))
-            })
-            .when(
-                run.is_some_and(|run| working_with_unverified_input(run, cached)),
-                |face| {
-                    face.child(
-                        div()
-                            .absolute()
-                            .top(px(5.))
-                            .right(px(5.))
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(self.working),
-                    )
-                },
-            );
+            });
 
         // Selection surrounds the status border instead of replacing its color.
         div()
@@ -290,7 +277,7 @@ impl Colors {
 
     pub(super) fn describe(
         self,
-        run: &PresentedRun,
+        run: &DeckRun,
         cached: bool,
         resolved_provider: Option<&str>,
     ) -> Div {
@@ -307,7 +294,6 @@ impl Colors {
             .child(div().truncate().child(title))
             .child(div().text_color(self.status(color)).child(label))
             .child(self.muted(provider_label))
-            .child(self.muted(evidence_label(run)))
             .child(self.muted(format!(
                 "{} pending · {} unverified · {} unseen",
                 run.pending_requests, run.unverified_requests, run.unseen_attention
@@ -315,9 +301,7 @@ impl Colors {
         if let Some(status) = &run.program_status {
             view = view.child(self.muted(sanitize_display_text(&status.detail())));
         }
-        if let Some(age) = run.prompt_observed_unix_ms.and_then(observation_age) {
-            view = view.child(self.muted(format!("Prompt activity observed {age} ago")));
-        } else if let Some(age) = run.last_observed_unix_ms.and_then(observation_age) {
+        if let Some(age) = run.last_observed_unix_ms.and_then(observation_age) {
             view = view.child(self.muted(format!("Observed {age} ago")));
         }
         view
@@ -377,13 +361,13 @@ pub(super) fn status_icon(status: StatusColor) -> &'static str {
 
 pub(super) struct RunDetails {
     deck: gpui::Entity<DeckView>,
-    key: PresentedRunKey,
+    key: DeckRunKey,
 }
 
 impl RunDetails {
     pub(super) fn attach(
         card: Stateful<Div>,
-        run: &PresentedRun,
+        run: &DeckRun,
         cx: &Context<DeckView>,
     ) -> Stateful<Div> {
         let Some(key) = run.key.clone() else {

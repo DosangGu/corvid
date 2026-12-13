@@ -52,7 +52,6 @@ def linux(case, build, assets, artifacts):
         args = [HERE / "linux/test_deck_focus.py", "--build", build,
                 "--failure-screenshot", screenshot]
         for variable, flag in [
-            ("CORVID_DECK_HISTORY_SCREENSHOT", "--history-screenshot"),
             ("CORVID_DECK_TOOLTIP_SCREENSHOT", "--tooltip-screenshot"),
         ]:
             if destination := env.get(variable):

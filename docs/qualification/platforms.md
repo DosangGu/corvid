@@ -1,161 +1,18 @@
 # Platform Verification and Qualification
 
 > Consolidated verification logs, ARM64/release validation boundaries, and remaining device qualification.
+> Historical `corvid-companion` / `corvid-presentation` / WezTerm pairing checks were retired in Phase 7 ([#846](https://github.com/DosangGu/corvid/issues/846)).
 
-## Desktop and Companion Verification
+## Desktop Verification
 
-The workspace integration test verifies separate placements for two managed
-agents with the same working directory, followed by exit and slot reuse.
-The Claude Code 2.1.318 fixture verifies pairing, companion restart, exact
-question focus and acknowledgment, and rejection of a stale click after
-`/clear`. The OpenSSH 10.6p1 loopback fixture kills the companion's SSH process
-and verifies full resync under the same daemon epoch while the separate TUI
-and its PTY remain active. These checks ran on Linux.
-
-The A10 wire fixture uses two attached TUIs and a real companion. A focus
-request with no registrations returns `NoAttachedClient`. Two registrations
-without an explicit choice return `AmbiguousClient`. A wrong revision or
-retired capture returns `StaleBinding`. After one TUI detaches, a request
-still needs an explicit choice. These failures leave the daemon's snapshot
-and sequence unchanged.
-
-The A25 offline restart fixture holds a run open while the control socket is
-unavailable; a new companion restores the slot, badge, counts, and observation
-time, and a fresh capture focuses the same run once reconnected.
-
-Linux desktop verification used Xvfb 21.1.25 with a synthetic Protobuf companion.
-The GUI retained the captured run and revisions above 2^53 across a slot
-replacement during a mouse press. A fresh click used the replacement's
-revision. Dropping the IPC connection during a press produced no replay
-after reconnect. A desktop pin also persisted through the real Linux companion.
-The A29 version-skew fixture sent an unknown focus activation result and
-then an unknown run availability. The desktop kept the last valid snapshot
-as a cache and disabled actions. A compatible snapshot restored the link,
-and the user had to select the terminal again before focusing.
-`cargo test --locked -p corvid-agent-deck-ui -p corvid-presentation` checks capture, connection fencing,
-and input-frame behavior without a display. The Windows desktop binary
-cross-linked for `x86_64-pc-windows-gnu`. Wine 11.21 ran its four tests and
+`cargo test --locked -p corvid-agent-deck-ui` checks slot prioritization, connection state,
+and notification routing without a display. The Windows desktop binary
+cross-linked for `x86_64-pc-windows-gnu`. Wine 11.21 ran its tests and
 rendered the offline window.
 
-The CLI and companion tests cross-link for `x86_64-pc-windows-gnu` with
-Rust 1.93. Wine 11.21 ran CLI help, private pipe I/O, and rejection of default
-pipe and state-directory ACLs. Its pipe implementation accepted a duplicate
-first instance, and reopening a freshly created state directory returned a
-DACL with an extra ACE. The storage tests fail closed in that environment.
-
-Windows PE build `10.0.26100.9457` from the Windows 11 Enterprise 26H2
-evaluation ISO ran these cross-built tests in QEMU 11.1.3. With the
-temporary directory on a dedicated NTFS volume, both named-pipe integration
-tests and all four slot-storage tests passed. The tests covered exclusive
-pipe ownership, two presentation clients, private directory ACLs, and state
-replacement and recovery. The library passed nine tests, including exact
-file identity and cross-process registry restore, with `SystemTemp` on the
-NTFS volume for the SYSTEM account. The Windows PE image lacked
-`afunix.sys` and the peer PID test returned socket error 10047. The desktop
-test executable exited before running its tests with `0xc0000135`.
-
-The three registration tests also passed in Windows PE after the schema
-update. A new process restored both explicit manual and WezTerm records.
-The tests checked legacy WezTerm records, exact revisions, and rejection of
-missing pane fields and unsupported versions.
-
-Wine read a protected registry key prepared by the test and cleared it on
-session restart. Wine discarded the security descriptor when creating a new
-key, so the companion rejected the key.
-
-On 2026-11-09, Windows x64 build `26300.9711` (26H2) ran 66 tests across the
-CLI, client, companion, core, desktop, and protocol packages using MSVC Rust
-1.93.1 and `protoc` 36.1. A non-elevated account used an NTFS temporary
-directory. Named-pipe ownership and client access, private state ACLs, slot
-replacement and recovery, and same-logon registry restore across processes
-passed. The AF_UNIX test also passed after accounting for Winsock reporting
-zero output bytes while writing the peer PID.
-
-The WezTerm adapter follows the per-process socket layout and CLI options in
-WezTerm `20240203-110809-5046fc22`.
-[WezTerm GUI socket source](https://github.com/wezterm/wezterm/blob/20240203-110809-5046fc22/wezterm-gui/src/main.rs)
-[WezTerm CLI option source](https://github.com/wezterm/wezterm/blob/20240203-110809-5046fc22/wezterm/src/cli/mod.rs)
-
-On an interactive Windows desktop, point the native WezTerm fixture at the
-installed GUI executable and record the Windows and WezTerm versions. Use its
-absolute path if `wezterm-gui.exe` is outside `PATH`.
-
-```powershell
-$env:CORVID_WEZTERM_GUI = (Get-Command wezterm-gui.exe -ErrorAction Stop).Source
-& (Join-Path (Split-Path $env:CORVID_WEZTERM_GUI) 'wezterm.exe') --version
-Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber
-cargo test --locked -p corvid-companion --lib native_wezterm_activation_keeps_exact_gui_and_pane -- --ignored --nocapture
-```
-
-The fixture starts separate WezTerm instances with its own test panes and
-checks that a colliding pane ID in another GUI keeps its selection. It checks
-rejection after a pane move, closure, or GUI replacement and the foreground
-fallback when the registered GUI owns multiple windows. On Windows build
-`26300.9711` the fixture passed with WezTerm `20240203-110809-5046fc22`. It
-reported `Activated` for the single-window case and
-`PaneSelectedForegroundUnknown` for the multiple-window case.
-[WezTerm new-process option](https://wezterm.org/cli/start.html)
-
-Windows system OpenSSH `9.5p2` reached the expected host and epoch on an
-Ubuntu 26.04.1 WSL daemon over loopback SSH. A WezTerm SSH TUI with a
-synthetic agent paired successfully. `focus-slot` selected the original
-Corvid tab and reported `Activated`. Restarting the companion restored the
-pin and exact WezTerm registration, and fresh captures still focused the
-original terminal. The old captures were rejected. After the WezTerm pane
-moved, focus returned `LocalTerminalUnavailable` before changing the remote
-selection. The desktop board opened against the same named pipe. Desktop
-button interactions and the Windows reboot case remain open.
-
-The desktop pairing request also passed against the loopback SSH fixture
-using a test client and a live WezTerm pane. `companion doctor` verified the
-original registration, reported it unavailable after the pane moved, and
-verified the new revision after re-pairing. The packaged startup script
-created and removed the expected shortcut in an isolated Startup directory.
-The packaged `companion open` command also pinned the loopback daemon's
-HostId on first use, reused the saved configuration, and opened the board
-against a separately running companion. A mismatched pipe and state
-identity was rejected.
-
-### Local PC reboot reproduction
-
-Use a dedicated Linux daemon on a separate machine and a Windows companion
-with its own state directory and pipe instance. Leave a verified Claude Code
-question pending in the only attached TUI. Create a second Corvid tab with
-Ctrl-] then t and return to the question with Ctrl-] then p. Pair that TUI
-to its WezTerm pane and pin the question's slot using `companion pin --slot`.
-From another shell in that WezTerm GUI, capture the starting state. Use
-the actual slot number and put the checkpoint outside the repository.
-
-```powershell
-$checkpoint = Join-Path $env:LOCALAPPDATA 'corvid-a25-reboot.json'
-wezterm --version
-& "$env:SystemRoot\System32\OpenSSH\ssh.exe" -V
-py -3 crates/corvid-tui/tests/local_reboot.py before $checkpoint --ssh-alias work-host --pipe-instance a25 --slot 1
-```
-
-Restart Windows manually. From PowerShell, start the same companion with
-the same pipe instance and state directory. Keep WezTerm closed and run
-`recovered` with the same checkpoint, alias, and pipe instance. The fixture
-checks the new local boot time, the saved pin and slot, the unchanged remote
-daemon and pending request, and rejection of the retired registration.
-
-Open WezTerm and run `ssh -tt work-host corvid attach`. Pair the new TUI to
-its pane. If the question is visible, switch to the existing second tab
-with Ctrl-] then n. From a shell in that GUI, run `repaired` with the same
-arguments. The fixture checks that the old identity cannot change the TUI
-and the new registration selects the original run, terminal, and WezTerm
-pane. It checks the pane inventory and pending request again after focus.
-Record the reported activation outcome and the Windows build and boot times
-from the checkpoint. Keep the checkpoint local.
-
-On a Linux controller, use `python3` and `--socket-dir` in place of the
-Windows launcher and pipe option. Pair the TUI without a WezTerm target.
-A25 recovery case C passed with a Debian 13.7 controller in QEMU 11.1.3
-using OpenSSH 10.0p2. Only the controller guest rebooted. The separate
-Linux execution host used OpenSSH 10.6p1 and Claude Code 2.1.318. The saved
-pin, slot revision, agent PID, and pending RequestId survived. A newly
-paired SSH TUI selected the original question. The request resolved after
-the answer was entered in that TUI.
+The Windows pipe and storage tests verified private state ACLs and named-pipe
+ownership across Windows PE (`26100.9457`) and Windows x64 (`26300.9711`) using
+MSVC Rust and `protoc` 36.1.
 
 ## Deferred Platform Verification
 

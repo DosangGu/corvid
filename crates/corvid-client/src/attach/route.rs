@@ -1,26 +1,21 @@
-use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use compio::time::timeout;
 use corvid_protocol::COMMAND_TIMEOUT;
-use corvid_protocol::controller::PAIRING_SECONDS;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    InputChunk, PairingCode, PasteBegin, PasteChunk, PasteEnd, RedrawView, ResizeViewport,
-};
+use corvid_protocol::wire::{InputChunk, PasteBegin, PasteChunk, PasteEnd, ResizeViewport};
 use uuid::Uuid;
 
 use super::INPUT_CHUNK;
 use super::negotiate::{check_viewport_support, wire_viewport};
 use super::pump::Interactive;
-use super::tty_ui::{PairingDisplay, PendingResize};
+use super::tty_ui::PendingResize;
 use crate::attach::keys::Input;
 use crate::attach::tty::Tty;
 
 impl Interactive {
     pub(super) async fn forward(&mut self, tty: &Tty, events: Vec<Input>) -> Result<()> {
-        if self.pending_resize.is_some() || self.pairing.is_some() || self.restoring {
+        if self.pending_resize.is_some() || self.restoring {
             return Ok(());
         }
         for event in events {
@@ -43,66 +38,6 @@ impl Interactive {
                 }
             }
         }
-        Ok(())
-    }
-
-    pub(super) async fn show_pairing(&mut self, tty: &Tty, code: PairingCode) -> Result<()> {
-        ensure!(
-            (1..=PAIRING_SECONDS).contains(&code.expires_in_seconds),
-            "invalid pairing expiry"
-        );
-        let code_id = Uuid::parse_str(&code.code)?;
-        ensure!(!code_id.is_nil(), "invalid pairing code");
-        self.keys.retire();
-        self.pairing = Some(PairingDisplay {
-            code: code_id,
-            deadline: Instant::now() + Duration::from_secs(u64::from(code.expires_in_seconds)),
-        });
-        self.paint_pairing(tty).await
-    }
-
-    pub(super) async fn paint_pairing(&self, tty: &Tty) -> Result<()> {
-        let pairing = self
-            .pairing
-            .as_ref()
-            .context("pairing display is unavailable")?;
-        let cols = usize::from(self.viewport.cols.get());
-        let rows = usize::from(self.viewport.rows.get());
-        let code = pairing.code.to_string();
-        let text = if cols * rows >= code.len() {
-            format!("{code}\nController pairing code\nEnter or Esc to return")
-        } else {
-            "Resize to show pairing code".to_owned()
-        };
-        let mut output = String::from("\x1b[?6l\x1b[r\x1b[0m\x1b[?25l\x1b[2J");
-        for (index, line) in text
-            .lines()
-            .flat_map(|line| line.as_bytes().chunks(cols))
-            .take(rows)
-            .enumerate()
-        {
-            write!(
-                output,
-                "\x1b[{};1H{}",
-                index + 1,
-                std::str::from_utf8(line)?
-            )?;
-        }
-        timeout(COMMAND_TIMEOUT, tty.write_all(output.as_bytes())).await??;
-        Ok(())
-    }
-
-    pub(super) async fn dismiss_pairing(&mut self, tty: &Tty) -> Result<()> {
-        self.pairing = None;
-        self.restoring = true;
-        self.keys.retire();
-        tty.discard_input()?;
-        let request_id = self
-            .send(Body::RedrawView(RedrawView {
-                view_revision: Some(self.route.view_revision),
-            }))
-            .await?;
-        self.pending_redraw_id = Some(request_id);
         Ok(())
     }
 

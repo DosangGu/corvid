@@ -1,15 +1,13 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use anyhow::{Result, ensure};
-use corvid_companion::PRESENTATION_ATTENTION_LIMIT;
-#[cfg(test)]
-use corvid_protocol::wire::AgentProvider;
-use corvid_protocol::wire::{
-    AttentionReason, CompanionConnection, InputRequestKind, InputRequestStatus,
-    PresentationAttention, PresentedAttention, PresentedRunKey,
-};
+use corvid_protocol::wire::AttentionReason;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::deck_core::model::{
+    ConnectionState, DeckAttention, DeckAttentionItem, DeckRunKey, PRESENTATION_ATTENTION_LIMIT,
+};
 
 const MAX_SEEN: usize = 4096;
 const MAX_HISTORY: usize = 128;
@@ -28,8 +26,8 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn run(&self) -> PresentedRunKey {
-        PresentedRunKey {
+    pub fn run(&self) -> DeckRunKey {
+        DeckRunKey {
             host_id: self.host.to_string(),
             remote_epoch: self.epoch.to_string(),
             agent_run_id: self.run.to_string(),
@@ -58,7 +56,6 @@ pub struct Settings {
     pub failures: bool,
     pub sound: bool,
     pub paused_until_ms: u64,
-    pub start_at_login: bool,
 }
 
 impl Default for Settings {
@@ -70,7 +67,6 @@ impl Default for Settings {
             failures: true,
             sound: false,
             paused_until_ms: 0,
-            start_at_login: false,
         }
     }
 }
@@ -111,27 +107,18 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn observe(
-        &mut self,
-        host: Uuid,
-        snapshot: &PresentationAttention,
-        now: u64,
-    ) -> Result<Observation> {
-        self.observe_with_host(host, None, snapshot, now)
-    }
-
     pub fn observe_with_host(
         &mut self,
         host: Uuid,
         host_label: Option<&str>,
-        snapshot: &PresentationAttention,
+        snapshot: &DeckAttention,
         now: u64,
     ) -> Result<Observation> {
         ensure!(
             snapshot.attention.len() <= PRESENTATION_ATTENTION_LIMIT,
             "too many presentation alerts"
         );
-        if snapshot.connection != CompanionConnection::Ready as i32 {
+        if snapshot.connection != ConnectionState::Ready {
             return Ok(Observation {
                 notices: Vec::new(),
                 changed: false,
@@ -153,10 +140,8 @@ impl Ledger {
                     id(&run.host_id)? == host && id(&run.remote_epoch)? == epoch,
                     "alert belongs to another host or epoch"
                 );
-                let reason = AttentionReason::try_from(item.reason)
-                    .map_err(|_| anyhow::anyhow!("unknown notification reason"))?;
                 ensure!(
-                    reason != AttentionReason::Unspecified,
+                    item.reason != AttentionReason::Unspecified,
                     "unknown notification reason"
                 );
                 Ok((item, notice(host, host_label, epoch, item)))
@@ -187,25 +172,16 @@ impl Ledger {
                 self.history.pop_front();
             }
             self.history.push_back(notice.clone());
-            let relevant = match AttentionReason::try_from(item.reason)? {
-                AttentionReason::Input => {
-                    self.settings.input
-                        && !matches!(
-                            item.request_status
-                                .and_then(|status| InputRequestStatus::try_from(status).ok()),
-                            Some(InputRequestStatus::Resolved | InputRequestStatus::Cancelled)
-                        )
-                }
+            let relevant = match item.reason {
+                AttentionReason::Input => self.settings.input,
                 AttentionReason::Response => self.settings.responses,
                 AttentionReason::Failure => self.settings.failures,
-                _ => false,
+                AttentionReason::Unspecified => false,
             };
-            let pending = item.reason == AttentionReason::Input as i32
-                && item.request_status == Some(InputRequestStatus::Pending as i32);
             if relevant
                 && self.settings.enabled
                 && now >= self.settings.paused_until_ms
-                && (pending || notice.created_ms.abs_diff(now) <= MAX_AGE_MS)
+                && notice.created_ms.abs_diff(now) <= MAX_AGE_MS
             {
                 fresh.push(notice);
             }
@@ -250,20 +226,8 @@ fn notice(
     host: Uuid,
     host_label: Option<&str>,
     epoch: Uuid,
-    item: &PresentedAttention,
+    item: &DeckAttentionItem,
 ) -> Result<Notice> {
-    if let Some(status) = item.request_status {
-        ensure!(
-            InputRequestStatus::try_from(status)? != InputRequestStatus::Unspecified,
-            "invalid request status"
-        );
-    }
-    if let Some(kind) = item.request_kind {
-        ensure!(
-            InputRequestKind::try_from(kind)? != InputRequestKind::Unspecified,
-            "invalid request kind"
-        );
-    }
     let run = item
         .run
         .as_ref()
@@ -284,24 +248,11 @@ fn notice(
     )
     .and_then(sanitize_text)
     .unwrap_or_else(|| "Agent".to_owned());
-    let raw_title = match AttentionReason::try_from(item.reason)? {
-        AttentionReason::Input
-            if item.request_status == Some(InputRequestStatus::Pending as i32) =>
-        {
-            match item
-                .request_kind
-                .and_then(|kind| InputRequestKind::try_from(kind).ok())
-            {
-                Some(InputRequestKind::Permission | InputRequestKind::PlanApproval) => {
-                    format!("{provider} needs your approval")
-                }
-                _ => format!("{provider} needs your input"),
-            }
-        }
+    let raw_title = match item.reason {
         AttentionReason::Input => format!("Check the {provider} terminal"),
         AttentionReason::Response => format!("{provider} has a new response"),
         AttentionReason::Failure => format!("{provider} reported an error"),
-        _ => anyhow::bail!("unknown notification reason"),
+        AttentionReason::Unspecified => anyhow::bail!("unknown notification reason"),
     };
     let title = truncate_bytes_with_ellipsis(&raw_title, MAX_TITLE);
     Ok(Notice {
@@ -387,29 +338,32 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn snapshot() -> (Uuid, PresentationAttention) {
+    use corvid_protocol::wire::AgentProvider;
+
+    fn snapshot() -> (Uuid, DeckAttention) {
         let host = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         (
             host,
-            PresentationAttention {
-                connection: CompanionConnection::Ready as i32,
+            DeckAttention {
+                connection: ConnectionState::Ready,
                 remote_epoch: Some(epoch.to_string()),
                 control_generation: Some(Uuid::new_v4().to_string()),
                 ..Default::default()
             },
         )
     }
-    fn alert(host: Uuid, snapshot: &PresentationAttention, time: u64) -> PresentedAttention {
-        PresentedAttention {
-            run: Some(PresentedRunKey {
+
+    fn alert(host: Uuid, snapshot: &DeckAttention, time: u64) -> DeckAttentionItem {
+        DeckAttentionItem {
+            run: Some(DeckRunKey {
                 host_id: host.to_string(),
                 remote_epoch: snapshot.remote_epoch.clone().unwrap(),
                 agent_run_id: Uuid::new_v4().to_string(),
             }),
             attention_id: Uuid::new_v4().to_string(),
             created_unix_ms: time,
-            reason: AttentionReason::Response as i32,
+            reason: AttentionReason::Response,
             provider: AgentProvider::Claude as i32,
             ..Default::default()
         }
@@ -421,7 +375,10 @@ mod tests {
         snapshot.attention.push(alert(host, &snapshot, 1));
         snapshot.attention.push(alert(host, &snapshot, 1));
         let mut ledger = Ledger::default();
-        let notices = ledger.observe(host, &snapshot, 1).unwrap().notices;
+        let notices = ledger
+            .observe_with_host(host, None, &snapshot, 1)
+            .unwrap()
+            .notices;
         let stored = serde_json::to_vec(&ledger).unwrap();
         let mut ledger: Ledger = serde_json::from_slice(&stored).unwrap();
         assert!(
@@ -449,12 +406,17 @@ mod tests {
         notice.provider = AgentProvider::Antigravity as i32;
         snapshot.attention.push(notice);
         let mut ledger = Ledger::default();
-        ledger.observe(host, &snapshot, 1000).unwrap();
+        ledger
+            .observe_with_host(host, None, &snapshot, 1000)
+            .unwrap();
 
         let mut next = alert(host, &snapshot, 2000);
         next.provider = AgentProvider::Antigravity as i32;
         snapshot.attention.push(next);
-        let notices = ledger.observe(host, &snapshot, 2000).unwrap().notices;
+        let notices = ledger
+            .observe_with_host(host, None, &snapshot, 2000)
+            .unwrap()
+            .notices;
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].title, "Antigravity has a new response");
     }
@@ -465,85 +427,68 @@ mod tests {
         let mut ledger = Ledger::default();
         snapshot.attention.push(alert(host, &snapshot, 1000));
         assert_eq!(
-            ledger.observe(host, &snapshot, 1000).unwrap().notices.len(),
+            ledger
+                .observe_with_host(host, None, &snapshot, 1000)
+                .unwrap()
+                .notices
+                .len(),
             1
         );
         snapshot.attention.push(alert(host, &snapshot, 1100));
         assert_eq!(
-            ledger.observe(host, &snapshot, 1100).unwrap().notices.len(),
+            ledger
+                .observe_with_host(host, None, &snapshot, 1100)
+                .unwrap()
+                .notices
+                .len(),
             1
         );
         let mut restored: Ledger =
             serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
         snapshot.control_generation = Some(Uuid::new_v4().to_string());
-        let observed = restored.observe(host, &snapshot, 1200).unwrap();
+        let observed = restored
+            .observe_with_host(host, None, &snapshot, 1200)
+            .unwrap();
         assert!(observed.notices.is_empty());
         assert!(!observed.changed);
     }
+
     #[test]
-    fn snoozed_and_resolved_requests_never_replay() {
+    fn snoozed_and_disabled_alerts_never_replay_or_suppress_old_popups() {
         let (host, mut snapshot) = snapshot();
         let mut ledger = Ledger::default();
-        ledger.observe(host, &snapshot, 1000).unwrap();
+        ledger
+            .observe_with_host(host, None, &snapshot, 1000)
+            .unwrap();
         ledger.settings.paused_until_ms = 2000;
         snapshot.attention.push(alert(host, &snapshot, 1100));
         assert!(
             ledger
-                .observe(host, &snapshot, 1100)
+                .observe_with_host(host, None, &snapshot, 1100)
                 .unwrap()
                 .notices
                 .is_empty()
         );
         assert!(
             ledger
-                .observe(host, &snapshot, 2100)
+                .observe_with_host(host, None, &snapshot, 2100)
                 .unwrap()
                 .notices
                 .is_empty()
         );
-        let mut request = alert(host, &snapshot, 2200);
-        request.reason = AttentionReason::Input as i32;
-        request.request_status = Some(InputRequestStatus::Resolved as i32);
-        snapshot.attention.push(request);
-        assert!(
-            ledger
-                .observe(host, &snapshot, 2200)
-                .unwrap()
-                .notices
-                .is_empty()
-        );
+
+        let now = MAX_AGE_MS * 2;
+        let stale = alert(host, &snapshot, 1);
+        // A small remote clock skew must not silently discard the alert.
+        let recent = alert(host, &snapshot, now + 1000);
+        snapshot.attention = vec![stale, recent];
+        let observed = ledger
+            .observe_with_host(host, None, &snapshot, now)
+            .unwrap();
+        assert_eq!(observed.notices.len(), 1);
+        assert_eq!(ledger.history.len(), 3);
     }
 
-    #[test]
-    fn first_connection_surfaces_old_pending_input_and_recent_responses_but_not_old_popups() {
-        let (host, mut snapshot) = snapshot();
-        let now = MAX_AGE_MS * 2;
-        let mut pending = alert(host, &snapshot, 1);
-        pending.reason = AttentionReason::Input as i32;
-        pending.request_kind = Some(InputRequestKind::Permission as i32);
-        pending.request_status = Some(InputRequestStatus::Pending as i32);
-        let mut resolved = pending.clone();
-        resolved.attention_id = Uuid::new_v4().to_string();
-        resolved.request_status = Some(InputRequestStatus::Resolved as i32);
-        snapshot.attention = vec![
-            pending,
-            resolved,
-            alert(host, &snapshot, 1),
-            // A small remote clock skew must not silently discard the alert.
-            alert(host, &snapshot, now + 1000),
-        ];
-        let mut ledger = Ledger::default();
-        let observed = ledger.observe(host, &snapshot, now).unwrap();
-        assert_eq!(observed.notices.len(), 2);
-        assert_eq!(ledger.history.len(), 4);
-        assert!(
-            ledger
-                .observe(host, &snapshot, now + 2000)
-                .unwrap()
-                .notices
-                .is_empty()
-        );
-    }
     #[test]
     fn refuses_cross_host_and_unknown_events_before_mutation() {
         let (host, mut snapshot) = snapshot();
@@ -551,11 +496,19 @@ mod tests {
         snapshot
             .attention
             .push(alert(Uuid::new_v4(), &snapshot, 1000));
-        assert!(ledger.observe(host, &snapshot, 1000).is_err());
+        assert!(
+            ledger
+                .observe_with_host(host, None, &snapshot, 1000)
+                .is_err()
+        );
         assert!(ledger.seen.is_empty() && ledger.epochs.is_empty());
         snapshot.attention[0] = alert(host, &snapshot, 1000);
-        snapshot.attention[0].reason = 999;
-        assert!(ledger.observe(host, &snapshot, 1000).is_err());
+        snapshot.attention[0].reason = AttentionReason::Unspecified;
+        assert!(
+            ledger
+                .observe_with_host(host, None, &snapshot, 1000)
+                .is_err()
+        );
         assert!(ledger.history.is_empty());
     }
 
@@ -600,13 +553,15 @@ mod tests {
         custom.provider_id = Some("aider".into());
 
         let mut malformed = alert(host, &attention, 1001);
-        malformed.request_status = Some(999);
+        malformed.attention_id = "bad-uuid".into();
 
         let valid_claude = alert(host, &attention, 1002);
 
         attention.attention = vec![valid_claude, malformed, custom];
         let mut ledger = Ledger::default();
-        let observed = ledger.observe(host, &attention, 1002).unwrap();
+        let observed = ledger
+            .observe_with_host(host, None, &attention, 1002)
+            .unwrap();
         assert_eq!(observed.notices.len(), 2);
         assert!(observed.notices[0].title.starts_with("aider "));
         assert!(observed.notices[1].title.starts_with("Claude "));

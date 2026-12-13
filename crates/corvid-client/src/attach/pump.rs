@@ -17,7 +17,7 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use super::tty_ui::{
-    PairingDisplay, PendingResize, ResponseNotification, TuiTerminalModes, clipboard_write_enabled,
+    PendingResize, ResponseNotification, TuiTerminalModes, clipboard_write_enabled,
     format_tty_notification, wrap_synchronized_frame,
 };
 use super::{INPUT_CHUNK, RESIZE_INTERVAL};
@@ -35,7 +35,6 @@ pub(super) struct Interactive {
     pub(super) keys: Decoder,
     pub(super) input_sequence: u64,
     pub(super) applied: Option<(u64, u64)>,
-    pub(super) pairing: Option<PairingDisplay>,
     pub(super) restoring: bool,
     pub(super) pending_redraw_id: Option<String>,
     pub(super) notification: Option<ResponseNotification>,
@@ -77,7 +76,6 @@ impl Interactive {
             keys: Decoder::new(escape_delay),
             input_sequence: 0,
             applied: None,
-            pairing: None,
             restoring: false,
             pending_redraw_id: None,
             notification,
@@ -176,7 +174,6 @@ impl Interactive {
         let mut next_resize = Instant::now();
         loop {
             let input_deadline = self.keys.deadline();
-            let pairing_deadline = self.pairing.as_ref().map(|pairing| pairing.deadline);
             let resized = async {
                 {
                     sleep_until(next_resize).await;
@@ -198,12 +195,6 @@ impl Interactive {
                     if count == 0 {
                         return self.detach().await;
                     }
-                    if self.pairing.is_some() {
-                        if buffer[..count].iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0x1b)) {
-                            self.dismiss_pairing(tty).await?;
-                        }
-                        continue;
-                    }
                     if self.restoring {
                         continue;
                     }
@@ -211,7 +202,6 @@ impl Interactive {
                     self.forward(tty, events).await?;
                 }
                 _ = resized => self.resize().await?,
-                _ = wait_until(pairing_deadline) => self.dismiss_pairing(tty).await?,
                 _ = wait_until(input_deadline) => {
                     let events = self.keys.expire()?;
                     self.forward(tty, events).await?;
@@ -290,9 +280,6 @@ impl Interactive {
                 if !clear.is_empty() {
                     timeout(COMMAND_TIMEOUT, tty.write_all(&clear)).await??;
                 }
-                if self.pairing.is_some() {
-                    self.paint_pairing(tty).await?;
-                }
                 if paste_discarded {
                     timeout(COMMAND_TIMEOUT, tty.write_all(b"\x07")).await??;
                 }
@@ -308,7 +295,6 @@ impl Interactive {
                     timeout(COMMAND_TIMEOUT, tty.write_all(osc.as_bytes())).await??;
                 }
             }
-            Some(Body::PairingCode(code)) => self.show_pairing(tty, code).await?,
             Some(Body::AgentResponded(response)) => {
                 if let Some(bytes) = self
                     .notification
@@ -340,7 +326,7 @@ impl Interactive {
                 }
             }
             Some(Body::TerminalImage(image)) => {
-                let emit_upload = self.pairing.is_none() && !self.restoring;
+                let emit_upload = !self.restoring;
                 if let Some(kg) = &mut self.kitty_graphics
                     && let Some(bytes) = kg.ingest_image(image, emit_upload)
                 {
@@ -349,7 +335,6 @@ impl Interactive {
             }
             Some(Body::TerminalDndRequest(request)) => {
                 if let Some(dnd) = &self.kitty_dnd
-                    && self.pairing.is_none()
                     && !self.restoring
                 {
                     let bytes = dnd.relay_request(&request);
@@ -427,7 +412,7 @@ impl Interactive {
             _ => bail!("render stream requires a full redraw"),
         }
 
-        if self.pairing.is_none() && (!self.restoring || header.base_frame_id.is_none()) {
+        if !self.restoring || header.base_frame_id.is_none() {
             let framed = if let Some(kg) = &mut self.kitty_graphics {
                 kg.render_frame(
                     &render.ansi,

@@ -5,7 +5,6 @@ use crate::runtime::platform::decode_os_string;
 use corvid_core::layout::{Axis, CloseTarget, Location};
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::ProtocolFault;
-use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AgentProvider, Attach, AttachRole, CloseView, CreateView, LaunchCommand, RouteToken, SplitAxis,
@@ -441,10 +440,6 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == "tabs.v1"),
-            pairing: attach
-                .terminal_capabilities
-                .iter()
-                .any(|name| name == PAIR_CAPABILITY),
             panes: attach
                 .terminal_capabilities
                 .iter()

@@ -855,11 +855,6 @@ impl Worker {
                     Some(KeyCommand::PickTab) => {
                         lease.picker = self.scope.tab_picker(lease.location);
                     }
-                    Some(KeyCommand::PairController) => {
-                        if lease.events.try_send(Event::PairController).is_err() {
-                            self.revoke();
-                        }
-                    }
                     Some(KeyCommand::DisconnectOthers)
                         if lease.events.try_send(Event::DisconnectOthers).is_err() =>
                     {

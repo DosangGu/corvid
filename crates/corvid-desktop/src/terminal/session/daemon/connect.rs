@@ -1,4 +1,3 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{Instant, timeout};
 use corvid_async::{oneshot, watch};
 use corvid_client::view_state::{ViewStore, workspace_preference_missed};
-use corvid_client::{AttachRecovery, ControlEndpoint, InteractiveConnection, RemoteHost, SshRetry};
-use corvid_companion::{Config, HostEndpoint};
+use corvid_client::{AttachRecovery, ControlEndpoint, InteractiveConnection, SshRetry};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attach, AttachRole, Attached, LaunchCommand, RouteToken, ViewSelection,
@@ -49,7 +47,6 @@ fn destination_with_cached_endpoint(
 
 pub(super) async fn run_reconnecting(
     destination: Destination,
-    state_dir: PathBuf,
     mut target: AttachTarget,
     mut explicit: bool,
     mut requests: Requests,
@@ -68,7 +65,6 @@ pub(super) async fn run_reconnecting(
             requests.attached = Some(attached);
             let attempt = run(
                 destination.clone(),
-                state_dir.clone(),
                 target.clone(),
                 explicit,
                 &mut requests,
@@ -200,7 +196,6 @@ pub(super) async fn run_reconnecting(
 
 pub(crate) async fn prepare_destination(
     destination: &Destination,
-    state_dir: &Path,
     capabilities: Vec<String>,
     explicit: bool,
     expected_host: Option<&str>,
@@ -208,17 +203,6 @@ pub(crate) async fn prepare_destination(
     progress: impl Fn(&str),
 ) -> Result<(ControlEndpoint, InteractiveConnection)> {
     if let Some(remote) = destination.remote() {
-        let configured_host = Config::read_if_present(state_dir)?.and_then(|config| {
-            let matches = match (&config.endpoint, &remote) {
-                (HostEndpoint::Ssh { alias }, RemoteHost::Ssh(target)) => alias == target.as_str(),
-                (HostEndpoint::Wsl { distribution }, RemoteHost::Wsl(target)) => {
-                    distribution == target.as_str()
-                }
-                _ => false,
-            };
-            matches.then(|| config.host_id.to_string())
-        });
-        let expected_host = expected_host.or(configured_host.as_deref());
         let (remote, link) = remote_bootstrap::connect(
             remote,
             capabilities,
@@ -242,7 +226,6 @@ pub(super) struct AttachedSession {
     pub(super) selected: ViewSelection,
     pub(super) route: corvid_protocol::wire::RouteToken,
     pub(super) grid: Grid,
-    pub(super) reconnect_attempt: bool,
     pub(super) record_navigation: bool,
 }
 
@@ -254,7 +237,6 @@ pub(super) enum AttachOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn attach_session(
     destination: &Destination,
-    state_dir: &Path,
     mut target: AttachTarget,
     explicit: bool,
     view_store: &ViewStore,
@@ -330,7 +312,6 @@ pub(super) async fn attach_session(
     } else {
         prepare_destination(
             &connect_destination,
-            state_dir,
             capabilities.clone(),
             explicit,
             host.as_deref().or(known_host.as_deref()),
@@ -710,7 +691,6 @@ pub(super) async fn attach_session(
         selected,
         route,
         grid,
-        reconnect_attempt,
         record_navigation,
     })))
 }
@@ -719,7 +699,7 @@ async fn attach_agent(
     endpoint: &ControlEndpoint,
     link: &mut InteractiveConnection,
     grid: Grid,
-    run: &corvid_protocol::wire::PresentedRunKey,
+    run: &super::super::focus::FocusRunKey,
 ) -> Result<Attached> {
     if link
         .session()
@@ -766,7 +746,7 @@ async fn attach_agent(
 
 async fn agent_location(
     endpoint: &ControlEndpoint,
-    run: &corvid_protocol::wire::PresentedRunKey,
+    run: &super::super::focus::FocusRunKey,
 ) -> Result<(ViewSelection, String)> {
     let snapshot = endpoint
         .view_snapshot(&run.host_id, &run.remote_epoch)

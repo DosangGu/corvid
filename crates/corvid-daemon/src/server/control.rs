@@ -5,7 +5,7 @@ use crate::runtime::executor::time::{sleep_until, timeout};
 use crate::runtime::platform::{FrameReader, FrameWriter, ReadHalf, Stream, WriteHalf};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::{ACK_CAPABILITY, FOCUS_CAPABILITY, PAIR_CAPABILITY};
+use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::snapshot::{HISTORY_CAPABILITY, SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
@@ -41,11 +41,7 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    PAIR_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     ACK_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    FOCUS_CAPABILITY,
 ];
 
 pub(crate) async fn serve(
@@ -134,15 +130,12 @@ impl Control<'_> {
             Ok(Body::ListWorkspaces(_)) => Body::WorkspaceList(inventory(self.metadata)),
             Ok(Body::ListAgents(_)) => Body::AgentList(self.workspaces.agents().await),
             Ok(Body::ListClients(_)) => Body::ClientList(self.workspaces.clients().await),
-            Ok(
-                body @ (Body::RegisterClientBinding(_)
-                | Body::UnregisterClientBinding(_)
-                | Body::AcknowledgeAttention(_)
-                | Body::FocusAgent(_)),
-            ) => match self.controller(&request, body).await {
-                Ok(body) => body,
-                Err(fault) => Body::Error(fault.into_wire()),
-            },
+            Ok(body @ Body::AcknowledgeAttention(_)) => {
+                match self.controller(&request, body).await {
+                    Ok(body) => body,
+                    Err(fault) => Body::Error(fault.into_wire()),
+                }
+            }
             Ok(Body::WorkspaceReadFileRequest(req)) => {
                 if !self.mediation_negotiated {
                     Body::Error(
@@ -434,11 +427,9 @@ async fn handshake_inner(
 ) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
     let (read, write) = crate::runtime::platform::split(stream);
     let (input, output) = match role {
-        PeerRole::Control
-        | PeerRole::Presentation
-        | PeerRole::Upgrade
-        | PeerRole::Hub
-        | PeerRole::Extension => (FrameRole::StructuredOnly, FrameRole::StructuredOnly),
+        PeerRole::Control | PeerRole::Upgrade | PeerRole::Hub | PeerRole::Extension => {
+            (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
+        }
         PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),
         PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
     };

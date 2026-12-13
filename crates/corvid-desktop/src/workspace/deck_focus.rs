@@ -1,13 +1,13 @@
-use crate::terminal::session::focus::{FocusReply, FocusRequest};
+use crate::terminal::session::focus::{FocusReply, FocusRequest, FocusRunKey};
 use corvid_client::ControlEndpoint;
-use corvid_protocol::wire::{PresentedRunKey, ViewSelection};
+use corvid_protocol::wire::ViewSelection;
 use gpui::{Context, Window};
 
 use super::WorkspaceView;
 use crate::terminal::session::{AttachTarget, Destination, Session, Ui};
 
 impl WorkspaceView {
-    pub(crate) fn deck_focus_rank(&self, run: &PresentedRunKey) -> u8 {
+    pub(crate) fn deck_focus_rank(&self, run: &FocusRunKey) -> u8 {
         let Some(ui) = self
             .session
             .as_ref()
@@ -49,7 +49,6 @@ impl WorkspaceView {
                 return;
             }
         };
-        let settings = self.monitor_settings.clone();
         let store = self.store.clone();
         let lifetime = self.lifetime.clone();
         self.host_switch = Some(cx.spawn_in(window, async move |view, cx| {
@@ -64,7 +63,6 @@ impl WorkspaceView {
             } else {
                 Some(Session::start(
                     destination.clone(),
-                    settings,
                     store,
                     AttachTarget::Agent { endpoint, run },
                     false,
@@ -146,13 +144,13 @@ impl WorkspaceView {
     }
 }
 
-fn matching_host(ui: &Ui, run: &PresentedRunKey) -> bool {
+fn matching_host(ui: &Ui, run: &FocusRunKey) -> bool {
     ui.connected
         && ui.host_id.as_deref() == Some(run.host_id.as_str())
         && ui.epoch.as_deref() == Some(run.remote_epoch.as_str())
 }
 
-fn agent_view<'a>(ui: &'a Ui, run: &PresentedRunKey) -> Option<&'a ViewSelection> {
+fn agent_view<'a>(ui: &'a Ui, run: &FocusRunKey) -> Option<&'a ViewSelection> {
     let inventory = ui.inventory.as_ref().filter(|_| ui.inventory_ready)?;
     inventory
         .agents

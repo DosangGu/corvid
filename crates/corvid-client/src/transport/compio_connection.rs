@@ -3,8 +3,6 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use compio::io::{AsyncRead, AsyncWrite, util::Splittable};
 use compio::time::timeout;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::local::connect_presentation;
 use corvid_protocol::local::{LocalClientStream, connect_runtime};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{GetHost, HostInfo, Ping};
@@ -36,8 +34,6 @@ pub(crate) async fn open(runtime: &Path, role: SocketRole) -> Result<LocalStream
         SocketRole::TerminalHost => corvid_protocol::local::LocalRole::TerminalHost,
         SocketRole::Hub => corvid_protocol::local::LocalRole::Hub,
         SocketRole::Extension => corvid_protocol::local::LocalRole::Extension,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        SocketRole::Presentation => return connect_presentation(runtime, "").await,
     };
     connect_runtime(runtime, local_role).await
 }

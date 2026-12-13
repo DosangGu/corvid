@@ -40,7 +40,6 @@ async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> R
     let start = |store, target, explicit| {
         Session::start(
             Destination::Ssh(alias.clone()),
-            state.clone(),
             store,
             target,
             explicit,

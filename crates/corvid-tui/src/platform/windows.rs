@@ -24,7 +24,7 @@ pub(crate) async fn start_attach(runtime: PathBuf, mut options: AttachOptions) -
     let state = state_path(None)?;
     crate::daemon::bootstrap::ensure_with_install(|| ensure_daemon(&runtime, &state, false, None))
         .await?;
-    crate::attach_monitored(&runtime, options).await
+    corvid_client::attach(&runtime, options).await
 }
 
 pub(crate) async fn ensure_local_daemon(runtime: &Path) -> Result<()> {

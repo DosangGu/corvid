@@ -287,7 +287,6 @@ fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, File)> {
         .arg("--runtime-dir")
         .arg(runtime)
         .arg("attach")
-        .env("CORVID_AGENT_MONITOR", "0")
         .env("CORVID_ALLOW_CLIPBOARD_WRITE", "0")
         .env("CORVID_VIEW_STATE_DIR", views);
     unsafe {

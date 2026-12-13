@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use semver::Version;
 
 #[cfg(test)]
@@ -18,11 +18,6 @@ pub trait PackageLayout {
 
     fn package_metadata(&self) -> PathBuf {
         self.resource_directory().join("package.json")
-    }
-
-    fn local_daemon(&self) -> PathBuf {
-        self.binary_directory()
-            .join(format!("corvid{}", self.executable_suffix()))
     }
 
     fn desktop(&self) -> PathBuf {
@@ -98,28 +93,6 @@ pub fn bundled_daemon(executable: &Path) -> Result<Option<PathBuf>> {
     let layout = for_executable(executable)?;
     let daemon = layout.binary_directory().join(crate::daemon::EXECUTABLE);
     Ok(daemon.is_file().then_some(daemon))
-}
-
-/// A packaged Desktop delegates daemon work to its adjacent runtime.
-/// Standalone and development executables can run the daemon themselves.
-pub fn local_daemon_executable(executable: &Path) -> Result<PathBuf> {
-    local_daemon_for_platform(executable, std::env::consts::OS)
-}
-
-fn local_daemon_for_platform(executable: &Path, os: &str) -> Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    if let Some(runtime) = crate::macos::versioned_runtime(executable) {
-        return Ok(runtime);
-    }
-    let layout = for_platform(executable, os)?;
-    if executable.file_stem() != Some("corvid-desktop".as_ref())
-        || !layout.package_metadata().is_file()
-    {
-        return Ok(executable.to_owned());
-    }
-    let runtime = layout.local_daemon();
-    ensure!(runtime.is_file(), "the packaged Corvid runtime is missing");
-    Ok(runtime)
 }
 
 fn for_platform<'a>(executable: &'a Path, os: &str) -> Result<Box<dyn PackageLayout + 'a>> {

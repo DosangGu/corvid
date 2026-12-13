@@ -2,8 +2,8 @@
 
 pub mod actions;
 pub mod gesture;
-pub mod hub_projection;
 pub mod layout;
+pub mod model;
 pub mod native;
 pub mod notifications;
 pub mod provider;

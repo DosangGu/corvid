@@ -475,7 +475,6 @@ impl WorkspaceView {
         draft.status = Some(format!("Connecting to {}…", machine_label(&destination)));
         let result = browser::start(
             destination,
-            self.monitor_settings.state_dir().to_path_buf(),
             known_endpoint,
             expected_host,
             self.store.clone(),

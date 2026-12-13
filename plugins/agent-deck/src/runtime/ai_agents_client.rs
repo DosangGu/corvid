@@ -5,25 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
-#[cfg(test)]
-use corvid_ai_agents::intelligence::NormalizedAvailability;
 use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_ai_agents::intelligence::{
     AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse, PinAgentRequest,
     ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::watch;
-#[cfg(test)]
-use corvid_plugin_sdk::AgentBadge;
-#[cfg(test)]
-use corvid_plugin_sdk::AttentionReason;
 use corvid_plugin_sdk::{
     AgentKey, AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
-};
-#[cfg(test)]
-use corvid_protocol::wire::{
-    AgentBadge as WireAgentBadge, AgentCollection, AttentionReason as WireAttentionReason,
-    EvidenceConfidence, PresentedAttention, PresentedRun, PresentedRunKey, RunAvailability,
 };
 
 use crate::app::signal::UiSignal;
@@ -549,82 +538,6 @@ impl AiAgentsSession {
             },
         )?)
     }
-
-    #[cfg(test)]
-    pub(crate) fn presented_runs(&self) -> Vec<PresentedRun> {
-        self.snapshot
-            .agents
-            .iter()
-            .map(|agent| PresentedRun {
-                key: Some(PresentedRunKey {
-                    host_id: agent.key.host_id.to_string(),
-                    remote_epoch: agent.key.epoch.to_string(),
-                    agent_run_id: agent.key.agent_run_id.to_string(),
-                }),
-                availability: match agent.availability {
-                    NormalizedAvailability::Available => RunAvailability::Available as i32,
-                    NormalizedAvailability::Historical => RunAvailability::Historical as i32,
-                    NormalizedAvailability::Offline => RunAvailability::Offline as i32,
-                    NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded as i32,
-                },
-                last_badge: to_wire_badge(agent.badge) as i32,
-                provider: 4,
-                provider_id: Some(agent.provider_id.clone()),
-                confidence: EvidenceConfidence::Confirmed as i32,
-                collection: AgentCollection::Healthy as i32,
-                pending_requests: agent.pending_requests,
-                unverified_requests: agent.unverified_requests,
-                unseen_attention: agent.unseen_attention,
-                latest_unseen_attention_id: agent.latest_unseen_attention_id.clone(),
-                last_response_unix_ms: agent.response_observed_unix_ms,
-                last_observed_unix_ms: agent.last_observed_unix_ms,
-                session_title: agent.session_title.clone(),
-                ..Default::default()
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn presented_attention(&self) -> Vec<PresentedAttention> {
-        self.snapshot
-            .attention
-            .iter()
-            .map(|att| PresentedAttention {
-                run: Some(PresentedRunKey {
-                    host_id: att.key.host_id.to_string(),
-                    remote_epoch: att.key.epoch.to_string(),
-                    agent_run_id: att.key.agent_run_id.to_string(),
-                }),
-                attention_id: att.key.attention_id.clone(),
-                reason: match att.reason {
-                    AttentionReason::Unknown => WireAttentionReason::Unspecified as i32,
-                    AttentionReason::Input => WireAttentionReason::Input as i32,
-                    AttentionReason::Response => WireAttentionReason::Response as i32,
-                    AttentionReason::Failure => WireAttentionReason::Failure as i32,
-                },
-                created_unix_ms: att.created_unix_ms,
-                provider: 4,
-                provider_id: Some(att.provider_id.clone()),
-                request_status: None,
-                request_kind: None,
-                session_title: att.session_title.clone(),
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
-    match badge {
-        AgentBadge::Unknown => WireAgentBadge::Unspecified,
-        AgentBadge::Ended => WireAgentBadge::Ended,
-        AgentBadge::NeedsInput => WireAgentBadge::NeedsInput,
-        AgentBadge::Working => WireAgentBadge::Working,
-        AgentBadge::Ready => WireAgentBadge::Ready,
-        AgentBadge::ResponseObserved => WireAgentBadge::ResponseObserved,
-        AgentBadge::Interrupted => WireAgentBadge::Interrupted,
-        AgentBadge::Error => WireAgentBadge::Error,
-    }
 }
 
 #[cfg(test)]
@@ -793,8 +706,6 @@ mod tests {
         assert_eq!(session.snapshot().agents.len(), 1);
         assert_eq!(session.snapshot().agents[0].provider_display_name, "Aider");
         assert_eq!(session.snapshot().agents[0].unseen_attention, 1);
-        assert_eq!(session.presented_runs().len(), 1);
-        assert_eq!(session.presented_attention().len(), 1);
 
         // Live Hub update streams through corvid.ai-agents -> agents.updated.
         let host_b = Uuid::new_v4();
@@ -1300,8 +1211,15 @@ mod tests {
 
         // 3. Pin via Catalog::submit updates projected slot.pinned == true.
         let pin_id = Uuid::new_v4();
-        let pin_body = snapshot.pin(&snapshot.data.slots[0]).unwrap();
-        assert!(catalog.submit(pin_id, snapshot.clone(), pin_body));
+        let run_key = run.key.clone().unwrap();
+        assert!(catalog.submit(
+            pin_id,
+            snapshot.clone(),
+            crate::runtime::catalog::DeckAction::SetPinned {
+                run: run_key.clone(),
+                pinned: true,
+            },
+        ));
         let pin_deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if catalog
@@ -1320,8 +1238,15 @@ mod tests {
 
         // 4. Acknowledge via Catalog::submit routes to HubActionHandler::acknowledge_attention.
         let ack_id = Uuid::new_v4();
-        let ack_body = snapshot.acknowledge(run).unwrap();
-        assert!(catalog.submit(ack_id, snapshot, ack_body));
+        let attention_id = run.latest_unseen_attention_id.clone().unwrap();
+        assert!(catalog.submit(
+            ack_id,
+            snapshot,
+            crate::runtime::catalog::DeckAction::AcknowledgeAttention {
+                run: run_key,
+                attention_id,
+            },
+        ));
         let acked = acked_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("hub acknowledge_attention event");

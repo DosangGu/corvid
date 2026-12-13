@@ -1,7 +1,9 @@
-use corvid_protocol::wire::{AgentProvider, PresentedRun};
+use corvid_protocol::wire::AgentProvider;
 
-/// Display label for a presented run, preferring an explicit resolved override.
-pub fn run_display_name<'a>(run: &'a PresentedRun, resolved_name: Option<&'a str>) -> &'a str {
+use crate::deck_core::model::DeckRun;
+
+/// Display label for a projected run, preferring an explicit resolved override.
+pub fn run_display_name<'a>(run: &'a DeckRun, resolved_name: Option<&'a str>) -> &'a str {
     if let Some(name) = resolved_name.map(str::trim).filter(|name| !name.is_empty()) {
         return name;
     }
@@ -37,11 +39,6 @@ pub fn known_display_name(raw: i32) -> Option<&'static str> {
     }
 }
 
-/// Returns the display name for a provider wire value, falling back to `"Agent"`.
-pub fn display_name(raw: i32) -> &'static str {
-    known_display_name(raw).unwrap_or("Agent")
-}
-
 /// Returns the canonical display name for a known provider wire value, or a
 /// non-generic extensible `provider_id` (excluding `"terminal"`).
 pub fn known_display_name_with_id(provider_id: Option<&str>, raw: i32) -> Option<&str> {
@@ -51,12 +48,6 @@ pub fn known_display_name_with_id(provider_id: Option<&str>, raw: i32) -> Option
     provider_id
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != "terminal")
-}
-
-/// Returns the display name for a provider wire value and optional `provider_id`,
-/// falling back to `"Agent"`.
-pub fn display_name_with_id(provider_id: Option<&str>, raw: i32) -> &str {
-    known_display_name_with_id(provider_id, raw).unwrap_or("Agent")
 }
 
 #[cfg(test)]
@@ -80,15 +71,6 @@ mod tests {
         assert_eq!(known_display_name(AgentProvider::Unspecified as i32), None);
         assert_eq!(known_display_name(AgentProvider::Terminal as i32), None);
         assert_eq!(known_display_name(99), None);
-
-        assert_eq!(display_name(AgentProvider::Claude as i32), "Claude");
-        assert_eq!(display_name(AgentProvider::Codex as i32), "Codex");
-        assert_eq!(
-            display_name(AgentProvider::Antigravity as i32),
-            "Antigravity"
-        );
-        assert_eq!(display_name(AgentProvider::Unspecified as i32), "Agent");
-        assert_eq!(display_name(99), "Agent");
     }
 
     #[test]
@@ -105,25 +87,13 @@ mod tests {
             known_display_name_with_id(None, AgentProvider::Terminal as i32),
             None
         );
-        assert_eq!(
-            display_name_with_id(Some("aider"), AgentProvider::Terminal as i32),
-            "aider"
-        );
-        assert_eq!(
-            display_name_with_id(Some("terminal"), AgentProvider::Terminal as i32),
-            "Agent"
-        );
-        assert_eq!(
-            display_name_with_id(Some("custom"), AgentProvider::Claude as i32),
-            "Claude"
-        );
     }
 
     #[test]
     fn run_display_name_follows_precedence_and_ignores_blank_overrides() {
         use corvid_protocol::wire::ProgramStatus;
 
-        let mut run = PresentedRun {
+        let mut run = DeckRun {
             provider: AgentProvider::Terminal as i32,
             ..Default::default()
         };

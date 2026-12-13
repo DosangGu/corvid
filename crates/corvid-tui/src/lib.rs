@@ -4,7 +4,7 @@ mod daemon;
 mod platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use cli::{companion, hub as hub_cli, plugin as plugin_cli, update, workspace as workspace_cli};
+use cli::{hub as hub_cli, plugin as plugin_cli, update, workspace as workspace_cli};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use daemon::retirement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -15,7 +15,6 @@ use platform::unix as linux;
 use platform::windows;
 
 use std::future::Future;
-use std::io::{self, BufRead, Read};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -106,8 +105,6 @@ enum Command {
     Hub(hub_cli::Options),
     /// List, install, enable, disable, or remove Corvid plugins.
     Plugin(plugin_cli::Options),
-    /// Run or use the local controller companion.
-    Companion(companion::Options),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(flatten)]
     Platform(cli::PlatformCommand),
@@ -124,50 +121,6 @@ pub async fn ensure_local_daemon(runtime: &Path) -> Result<()> {
     {
         windows::ensure_local_daemon(runtime).await
     }
-}
-
-/// Start the UI-independent companion for a connection whose host was verified.
-pub async fn monitor_agent_host(
-    state: &Path,
-    endpoint: &corvid_client::ControlEndpoint,
-    host: Uuid,
-    instance: &str,
-) -> Result<()> {
-    let scope = corvid_companion::monitor::Scope::prepare(state, endpoint, host, instance)?;
-    scope.configure(endpoint)?;
-    scope.ensure_running(&monitor_executable()?).await
-}
-
-pub fn monitor_executable() -> Result<PathBuf> {
-    corvid_update::layout::local_daemon_executable(&std::env::current_exe()?)
-}
-
-async fn attach_monitored(runtime: &Path, options: corvid_client::AttachOptions) -> Result<u32> {
-    corvid_client::check_tty()?;
-    if std::env::var_os("CORVID_AGENT_MONITOR").is_some_and(|value| value == "0") {
-        return corvid_client::attach(runtime, options).await;
-    }
-    let endpoint = corvid_client::ControlEndpoint::Local(runtime.to_owned());
-    let monitor = corvid_async::task::spawn(async move {
-        let host = endpoint.host().await?;
-        monitor_agent_host(
-            &companion::companion_state(None)?,
-            &endpoint,
-            Uuid::parse_str(&host.host_id)?,
-            "main",
-        )
-        .await
-    });
-    let result = corvid_client::attach(runtime, options).await;
-    if monitor.is_finished() {
-        if let Err(error) = monitor.await.unwrap_or_else(|error| Err(error.into())) {
-            // Report after restoring the TTY, never into the active terminal's render stream.
-            eprintln!("corvid: agent monitor unavailable: {error:#}");
-        }
-    } else {
-        monitor.abort();
-    }
-    result
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -225,7 +178,7 @@ pub fn run_daemon_helper() -> Option<ExitCode> {
     }
 
     match leading_subcommand(std::env::args_os())?.as_str() {
-        "daemon" | "desktop-handoff" | "companion" => Some(run()),
+        "daemon" | "desktop-handoff" => Some(run()),
         _ => None,
     }
 }
@@ -329,7 +282,6 @@ pub fn run() -> ExitCode {
         Some(Command::Update(options)) => update::run(options),
         Some(Command::Hub(options)) => hub_cli::run(options),
         Some(Command::Plugin(options)) => plugin_cli::run(options),
-        Some(Command::Companion(companion)) => companion::dispatch(companion, daemon_runtime),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Some(Command::Platform(command)) => cli::dispatch(command, daemon_runtime, started),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -376,10 +328,4 @@ where
     }
     #[cfg(not(windows))]
     corvid_async::task::block_on(start())?
-}
-
-fn read_pairing_code() -> Result<Uuid> {
-    let mut input = String::new();
-    io::stdin().lock().take(128).read_line(&mut input)?;
-    Uuid::parse_str(input.trim()).context("invalid pairing code")
 }

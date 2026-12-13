@@ -34,7 +34,6 @@ pub struct Capabilities {
     pub notifications: Availability,
     pub activation: Availability,
     pub sound: Availability,
-    pub login_startup: Availability,
 }
 
 impl Capabilities {
@@ -58,7 +57,6 @@ impl Capabilities {
             notifications: map(self.notifications),
             activation: map(self.activation),
             sound: map(self.sound),
-            login_startup: map(self.login_startup),
         }
     }
 
@@ -121,9 +119,4 @@ pub trait NativeServices {
         notice: Notice,
         sound: bool,
     ) -> impl Future<Output = Result<(), NativeError>>;
-
-    /// Complete after the registration operation. A timeout leaves its outcome
-    /// unknown. Unsupported requests must return an error.
-    fn set_login_startup(&mut self, enabled: bool)
-    -> impl Future<Output = Result<(), NativeError>>;
 }

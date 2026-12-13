@@ -1,20 +1,16 @@
 use crate::app::Session;
 use crate::app::signal::Presentation;
+use corvid_agent_deck_ui::deck_core::model::{DeckRunKey, DeckSlot, Display, RunKey, Snapshot};
 use corvid_agent_deck_ui::deck_core::notifications::{Notice, now_ms};
 use corvid_agent_deck_ui::deck_core::provider::run_display_name as provider;
 use corvid_agent_deck_ui::deck_core::status::{
-    StatusColor, card_title, connection_text, evidence_label, observation_age, placement_label,
-    safe_code, sanitize_display_text, short_id, status, working_with_unverified_input,
+    StatusColor, card_title, connection_text, observation_age, placement_label,
+    sanitize_display_text, short_id, status,
 };
 use corvid_agent_deck_ui::deck_core::{
     actions::{Actions, FocusAction},
     gesture::{Gesture, Input},
 };
-use corvid_companion::RunKey;
-use corvid_presentation::ipc::{Display, Link};
-use corvid_presentation::model::Snapshot;
-use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{PresentedRun, PresentedRunKey, PresentedSlot, RunAvailability};
 use gpui::{
     Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, MouseButton,
     Render, SharedString, Stateful, Window, div, prelude::*, px, rgba,
@@ -40,7 +36,7 @@ pub(crate) struct DeckView {
     colors: Colors,
     held: Gesture,
     selected: usize,
-    menu: Option<(std::sync::Arc<Snapshot>, PresentedSlot)>,
+    menu: Option<(std::sync::Arc<Snapshot>, DeckSlot)>,
     view: Display,
     section: Section,
     page: u32,
@@ -60,7 +56,6 @@ enum Section {
     #[default]
     Slots,
     Overflow,
-    History,
     Notifications,
     Hosts,
 }
@@ -158,7 +153,6 @@ impl DeckView {
             .map_or_else(Display::default, |host| Display {
                 link: host.link,
                 snapshot: host.pages.first().cloned(),
-                ..Default::default()
             });
         self.view = next;
         self.refresh_deck_order();
@@ -175,9 +169,9 @@ impl DeckView {
         }
     }
 
-    fn submit(&mut self, snapshot: &Arc<Snapshot>, body: Body) {
+    fn submit(&mut self, snapshot: &Arc<Snapshot>, action: crate::runtime::catalog::DeckAction) {
         self.actions
-            .send(|id| self.session.catalog.submit(id, snapshot.clone(), body));
+            .send(|id| self.session.catalog.submit(id, snapshot.clone(), action));
     }
 
     fn set_page(&mut self, page: u32) {
@@ -193,14 +187,14 @@ impl DeckView {
                 .is_some_and(|host| host.accepts(snapshot))
     }
 
-    fn notification_target(&self, key: &PresentedRunKey) -> Option<&Arc<Snapshot>> {
+    fn notification_target(&self, key: &DeckRunKey) -> Option<&Arc<Snapshot>> {
         let host = Uuid::parse_str(&key.host_id).ok()?;
         let snapshot = self.catalog_view.hosts.get(&host)?.pages.first()?;
         snapshot.desktop_run_target(key)?;
         self.ready(snapshot).then_some(snapshot)
     }
 
-    fn focus_run(&mut self, snapshot: Arc<Snapshot>, key: PresentedRunKey, require_card: bool) {
+    fn focus_run(&mut self, snapshot: Arc<Snapshot>, key: DeckRunKey, require_card: bool) {
         self.actions
             .send(|id| self.session.catalog.focus(id, snapshot, key, require_card));
     }
@@ -250,12 +244,8 @@ impl DeckView {
         if self.actions.is_pending() {
             return;
         }
-        match action {
-            FocusAction::Desktop(snapshot, key) => self.focus_run(snapshot, key, true),
-            FocusAction::Companion(snapshot, body) => {
-                self.submit(&snapshot, *body);
-            }
-        }
+        let FocusAction(snapshot, key) = action;
+        self.focus_run(snapshot, key, true);
     }
 
     fn expand(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {

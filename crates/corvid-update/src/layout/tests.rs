@@ -29,12 +29,11 @@ fn derives_paths_from_the_layout_and_executable_platform() {
         ),
     ];
     let root = Path::new("Corvid 설치");
-    for (os, binaries, resources, package, daemon, desktop) in cases {
+    for (os, binaries, resources, package, _daemon, desktop) in cases {
         let executable = root.join(binaries).join(desktop);
         let layout = for_platform(&executable, os).unwrap();
         assert_eq!(layout.package_directory(), root.join(package));
         assert_eq!(layout.desktop(), executable);
-        assert_eq!(layout.local_daemon(), root.join(binaries).join(daemon));
         assert_eq!(
             layout.package_metadata(),
             root.join(resources).join("package.json")
@@ -49,50 +48,6 @@ fn derives_paths_from_the_layout_and_executable_platform() {
                 root.join(resources).join("daemon").join(target)
             );
         }
-    }
-}
-
-#[test]
-fn selects_packaged_daemon_without_requiring_it_in_source_builds() {
-    let temp = tempfile::tempdir().unwrap();
-    for (os, binary_dir, metadata, daemon, desktop) in [
-        (
-            "macos",
-            "Corvid.app/Contents/MacOS",
-            "Corvid.app/Contents/Resources/package.json",
-            "corvid",
-            "corvid-desktop",
-        ),
-        (
-            "linux",
-            "linux",
-            "linux/package.json",
-            "corvid",
-            "corvid-desktop",
-        ),
-        (
-            "windows",
-            "windows",
-            "windows/package.json",
-            "corvid.exe",
-            "corvid-desktop.exe",
-        ),
-    ] {
-        let binaries = temp.path().join(binary_dir);
-        let executable = binaries.join(desktop);
-        let runtime = binaries.join(daemon);
-        write_file(&executable, "");
-        assert_eq!(
-            local_daemon_for_platform(&executable, os).unwrap(),
-            executable
-        );
-
-        write_file(&temp.path().join(metadata), "{}");
-        let error = local_daemon_for_platform(&executable, os).unwrap_err();
-        assert_eq!(error.to_string(), "the packaged Corvid runtime is missing");
-        write_file(&runtime, "");
-        assert_eq!(local_daemon_for_platform(&executable, os).unwrap(), runtime);
-        assert_eq!(local_daemon_for_platform(&runtime, os).unwrap(), runtime);
     }
 }
 

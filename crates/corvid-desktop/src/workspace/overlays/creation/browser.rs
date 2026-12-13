@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use anyhow::{Result, ensure};
 use corvid_client::InteractiveConnection;
 use corvid_protocol::{ProtocolFault, WORKSPACE_DIRECTORY_CAPABILITY};
@@ -89,7 +87,6 @@ impl Draft {
 
 pub(in crate::workspace) fn start(
     destination: Destination,
-    state_dir: PathBuf,
     known: Option<ControlEndpoint>,
     host: Option<String>,
     store: corvid_client::view_state::ViewStore,
@@ -118,7 +115,7 @@ pub(in crate::workspace) fn start(
                         Ok((endpoint, link))
                     }
                     None => prepare_destination(
-                        &destination, &state_dir, Vec::new(), true, host.as_deref(),
+                        &destination, Vec::new(), true, host.as_deref(),
                         &prompts, status,
                     ).await,
                 }

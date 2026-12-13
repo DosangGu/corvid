@@ -4,8 +4,6 @@ use corvid_core::Viewport;
 use corvid_protocol::wire::AgentProvider;
 use corvid_protocol::{CLIPBOARD_WRITE_CAPABILITY, RESPONSE_NOTIFICATION_CAPABILITY, Session};
 
-use uuid::Uuid;
-
 #[derive(Default)]
 pub(super) struct TuiTerminalModes {
     pub(super) kitty_keyboard_supported: bool,
@@ -178,11 +176,6 @@ pub(super) fn format_tty_notification(
 pub(super) struct PendingResize {
     pub(super) viewport: Viewport,
     pub(super) request_id: String,
-    pub(super) deadline: Instant,
-}
-
-pub(super) struct PairingDisplay {
-    pub(super) code: Uuid,
     pub(super) deadline: Instant,
 }
 

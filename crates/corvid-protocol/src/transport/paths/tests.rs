@@ -1,14 +1,11 @@
 use super::*;
 
 const FIRST_BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
-const NEXT_BOOT: &str = "76543210-abcd-ef01-2345-6789abcdef01";
-const CONTROLLER: Uuid = Uuid::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
 
 #[derive(Default)]
 struct Inputs<'a> {
     env: &'a [(&'a str, &'a str)],
     boot: Option<&'a str>,
-    user_runtime: Option<&'a str>,
 }
 
 impl PathInputs for Inputs<'_> {
@@ -24,14 +21,10 @@ impl PathInputs for Inputs<'_> {
             .context("no boot ID")
             .map_err(io::Error::other)
     }
-
-    fn user_runtime(&self) -> Option<PathBuf> {
-        self.user_runtime.map(PathBuf::from)
-    }
 }
 
 fn state_roles<P: PlatformPaths>(inputs: &Inputs<'_>, expected: [&str; 3]) {
-    let roles = [StateRole::Daemon, StateRole::Companion, StateRole::TuiViews];
+    let roles = [StateRole::Daemon, StateRole::Desktop, StateRole::TuiViews];
     for (role, expected) in roles.into_iter().zip(expected) {
         assert_eq!(P::state(inputs, role, None).unwrap(), Path::new(expected));
         let explicit = PathBuf::from("/explicit");
@@ -100,7 +93,7 @@ fn state_roles_preserve_missing_and_empty_environment_behavior() {
             env,
             ..Default::default()
         };
-        for role in [StateRole::Daemon, StateRole::Companion, StateRole::TuiViews] {
+        for role in [StateRole::Daemon, StateRole::Desktop, StateRole::TuiViews] {
             assert!(Linux::state(&inputs, role, None).is_err());
             assert!(MacOs::state(&inputs, role, None).is_err());
             assert!(Windows::state(&inputs, role, None).is_err());
@@ -134,7 +127,6 @@ fn runtime_precedence<P: PlatformPaths>(env: &[(&str, &str)], expected_default: 
     let inputs = Inputs {
         env,
         boot: Some(FIRST_BOOT),
-        ..Default::default()
     };
     let resolved = P::runtime(&inputs, None).unwrap();
     assert!(matches!(resolved, DaemonRuntime::Default(_)));
@@ -175,116 +167,6 @@ fn runtime_precedence_distinguishes_overrides_from_platform_defaults() {
     }
 }
 
-#[test]
-fn linux_presentation_uses_xdg_directly_and_only_monitor_has_fallbacks() {
-    use UnixEndpoint::*;
-
-    let local = Some(Path::new("/local-daemon"));
-    let cases = [
-        ("/xdg", Some("/run/user/42"), local, "/xdg"),
-        ("", Some("/run/user/42"), local, "/run/user/42"),
-        ("", None, local, "/local-daemon"),
-        ("", None, None, "/override"),
-    ];
-    for (xdg, user_runtime, local, expected) in cases {
-        let inputs = Inputs {
-            env: &[("XDG_RUNTIME_DIR", xdg), (super::RUNTIME_DIR, "/override")],
-            user_runtime,
-            ..Default::default()
-        };
-        for (role, name) in [
-            (Monitor(None), "corvid-companion"),
-            (
-                Monitor(Some(CONTROLLER)),
-                "cv-slot-0123456789abcdef0123456789abcdef",
-            ),
-        ] {
-            let path = Linux::endpoint(&inputs, role, local).unwrap().path;
-            assert_eq!(path, Path::new(expected).join(name));
-        }
-        let companion_path = Linux::endpoint(&inputs, Companion, None);
-        if xdg.is_empty() {
-            assert!(companion_path.is_err());
-        } else {
-            assert_eq!(
-                companion_path.unwrap().path,
-                Path::new(xdg).join("corvid-companion")
-            );
-        }
-    }
-    assert!(Linux::endpoint(&Inputs::default(), Monitor(None), None).is_err());
-}
-
-#[test]
-fn macos_endpoints_follow_boot_and_keep_controller_scope() {
-    use UnixEndpoint::*;
-
-    let roles = [
-        (Companion, "corvid-companion"),
-        (Monitor(None), "corvid-companion"),
-        (
-            Monitor(Some(CONTROLLER)),
-            "s-0123456789abcdef0123456789abcdef",
-        ),
-    ];
-    for (boot, base) in [
-        (FIRST_BOOT, "/home/.corvid/r-01234567-89ab-cd"),
-        (NEXT_BOOT, "/home/.corvid/r-76543210-abcd-ef"),
-    ] {
-        let inputs = Inputs {
-            env: &[("HOME", "/home")],
-            boot: Some(boot),
-            ..Default::default()
-        };
-        for (role, name) in roles {
-            let resolved = MacOs::endpoint(&inputs, role, Some(Path::new("/ignored"))).unwrap();
-            assert_eq!(resolved.path, Path::new(base).join(name));
-            assert_eq!(
-                resolved.boot_parent.as_deref(),
-                Some(Path::new("/home/.corvid"))
-            );
-        }
-    }
-    let inputs = Inputs {
-        env: &[(super::RUNTIME_DIR, "/override")],
-        ..Default::default()
-    };
-    for (role, name) in roles {
-        let resolved = MacOs::endpoint(&inputs, role, None).unwrap();
-        assert_eq!(resolved.path, Path::new("/override").join(name));
-        assert!(resolved.boot_parent.is_none());
-    }
-    for boot in [
-        None,
-        Some("too-short"),
-        Some("☃0000000-0000-0000-0000-0000000000"),
-    ] {
-        let inputs = Inputs {
-            env: &[("HOME", "/home")],
-            boot,
-            ..Default::default()
-        };
-        assert!(MacOs::runtime(&inputs, None).is_err());
-    }
-}
-
-#[test]
-fn windows_presentation_pipe_instances_are_compatible() {
-    assert_eq!(monitor_pipe_instance("custom", None), "custom");
-    let instance = "0123456789abcdef0123456789abcdef";
-    assert_eq!(monitor_pipe_instance("custom", Some(CONTROLLER)), instance);
-    assert_eq!(controller_pipe_instance(CONTROLLER), instance);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn companion_cli_preserves_explicit_socket_directory() {
-    for explicit in ["/custom/companion", ""] {
-        let path = PathBuf::from(explicit);
-        assert_eq!(companion_socket(Some(path.clone())).unwrap().path, path);
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_resolution_is_read_only_and_preparation_checks_the_boot_parent() {
@@ -294,7 +176,6 @@ fn macos_resolution_is_read_only_and_preparation_checks_the_boot_parent() {
     let inputs = Inputs {
         env: &[("HOME", home.path().to_str().unwrap())],
         boot: Some(FIRST_BOOT),
-        ..Default::default()
     };
     let parent = home.path().join(".corvid");
     let runtime = MacOs::runtime(&inputs, None).unwrap();
@@ -323,7 +204,6 @@ fn desktop_hub_and_extension_runtime_dirs_do_not_collide_with_daemon() {
             ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
         ],
         boot: Some(FIRST_BOOT),
-        ..Default::default()
     };
     let daemon_hub = scoped_runtime(&inputs, None, HUB_RUNTIME_DIR, "hub").unwrap();
     let desktop_hub = scoped_runtime(&inputs, None, HUB_RUNTIME_DIR, "desktop-hub").unwrap();
@@ -333,7 +213,6 @@ fn desktop_hub_and_extension_runtime_dirs_do_not_collide_with_daemon() {
     assert_ne!(daemon_ext.path(), desktop_ext.path());
 
     let env_inputs = Inputs {
-        user_runtime: Some("/run/user/1000"),
         env: &[
             (HUB_RUNTIME_DIR, "/custom/hub"),
             (EXTENSION_RUNTIME_DIR, "/custom/ext"),
