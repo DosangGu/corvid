@@ -274,7 +274,7 @@ fn daemon_rejects_client_below_min_compatible_version() {
 fn legacy_client_omitting_client_version_is_always_rejected() {
     let legacy = corvid_protocol::hello_with_version("hello".into(), None, vec![], None);
 
-    for (daemon_version, min_client) in [("0.10.1", "0.1.4"), ("0.17.0", "0.17.0")] {
+    for (daemon_version, min_client) in [("0.10.1", "0.1.4"), ("0.18.0", "0.18.0")] {
         let rejected = corvid_protocol::accept_hello_with_compatibility(
             &legacy,
             PeerRole::Tui,
@@ -297,10 +297,10 @@ fn evaluate_compatibility_covers_all_four_outcomes() {
 
     // Missing daemon_version (legacy pre-version daemon) -> IncompatibleDaemonTooOld
     assert_eq!(
-        corvid_protocol::evaluate_compatibility("0.17.0", "0.17.0", &session),
+        corvid_protocol::evaluate_compatibility("0.18.0", "0.18.0", &session),
         corvid_protocol::CompatibilityStatus::IncompatibleDaemonTooOld {
             running_version: None,
-            min_compatible_version: "0.17.0".into(),
+            min_compatible_version: "0.18.0".into(),
         }
     );
 

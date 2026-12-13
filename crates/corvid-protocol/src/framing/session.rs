@@ -11,8 +11,8 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CAPABILITY_QUERY: &str = "capabilities.v1";
-pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.17.0";
-pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.17.0";
+pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.18.0";
+pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.18.0";
 pub const CLIENT_UPGRADE_REQUIRED_CODE: &str = "ClientUpgradeRequired";
 
 const MAX_CAPABILITIES: usize = 64;
