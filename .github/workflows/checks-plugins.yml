@@ -2,7 +2,7 @@ name: Checks / Plugin Platform
 
 on:
   pull_request:
-    branches: [main, 'release/**']
+    branches: ['feature/**']
     paths:
       - '.github/workflows/checks-plugins.yml'
       - '.github/actions/rust-cache/**'
