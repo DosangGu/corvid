@@ -235,6 +235,21 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 if case == "desktop-paste":
                     verify_paste(ui, app, window, root, cli=cli, env=env)
+                elif case == "desktop-lifecycle":
+                    from macos.test_desktop_lifecycle import verify_lifecycle
+
+                    verify_lifecycle(
+                        ui,
+                        app,
+                        window,
+                        root,
+                        cli=cli,
+                        desktop_bin=desktop,
+                        env=env,
+                        state=state,
+                        log=log,
+                        processes=processes,
+                    )
                 elif case == "deck-focus":
                     deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
                     if os.name != "nt":

@@ -25,7 +25,7 @@ SMOKE = {
 CASES = {
     "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "deck-focus", "deck-ui"),
     "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "deck-tray"),
-    "Darwin": (*SMOKE["Darwin"], "deck-focus", "dmg-windows"),
+    "Darwin": (*SMOKE["Darwin"], "desktop-lifecycle", "deck-focus", "dmg-windows"),
 }
 
 

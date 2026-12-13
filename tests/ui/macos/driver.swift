@@ -75,8 +75,34 @@ if command == "window" {
     exit(0)
 }
 
+if command == "windows" {
+    for window in visibleWindows() where window[kCGWindowOwnerPID as String] as? Int == pid {
+        let layer = window[kCGWindowLayer as String] as? Int
+        if layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue {
+            print(window[kCGWindowNumber as String] as! Int)
+        }
+    }
+    exit(0)
+}
+
 guard CGPreflightPostEventAccess() else {
     fail("macOS denied synthetic input. Enable Accessibility for the test launcher.")
+}
+
+if command == "window-titles" {
+    let app = AXUIElementCreateApplication(pid_t(pid))
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement] else {
+        exit(0)
+    }
+    for window in windows {
+        var titleValue: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
+        let title = status == .success ? (titleValue as? String ?? "-") : "-"
+        print(title.isEmpty ? "-" : title)
+    }
+    exit(0)
 }
 
 if command == "click-status" {
@@ -150,6 +176,36 @@ if command != "keys-focused" && !app.isActive {
 
 guard app.isActive else { fail("Fixture window lacks macOS keyboard focus") }
 
+if command == "scroll" {
+    let number = Int(arguments[3])!
+    guard let window = visibleWindows().first(where: {
+        $0[kCGWindowOwnerPID as String] as? Int == pid
+            && $0[kCGWindowNumber as String] as? Int == number
+    }), let bounds = window[kCGWindowBounds as String] as? [String: Any],
+       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        fail("Fixture window \(number) is no longer visible")
+    }
+    let point = CGPoint(x: rect.minX + Double(arguments[4])!, y: rect.minY + Double(arguments[5])!)
+    guard rect.contains(point) else { fail("Scroll falls outside fixture window \(number)") }
+    let deltaY = Int32(arguments[6])!
+    let count = Int(arguments[7])!
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                          mouseCursorPosition: point, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    for _ in 0..<count {
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                  wheel1: deltaY, wheel2: 0, wheel3: 0) else {
+            fail("Could not create macOS scroll event")
+        }
+        event.location = point
+        event.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    exit(0)
+}
+
 if command == "submit" {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     let text = String(decoding: data, as: UTF8.self)
@@ -162,9 +218,20 @@ if command == "submit" {
 
 let keys: [String: (CGKeyCode, CGEventFlags)] = [
     "leader": (30, .maskControl), "t": (17, []), "n": (45, []), "h": (4, []),
-    "question": (44, .maskShift),
-    "paste": (9, .maskCommand), "return": (36, []),
+    "p": (35, []), "r": (15, []), "d": (2, []), "x": (7, []),
+    "j": (38, []), "k": (40, []), "l": (37, []),
+    "left": (123, []), "right": (124, []), "down": (125, []), "up": (126, []),
+    "lbracket": (33, []), "rbracket": (30, []),
+    "home": (115, []), "end": (119, []), "delete": (117, []),
+    "tab": (48, []), "shift-tab": (48, .maskShift),
+    "question": (44, .maskShift), "bang": (18, .maskShift),
+    "paste": (9, .maskCommand), "copy": (8, .maskCommand),
+    "close-window": (13, .maskCommand), "quit": (12, .maskCommand),
+    "new-window": (45, [.maskCommand, .maskShift]),
+    "return": (36, []), "shift-return": (36, .maskShift),
     "clear": (32, .maskControl), "escape": (53, []),
+    "ctrl-home": (115, .maskControl), "shift-delete": (117, .maskShift),
+    "ctrl-shift-x": (7, [.maskControl, .maskShift]), "ctrl-v": (9, .maskControl),
     "0": (29, []), "1": (18, []), "2": (19, []), "3": (20, []),
     "4": (21, []), "5": (23, []), "6": (22, []), "7": (26, []),
     "8": (28, []), "9": (25, []),

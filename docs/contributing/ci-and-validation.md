@@ -151,9 +151,9 @@ python tests/ui/run.py --assets target/dist --suite smoke
 `--assets` takes a release asset directory containing the Linux Desktop archive,
 Windows Desktop ZIP, or macOS DMG for the current platform. `--suite full`
 includes Linux window and Deck focus tests for a build, the Windows Deck tray
-test, and the macOS Deck focus and DMG verification cases. The DMG verification
-requires a DMG. The Windows tray case compiles the Rust integration test and
-uses the selected Deck executable.
+test, and the macOS `desktop-lifecycle`, `deck-focus`, and DMG verification
+cases. The DMG verification requires a DMG. The Windows tray case compiles the
+Rust integration test and uses the selected Deck executable.
 Run it in a session with a Windows notification area to verify hiding, reopening,
 and pinning the Deck. The hosted ARM64 runner did not expose the Deck tray window.
 
