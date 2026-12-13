@@ -2,6 +2,7 @@
 """Click Agent Deck cards and verify Desktop focus on an isolated X11 display."""
 import argparse
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import signal
@@ -128,9 +129,12 @@ def prepare_handoff(command, runtime, schema):
         )
 
     identity = fields(subprocess.check_output([*command, "control", "host"], text=True))
+    version = json.dumps(
+        subprocess.check_output([command[0], "--version"], text=True).strip().split()[-1]
+    )
     scope = f'protocol_major: 1 host_id: "{identity["host_id"]}" server_epoch: "{identity["server_epoch"]}"'
     messages = [
-        'protocol_major: 1 request_id: "hello" hello { supported_major_versions: 1 required_capabilities: "daemon_handoff.v1" }',
+        f'protocol_major: 1 request_id: "hello" hello {{ supported_major_versions: 1 required_capabilities: "daemon_handoff.v1" client_version: {version} }}',
         f'{scope} request_id: "upgrade" upgrade_daemon {{ preserve_terminals: true }}',
     ]
     payload = b"CRV1" + b"".join(
@@ -292,7 +296,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                 if screenshot:
                     run("scrot", "--overwrite", "--focused", str(screenshot))
                 markers = {path.name: path.read_text() for path in root.glob("input-*")}
-                raise AssertionError(f"{error}\n{control('clients')}\n{control('agents')}\nFixture input: {markers!r}") from error
+                raise AssertionError(f"{error}\n{control('clients')}\n{control('terminals')}\nFixture input: {markers!r}") from error
         if screenshot:
             run("scrot", "--overwrite", "--focused", str(screenshot))
 
