@@ -9,12 +9,8 @@ use serde::{Deserialize, Serialize};
 pub enum PluginPermission {
     #[serde(rename = "read.hosts")]
     ReadHosts,
-    #[serde(rename = "read.layout")]
-    ReadLayout,
     #[serde(rename = "read.terminals")]
     ReadTerminals,
-    #[serde(rename = "read.terminal_status")]
-    ReadTerminalStatus,
     #[serde(rename = "read.user_vars")]
     ReadUserVars,
     #[serde(rename = "read.agents")]
@@ -25,10 +21,6 @@ pub enum PluginPermission {
     ActionFocus,
     #[serde(rename = "action.ack_attention")]
     ActionAckAttention,
-    #[serde(rename = "action.reconnect")]
-    ActionReconnect,
-    #[serde(rename = "action.pair")]
-    ActionPair,
     #[serde(rename = "action.launch_pane")]
     ActionLaunchPane,
     #[serde(rename = "action.restore_session")]
@@ -66,16 +58,12 @@ impl PluginPermission {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadHosts => "read.hosts",
-            Self::ReadLayout => "read.layout",
             Self::ReadTerminals => "read.terminals",
-            Self::ReadTerminalStatus => "read.terminal_status",
             Self::ReadUserVars => "read.user_vars",
             Self::ReadAgents => "read.agents",
             Self::ReadAttention => "read.attention",
             Self::ActionFocus => "action.focus",
             Self::ActionAckAttention => "action.ack_attention",
-            Self::ActionReconnect => "action.reconnect",
-            Self::ActionPair => "action.pair",
             Self::ActionLaunchPane => "action.launch_pane",
             Self::ActionRestoreSession => "action.restore_session",
             Self::ReadWorkspaceFiles => "read.workspace_files",
@@ -96,16 +84,12 @@ impl PluginPermission {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "read.hosts" => Some(Self::ReadHosts),
-            "read.layout" => Some(Self::ReadLayout),
             "read.terminals" => Some(Self::ReadTerminals),
-            "read.terminal_status" => Some(Self::ReadTerminalStatus),
             "read.user_vars" => Some(Self::ReadUserVars),
             "read.agents" => Some(Self::ReadAgents),
             "read.attention" => Some(Self::ReadAttention),
             "action.focus" => Some(Self::ActionFocus),
             "action.ack_attention" => Some(Self::ActionAckAttention),
-            "action.reconnect" => Some(Self::ActionReconnect),
-            "action.pair" => Some(Self::ActionPair),
             "action.launch_pane" => Some(Self::ActionLaunchPane),
             "action.restore_session" => Some(Self::ActionRestoreSession),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),

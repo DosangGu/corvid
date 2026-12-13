@@ -40,15 +40,8 @@ struct AiAgentsBridgeState {
 #[derive(Clone, Default)]
 pub(crate) struct AiAgentsBridge {
     state: Arc<Mutex<AiAgentsBridgeState>>,
-    resolve_tx: Option<mpsc::SyncSender<(Option<String>, i32)>>,
+    resolve_tx: Option<mpsc::SyncSender<String>>,
     snapshot_tx: Option<watch::Sender<Option<AgentSnapshot>>>,
-}
-
-fn provider_cache_key(provider_id: Option<&str>, wire_provider: i32) -> String {
-    match provider_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => format!("id:{id}"),
-        None => format!("wire:{wire_provider}"),
-    }
 }
 
 impl AiAgentsBridge {
@@ -71,7 +64,7 @@ impl AiAgentsBridge {
         signal: UiSignal,
         snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
     ) -> Self {
-        let (resolve_tx, resolve_rx) = mpsc::sync_channel::<(Option<String>, i32)>(64);
+        let (resolve_tx, resolve_rx) = mpsc::sync_channel::<String>(64);
         let bridge = Self {
             state: Arc::new(Mutex::new(AiAgentsBridgeState::default())),
             resolve_tx: Some(resolve_tx),
@@ -161,12 +154,11 @@ impl AiAgentsBridge {
         Ok(snapshot)
     }
 
-    pub(crate) fn provider_display_name(
-        &self,
-        provider_id: Option<&str>,
-        wire_provider: i32,
-    ) -> Option<String> {
-        let key = provider_cache_key(provider_id, wire_provider);
+    pub(crate) fn provider_display_name(&self, provider_id: Option<&str>) -> Option<String> {
+        let key = provider_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_ascii_lowercase();
         let should_queue = {
             let mut guard = self.state.lock().expect("ai_agents bridge lock");
             if let Some(cached) = guard.provider_names.get(&key) {
@@ -176,9 +168,7 @@ impl AiAgentsBridge {
         };
         if should_queue
             && let Some(tx) = &self.resolve_tx
-            && tx
-                .try_send((provider_id.map(str::to_owned), wire_provider))
-                .is_err()
+            && tx.try_send(key.clone()).is_err()
         {
             self.state
                 .lock()
@@ -212,34 +202,33 @@ impl AiAgentsBridge {
 }
 
 fn cache_snapshot_providers(state: &mut AiAgentsBridgeState, snapshot: &AgentSnapshot) {
-    for agent in &snapshot.agents {
-        let name = agent.provider_display_name.trim();
-        if !name.is_empty() {
-            state.provider_names.insert(
-                provider_cache_key(Some(&agent.provider_id), 0),
-                Some(name.to_owned()),
-            );
-        }
-    }
-    for att in &snapshot.attention {
-        let name = att.provider_display_name.trim();
-        if !name.is_empty() {
-            state.provider_names.insert(
-                provider_cache_key(Some(&att.provider_id), 0),
-                Some(name.to_owned()),
-            );
+    for (provider_id, display_name) in snapshot
+        .agents
+        .iter()
+        .map(|a| (a.provider_id.as_str(), a.provider_display_name.as_str()))
+        .chain(
+            snapshot
+                .attention
+                .iter()
+                .map(|a| (a.provider_id.as_str(), a.provider_display_name.as_str())),
+        )
+    {
+        let key = provider_id.trim().to_ascii_lowercase();
+        let name = display_name.trim();
+        if !key.is_empty() && !name.is_empty() {
+            state.provider_names.insert(key, Some(name.to_owned()));
         }
     }
     state.snapshot = Some(snapshot.clone());
 }
 
 fn run_provider_resolver(
-    rx: mpsc::Receiver<(Option<String>, i32)>,
+    rx: mpsc::Receiver<String>,
     state: Arc<Mutex<AiAgentsBridgeState>>,
     signal: UiSignal,
 ) {
-    while let Ok((provider_id, wire_provider)) = rx.recv() {
-        let key = provider_cache_key(provider_id.as_deref(), wire_provider);
+    while let Ok(provider_id) = rx.recv() {
+        let key = provider_id.clone();
         let client = {
             let guard = state.lock().expect("ai_agents bridge lock");
             if guard.provider_names.contains_key(&key) {
@@ -259,8 +248,7 @@ fn run_provider_resolver(
                     AI_AGENTS_SERVICE_ID,
                     "resolve_provider",
                     &ResolveProviderRequest {
-                        provider_id,
-                        wire_provider: Some(wire_provider),
+                        provider_id: Some(provider_id),
                     },
                 )
                 .ok()
@@ -408,10 +396,7 @@ fn next_bridge_event(
             HostEvent::ActionInvoked { action_id } if action_id == "open_surface" => {
                 signal.open();
             }
-            HostEvent::OpenSurface { .. } => {
-                signal.open();
-            }
-            HostEvent::Retire { .. } => return Ok(BridgeEventOutcome::Retired),
+            HostEvent::Retire => return Ok(BridgeEventOutcome::Retired),
             _ => {}
         }
     }
@@ -463,7 +448,7 @@ impl AiAgentsSession {
                 self.snapshot = snapshot;
                 Ok(Some(true))
             }
-            HostEvent::Retire { .. } => Ok(Some(false)),
+            HostEvent::Retire => Ok(Some(false)),
             _ => Ok(None),
         }
     }
@@ -527,15 +512,11 @@ impl AiAgentsSession {
     pub(crate) fn resolve_provider(
         &self,
         provider_id: Option<String>,
-        wire_provider: Option<i32>,
     ) -> Result<ResolvedProviderMetadata> {
         Ok(self.client.call_service_json(
             AI_AGENTS_SERVICE_ID,
             "resolve_provider",
-            &ResolveProviderRequest {
-                provider_id,
-                wire_provider,
-            },
+            &ResolveProviderRequest { provider_id },
         )?)
     }
 }
@@ -545,7 +526,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use corvid_ai_agents::{REQUIRED_PERMISSIONS, run_with_client_and_hub};
+    use corvid_ai_agents::{REQUIRED_PERMISSIONS, run_with_client};
     use corvid_extension_host::{
         ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
     };
@@ -620,7 +601,6 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
             pane_id: Uuid::new_v4(),
-            provider: 4,
             provider_id: Some("aider".to_owned()),
             badge: 3,
             pending_requests: 1,
@@ -641,7 +621,6 @@ mod tests {
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider: 4,
             provider_id: Some("aider".to_owned()),
             session_title: Some("Aider".to_owned()),
             acknowledged: false,
@@ -661,6 +640,7 @@ mod tests {
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
         let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         let ext_thread = std::thread::spawn(move || {
@@ -678,10 +658,8 @@ mod tests {
         )
         .unwrap();
         let providers_clone = providers_dir.clone();
-        let hub_clone = hub_dir.clone();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_clone), Some(hub_clone))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_clone)).unwrap();
         });
 
         loop {
@@ -730,7 +708,6 @@ mod tests {
                         workspace_id: Uuid::new_v4(),
                         tab_id: Uuid::new_v4(),
                         pane_id: Uuid::new_v4(),
-                        provider: 1,
                         provider_id: Some("claude".to_owned()),
                         badge: 4,
                         pending_requests: 0,
@@ -787,14 +764,12 @@ mod tests {
         assert!(session.claim_notifications(vec![nkey]).unwrap().is_empty());
 
         // Provider resolution RPC works for builtin and custom providers.
-        let meta = session
-            .resolve_provider(Some("aider".into()), None)
-            .unwrap();
+        let meta = session.resolve_provider(Some("aider".into())).unwrap();
         assert_eq!(meta.display_name, "Aider");
         assert!(meta.known);
 
         // Retire corvid.ai-agents and reconnect it; Agent Deck resynchronizes via ServiceProviderChanged.
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
 
         let (ai_client_2, ai_events_2) = HostClient::connect(
@@ -805,12 +780,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread_2 = std::thread::spawn(move || {
-            let _ = run_with_client_and_hub(
-                ai_client_2,
-                ai_events_2,
-                Some(providers_dir),
-                Some(hub_dir),
-            );
+            let _ = run_with_client(ai_client_2, ai_events_2, Some(providers_dir));
         });
         assert!(
             session
@@ -821,7 +791,7 @@ mod tests {
 
         // Cleanup.
         let _ = hub_handle;
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread_2.join().unwrap();
         drop(session);
         drop(ext_stop_tx);
@@ -836,11 +806,7 @@ mod tests {
         let disconnected = AiAgentsBridge::disconnected();
         assert!(!disconnected.is_connected());
         assert!(disconnected.snapshot().is_none());
-        assert!(
-            disconnected
-                .provider_display_name(Some("aider"), 4)
-                .is_none()
-        );
+        assert!(disconnected.provider_display_name(Some("aider")).is_none());
         assert!(disconnected.claim_notifications(Vec::new()).is_none());
 
         let dir = tempfile::tempdir().unwrap();
@@ -873,7 +839,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hub_server, _hub_handle) = HubServer::new(
+        let (hub_server, hub_handle) = HubServer::new(
             &hub_dir,
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -892,6 +858,7 @@ mod tests {
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        ext_handle.set_hub(hub_handle, Arc::new(UnavailableActions));
         let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
         let ext_thread = std::thread::spawn(move || {
@@ -909,8 +876,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_dir), Some(hub_dir))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_dir)).unwrap();
         });
         loop {
             if matches!(
@@ -929,11 +895,11 @@ mod tests {
         }
         assert!(bridge.is_connected());
         // First call is non-blocking and triggers background resolution.
-        let _ = bridge.provider_display_name(Some("aider"), 4);
+        let _ = bridge.provider_display_name(Some("aider"));
         let resolve_deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut resolved = None;
         while std::time::Instant::now() < resolve_deadline {
-            resolved = bridge.provider_display_name(Some("aider"), 4);
+            resolved = bridge.provider_display_name(Some("aider"));
             if resolved.is_some() {
                 break;
             }
@@ -962,7 +928,7 @@ mod tests {
                 .is_empty()
         );
 
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
         signal.quit();
         drop(ext_stop_tx);
@@ -1060,7 +1026,6 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
             pane_id: pane_a,
-            provider: 4,
             provider_id: Some("aider".to_owned()),
             badge: 3,
             pending_requests: 1,
@@ -1081,7 +1046,6 @@ mod tests {
             },
             reason: 1,
             created_unix_ms: 1_000_000,
-            provider: 4,
             provider_id: Some("aider".to_owned()),
             session_title: Some("Aider SDK Session".to_owned()),
             acknowledged: false,
@@ -1125,8 +1089,7 @@ mod tests {
         )
         .unwrap();
         let ai_thread = std::thread::spawn(move || {
-            run_with_client_and_hub(ai_client, ai_events, Some(providers_dir), Some(hub_dir))
-                .unwrap();
+            run_with_client(ai_client, ai_events, Some(providers_dir)).unwrap();
         });
         loop {
             if matches!(
@@ -1171,7 +1134,7 @@ mod tests {
         let run = snapshot.data.slots[0].run.as_ref().unwrap();
         assert_eq!(run.session_title.as_deref(), Some("Aider SDK Session"));
         assert_eq!(
-            ai_agents.provider_display_name(Some("aider"), 4).as_deref(),
+            ai_agents.provider_display_name(Some("aider")).as_deref(),
             Some("Aider")
         );
 
@@ -1269,14 +1232,14 @@ mod tests {
         }
 
         // 6. retire_plugin triggers signal.quitting() == true.
-        ext_handle.retire_plugin("corvid.agent-deck", None).unwrap();
+        ext_handle.retire_plugin("corvid.agent-deck").unwrap();
         let retire_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !signal.quitting() {
             assert!(std::time::Instant::now() < retire_deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        ext_handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();
         drop(ext_stop_tx);
         ext_thread.join().unwrap().unwrap();

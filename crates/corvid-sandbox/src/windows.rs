@@ -380,7 +380,6 @@ mod tests {
             runtime_dir: PathBuf::from("."),
             plugin_data_dir: PathBuf::from("."),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: vec![
                 ("CORVID_Z".into(), "1".into()),
                 ("corvid_a".into(), "2".into()),

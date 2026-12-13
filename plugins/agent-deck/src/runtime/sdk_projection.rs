@@ -7,9 +7,7 @@ use corvid_agent_deck_ui::deck_core::model::{
 };
 use corvid_ai_agents::intelligence::{AgentSnapshot, NormalizedAttention, NormalizedAvailability};
 use corvid_plugin_sdk::{AgentBadge, AgentKey, AttentionReason, HostConnection, HostInfo};
-use corvid_protocol::wire::{
-    AgentBadge as WireAgentBadge, AgentProvider, AttentionReason as WireAttentionReason,
-};
+use corvid_protocol::wire::{AgentBadge as WireAgentBadge, AttentionReason as WireAttentionReason};
 use uuid::Uuid;
 
 use crate::runtime::catalog::Host;
@@ -181,7 +179,6 @@ fn project_host_attention(
             attention_id: att.key.attention_id.clone(),
             reason: to_wire_attention_reason(att.reason),
             created_unix_ms: att.created_unix_ms,
-            provider: to_wire_provider(&att.provider_id) as i32,
             provider_id: Some(att.provider_id.clone()),
             session_title: att.session_title.clone(),
         })
@@ -211,7 +208,6 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
             NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded,
         },
         last_badge: to_wire_badge(agent.badge),
-        provider: to_wire_provider(&agent.provider_id) as i32,
         provider_id: Some(agent.provider_id.clone()),
         pending_requests: agent.pending_requests,
         unverified_requests: agent.unverified_requests,
@@ -243,15 +239,6 @@ fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
         AttentionReason::Input => WireAttentionReason::Input,
         AttentionReason::Response => WireAttentionReason::Response,
         AttentionReason::Failure => WireAttentionReason::Failure,
-    }
-}
-
-fn to_wire_provider(provider_id: &str) -> AgentProvider {
-    match provider_id.trim().to_ascii_lowercase().as_str() {
-        "claude" => AgentProvider::Claude,
-        "codex" => AgentProvider::Codex,
-        "antigravity" => AgentProvider::Antigravity,
-        _ => AgentProvider::Terminal,
     }
 }
 

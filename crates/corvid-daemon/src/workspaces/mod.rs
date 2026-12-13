@@ -1239,7 +1239,6 @@ impl Registry {
                 .and_then(|obs| crate::runtime::platform::decode_os_string(&obs.path))
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute());
-            let terminal_provider = self.agents.provider_id_for_terminal(id);
             let now = std::time::Instant::now();
             let mut next_resume: Option<Option<crate::sync::metadata::SavedProgramResume>> = None;
             let mut explicit_clear = false;
@@ -1250,7 +1249,6 @@ impl Registry {
                     event,
                     is_nested_remote,
                     fallback_cwd.as_ref(),
-                    terminal_provider.as_ref(),
                     now,
                 ) {
                     if is_clear && updated.is_none() {

@@ -1,15 +1,14 @@
 use corvid_core::agent::{
     Activity, AgentRun, Attention, AttentionCause, Confidence, EndReason, Evidence, Lifecycle,
-    ProcessLiveness, ProviderId, ResponseOutcome, Source,
+    ProcessLiveness, ResponseOutcome, Source,
 };
 use corvid_core::layout::{Axis, Layout, Location, Node};
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
 use corvid_protocol::wire::{
-    AgentActivity, AgentEndReason, AgentLifecycle, AgentProcessState, AgentProvider,
-    AttentionReason, AttentionState, EvidenceConfidence, EvidenceSource, EvidenceState,
-    LayoutNodeState, SnapshotEntity, SplitAxis, SplitState, TabState, ViewSelection,
-    WorkspaceState,
+    AgentActivity, AgentEndReason, AgentLifecycle, AgentProcessState, AttentionReason,
+    AttentionState, EvidenceConfidence, EvidenceSource, EvidenceState, LayoutNodeState,
+    SnapshotEntity, SplitAxis, SplitState, TabState, ViewSelection, WorkspaceState,
 };
 use corvid_protocol::wire::{AgentInfo, AgentResponse, AgentState};
 
@@ -117,16 +116,6 @@ pub(crate) fn agent(run: &AgentRun, summary: AgentInfo) -> Vec<SnapshotEntity> {
     }
     entries.push(entry(Body::Agent(Box::new(agent_state(run, summary)))));
     entries
-}
-
-/// Maps a canonical provider ID to the legacy v1 wire `AgentProvider` enum.
-pub(crate) fn wire_provider(provider_id: Option<&ProviderId>) -> AgentProvider {
-    match provider_id.map(ProviderId::as_str) {
-        Some("claude") => AgentProvider::Claude,
-        Some("codex") => AgentProvider::Codex,
-        Some("antigravity") => AgentProvider::Antigravity,
-        _ => AgentProvider::Terminal,
-    }
 }
 
 pub(crate) fn lifecycle(value: Lifecycle) -> AgentLifecycle {

@@ -61,7 +61,6 @@ pub struct SandboxPolicy {
     pub runtime_dir: PathBuf,
     pub plugin_data_dir: PathBuf,
     pub extra_ro_dirs: Vec<PathBuf>,
-    pub extra_rw_dirs: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
 }
 
@@ -304,7 +303,6 @@ mod tests {
             runtime_dir: PathBuf::from("."),
             plugin_data_dir: PathBuf::from("."),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: vec![("CORVID_PLUGIN_ID".to_owned(), "corvid.test".to_owned())],
         };
 

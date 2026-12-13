@@ -112,7 +112,6 @@ pub struct DeckRun {
     pub key: Option<DeckRunKey>,
     pub availability: RunAvailability,
     pub last_badge: AgentBadge,
-    pub provider: i32,
     pub provider_id: Option<String>,
     pub pending_requests: u32,
     pub unverified_requests: u32,
@@ -155,7 +154,6 @@ pub struct DeckAttentionItem {
     pub attention_id: String,
     pub reason: AttentionReason,
     pub created_unix_ms: u64,
-    pub provider: i32,
     pub provider_id: Option<String>,
     pub session_title: Option<String>,
 }

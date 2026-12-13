@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use corvid_core::agent::{
-    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, ProviderId,
+    Activity, AgentRun, Attention, Evidence, Lifecycle, ProcessLiveness, normalize_app_id,
 };
 use corvid_core::layout::Location;
 use corvid_protocol::snapshot::MAX_HISTORICAL_RUNS;
@@ -22,8 +22,8 @@ pub(crate) struct RunRecord {
     run: Uuid,
     terminal: Uuid,
     location: Location,
-    #[serde(default, alias = "provider")]
-    provider_id: Option<ProviderId>,
+    #[serde(default, alias = "provider", alias = "provider_id")]
+    app_id: Option<String>,
     session: Option<String>,
     lifecycle: Lifecycle,
     process: ProcessLiveness,
@@ -93,7 +93,7 @@ impl RunRecord {
             run: run.identity.id,
             terminal: run.identity.terminal_id,
             location,
-            provider_id: run.identity.provider_id.clone(),
+            app_id: run.identity.app_id.clone(),
             session: run.identity.provider_session.clone(),
             lifecycle: run.lifecycle.value,
             process: run.process.value,
@@ -126,7 +126,6 @@ impl RunRecord {
             server_epoch: self.epoch.to_string(),
             terminal_id: self.terminal.to_string(),
             last_location: Some(projection::selection(self.location)),
-            provider: crate::sync::projection::wire_provider(self.provider_id.as_ref()) as i32,
             provider_session_id: self.session.clone(),
             last_lifecycle: projection::lifecycle(self.lifecycle) as i32,
             last_process: last_process as i32,
@@ -140,10 +139,10 @@ impl RunRecord {
                 .collect(),
             agent_run_id: run_id,
             provider_id: self
-                .provider_id
-                .as_ref()
-                .filter(|id| id.as_str() != ProviderId::TERMINAL)
-                .map(|id| id.as_str().to_owned()),
+                .app_id
+                .as_deref()
+                .and_then(normalize_app_id)
+                .filter(|id| id != "terminal"),
         }
     }
 }
@@ -188,32 +187,20 @@ mod tests {
         let mut legacy = base.clone();
         legacy["provider"] = serde_json::json!("claude");
         let parsed: RunRecord = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.provider_id, ProviderId::parse("claude"));
+        assert_eq!(parsed.app_id.as_deref(), Some("claude"));
         let wire = parsed.wire();
-        assert_eq!(
-            wire.provider,
-            corvid_protocol::wire::AgentProvider::Claude as i32
-        );
         assert_eq!(wire.provider_id.as_deref(), Some("claude"));
 
         let mut terminal = base.clone();
         terminal["provider"] = serde_json::json!("terminal");
         let parsed_terminal: RunRecord = serde_json::from_value(terminal).unwrap();
         let wire_terminal = parsed_terminal.wire();
-        assert_eq!(
-            wire_terminal.provider,
-            corvid_protocol::wire::AgentProvider::Terminal as i32
-        );
         assert_eq!(wire_terminal.provider_id, None);
 
         let mut custom = base;
         custom["provider_id"] = serde_json::json!("aider");
         let parsed_custom: RunRecord = serde_json::from_value(custom).unwrap();
         let wire_custom = parsed_custom.wire();
-        assert_eq!(
-            wire_custom.provider,
-            corvid_protocol::wire::AgentProvider::Terminal as i32
-        );
         assert_eq!(wire_custom.provider_id.as_deref(), Some("aider"));
     }
 }

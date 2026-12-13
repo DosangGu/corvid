@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-use corvid_core::agent::ProviderId;
 use corvid_vt::{ProgramResumeEvent, ProgramResumeRecord};
 use uuid::Uuid;
 
@@ -24,7 +23,6 @@ struct LiveOwnerRecord {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     birth: Option<u64>,
     os_cwd: Option<PathBuf>,
-    provider_id: Option<ProviderId>,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     exited_at: Option<Instant>,
     order: u64,
@@ -65,14 +63,12 @@ impl ProgramResumeTracker {
     /// Returns `Some(next_saved)` when the terminal's winning persisted record
     /// changed (or became `None`), and `None` when the event had no persisted
     /// effect (e.g. suppressed by nested remote context).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_event(
         &mut self,
         terminal_id: Uuid,
         event: ProgramResumeEvent,
         is_nested_remote: bool,
         fallback_cwd: Option<&PathBuf>,
-        terminal_provider_id: Option<&ProviderId>,
         now: Instant,
     ) -> Option<Option<SavedProgramResume>> {
         let state = self.terminals.entry(terminal_id).or_default();
@@ -112,9 +108,6 @@ impl ProgramResumeTracker {
                 };
 
                 let resolved_os_cwd = os_cwd.or_else(|| fallback_cwd.cloned());
-                let provider_id = terminal_provider_id
-                    .filter(|pid| pid.as_str() != ProviderId::TERMINAL)
-                    .cloned();
                 self.next_order = self.next_order.wrapping_add(1).max(1);
                 let order = self.next_order;
 
@@ -136,7 +129,6 @@ impl ProgramResumeTracker {
                         owner_uid: current_uid,
                         birth,
                         os_cwd: resolved_os_cwd,
-                        provider_id,
                         exited_at,
                         order,
                     },
@@ -248,7 +240,6 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
         cwd_required,
         owner_uid: winner.owner_uid,
         reported_unix_secs: winner.record.reported_unix_secs,
-        provider_id: winner.provider_id.clone(),
     })
 }
 
@@ -268,9 +259,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_persists_clears_preserves_provider_and_ignores_nested_remote() {
+    fn tracker_persists_clears_and_ignores_nested_remote() {
         let mut tracker = ProgramResumeTracker::default();
-        let claude_id = ProviderId::parse("claude").unwrap();
         let term = Uuid::new_v4();
         let now = Instant::now();
 
@@ -285,12 +275,11 @@ mod tests {
             }),
             true,
             None,
-            Some(&claude_id),
             now,
         );
         assert!(ignored.is_none());
 
-        // Local report preserves explicit terminal_provider_id="claude" and marks cwd_required=true.
+        // Local report marks cwd_required=true when explicit cwd is provided.
         let saved = tracker
             .apply_event(
                 term,
@@ -306,15 +295,10 @@ mod tests {
                 }),
                 false,
                 None,
-                Some(&claude_id),
                 now,
             )
             .flatten()
             .expect("saved resume");
-        assert_eq!(
-            saved.provider_id.as_ref().map(ProviderId::as_str),
-            Some("claude")
-        );
         assert!(saved.cwd_required);
         assert_eq!(saved.cwd.as_deref(), Some("/tmp/proj"));
 
@@ -326,7 +310,6 @@ mod tests {
                 reported_unix_secs: 1_795_543_201,
             },
             false,
-            None,
             None,
             now,
         );
@@ -355,7 +338,6 @@ mod tests {
                 }),
                 false,
                 Some(&PathBuf::from("/tmp")),
-                None,
                 t0,
             )
             .flatten()

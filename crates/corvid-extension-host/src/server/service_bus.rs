@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::ExtensionHostEvent;
 
-use crate::host::{ExtensionRegistry, ToolbarItemState};
+use crate::host::ExtensionRegistry;
 
 use super::{
     ExtensionHostMediator, ExtensionServerHandle, MAX_PENDING_ACTIONS_PER_PLUGIN, OutboundCommand,
@@ -41,25 +41,8 @@ impl ExtensionServerHandle {
         token
     }
 
-    pub fn get_or_issue_plugin_token(&self, plugin_id: &str) -> String {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner.plugin_tokens.get(plugin_id) {
-            return existing.clone();
-        }
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        inner
-            .plugin_tokens
-            .insert(plugin_id.to_owned(), token.clone());
-        token
-    }
-
     pub fn revoke_plugin_token(&self, plugin_id: &str) {
         self.inner.lock().unwrap().plugin_tokens.remove(plugin_id);
-    }
-
-    pub fn with_registry<R>(&self, f: impl FnOnce(&mut ExtensionRegistry) -> R) -> R {
-        let mut inner = self.inner.lock().unwrap();
-        f(&mut inner.registry)
     }
 
     pub fn registry_clone(&self) -> ExtensionRegistry {
@@ -67,7 +50,7 @@ impl ExtensionServerHandle {
     }
 
     pub fn replace_registry(&self, mut registry: ExtensionRegistry) -> HashSet<String> {
-        type RetireSender = async_channel::Sender<(Option<String>, bool)>;
+        type RetireSender = async_channel::Sender<bool>;
         let (retire_txs, service_outbound, service_replies, retired_connected): (
             Vec<RetireSender>,
             Vec<OutboundPair>,
@@ -144,7 +127,7 @@ impl ExtensionServerHandle {
             let _ = tx.try_send(rep);
         }
         for tx in retire_txs {
-            let _ = tx.try_send((None, true));
+            let _ = tx.try_send(true);
             tx.close();
         }
         retired_connected
@@ -184,10 +167,6 @@ impl ExtensionServerHandle {
         Ok(true)
     }
 
-    pub fn registry_snapshot(&self) -> Vec<ToolbarItemState> {
-        self.inner.lock().unwrap().registry.toolbar_items().to_vec()
-    }
-
     pub fn is_connected(&self, plugin_id: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner
@@ -196,28 +175,7 @@ impl ExtensionServerHandle {
             .is_some_and(|peer| !peer.tx.is_closed())
     }
 
-    pub fn invoke_action(&self, plugin_id: &str, action_id: String) -> Result<()> {
-        self.send_to(plugin_id, OutboundCommand::InvokeAction { action_id })
-    }
-
-    pub fn open_surface(
-        &self,
-        plugin_id: &str,
-        host_id: Option<String>,
-        controller_id: Option<String>,
-        register_desktop: bool,
-    ) -> Result<()> {
-        self.send_to(
-            plugin_id,
-            OutboundCommand::OpenSurface {
-                host_id,
-                controller_id,
-                register_desktop,
-            },
-        )
-    }
-
-    pub fn retire_plugin(&self, plugin_id: &str, controller_id: Option<String>) -> Result<()> {
+    pub fn retire_plugin(&self, plugin_id: &str) -> Result<()> {
         let retire_tx = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -227,12 +185,12 @@ impl ExtensionServerHandle {
                 .with_context(|| format!("plugin '{plugin_id}' is not connected"))?
         };
         retire_tx
-            .try_send((controller_id, false))
+            .try_send(false)
             .map_err(|_| anyhow::anyhow!("plugin '{plugin_id}' retire queue is full or closed"))
     }
 
     pub fn retire_all(&self) -> HashSet<String> {
-        type PeerSenderList = Vec<(String, async_channel::Sender<(Option<String>, bool)>)>;
+        type PeerSenderList = Vec<(String, async_channel::Sender<bool>)>;
         let (peers, service_outbound, service_replies): (
             PeerSenderList,
             Vec<OutboundPair>,
@@ -265,7 +223,7 @@ impl ExtensionServerHandle {
         }
         let mut notified = HashSet::new();
         for (id, tx) in peers {
-            if tx.try_send((None, true)).is_ok() {
+            if tx.try_send(true).is_ok() {
                 notified.insert(id);
             }
             tx.close();
@@ -349,19 +307,6 @@ impl ExtensionServerHandle {
         if let Some((tx, cmd)) = outbound {
             let _ = tx.try_send(cmd);
         }
-    }
-
-    pub(super) fn send_to(&self, plugin_id: &str, cmd: OutboundCommand) -> Result<()> {
-        let tx = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .peers
-                .get(plugin_id)
-                .map(|peer| peer.tx.clone())
-                .with_context(|| format!("plugin '{plugin_id}' is not connected"))?
-        };
-        tx.try_send(cmd)
-            .map_err(|_| anyhow::anyhow!("plugin '{plugin_id}' command queue is full or closed"))
     }
 }
 

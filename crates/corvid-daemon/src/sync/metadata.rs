@@ -6,7 +6,6 @@ use uuid::Uuid;
 use crate::runtime::executor::{self, Task};
 use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
-use corvid_core::agent::ProviderId;
 use corvid_core::layout::Layout;
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{HistoricalRun, ProgramResumeInfo, ProgramStatus};
@@ -73,8 +72,6 @@ pub(crate) struct SavedProgramResume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) owner_uid: Option<u32>,
     pub(crate) reported_unix_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_id: Option<ProviderId>,
 }
 
 impl SavedProgramResume {
@@ -113,7 +110,6 @@ impl SavedProgramResume {
             program,
             cwd,
             reported_unix_secs: self.reported_unix_secs,
-            provider_id: self.provider_id.as_ref().map(|id| id.as_str().to_owned()),
             arg_count: u32::try_from(self.argv.len()).unwrap_or(u32::MAX),
             osc_7577: true,
         }
@@ -790,7 +786,6 @@ mod tests {
             cwd_required: true,
             owner_uid: None,
             reported_unix_secs: 1_795_543_200,
-            provider_id: None,
         }
     }
 

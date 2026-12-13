@@ -30,7 +30,6 @@
     "storage.private",
     "service.provide",
     "action.launch_pane",
-    "action.restore_session",
     "ui.commands"
   ],
   "contributions": {

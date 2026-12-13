@@ -75,7 +75,7 @@ impl DeckView {
         let resolved_provider = self
             .session
             .ai_agents
-            .provider_display_name(run.provider_id.as_deref(), run.provider);
+            .provider_display_name(run.provider_id.as_deref());
         let mut menu = column()
             .id("agent-actions")
             .p(px(16.))

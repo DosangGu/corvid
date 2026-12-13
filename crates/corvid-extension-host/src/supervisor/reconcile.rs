@@ -72,7 +72,7 @@ pub fn reconcile_registry_update(
     let mut grace_ids = handle.replace_registry(next_registry.clone());
     for id in changed_ids {
         if !grace_ids.contains(&id) && handle.is_connected(&id) {
-            let _ = handle.retire_plugin(&id, None);
+            let _ = handle.retire_plugin(&id);
             grace_ids.insert(id);
         }
     }

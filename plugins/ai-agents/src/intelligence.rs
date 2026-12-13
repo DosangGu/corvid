@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
     AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionReason, HostConnection, HostInfo,
     HubEvent, ProgramResumeSummary, TerminalInfo,
@@ -9,7 +8,7 @@ use corvid_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::providers::{ProviderCatalog, ResolvedResumeSpec};
+use crate::providers::{ProviderCatalog, ProviderId, ResolvedResumeSpec};
 use crate::sessions::{SavedSessionRecord, SavedSessionStore, sanitize_bounded_display};
 
 pub const TOPIC_AGENTS_UPDATED: &str = "agents.updated";
@@ -138,8 +137,6 @@ pub struct AgentSnapshot {
 pub struct ResolveProviderRequest {
     #[serde(default)]
     pub provider_id: Option<String>,
-    #[serde(default)]
-    pub wire_provider: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,22 +201,16 @@ fn decay(initial: f64, age: u64, half_life_minutes: u64) -> f64 {
     initial * 0.5_f64.powf(age as f64 / (half_life_minutes * MINUTE_MS) as f64)
 }
 
-/// Resolves canonical display metadata for a provider ID or legacy wire enum.
+/// Resolves canonical display metadata for a provider ID.
 pub fn resolve_provider_metadata(
     catalog: &ProviderCatalog,
     provider_id: Option<&str>,
-    wire_provider: Option<i32>,
 ) -> ResolvedProviderMetadata {
     let raw_id = provider_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| match wire_provider {
-            Some(1) => "claude".to_owned(),
-            Some(2) => "codex".to_owned(),
-            Some(3) => "antigravity".to_owned(),
-            _ => "terminal".to_owned(),
-        });
+        .unwrap_or_else(|| "terminal".to_owned());
 
     if let Some(resolved_id) = catalog.resolve_osc_app(&raw_id)
         && let Some(entry) = catalog.all().iter().find(|entry| entry.id == resolved_id)
@@ -297,15 +288,6 @@ const MAX_SESSION_TITLE_BYTES: usize = 256;
 const AGENT_SNAPSHOT_BUDGET_BYTES: usize = 60 * 1024;
 
 impl AgentStateEngine {
-    pub fn reset(&mut self) {
-        self.hosts.clear();
-        self.agents.clear();
-        self.attention.clear();
-        self.terminals.clear();
-        self.pinned.clear();
-        self.saved_sessions.clear_live_tracking();
-    }
-
     pub fn load_saved_sessions(&mut self, bytes: &[u8]) -> bool {
         self.saved_sessions.load_json_bytes(bytes)
     }
@@ -322,6 +304,7 @@ impl AgentStateEngine {
         self.saved_sessions.forget(host_id, pane_id)
     }
 
+    #[cfg(test)]
     pub fn apply_hub_events(&mut self, events: &[HubEvent]) -> bool {
         let catalog = ProviderCatalog::builtin();
         self.apply_hub_events_with_catalog(events, &catalog, now_unix_ms() / 1000)
@@ -629,8 +612,7 @@ impl AgentStateEngine {
                     },
                     now_unix_ms,
                 );
-                let provider_meta =
-                    resolve_provider_metadata(catalog, Some(&agent.provider_id), None);
+                let provider_meta = resolve_provider_metadata(catalog, Some(&agent.provider_id));
                 let urgent = agent.pending_requests.saturating_add(unseen_attention);
                 let recency = agent.last_observed_unix_ms.unwrap_or(0);
 
@@ -695,8 +677,7 @@ impl AgentStateEngine {
             .values()
             .filter(|att| !att.acknowledged)
             .map(|att| {
-                let provider_meta =
-                    resolve_provider_metadata(catalog, Some(&att.provider_id), None);
+                let provider_meta = resolve_provider_metadata(catalog, Some(&att.provider_id));
                 NormalizedAttention {
                     key: att.key.clone(),
                     reason: att.reason,
@@ -798,7 +779,7 @@ mod tests {
         let bytes = serde_json::to_vec(&snapshot).unwrap();
         assert!(bytes.len() <= AGENT_SNAPSHOT_BUDGET_BYTES);
     }
-    use corvid_core::agent::ProviderId;
+    use super::ProviderId;
     use corvid_plugin_sdk::AttentionKey;
 
     const NOW: u64 = 240 * MINUTE_MS;
@@ -998,7 +979,6 @@ mod tests {
                     program: "claude".into(),
                     cwd: Some("/work/repo".into()),
                     reported_unix_secs: 1_700_000_000,
-                    provider_id: Some("claude".into()),
                     arg_count: 2,
                     osc_7577: true,
                 }),
@@ -1022,7 +1002,6 @@ mod tests {
                     program: "codex".into(),
                     cwd: None,
                     reported_unix_secs: 1_700_000_001,
-                    provider_id: Some("codex".into()),
                     arg_count: 1,
                     osc_7577: true,
                 }),
@@ -1097,7 +1076,6 @@ mod tests {
                     program: "claude".into(),
                     cwd: Some("/work/7577".into()),
                     reported_unix_secs: 1_700_000_100,
-                    provider_id: Some("claude".into()),
                     arg_count: 2,
                     osc_7577: true,
                 }),
@@ -1215,11 +1193,10 @@ mod tests {
             "NotFound"
         );
 
-        // Simulated daemon restart / Hub reconnect: reset + new epoch + empty terminals preserves SavedSession.
+        // Simulated daemon restart / Hub reconnect: new epoch with empty terminals preserves SavedSession.
         let persisted = engine.take_saved_sessions_if_dirty().unwrap();
         let mut rebooted = AgentStateEngine::default();
         assert!(rebooted.load_saved_sessions(&persisted));
-        rebooted.reset();
         rebooted.apply_hub_events_with_catalog(
             &[HubEvent::HostStateChanged(HostInfo {
                 host_id: host,

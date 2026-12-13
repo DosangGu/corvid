@@ -1246,7 +1246,9 @@ fn handles_rate_limited_bell_da2_and_xtversion_queries() {
 #[test]
 fn suppresses_kitty_unicode_placeholder_glyphs() {
     let mut terminal = terminal(20, 4);
-    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+        .unwrap();
     terminal
         .resize_with_cell_size(Viewport::new(20, 4).unwrap(), 8, 16)
         .unwrap();
@@ -1272,7 +1274,9 @@ fn suppresses_kitty_unicode_placeholder_glyphs() {
 #[test]
 fn supports_kitty_graphics_queries_placements_png_encoding_and_cell_size() {
     let mut terminal = terminal(20, 6);
-    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+        .unwrap();
     let replies = terminal
         .resize_with_cell_size(Viewport::new(20, 6).unwrap(), 8, 16)
         .unwrap();
@@ -1565,7 +1569,9 @@ fn coalesces_yazi_kgp_old_tiled_placements() {
     use base64::Engine as _;
 
     let mut terminal = terminal(60, 30);
-    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+        .unwrap();
     terminal
         .resize_with_cell_size(Viewport::new(60, 30).unwrap(), 8, 16)
         .unwrap();
@@ -1629,7 +1635,9 @@ fn coalesces_partial_edge_tiles_and_preserves_gaps() {
     use base64::Engine as _;
 
     let mut terminal = terminal(20, 10);
-    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+        .unwrap();
     terminal
         .resize_with_cell_size(Viewport::new(20, 10).unwrap(), 8, 16)
         .unwrap();
@@ -1679,7 +1687,9 @@ fn coalesces_occluded_tiled_image_into_minimal_rects() {
     use base64::Engine as _;
 
     let mut terminal = terminal(20, 10);
-    terminal.set_kitty_graphics_enabled(true).unwrap();
+    terminal
+        .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+        .unwrap();
     terminal
         .resize_with_cell_size(Viewport::new(20, 10).unwrap(), 8, 16)
         .unwrap();
@@ -1755,7 +1765,9 @@ fn coalesces_virtual_unicode_placeholder_strips_for_non_divisible_and_centered_i
         rows: usize,
     ) -> Vec<corvid_protocol::wire::TerminalImagePlacement> {
         let mut terminal = terminal(cols as u16 + 4, rows as u16 + 2);
-        terminal.set_kitty_graphics_enabled(true).unwrap();
+        terminal
+            .set_kitty_graphics_policy(KittyGraphicsPolicy::remote())
+            .unwrap();
         terminal
             .resize_with_cell_size(
                 Viewport::new(cols as u16 + 4, rows as u16 + 2).unwrap(),

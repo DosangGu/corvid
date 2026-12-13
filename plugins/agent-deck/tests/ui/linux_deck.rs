@@ -145,13 +145,9 @@ impl MockExtensionHarness {
                             let _ = synced_tx.send(true);
                         }
                         "resolve_provider" => {
-                            let req: ResolveProviderRequest = serde_json::from_slice(
-                                &call.payload_json,
-                            )
-                            .unwrap_or(ResolveProviderRequest {
-                                provider_id: None,
-                                wire_provider: None,
-                            });
+                            let req: ResolveProviderRequest =
+                                serde_json::from_slice(&call.payload_json)
+                                    .unwrap_or(ResolveProviderRequest { provider_id: None });
                             let id = req.provider_id.unwrap_or_else(|| "terminal".into());
                             let display_name = match id.as_str() {
                                 "codex" => "Codex",
@@ -184,7 +180,7 @@ impl MockExtensionHarness {
                             );
                         }
                     },
-                    HostEvent::Retire { .. } => break,
+                    HostEvent::Retire => break,
                     _ => {}
                 }
             }
@@ -229,7 +225,7 @@ impl MockExtensionHarness {
 
 impl Drop for MockExtensionHarness {
     fn drop(&mut self) {
-        let _ = self.ext_handle.retire_plugin("corvid.ai-agents", None);
+        let _ = self.ext_handle.retire_plugin("corvid.ai-agents");
         if let Some(thread) = self.ai_thread.take() {
             let _ = thread.join();
         }

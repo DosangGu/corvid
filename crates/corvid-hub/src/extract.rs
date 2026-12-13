@@ -52,7 +52,6 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 workspace_id: loc.workspace_id,
                 tab_id: loc.tab_id,
                 pane_id: loc.pane_id,
-                provider: projected_agent.summary.provider,
                 provider_id: projected_agent.summary.provider_id,
                 badge: projected_agent.summary.badge,
                 pending_requests: projected_agent.summary.pending_requests,
@@ -95,7 +94,6 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 key,
                 reason: alert.reason,
                 created_unix_ms: alert.created_unix_ms,
-                provider: alert.provider,
                 provider_id: alert.provider_id,
                 session_title: alert.session_title,
                 acknowledged: false,
@@ -159,10 +157,10 @@ mod tests {
     use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
     use corvid_protocol::wire::{
         AgentActivity, AgentBadge, AgentCollection, AgentInfo, AgentLifecycle, AgentProcessState,
-        AgentProvider, AgentState, AttentionReason, AttentionState, EvidenceConfidence,
-        EvidenceSource, EvidenceState, LayoutNodeState, ProgramPhase, ProgramStatus, SnapshotBegin,
-        SnapshotChunk, SnapshotEnd, SnapshotEntity, TabState, TerminalState, ViewSelection,
-        WatchReady, WorkspaceState,
+        AgentState, AttentionReason, AttentionState, EvidenceConfidence, EvidenceSource,
+        EvidenceState, LayoutNodeState, ProgramPhase, ProgramStatus, SnapshotBegin, SnapshotChunk,
+        SnapshotEnd, SnapshotEntity, TabState, TerminalState, ViewSelection, WatchReady,
+        WorkspaceState,
     };
     use corvid_protocol::{PeerRole, accept_hello, hello};
 
@@ -240,7 +238,6 @@ mod tests {
                         agent_run_id: run_id.to_string(),
                         terminal_id: term_id.to_string(),
                         location: Some(location),
-                        provider: AgentProvider::Terminal as i32,
                         provider_id: Some("aider".into()),
                         process: AgentProcessState::Running as i32,
                         badge: AgentBadge::Working as i32,

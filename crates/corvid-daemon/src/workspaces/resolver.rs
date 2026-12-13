@@ -666,7 +666,7 @@ mod title_tests {
             Destination::CreateTab(String::new(), Some(launch)),
             None,
         ) else {
-            panic!("expected resolved launch for new agent_provider_id tab");
+            panic!("expected resolved launch for new tab");
         };
 
         let tab = layout.workspaces[0]

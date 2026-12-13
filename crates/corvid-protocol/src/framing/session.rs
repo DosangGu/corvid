@@ -270,7 +270,6 @@ impl Session {
             | (
                 PeerRole::Extension,
                 Body::RegisterPlugin(_)
-                | Body::OpenPluginSurface(_)
                 | Body::RetirePlugin(_)
                 | Body::UpsertToolbarItem(_)
                 | Body::RemoveToolbarItem(_)

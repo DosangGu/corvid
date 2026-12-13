@@ -7,7 +7,7 @@ Corvid supports out-of-process plugins that extend Desktop with toolbar items, S
 Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
 
 1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
-2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `OpenPluginSurface` / `RetirePlugin`, and request `FocusDesktopTarget` or `RequestSessionRestore`.
+2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `RetirePlugin`, and request `FocusDesktopTarget` or `RequestSessionRestore`.
 
 Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 

@@ -9,9 +9,9 @@ use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentLifecycle, AgentProcessState,
-    AgentProvider, AgentResponse, AgentState, AttentionReason, ClientState, EntityKind,
-    EvidenceConfidence, EvidenceSource, EvidenceState, HistoricalRun, LayoutNodeState,
-    SnapshotEntity, SplitAxis, TuiInputMode, ViewSelection, WorkspaceState,
+    AgentResponse, AgentState, AttentionReason, ClientState, EntityKind, EvidenceConfidence,
+    EvidenceSource, EvidenceState, HistoricalRun, LayoutNodeState, SnapshotEntity, SplitAxis,
+    TuiInputMode, ViewSelection, WorkspaceState,
 };
 
 type Result<T> = std::result::Result<T, ProtocolFault>;
@@ -67,8 +67,7 @@ pub(super) fn historical_run(record: &HistoricalRun, current_epoch: &str) -> Res
     )?;
     let ended = record.last_lifecycle == AgentLifecycle::Ended as i32;
     require(
-        known_state::<AgentProvider>(record.provider)
-            && known_state::<AgentLifecycle>(record.last_lifecycle)
+        known_state::<AgentLifecycle>(record.last_lifecycle)
             && known_state::<AgentProcessState>(record.last_process)
             && known_state::<AgentActivity>(record.last_activity)
             && matches!(AgentEndReason::try_from(record.last_end_reason), Ok(value) if ended == (value != AgentEndReason::Unspecified))
@@ -163,8 +162,7 @@ fn agent_state(entries: &Entries, agent: &AgentState) -> Result<()> {
         .ok_or_else(|| resync("missing agent summary"))?;
     require(valid_id(&summary.terminal_id), "invalid agent terminal ID")?;
     require(
-        known_state::<AgentProvider>(summary.provider)
-            && known_state::<AgentBadge>(summary.badge)
+        known_state::<AgentBadge>(summary.badge)
             && known_state::<AgentCollection>(summary.collection)
             && known_state::<AgentProcessState>(summary.process)
             && AgentEndReason::try_from(summary.end_reason).is_ok()
@@ -343,7 +341,6 @@ fn valid_program_resume_info(info: &crate::wire::ProgramResumeInfo) -> bool {
     !info.program.is_empty()
         && valid_display(&info.program)
         && info.cwd.as_deref().is_none_or(valid_display)
-        && info.provider_id.as_deref().is_none_or(valid_provider_id)
         && info.arg_count <= 64
 }
 

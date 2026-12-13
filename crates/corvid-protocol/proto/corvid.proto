@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 20, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145;
-  reserved "focus_agent", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed";
+  reserved 20, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145, 242, 243;
+  reserved "focus_agent", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed", "open_plugin_surface", "plugin_surface_opened";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -100,8 +100,6 @@ message Envelope {
     // Extension host (tags 240..=279)
     RegisterPlugin register_plugin = 240;
     PluginRegistered plugin_registered = 241;
-    OpenPluginSurface open_plugin_surface = 242;
-    PluginSurfaceOpened plugin_surface_opened = 243;
     RetirePlugin retire_plugin = 244;
     PluginRetired plugin_retired = 245;
     UpsertToolbarItem upsert_toolbar_item = 246;
@@ -356,13 +354,12 @@ message SnapshotChunk {
 }
 
 message HistoricalRun {
-  reserved 7, 13, 15;
-  reserved "parent_run_id", "requests", "last_exit_code";
+  reserved 5, 7, 13, 15;
+  reserved "provider", "parent_run_id", "requests", "last_exit_code";
   string server_epoch = 1;
   string agent_run_id = 2;
   string terminal_id = 3;
   ViewSelection last_location = 4;
-  AgentProvider provider = 5;
   optional string provider_session_id = 6;
   AgentLifecycle last_lifecycle = 8;
   AgentProcessState last_process = 9;
@@ -466,10 +463,11 @@ message TerminalState {
 // Sanitized summary of an authenticated OSC 7577 program resume hint or
 // verified saved provider session. Never includes OSC7577_TOKEN or raw argv secrets.
 message ProgramResumeInfo {
+  reserved 4;
+  reserved "provider_id";
   string program = 1;
   optional string cwd = 2;
   uint64 reported_unix_secs = 3;
-  optional string provider_id = 4;
   uint32 arg_count = 5;
   bool osc_7577 = 6;
 }
@@ -607,14 +605,6 @@ enum AttentionReason {
   ATTENTION_REASON_FAILURE = 3;
 }
 
-enum AgentProvider {
-  AGENT_PROVIDER_UNSPECIFIED = 0;
-  AGENT_PROVIDER_CLAUDE = 1;
-  AGENT_PROVIDER_CODEX = 2;
-  AGENT_PROVIDER_ANTIGRAVITY = 3;
-  AGENT_PROVIDER_TERMINAL = 4;
-}
-
 enum AgentProcessState {
   reserved 3;
   reserved "AGENT_PROCESS_STATE_UNKNOWN";
@@ -636,12 +626,11 @@ enum AgentBadge {
 }
 
 message AgentInfo {
-  reserved 6, 8, 14, 15, 18, 19, 20, 21, 22, 23, 24, 25;
-  reserved "process_identity", "exit_code", "unverified_requests", "resolved_requests", "qualified_provider_version", "cancelled_requests", "adapter", "parent_run_id", "actor_id", "child_coverage_gap", "prompt_observation", "prompt_observed_unix_ms";
+  reserved 4, 6, 8, 14, 15, 18, 19, 20, 21, 22, 23, 24, 25;
+  reserved "provider", "process_identity", "exit_code", "unverified_requests", "resolved_requests", "qualified_provider_version", "cancelled_requests", "adapter", "parent_run_id", "actor_id", "child_coverage_gap", "prompt_observation", "prompt_observed_unix_ms";
   string agent_run_id = 1;
   string terminal_id = 2;
   ViewSelection location = 3;
-  AgentProvider provider = 4;
   AgentProcessState process = 5;
   uint64 process_observed_unix_ms = 7;
   AgentBadge badge = 9;
@@ -1164,12 +1153,13 @@ message HubAgentKey {
 }
 
 message HubAgentRecord {
+  reserved 6;
+  reserved "provider";
   HubAgentKey key = 1;
   string terminal_id = 2;
   string workspace_id = 3;
   string tab_id = 4;
   string pane_id = 5;
-  AgentProvider provider = 6;
   optional string provider_id = 7;
   AgentBadge badge = 8;
   uint32 pending_requests = 9;
@@ -1210,10 +1200,11 @@ message HubAttentionKey {
 }
 
 message HubAttentionRecord {
+  reserved 4;
+  reserved "provider";
   HubAttentionKey key = 1;
   AttentionReason reason = 2;
   uint64 created_unix_ms = 3;
-  AgentProvider provider = 4;
   optional string provider_id = 5;
   optional string session_title = 6;
   bool acknowledged = 7;
@@ -1291,18 +1282,10 @@ message PluginRegistered {
   repeated string granted_permissions = 2;
 }
 
-message OpenPluginSurface {
-  string plugin_id = 1;
-  optional string host_id = 2;
-  optional string controller_id = 3;
-  bool register_desktop = 4;
-}
-
-message PluginSurfaceOpened {}
-
 message RetirePlugin {
+  reserved 2;
+  reserved "controller_id";
   string plugin_id = 1;
-  optional string controller_id = 2;
 }
 
 message PluginRetired {}
@@ -1394,10 +1377,11 @@ message ServiceProviderChanged {
 }
 
 message PluginLauncherItem {
+  reserved 4;
+  reserved "provider_id";
   string id = 1;
   string label = 2;
   optional string detail = 3;
-  string provider_id = 4;
   repeated string argv = 5;
 }
 

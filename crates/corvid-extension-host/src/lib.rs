@@ -12,7 +12,6 @@ pub use catalog::{
     current_plugin_target, download_and_verify_release, ensure_first_party_github_repo,
     ensure_first_party_registry_url, fetch_github_release, fetch_registry,
     is_first_party_github_owner, parse_github_repo, search_github_plugins, select_release_asset,
-    validate_github_repo,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use corvid_sandbox::{SandboxEnforceMode, SandboxStatus};
@@ -21,8 +20,8 @@ pub use discovery::{
     primary_user_plugins_dir, resolve_entrypoint,
 };
 pub use env::{
-    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR,
-    ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
+    ENV_EXTENSION_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR, ENV_PLUGIN_ID,
+    ENV_PLUGIN_VERSION,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use host::{
