@@ -18,7 +18,6 @@ ui-tests = []
 [dependencies]
 compio.workspace = true
 corvid-async.workspace = true
-async-process.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 corvid-ai-agents.workspace = true
@@ -30,6 +29,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-process.workspace = true
 image = { workspace = true, features = ["png"] }
 gpui = { workspace = true }
 gpui_platform = { workspace = true, features = ["x11"] }

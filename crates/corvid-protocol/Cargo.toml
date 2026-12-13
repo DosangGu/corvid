@@ -52,6 +52,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow.workspace = true
+compio = { workspace = true, features = ["net"] }
 corvid-async.workspace = true
 tempfile.workspace = true
 
