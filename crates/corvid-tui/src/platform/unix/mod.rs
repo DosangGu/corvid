@@ -222,16 +222,8 @@ fn print_terminal(terminal: &TerminalState) {
             ProgramPhase::Unspecified => "Unspecified",
         }
     });
-    print!(
+    println!(
         "{} pane={pane} workspace={workspace} tab={tab} app={app} phase={phase} response_pending={}",
         terminal.terminal_id, terminal.response_pending,
     );
-    if let Some(session) = terminal
-        .program_status
-        .as_ref()
-        .and_then(|status| status.session_id.as_deref())
-    {
-        print!(" session={session}");
-    }
-    println!();
 }

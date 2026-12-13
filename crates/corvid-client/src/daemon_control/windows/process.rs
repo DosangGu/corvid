@@ -21,7 +21,7 @@ pub(super) struct DaemonProcess(OwnedHandle);
 impl DaemonProcess {
     pub(super) async fn open(runtime: &Path) -> Result<Self> {
         let pipe = corvid_protocol::windows::DaemonPipe::Control
-            .connect(runtime)
+            .connect_compio(runtime)
             .await?;
         let mut pid = 0;
         // The private pipe stays open while its server identity is queried.

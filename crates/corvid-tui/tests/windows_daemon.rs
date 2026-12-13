@@ -1039,10 +1039,10 @@ async fn ensure_daemon_waits_for_the_instance_when_the_control_pipe_is_busy() ->
     let state = fixture.path().join("state");
     let directory = StateDirectory::create_all(&runtime)?;
     let instance = directory.lock_instance()?;
-    let listener = DaemonPipe::Control.bind(&directory)?;
+    let listener = DaemonPipe::Control.bind_compio(&directory)?;
     // Reserve the only listener without accepting it, as a daemon can do while
     // loading its state before it starts serving requests.
-    let peer = DaemonPipe::Control.connect(&runtime).await?;
+    let peer = DaemonPipe::Control.connect_compio(&runtime).await?;
 
     let release_instance = async move {
         corvid_async::time::timeout(WAIT, async {
@@ -1093,7 +1093,7 @@ struct BackgroundDaemon(OwnedHandle);
 
 impl BackgroundDaemon {
     async fn open(runtime: &Path) -> Result<Self> {
-        let pipe = DaemonPipe::Control.connect(runtime).await?;
+        let pipe = DaemonPipe::Control.connect_compio(runtime).await?;
         let mut pid = 0;
         // The connected private pipe remains live while Windows reads its server PID.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
