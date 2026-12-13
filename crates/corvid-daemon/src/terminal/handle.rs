@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::Result;
 use corvid_async::{mpsc, oneshot, watch};
@@ -172,6 +172,11 @@ pub(crate) struct TerminalHandle {
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
+    phase: Arc<AtomicU8>,
+}
+
+pub(crate) fn worker_phase_name(code: u8) -> &'static str {
+    super::worker::phase_name(code)
 }
 
 impl TerminalHandle {
@@ -213,9 +218,11 @@ impl TerminalHandle {
         let live = Arc::new(AtomicBool::new(false));
         let viewing = Arc::new(AtomicBool::new(false));
         let (screen_version, _) = watch::channel(0u64);
+        let phase = Arc::new(AtomicU8::new(super::worker::PHASE_INIT));
         let worker_live = Arc::clone(&live);
         let worker_viewing = Arc::clone(&viewing);
         let worker_version = screen_version.clone();
+        let worker_phase = Arc::clone(&phase);
         let worker = crate::runtime::executor::spawn_worker(move || {
             super::worker::run_worker(
                 scope,
@@ -224,6 +231,7 @@ impl TerminalHandle {
                 worker_live,
                 worker_viewing,
                 worker_version,
+                worker_phase,
             );
         });
         (
@@ -232,9 +240,19 @@ impl TerminalHandle {
                 live,
                 viewing,
                 screen_version,
+                phase,
             },
             worker,
         )
+    }
+
+    pub(crate) fn worker_phase(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.phase)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_phase_name(&self) -> &'static str {
+        worker_phase_name(self.phase.load(Ordering::Relaxed))
     }
     pub(crate) fn has_live_terminal(&self) -> bool {
         self.live.load(Ordering::Acquire)
@@ -316,7 +334,17 @@ impl TerminalHandle {
         self.commands
             .try_send(Command::Restart(cwd, send))
             .map_err(|_| overloaded())?;
-        timeout_reply(receive).await
+        let result = timeout_reply(receive).await;
+        #[cfg(test)]
+        if let Err(ref fault) = result
+            && fault.code == "Timeout"
+        {
+            eprintln!(
+                "TerminalHandle::restart timed out at worker phase: {}",
+                self.worker_phase_name()
+            );
+        }
+        result
     }
 
     pub(crate) async fn fence(&self, route: InputRoute) -> Reply<bool> {
