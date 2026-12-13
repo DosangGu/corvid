@@ -235,11 +235,6 @@ impl PluginsView {
                 )
             })
             .collect();
-        let sandbox_statuses = if self.state.target == PluginTargetHost::Local {
-            self.windows.sandbox_statuses()
-        } else {
-            HashMap::new()
-        };
 
         panel.children(self.state.installed.iter().map(|record| {
             let plugin_id = record.id.clone();
@@ -259,14 +254,6 @@ impl PluginsView {
             } else {
                 None
             };
-            let sandbox_badge = sandbox_statuses.get(&record.id).map(|status| {
-                let text_color = match status.mode {
-                    corvid_extension_host::SandboxEnforceMode::Enforced => theme.accent,
-                    corvid_extension_host::SandboxEnforceMode::Degraded
-                    | corvid_extension_host::SandboxEnforceMode::Unsupported => theme.attention,
-                };
-                (sanitize_display(&status.badge_label()), text_color)
-            });
 
             let scope_label = format_scope(&record.scope);
             let perms = if record.permissions.is_empty() {
@@ -313,13 +300,6 @@ impl PluginsView {
                                         label,
                                         theme.active_surface,
                                         theme.muted,
-                                    ))
-                                })
-                                .when_some(sandbox_badge, |row, (label, text_color)| {
-                                    row.child(pill_badge(
-                                        label,
-                                        theme.active_surface,
-                                        text_color,
                                     ))
                                 }),
                         )
@@ -744,7 +724,7 @@ mod tests {
                 "scope": ["remote"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "sample" },
-                "permissions": ["read.terminals", "ui.toolbar"]
+                "permissions": ["read.terminals", "ui.commands"]
             }"#,
         )
         .unwrap();
@@ -760,7 +740,7 @@ mod tests {
         let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
         assert!(text.contains("Target host: Local"));
         assert!(text.contains("DosangGu/sample (v1.0.0)"));
-        assert!(text.contains("read.terminals, ui.toolbar"));
+        assert!(text.contains("read.terminals, ui.commands"));
         assert!(text.contains(&"a".repeat(64)));
         let _ = PluginPermission::ReadTerminals;
     }

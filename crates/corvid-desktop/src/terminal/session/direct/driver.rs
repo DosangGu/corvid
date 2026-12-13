@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::super::driver::{DriverCapabilities, DriverExit, DriverSink, SessionDriver};
 use super::super::model::{AttachTarget, Destination, Grid, Inventory};
-use super::super::state::{Action, Shared, Snapshot};
+use super::super::state::{Action, Shared, Snapshot, ViewChange};
 use super::layout::{DirectLayout, DirectTab, reorder_tabs};
 use super::pty::{DirectPane, PtyEvent};
 
@@ -338,6 +338,15 @@ impl DirectWorkspace {
     }
 
     fn publish_view(&self, shared: &Arc<Shared>, active_screen_ready: bool) {
+        self.publish_view_releasing(shared, active_screen_ready, None);
+    }
+
+    fn publish_view_releasing(
+        &self,
+        shared: &Arc<Shared>,
+        active_screen_ready: bool,
+        release: Option<ViewChange>,
+    ) {
         let inventory = self.inventory();
         let selected = self.selected.clone();
         let active = self.active_pane();
@@ -377,7 +386,7 @@ impl DirectWorkspace {
             .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
 
-        shared.publish_view(move |state: &mut Snapshot| {
+        shared.publish_view_releasing(release, move |state: &mut Snapshot| {
             let ui = Arc::make_mut(&mut state.ui);
             ui.direct_mode = true;
             ui.connected = true;
@@ -705,7 +714,7 @@ async fn run(
             },
             action = actions.recv() => match action {
                 Some(action) => {
-                    let (action, _reservation) = match action {
+                    let (action, mut reservation) = match action {
                         Action::Change {
                             action,
                             view_epoch,
@@ -737,9 +746,11 @@ async fn run(
                         }
                         Action::Create(target, _) => {
                             if let Err(error) = workspace.create(target) {
-                                shared.update_ui(move |ui| ui.message = format!("{error:#}"));
+                                shared.update_ui_releasing(reservation.take(), move |ui| {
+                                    ui.message = format!("{error:#}");
+                                });
                             } else {
-                                workspace.publish_view(shared, true);
+                                workspace.publish_view_releasing(shared, true, reservation.take());
                                 next_animation_due =
                                     refresh_active_animation(&mut workspace, anim_epoch);
                             }
@@ -761,7 +772,11 @@ async fn run(
                                     if let Err(error) = workspace.resize_active(workspace.grid) {
                                         eprintln!("corvid: direct pane resize failed: {error:#}");
                                     }
-                                    workspace.publish_view(shared, true);
+                                    workspace.publish_view_releasing(
+                                        shared,
+                                        true,
+                                        reservation.take(),
+                                    );
                                     next_animation_due =
                                         refresh_active_animation(&mut workspace, anim_epoch);
                                 }
@@ -815,11 +830,15 @@ async fn run(
                                     eprintln!("corvid: direct pane resize failed: {error:#}");
                                 }
                                 sink.evict_panes(&removed);
-                                workspace.publish_view(shared, true);
+                                workspace.publish_view_releasing(shared, true, reservation.take());
                                 next_animation_due =
                                     refresh_active_animation(&mut workspace, anim_epoch);
                             } else if !removed.is_empty() {
-                                shared.update_inventory(workspace.inventory(), removed);
+                                shared.update_inventory_releasing(
+                                    workspace.inventory(),
+                                    removed,
+                                    reservation.take(),
+                                );
                             }
                         }
                         Action::ReadHistory(read) => {

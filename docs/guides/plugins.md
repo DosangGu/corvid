@@ -1,13 +1,13 @@
 # Corvid Plugins & `corvid-plugin-sdk`
 
-Corvid supports out-of-process plugins that extend Desktop with toolbar items, Settings entries, command palette actions, and independent surface windows while keeping `corvidd` as the sole authority over PTYs, terminal state, and input leases.
+Corvid supports out-of-process plugins that extend Desktop with Settings entries, command palette actions, and independent surface windows while keeping `corvidd` as the sole authority over PTYs, terminal state, and input leases.
 
 ## Security Boundary
 
 Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
 
 1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
-2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, contribute Tier 1 Desktop toolbar items, receive `InvokePluginAction` / `RetirePlugin`, and request `FocusDesktopTarget` or `RequestSessionRestore`.
+2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, receive `InvokePluginAction` / `RetirePlugin`, and request `FocusDesktopTarget` or `RequestSessionRestore`.
 
 Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
@@ -30,11 +30,11 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
     "windows": "needs-input-badge.exe",
     "args": []
   },
-  "permissions": ["read.terminals", "read.attention", "ui.toolbar"]
+  "permissions": ["read.terminals", "read.attention", "ui.commands"]
 }
 ```
 
-- `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on toolbar/settings/command activation).
+- `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on settings/command activation).
 - Optional `"scope"` supports `["local"]`, `["remote"]`, or `["local", "remote"]` to indicate whether the plugin is intended for local Desktop hosts, remote SSH/WSL daemon hosts, or both.
 - Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
 - High-trust permissions such as `read.workspace_files`, `read.workspace_git`, `scm.pr.read`, `scm.pr.write`, and `net.http` are authorized when the user installs or enables the plugin; `scm.pr.write` lets an enabled plugin execute `gh pr comment` when `ScmPrQueryRequest.confirmed` is set as a plugin-side safety latch (no per-call host confirmation popup is shown).
@@ -81,7 +81,6 @@ Plugins access Hub queries and event streams through `ExtensionHost` RPCs (`Exte
 
 - `HostClient::connect_from_env(&[...])`
 - `HubClient::connect_default("my-plugin")`
-- See `crates/corvid-plugin-sdk/examples/needs_input_badge.rs` for a complete example.
 
 ## Language-Agnostic CLI Bridge (`corvid hub`)
 

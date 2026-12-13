@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 20, 21, 22, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145, 204, 205, 208, 242, 243;
-  reserved "focus_agent", "list_agents", "agent_list", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "focus_view_agent", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed", "list_hub_agents", "hub_agent_list", "hub_focus_agent", "open_plugin_surface", "plugin_surface_opened";
+  reserved 20, 21, 22, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145, 204, 205, 208, 242, 243, 246, 247;
+  reserved "focus_agent", "list_agents", "agent_list", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "focus_view_agent", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed", "list_hub_agents", "hub_agent_list", "hub_focus_agent", "open_plugin_surface", "plugin_surface_opened", "upsert_toolbar_item", "remove_toolbar_item";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -98,8 +98,6 @@ message Envelope {
     PluginRegistered plugin_registered = 241;
     RetirePlugin retire_plugin = 244;
     PluginRetired plugin_retired = 245;
-    UpsertToolbarItem upsert_toolbar_item = 246;
-    RemoveToolbarItem remove_toolbar_item = 247;
     InvokePluginAction invoke_plugin_action = 248;
     FocusDesktopTarget focus_desktop_target = 249;
 
@@ -1132,20 +1130,6 @@ message RetirePlugin {
 }
 
 message PluginRetired {}
-
-message UpsertToolbarItem {
-  string plugin_id = 1;
-  string item_id = 2;
-  string label = 3;
-  uint32 badge_count = 4;
-  bool highlighted = 5;
-  string action_id = 6;
-}
-
-message RemoveToolbarItem {
-  string plugin_id = 1;
-  string item_id = 2;
-}
 
 message InvokePluginAction {
   string plugin_id = 1;

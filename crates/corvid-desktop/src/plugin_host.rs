@@ -298,21 +298,6 @@ impl DesktopWindows {
         ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref())
     }
 
-    pub fn sandbox_statuses(&self) -> HashMap<String, corvid_extension_host::SandboxStatus> {
-        self.0
-            .plugins
-            .borrow()
-            .as_ref()
-            .map(|services| {
-                services
-                    .supervisor
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .sandbox_statuses()
-            })
-            .unwrap_or_default()
-    }
-
     pub fn invoke_external_plugin_action(
         &self,
         window_id: WindowId,
@@ -386,37 +371,6 @@ impl DesktopWindows {
 
     fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
         match event {
-            ExtensionHostEvent::ToolbarUpserted(item) => {
-                let handles: Vec<_> = self
-                    .0
-                    .entries
-                    .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let item = item.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_toolbar_upsert(item, cx);
-                    });
-                }
-            }
-            ExtensionHostEvent::ToolbarRemoved { plugin_id, item_id } => {
-                let handles: Vec<_> = self
-                    .0
-                    .entries
-                    .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let plugin_id = plugin_id.clone();
-                    let item_id = item_id.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_toolbar_remove(&plugin_id, &item_id, cx);
-                    });
-                }
-            }
             ExtensionHostEvent::FocusRequested {
                 host_id,
                 remote_epoch,

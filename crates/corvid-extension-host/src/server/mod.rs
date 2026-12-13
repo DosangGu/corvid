@@ -23,7 +23,7 @@ use corvid_protocol::wire::{
 };
 use uuid::Uuid;
 
-use crate::host::{ExtensionRegistry, ToolbarItemState};
+use crate::host::ExtensionRegistry;
 use crate::permissions::PluginPermission;
 use crate::server::storage::PluginStorageStore;
 
@@ -74,11 +74,6 @@ pub enum ExtensionHostEvent {
     },
     PluginDisconnected {
         plugin_id: String,
-    },
-    ToolbarUpserted(ToolbarItemState),
-    ToolbarRemoved {
-        plugin_id: String,
-        item_id: String,
     },
     FocusRequested {
         plugin_id: String,

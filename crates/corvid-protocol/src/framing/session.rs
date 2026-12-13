@@ -271,8 +271,6 @@ impl Session {
                 PeerRole::Extension,
                 Body::RegisterPlugin(_)
                 | Body::RetirePlugin(_)
-                | Body::UpsertToolbarItem(_)
-                | Body::RemoveToolbarItem(_)
                 | Body::InvokePluginAction(_)
                 | Body::FocusDesktopTarget(_)
                 | Body::RegisterService(_)

@@ -10,7 +10,7 @@ use corvid_hub::{
 };
 use corvid_plugin_sdk::{
     AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection, HostEvent, HubClient,
-    HubEvent, HubTopic, PluginPermission, SdkError, TerminalTarget, ToolbarItem,
+    HubEvent, HubTopic, PluginPermission, SdkError, TerminalTarget,
 };
 use corvid_protocol::wire::ProgramResumeInfo;
 use uuid::Uuid;
@@ -218,7 +218,7 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
             "kind": ["ui-surface"],
             "min_corvid_version": "0.13.0",
             "entrypoint": { "unix": "full-bin" },
-            "permissions": ["read.terminals", "action.focus", "ui.toolbar", "ui.surface"]
+            "permissions": ["read.terminals", "action.focus", "ui.surface"]
         }"#,
     )
     .unwrap();
@@ -255,12 +255,12 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     });
     ready_rx.recv_blocking().unwrap();
 
-    // Minimal plugin lacks ui.toolbar & action.focus.
+    // Minimal plugin lacks action.focus.
     let (min_client, _min_events) = HostClient::connect(
         &runtime,
         "community.minimal",
         "0.1.0",
-        &[PluginPermission::ReadHosts, PluginPermission::UiToolbar],
+        &[PluginPermission::ReadHosts, PluginPermission::ActionFocus],
     )
     .unwrap();
     assert_eq!(
@@ -268,12 +268,11 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
         &[PluginPermission::ReadHosts]
     );
     assert!(matches!(
-        min_client.upsert_toolbar_item(ToolbarItem {
-            item_id: "btn".into(),
-            label: "Nope".into(),
-            badge_count: 0,
-            highlighted: false,
-            action_id: "act".into(),
+        min_client.focus_target(FocusTarget {
+            host_id,
+            remote_epoch: epoch,
+            terminal_id: Some(Uuid::new_v4()),
+            pane_id: None,
         }),
         Err(SdkError::PermissionDenied(_))
     ));
@@ -284,24 +283,10 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
         &runtime,
         "community.full",
         "0.1.0",
-        &[
-            PluginPermission::UiToolbar,
-            PluginPermission::ActionFocus,
-            PluginPermission::UiSurface,
-        ],
+        &[PluginPermission::ActionFocus, PluginPermission::UiSurface],
     )
     .unwrap();
-    assert_eq!(full_client.granted_permissions().len(), 3);
-
-    full_client
-        .upsert_toolbar_item(ToolbarItem {
-            item_id: "badge".into(),
-            label: "PRs · 2".into(),
-            badge_count: 2,
-            highlighted: true,
-            action_id: "open_prs".into(),
-        })
-        .unwrap();
+    assert_eq!(full_client.granted_permissions().len(), 2);
 
     let term_id = Uuid::new_v4();
     compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -326,26 +311,20 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
         })
     );
 
-    full_client.remove_toolbar_item("badge").unwrap();
-
-    // Drain server events to verify Upsert, FocusRequested, Remove were all observed.
-    let mut saw_upsert = false;
+    // Drain server events to verify FocusRequested was observed.
     let mut saw_focus = false;
-    let mut saw_remove = false;
     while let Ok(ev) = server_events.try_recv() {
-        match ev {
-            ExtensionHostEvent::ToolbarUpserted(item) if item.badge_count == 2 => saw_upsert = true,
+        if matches!(
+            ev,
             ExtensionHostEvent::FocusRequested {
                 terminal_id: Some(id),
                 ..
-            } if id == term_id => saw_focus = true,
-            ExtensionHostEvent::ToolbarRemoved { item_id, .. } if item_id == "badge" => {
-                saw_remove = true
-            }
-            _ => {}
+            } if id == term_id
+        ) {
+            saw_focus = true;
         }
     }
-    assert!(saw_upsert && saw_focus && saw_remove);
+    assert!(saw_focus);
 
     handle.retire_plugin("community.full").unwrap();
     assert_eq!(full_events.next(), Some(HostEvent::Retire));
@@ -519,7 +498,7 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
             "kind": ["background-service"],
             "min_corvid_version": "0.13.0",
             "entrypoint": { "unix": "hub-consumer" },
-            "permissions": ["read.hosts", "read.terminals", "ui.toolbar"]
+            "permissions": ["read.hosts", "read.terminals"]
         }"#,
     )
     .unwrap();
@@ -570,11 +549,7 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
         &ext_dir,
         "community.hub-consumer",
         "0.1.0",
-        &[
-            PluginPermission::ReadHosts,
-            PluginPermission::ReadTerminals,
-            PluginPermission::UiToolbar,
-        ],
+        &[PluginPermission::ReadHosts, PluginPermission::ReadTerminals],
     )
     .unwrap();
 
@@ -593,15 +568,8 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
     for i in 0..80 {
         let _ = ext_handle.invoke_or_queue_action("community.hub-consumer", format!("act-{i}"));
     }
-    client
-        .upsert_toolbar_item(ToolbarItem {
-            item_id: "badge".into(),
-            label: "Ok".into(),
-            badge_count: 1,
-            highlighted: false,
-            action_id: "open".into(),
-        })
-        .unwrap();
+    let hosts_after = client.list_hosts().unwrap();
+    assert_eq!(hosts_after.len(), 1);
 
     // Live Hub event arrives via HostEvent::HubEvents.
     let host_b = Uuid::new_v4();

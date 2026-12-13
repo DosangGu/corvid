@@ -49,7 +49,7 @@ impl ExtensionServerHandle {
         self.inner.lock().unwrap().registry.clone()
     }
 
-    pub fn replace_registry(&self, mut registry: ExtensionRegistry) -> HashSet<String> {
+    pub fn replace_registry(&self, registry: ExtensionRegistry) -> HashSet<String> {
         type RetireSender = async_channel::Sender<bool>;
         let (retire_txs, service_outbound, service_replies, retired_connected): (
             Vec<RetireSender>,
@@ -90,13 +90,6 @@ impl ExtensionServerHandle {
                 })
                 .cloned()
                 .collect();
-            let connected: HashSet<String> = inner
-                .peers
-                .iter()
-                .filter(|(id, peer)| !peer.tx.is_closed() && !retired_ids.contains(*id))
-                .map(|(id, _)| id.clone())
-                .collect();
-            registry.preserve_live_toolbar_items_from(&inner.registry, &connected);
             inner
                 .pending_actions
                 .retain(|plugin_id, _| registry.is_enabled(plugin_id));

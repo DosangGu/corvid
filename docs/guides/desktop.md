@@ -336,11 +336,10 @@ Ctrl-] then uppercase D in the TUI. This detaches other interactive clients
 currently viewing that session. Shells, agents, and clients viewing other
 workspaces continue running.
 
-Open **Agents** in the top bar (or **Settings → Agents → Open Agents**)
+Open **Agents** via **⋯ → Plugins…**, **Ctrl+] Commands**, or **Settings → Agents → Open Agents**
 to see the daemon's observed Codex and Claude Code activity, including
 **Working**, **Input needed**, and **Response observed**.
-The toolbar keeps the **Agents** label and includes an input-request count when
-needed. Activity lists, notification preferences, and card management stay in
+Activity lists, notification preferences, and card management stay in
 the separate Agents window. Open **Notifications** there to choose
 notification types, sound, and pauses. Click a live agent's key to open its pane
 in Desktop. See the

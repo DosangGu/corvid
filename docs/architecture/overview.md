@@ -53,7 +53,7 @@ agents through the TUI or GUI; those actions are outside the external focus oper
 | Working local terminal | Any terminal satisfying the advertised input/VT profile | Windows-to-Linux SSH is a client scenario, not Windows server support |
 | Automatic terminal selection | WezTerm, initially on local Windows, with explicit registration | Phase 3 qualification required; manual activation remains available |
 | Additional attached clients | One writer per pane; clients can edit different panes independently | Opening an occupied pane transfers its input ownership |
-| Desktop | `corvid-desktop` on Windows, Linux (X11 or XWayland), and macOS Apple Silicon, with daemon sessions, tabs, split panes, and plugin-hosted UI surfaces | Opens a local terminal by default. Remote writers use `corvid terminal-relay` over SSH. A separate control watch supplies layout and observed agent state; `corvid-extension-host` drives toolbar, settings, and command contributions |
+| Desktop | `corvid-desktop` on Windows, Linux (X11 or XWayland), and macOS Apple Silicon, with daemon sessions, tabs, split panes, and plugin-hosted UI surfaces | Opens a local terminal by default. Remote writers use `corvid terminal-relay` over SSH. A separate control watch supplies layout and observed agent state; `corvid-extension-host` drives settings and command contributions |
 | Extension Host & Bundled Plugins | `corvid-extension-host` + bundled `plugins/agent-deck/plugin.json` (`corvid.agent-deck`) | Discovers bundled and user manifests, enforces bounded permissions (never `pty.write`, `agent.approve`, or `terminal.spawn`), and decouples Desktop from `corvid-agent-deck` |
 | Agent Deck | `corvid-agent-deck` on Windows, Linux, and macOS Apple Silicon | Bundled `ui-surface` plugin (`corvid.agent-deck`); displays agent activity via `ai.agents.v1` and requests exact focus through Desktop via `corvid-extension-host` |
 | Multiple hosts | Host-qualified IDs and caches from the start | Validate one host first; cross-host operation is later |
@@ -380,8 +380,8 @@ terminal. The user can bring the selected terminal forward manually.
 See [companion and desktop setup](../guides/desktop.md).
 
 Agents is a built-in Desktop feature, implemented by Corvid Agent Deck in a
-separate window and process. It ships and updates with Desktop. The terminal
-toolbar provides a compact Agents entry point; Settings uses an Agents category.
+separate window and process. It ships and updates with Desktop. **Plugins…**,
+**Settings → Agents**, and **Ctrl+] Commands** provide access to the Agents window.
 Agent activity, notification preferences, and card management belong in the
 separate window. Its module/package boundary does not define a public plugin API.
 

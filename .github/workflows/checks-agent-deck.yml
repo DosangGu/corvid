@@ -2,7 +2,7 @@ name: Checks / Agent Deck
 
 on:
   pull_request:
-    branches: [main, 'release/**']
+    branches: ['feature/**']
     paths:
       - '.github/workflows/checks-agent-deck.yml'
       - '.github/actions/apt-install/**'

@@ -255,11 +255,11 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 | Change or trigger | Workflow and result |
 | --- | --- |
 | Any PR | **Checks / Basics** validates formatting, whitespace, and workspace version consistency. |
-| PR changes component or packaging inputs | Matching workflows run the [component or packaging checks](../contributing/ci-and-validation.md#pull-requests). |
-| PR to `main` or `release/**` updates `deploy/release-notes.md` | **Checks / Release** fails fast if a `main`-targeted PR's base commit already failed in **Release check**; otherwise it builds the five release targets and runs live runtime and installer tests. |
-| Manual **Run workflow** on **Checks / Release** | The same release qualification runs for the selected ref (and updates the **Release check** environment when run on `main`). |
-| Scheduled `main` check (4x daily) | **Checks / Release** runs if `main` has a new commit since the last **Release check** deployment and updates the **Release check** environment. |
-| Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release** (updating the **Release check** environment), then publishes the GitHub release and Cargo source packages to crates.io. |
+| PR to `feature/**` changes matching inputs | Matching lightweight workflows run the [component, packaging, advisory, WSL, or UI checks](../contributing/ci-and-validation.md#pull-requests). |
+| Non-documentation PR to `main` or `release/**` | **Checks / Release** builds all five release targets, runs full runtime/workspace/UI/installer qualification, and verifies Cargo source packages (alongside matching packaging, advisory, and WSL checks). |
+| Push to `main` updating lockfile, toolchain, or build configuration | **Checks / Release** warms release caches on `main` (skipped when `deploy/release-notes.md` changes to avoid overlapping with a release tag push). |
+| Manual **Run workflow** on **Checks / Release** | Full release qualification runs for the selected ref. |
+| Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release**, then publishes the GitHub release and Cargo source packages to crates.io. |
 
 Release qualification and publication share **Package Corvid**, which calls
 the native build workflow. Desktop packages bundle all five standalone daemon targets for SSH and WSL.

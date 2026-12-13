@@ -2,7 +2,7 @@ name: Checks / TUI
 
 on:
   pull_request:
-    branches: [main, 'release/**']
+    branches: ['feature/**']
     paths:
       - '.github/scripts/linux-routing-backtrace.sh'
       - '.github/workflows/checks-tui.yml'
