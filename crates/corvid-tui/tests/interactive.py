@@ -454,6 +454,8 @@ def verify_default_start(binary, directory):
             deadline = time.monotonic() + 5
             while all(terminal.process.poll() is None for terminal in sessions):
                 assert time.monotonic() < deadline, "both clients retained input ownership"
+                for terminal in sessions:
+                    terminal.read_output(0)
                 time.sleep(0.02)
             active, = [terminal for terminal in sessions if terminal.process.poll() is None]
             retired, = [terminal for terminal in sessions if terminal is not active]

@@ -520,12 +520,17 @@ mod tests {
         let tab_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
 
+        let (cwd_bytes, expected_cwd): (&[u8], &std::path::Path) = if cfg!(windows) {
+            (b"C:\\tmp", std::path::Path::new("C:\\tmp"))
+        } else {
+            (b"/tmp", std::path::Path::new("/tmp"))
+        };
         let generic_tab = CreateView {
             expected_view_revision: Some(2),
             target: Some(Target::TabLabel(String::new())),
             launch: Some(LaunchCommand {
                 argv: vec![b"claude".to_vec(), b"--resume".to_vec(), b"abc".to_vec()],
-                cwd: Some(b"/tmp".to_vec()),
+                cwd: Some(cwd_bytes.to_vec()),
             }),
         };
         assert!(matches!(
@@ -535,7 +540,7 @@ mod tests {
                     && launch.use_shell_env
                     && launch.argv
                         == vec![OsString::from("claude"), "--resume".into(), "abc".into()]
-                    && launch.cwd.as_deref() == Some(std::path::Path::new("/tmp"))
+                    && launch.cwd.as_deref() == Some(expected_cwd)
         ));
 
         let generic_split = CreateView {
