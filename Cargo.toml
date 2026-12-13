@@ -96,7 +96,7 @@ qwertty-term-input = "=0.4.0"
 resvg = { version = "=0.50.0", default-features = false }
 rustix = { version = "=1.1.6", features = ["fs"] }
 raw-window-handle = "=0.6.2"
-selectme = "=0.7.2"
+selectme = "=0.7.4"
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"

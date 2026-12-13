@@ -5695,18 +5695,18 @@ dependencies = [
 
 [[package]]
 name = "selectme"
-version = "0.7.2"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea811eae92f5e621577b59b130104c1b4b94b308ded1ebe3f41396ae638ed1d3"
+checksum = "81fec49d9fe32c0623fac20a2fe7e0a766d447f8a1a241a2d84ef8f25c4ac339"
 dependencies = [
  "selectme-macros",
 ]
 
 [[package]]
 name = "selectme-macros"
-version = "0.7.2"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a01b12ac0eec2b19162ccbe16d966bbe2b7373d9b8647c1a910dec5d2984407e"
+checksum = "4b76242421428d5e9d3d5c4a3409eb0df750e8c33c8974174c15c7ba653b29b7"
 
 [[package]]
 name = "self_cell"
