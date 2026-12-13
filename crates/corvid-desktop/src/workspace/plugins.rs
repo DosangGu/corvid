@@ -1,16 +1,6 @@
 use super::*;
 
 impl WorkspaceView {
-    pub(crate) fn apply_plugin_toolbar_upsert(
-        &mut self,
-        item: corvid_extension_host::ToolbarItemState,
-        cx: &mut Context<Self>,
-    ) {
-        if self.extensions.upsert_toolbar_item(item).is_ok() {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn apply_plugin_registry_reload(
         &mut self,
         registry: corvid_extension_host::ExtensionRegistry,
@@ -18,21 +8,6 @@ impl WorkspaceView {
     ) {
         self.extensions = registry;
         cx.notify();
-    }
-
-    pub(crate) fn apply_plugin_toolbar_remove(
-        &mut self,
-        plugin_id: &str,
-        item_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .extensions
-            .remove_toolbar_item(plugin_id, item_id)
-            .is_ok_and(|removed| removed)
-        {
-            cx.notify();
-        }
     }
 
     pub(crate) fn invoke_plugin_action(

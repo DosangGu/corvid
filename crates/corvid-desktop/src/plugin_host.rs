@@ -371,37 +371,6 @@ impl DesktopWindows {
 
     fn handle_extension_event(&self, event: ExtensionHostEvent, cx: &mut App) {
         match event {
-            ExtensionHostEvent::ToolbarUpserted(item) => {
-                let handles: Vec<_> = self
-                    .0
-                    .entries
-                    .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let item = item.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_toolbar_upsert(item, cx);
-                    });
-                }
-            }
-            ExtensionHostEvent::ToolbarRemoved { plugin_id, item_id } => {
-                let handles: Vec<_> = self
-                    .0
-                    .entries
-                    .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let plugin_id = plugin_id.clone();
-                    let item_id = item_id.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_toolbar_remove(&plugin_id, &item_id, cx);
-                    });
-                }
-            }
             ExtensionHostEvent::FocusRequested {
                 host_id,
                 remote_epoch,

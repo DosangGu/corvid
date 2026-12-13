@@ -17,11 +17,10 @@ use corvid_protocol::wire::{
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
     MAX_SERVICES_PER_PLUGIN, ProtocolFault, Session, valid_plugin_launcher, valid_service_id,
-    valid_service_method, valid_service_topic, valid_toolbar_item,
+    valid_service_method, valid_service_topic,
 };
 use uuid::Uuid;
 
-use crate::host::ToolbarItemState;
 use crate::permissions::PluginPermission;
 use crate::server::http_proxy::execute_http_proxy;
 
@@ -51,79 +50,6 @@ pub(super) async fn handle_rpc(
 ) -> Option<Body> {
     match body {
         Body::Ping(_) => Some(Body::Pong(Pong {})),
-        Body::UpsertToolbarItem(item) => {
-            if !granted.contains(&PluginPermission::UiToolbar) {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "session was not granted ui.toolbar permission",
-                    )
-                    .into_wire(),
-                ));
-            }
-            if item.plugin_id != plugin_id || !valid_toolbar_item(&item) {
-                return Some(Body::Error(
-                    ProtocolFault::new("InvalidArgument", "invalid toolbar item or plugin_id")
-                        .into_wire(),
-                ));
-            }
-            let state = ToolbarItemState {
-                plugin_id: item.plugin_id,
-                item_id: item.item_id,
-                label: item.label,
-                badge_count: item.badge_count,
-                highlighted: item.highlighted,
-                action_id: item.action_id,
-            };
-            let mut inner = handle.inner.lock().unwrap();
-            match inner.registry.upsert_toolbar_item(state.clone()) {
-                Ok(()) => {
-                    let _ = inner
-                        .events_tx
-                        .try_send(ExtensionHostEvent::ToolbarUpserted(state));
-                    Some(Body::Pong(Pong {}))
-                }
-                Err(err) => Some(Body::Error(
-                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
-                )),
-            }
-        }
-        Body::RemoveToolbarItem(rem) => {
-            if !granted.contains(&PluginPermission::UiToolbar) {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "session was not granted ui.toolbar permission",
-                    )
-                    .into_wire(),
-                ));
-            }
-            if rem.plugin_id != plugin_id {
-                return Some(Body::Error(
-                    ProtocolFault::new("InvalidArgument", "plugin_id mismatch").into_wire(),
-                ));
-            }
-            let mut inner = handle.inner.lock().unwrap();
-            match inner
-                .registry
-                .remove_toolbar_item(&rem.plugin_id, &rem.item_id)
-            {
-                Ok(removed) => {
-                    if removed {
-                        let _ = inner
-                            .events_tx
-                            .try_send(ExtensionHostEvent::ToolbarRemoved {
-                                plugin_id: rem.plugin_id,
-                                item_id: rem.item_id,
-                            });
-                    }
-                    Some(Body::Pong(Pong {}))
-                }
-                Err(err) => Some(Body::Error(
-                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
-                )),
-            }
-        }
         Body::FocusDesktopTarget(focus) => {
             if !granted.contains(&PluginPermission::ActionFocus) {
                 return Some(Body::Error(

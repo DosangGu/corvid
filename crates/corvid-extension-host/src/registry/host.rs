@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use corvid_protocol::{valid_item_id, valid_plugin_id};
 
 use std::ffi::OsStr;
 
@@ -16,20 +15,9 @@ use crate::state::PluginStoreState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionOrigin {
-    Toolbar,
     Command,
     Settings,
     Surface,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolbarItemState {
-    pub plugin_id: String,
-    pub item_id: String,
-    pub label: String,
-    pub badge_count: u32,
-    pub highlighted: bool,
-    pub action_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +50,6 @@ pub struct DependencyPlan {
 pub struct ExtensionRegistry {
     plugins: Vec<DiscoveredPlugin>,
     disabled: BTreeSet<String>,
-    toolbar_items: Vec<ToolbarItemState>,
     settings_entries: Vec<SettingsEntryState>,
     command_entries: Vec<CommandEntryState>,
 }
@@ -121,7 +108,6 @@ impl ExtensionRegistry {
         plugins: Vec<DiscoveredPlugin>,
         disabled: BTreeSet<String>,
     ) -> Self {
-        let mut toolbar_items = Vec::new();
         let mut settings_entries = Vec::new();
         let mut command_entries = Vec::new();
         let mut claimed_leader_keys = HashSet::new();
@@ -130,16 +116,6 @@ impl ExtensionRegistry {
             let manifest = &plugin.manifest;
             if manifest.trust != PluginTrust::Bundled && disabled.contains(&manifest.id) {
                 continue;
-            }
-            for item in &manifest.contributions.toolbar {
-                toolbar_items.push(ToolbarItemState {
-                    plugin_id: manifest.id.clone(),
-                    item_id: item.id.clone(),
-                    label: item.default_label.clone(),
-                    badge_count: 0,
-                    highlighted: false,
-                    action_id: item.action.clone(),
-                });
             }
             if let Some(settings) = &manifest.contributions.settings {
                 settings_entries.push(SettingsEntryState {
@@ -174,7 +150,6 @@ impl ExtensionRegistry {
         Self {
             plugins,
             disabled,
-            toolbar_items,
             settings_entries,
             command_entries,
         }
@@ -201,36 +176,6 @@ impl ExtensionRegistry {
                 .is_some_and(|plugin| plugin.manifest.permissions.contains(&permission))
     }
 
-    pub fn upsert_toolbar_item(&mut self, item: ToolbarItemState) -> Result<()> {
-        ensure!(valid_plugin_id(&item.plugin_id), "invalid plugin_id");
-        ensure!(valid_item_id(&item.item_id), "invalid item_id");
-        ensure!(valid_item_id(&item.action_id), "invalid action_id");
-        ensure!(
-            !item.label.is_empty()
-                && item.label.len() <= 64
-                && !item.label.chars().any(char::is_control),
-            "invalid toolbar label"
-        );
-        self.require_permission(&item.plugin_id, PluginPermission::UiToolbar)?;
-
-        if let Some(existing) = self.toolbar_items.iter_mut().find(|existing| {
-            existing.plugin_id == item.plugin_id && existing.item_id == item.item_id
-        }) {
-            *existing = item;
-        } else {
-            self.toolbar_items.push(item);
-        }
-        Ok(())
-    }
-
-    pub fn remove_toolbar_item(&mut self, plugin_id: &str, item_id: &str) -> Result<bool> {
-        self.require_permission(plugin_id, PluginPermission::UiToolbar)?;
-        let before = self.toolbar_items.len();
-        self.toolbar_items
-            .retain(|item| !(item.plugin_id == plugin_id && item.item_id == item_id));
-        Ok(self.toolbar_items.len() != before)
-    }
-
     pub fn authorize_focus(&self, plugin_id: &str) -> Result<()> {
         self.require_permission(plugin_id, PluginPermission::ActionFocus)
     }
@@ -241,40 +186,11 @@ impl ExtensionRegistry {
 
     pub fn authorize_action(&self, plugin_id: &str, origin: ActionOrigin) -> Result<()> {
         let required = match origin {
-            ActionOrigin::Toolbar => PluginPermission::UiToolbar,
             ActionOrigin::Command => PluginPermission::UiCommands,
             ActionOrigin::Settings => PluginPermission::UiSettings,
             ActionOrigin::Surface => PluginPermission::UiSurface,
         };
         self.require_permission(plugin_id, required)
-    }
-
-    pub fn preserve_live_toolbar_items_from(
-        &mut self,
-        previous: &ExtensionRegistry,
-        connected_plugin_ids: &HashSet<String>,
-    ) {
-        for plugin_id in connected_plugin_ids {
-            if !self.has_permission(plugin_id, PluginPermission::UiToolbar) {
-                continue;
-            }
-            let live_items: Vec<ToolbarItemState> = previous
-                .toolbar_items
-                .iter()
-                .filter(|item| item.plugin_id == *plugin_id)
-                .cloned()
-                .collect();
-            if live_items.is_empty() {
-                continue;
-            }
-            self.toolbar_items
-                .retain(|item| item.plugin_id != *plugin_id);
-            self.toolbar_items.extend(live_items);
-        }
-    }
-
-    pub fn toolbar_items(&self) -> &[ToolbarItemState] {
-        &self.toolbar_items
     }
 
     pub fn settings_entries(&self) -> &[SettingsEntryState] {
@@ -518,52 +434,21 @@ mod tests {
         .unwrap();
 
         let plugins = discover_in_dirs(&[dir.path().to_path_buf()], &[]);
-        let mut registry = ExtensionRegistry::from_discovered(plugins);
+        let registry = ExtensionRegistry::from_discovered(plugins);
 
-        assert_eq!(registry.toolbar_items().len(), 1);
         assert_eq!(registry.settings_entries().len(), 1);
         assert_eq!(registry.command_entries().len(), 1);
-
-        registry
-            .upsert_toolbar_item(ToolbarItemState {
-                plugin_id: "corvid.agent-deck".into(),
-                item_id: "agents-button".into(),
-                label: "Agents · 2 need input".into(),
-                badge_count: 2,
-                highlighted: true,
-                action_id: "open_surface".into(),
-            })
-            .unwrap();
-        assert_eq!(registry.toolbar_items()[0].badge_count, 2);
 
         assert!(registry.authorize_focus("corvid.agent-deck").is_ok());
         assert!(registry.authorize_surface("corvid.agent-deck").is_ok());
 
-        // Minimal plugin lacks ui.toolbar and action.focus.
+        // Minimal plugin lacks action.focus and ui.surface.
         assert!(registry.authorize_focus("community.minimal").is_err());
-        assert!(
-            registry
-                .upsert_toolbar_item(ToolbarItemState {
-                    plugin_id: "community.minimal".into(),
-                    item_id: "btn".into(),
-                    label: "Unauthorized".into(),
-                    badge_count: 0,
-                    highlighted: false,
-                    action_id: "act".into(),
-                })
-                .is_err()
-        );
-
-        assert!(
-            registry
-                .remove_toolbar_item("corvid.agent-deck", "agents-button")
-                .unwrap()
-        );
-        assert!(registry.toolbar_items().is_empty());
+        assert!(registry.authorize_surface("community.minimal").is_err());
     }
 
     #[test]
-    fn discover_workspace_plugins_orders_dependencies_and_finds_toolbar_item() {
+    fn discover_workspace_plugins_orders_dependencies_and_entries() {
         let workspace_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         if !workspace_plugins.is_dir() {
             return;
@@ -580,10 +465,18 @@ mod tests {
                 .iter()
                 .any(|plugin| plugin.manifest.id == "corvid.agent-deck")
         );
-        assert_eq!(registry.toolbar_items().len(), 1);
-        assert_eq!(registry.toolbar_items()[0].label, "Agents");
-        assert_eq!(registry.toolbar_items()[0].badge_count, 0);
-        assert!(!registry.toolbar_items()[0].highlighted);
+        assert!(
+            registry
+                .settings_entries()
+                .iter()
+                .any(|entry| entry.plugin_id == "corvid.agent-deck" && entry.category == "Agents")
+        );
+        assert!(
+            registry
+                .command_entries()
+                .iter()
+                .any(|entry| entry.plugin_id == "corvid.agent-deck" && entry.title == "Agents")
+        );
 
         let plan = registry.startup_order_for_scope(Some(PluginScope::Local));
         assert!(plan.blocked.is_empty());
@@ -599,24 +492,24 @@ mod tests {
     #[test]
     fn authorize_action_respects_origin_and_disabled_state() {
         let dir = tempfile::tempdir().unwrap();
-        let plugin_dir = dir.path().join("toolbar-only");
+        let plugin_dir = dir.path().join("command-only");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
             plugin_dir.join("plugin.json"),
             r#"{
                 "schema_version": 1,
-                "id": "community.toolbar-only",
-                "name": "Toolbar Only",
+                "id": "community.command-only",
+                "name": "Command Only",
                 "version": "0.1.0",
                 "publisher": "community",
                 "trust": "user",
                 "kind": ["background-service"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "bin" },
-                "permissions": ["read.terminals", "ui.toolbar"],
+                "permissions": ["read.terminals", "ui.commands"],
                 "contributions": {
-                    "toolbar": [
-                        { "id": "badge", "default_label": "Badge", "position": "right", "action": "refresh" }
+                    "commands": [
+                        { "id": "refresh", "title": "Refresh", "action": "refresh" }
                     ]
                 }
             }"#,
@@ -627,23 +520,23 @@ mod tests {
         let registry = ExtensionRegistry::from_discovered(plugins.clone());
         assert!(
             registry
-                .authorize_action("community.toolbar-only", ActionOrigin::Toolbar)
+                .authorize_action("community.command-only", ActionOrigin::Command)
                 .is_ok()
         );
         assert!(
             registry
-                .authorize_action("community.toolbar-only", ActionOrigin::Surface)
+                .authorize_action("community.command-only", ActionOrigin::Surface)
                 .is_err()
         );
 
         let disabled = ExtensionRegistry::from_discovered_with_disabled(
             plugins,
-            BTreeSet::from(["community.toolbar-only".to_owned()]),
+            BTreeSet::from(["community.command-only".to_owned()]),
         );
-        assert!(!disabled.has_permission("community.toolbar-only", PluginPermission::UiToolbar));
+        assert!(!disabled.has_permission("community.command-only", PluginPermission::UiCommands));
         assert!(
             disabled
-                .authorize_action("community.toolbar-only", ActionOrigin::Toolbar)
+                .authorize_action("community.command-only", ActionOrigin::Command)
                 .is_err()
         );
     }

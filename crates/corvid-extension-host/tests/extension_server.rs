@@ -11,10 +11,10 @@ use corvid_extension_host::server::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, RemoveToolbarItem, ScmPrQueryRequest,
-    ScmPrQueryResponse, ServiceResponse, SessionRestoreMode, UpsertToolbarItem,
-    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, ScmPrQueryRequest, ScmPrQueryResponse,
+    ServiceResponse, SessionRestoreMode, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
     CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -45,15 +45,11 @@ fn sample_agent_deck_json() -> &'static str {
             "read.attention",
             "action.focus",
             "action.ack_attention",
-            "ui.toolbar",
             "ui.settings",
             "ui.commands",
             "ui.surface"
         ],
         "contributions": {
-            "toolbar": [
-                { "id": "agents-button", "default_label": "Agents", "position": "right", "action": "open_surface" }
-            ],
             "settings": {
                 "category": "Agents",
                 "description": "Manage the floating Agent Deck window.",
@@ -68,7 +64,7 @@ fn sample_agent_deck_json() -> &'static str {
 }
 
 #[compio::test]
-async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_actions() {
+async fn extension_server_grants_permissions_and_dispatches_actions() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = dir.path().join("plugins").join("agent-deck");
     std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -108,14 +104,14 @@ async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_acti
     let reply = reader.next_envelope().await.unwrap().unwrap();
     let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
 
-    // Register requesting ui.toolbar + action.focus + forbidden pty.write (should be filtered out).
+    // Register requesting ui.commands + action.focus + forbidden pty.write (should be filtered out).
     let req = session.envelope(
         Some("reg-1".into()),
         Body::RegisterPlugin(RegisterPlugin {
             plugin_id: "corvid.agent-deck".into(),
             plugin_version: "0.14.0".into(),
             requested_permissions: vec![
-                "ui.toolbar".into(),
+                "ui.commands".into(),
                 "action.focus".into(),
                 "pty.write".into(),
             ],
@@ -128,7 +124,7 @@ async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_acti
     match reg_reply.body {
         Some(Body::PluginRegistered(reg)) => {
             assert_eq!(reg.plugin_id, "corvid.agent-deck");
-            assert!(reg.granted_permissions.contains(&"ui.toolbar".to_owned()));
+            assert!(reg.granted_permissions.contains(&"ui.commands".to_owned()));
             assert!(reg.granted_permissions.contains(&"action.focus".to_owned()));
             assert!(!reg.granted_permissions.contains(&"pty.write".to_owned()));
         }
@@ -139,30 +135,6 @@ async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_acti
         ExtensionHostEvent::PluginConnected { .. }
     ));
     assert!(handle.is_connected("corvid.agent-deck"));
-
-    // Upsert toolbar item.
-    writer
-        .envelope(&session.envelope(
-            Some("tb-1".into()),
-            Body::UpsertToolbarItem(UpsertToolbarItem {
-                plugin_id: "corvid.agent-deck".into(),
-                item_id: "agents-button".into(),
-                label: "Agents · 4 need input".into(),
-                badge_count: 4,
-                highlighted: true,
-                action_id: "open_surface".into(),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::Pong(_))
-    ));
-    assert!(matches!(
-        events.recv().await.unwrap(),
-        ExtensionHostEvent::ToolbarUpserted(item) if item.badge_count == 4
-    ));
 
     // Focus target.
     let term_id = Uuid::new_v4();
@@ -195,26 +167,6 @@ async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_acti
     assert!(matches!(
         pushed.body,
         Some(Body::InvokePluginAction(InvokePluginAction { action_id, .. })) if action_id == "open_surface"
-    ));
-
-    // Remove toolbar item.
-    writer
-        .envelope(&session.envelope(
-            Some("tb-2".into()),
-            Body::RemoveToolbarItem(RemoveToolbarItem {
-                plugin_id: "corvid.agent-deck".into(),
-                item_id: "agents-button".into(),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::Pong(_))
-    ));
-    assert!(matches!(
-        events.recv().await.unwrap(),
-        ExtensionHostEvent::ToolbarRemoved { .. }
     ));
 
     drop(writer);
@@ -253,7 +205,7 @@ async fn rejects_disabled_plugin_delivers_queued_actions_and_enforces_session_gr
             .unwrap()
     );
 
-    // Connect requesting ONLY action.focus (omitting ui.toolbar).
+    // Connect requesting ONLY ui.commands (omitting action.focus).
     let stream = connect_extension(&runtime).await.unwrap();
     let (read, write) = stream.split();
     let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
@@ -277,7 +229,7 @@ async fn rejects_disabled_plugin_delivers_queued_actions_and_enforces_session_gr
             Body::RegisterPlugin(RegisterPlugin {
                 plugin_id: "corvid.agent-deck".into(),
                 plugin_version: "0.14.0".into(),
-                requested_permissions: vec!["action.focus".into()],
+                requested_permissions: vec!["ui.commands".into()],
                 auth_token: None,
             }),
         ))
@@ -293,17 +245,15 @@ async fn rejects_disabled_plugin_delivers_queued_actions_and_enforces_session_gr
         Some(Body::InvokePluginAction(InvokePluginAction { action_id, .. })) if action_id == "open_surface"
     ));
 
-    // UpsertToolbarItem must fail because ui.toolbar was not granted in this session.
+    // FocusDesktopTarget must fail because action.focus was not granted in this session.
     writer
         .envelope(&session.envelope(
-            Some("tb-denied".into()),
-            Body::UpsertToolbarItem(UpsertToolbarItem {
-                plugin_id: "corvid.agent-deck".into(),
-                item_id: "agents-button".into(),
-                label: "Agents".into(),
-                badge_count: 0,
-                highlighted: false,
-                action_id: "open_surface".into(),
+            Some("focus-denied".into()),
+            Body::FocusDesktopTarget(FocusDesktopTarget {
+                host_id: host_id.to_string(),
+                remote_epoch: epoch.to_string(),
+                terminal_id: Some(Uuid::new_v4().to_string()),
+                pane_id: None,
             }),
         ))
         .await

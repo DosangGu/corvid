@@ -99,7 +99,7 @@ pub use extension::{
     MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message, valid_http_domain,
     valid_item_id, valid_launcher_argv, valid_leader_key, valid_plugin_id, valid_plugin_launcher,
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
-    valid_toolbar_item, valid_workspace_relative_path,
+    valid_workspace_relative_path,
 };
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
