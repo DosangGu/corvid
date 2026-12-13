@@ -433,16 +433,17 @@ impl Client<'_> {
         }
     }
 
-    fn publish_view(&self) {
+    fn publish_view(&mut self) {
         self.record_view();
         let selected = self.selected.clone();
         let terminal_id = self.route.terminal_id.clone();
         let changing = self.pending.is_some();
+        let release = (!changing).then(|| self.view_change.take()).flatten();
         let revision = self.route.view_revision;
         let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
             .then_some((self.grid.cell_width_px, self.grid.cell_height_px));
         let images = Arc::clone(&self.shared.images);
-        self.shared.publish_view(move |state| {
+        self.shared.publish_view_releasing(release, move |state| {
             publish_attached_view(
                 state,
                 &images,
@@ -911,7 +912,8 @@ impl Client<'_> {
                     id.as_deref() == Some(&pending.id) && matches!(pending.kind, Operation::Rename),
                     "rename result targets another request"
                 );
-                self.shared.update_ui(|ui| ui.changing = false);
+                self.shared
+                    .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
             }
             Body::ViewChanged(view) => {
                 let route = view.route_token.context("view update has no route")?;
@@ -958,7 +960,8 @@ impl Client<'_> {
                     self.applied = None;
                     self.publish_view();
                 } else if pending {
-                    self.shared.update_ui(|ui| ui.changing = false);
+                    self.shared
+                        .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
                 }
                 if pending {
                     self.finish_deck_focus(true);
@@ -986,7 +989,8 @@ impl Client<'_> {
                 if matched {
                     self.finish_deck_focus(false);
                 }
-                self.shared.update_ui(move |ui| {
+                let release = matched.then(|| self.view_change.take()).flatten();
+                self.shared.update_ui_releasing(release, move |ui| {
                     if matched {
                         ui.changing = false;
                     }
@@ -1014,14 +1018,15 @@ impl Client<'_> {
                         && matches!(pending.kind, Operation::DisconnectOthers),
                     "disconnect result targets another request"
                 );
-                self.shared.update_ui(move |ui| {
-                    ui.changing = false;
-                    ui.message = match reply.client_count {
-                        0 => "No other clients in this session.".into(),
-                        1 => "Disconnected one other client.".into(),
-                        count => format!("Disconnected {count} other clients."),
-                    };
-                });
+                self.shared
+                    .update_ui_releasing(self.view_change.take(), move |ui| {
+                        ui.changing = false;
+                        ui.message = match reply.client_count {
+                            0 => "No other clients in this session.".into(),
+                            1 => "Disconnected one other client.".into(),
+                            count => format!("Disconnected {count} other clients."),
+                        };
+                    });
             }
             Body::TerminalRestarted(reply) => {
                 let pending = self
@@ -1048,15 +1053,16 @@ impl Client<'_> {
                     self.applied = None;
                     self.parser = Decoder::new(self.grid.rows, self.grid.cols);
                 }
-                self.shared.publish_view(move |state| {
-                    let ui = Arc::make_mut(&mut state.ui);
-                    ui.changing = false;
-                    if is_active {
-                        ui.terminal_id = Some(terminal_id);
-                    }
-                    ui.message.clear();
-                    Arc::make_mut(&mut state.pane_images).remove(&pane_id);
-                });
+                self.shared
+                    .publish_view_releasing(self.view_change.take(), move |state| {
+                        let ui = Arc::make_mut(&mut state.ui);
+                        ui.changing = false;
+                        if is_active {
+                            ui.terminal_id = Some(terminal_id);
+                        }
+                        ui.message.clear();
+                        Arc::make_mut(&mut state.pane_images).remove(&pane_id);
+                    });
                 if is_active {
                     let _ = self
                         .link

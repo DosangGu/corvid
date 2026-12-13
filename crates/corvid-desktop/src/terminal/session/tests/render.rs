@@ -162,6 +162,58 @@ fn rejected_view_change_releases_its_input_gate() {
 }
 
 #[test]
+fn publish_view_releasing_clears_view_change_atomically_with_snapshot() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    shared.update_ui(|ui| {
+        ui.connected = true;
+        ui.changing = false;
+    });
+    let (actions, mut incoming) = mpsc::channel(4);
+    let (size, _) = watch::channel((0, 0, Grid::new(2, 24)));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+    let view_changes = session.view_changes();
+    let initial_epoch = session.view_epoch();
+
+    session.select(ViewSelection::default(), false);
+    assert!(session.ui().changing);
+    session.select(ViewSelection::default(), false);
+    let Action::Change {
+        view_epoch,
+        reservation,
+        ..
+    } = incoming.try_recv().unwrap()
+    else {
+        panic!("expected queued view change");
+    };
+    assert_eq!(view_epoch, initial_epoch);
+    assert!(incoming.try_recv().is_err());
+
+    shared.publish_view_releasing(Some(reservation), |state| {
+        Arc::make_mut(&mut state.ui).changing = false;
+    });
+
+    assert!(view_changes.has_changed().unwrap());
+    assert_eq!(session.view_epoch(), initial_epoch + 1);
+    assert!(!session.ui().changing);
+
+    session.select(ViewSelection::default(), false);
+    let Action::Change {
+        view_epoch: next_epoch,
+        ..
+    } = incoming
+        .try_recv()
+        .expect("follow-up view change must not be dropped after snapshot publication")
+    else {
+        panic!("expected queued follow-up view change");
+    };
+    assert_eq!(next_epoch, initial_epoch + 1);
+}
+
+#[test]
 fn wheel_reports_use_the_child_encoding_and_terminal_coordinates() {
     let cell = (1, 254);
     assert!(wheel_report(WheelEncoding::Disabled, cell, -3, 0).is_none());
