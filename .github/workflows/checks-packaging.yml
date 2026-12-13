@@ -2,7 +2,7 @@ name: Checks / Packaging
 
 on:
   pull_request:
-    branches: [main, 'release/**']
+    branches: [main, 'feature/**', 'release/**']
     paths:
       - '.github/workflows/checks-packaging.yml'
       - '.gitattributes'

@@ -4,10 +4,13 @@ on:
   workflow_call:
   pull_request:
     branches: [main, 'release/**']
-    paths:
-      - '.github/actions/rust-cache/**'
-      - '.github/workflows/checks-release.yml'
-      - 'deploy/release-notes.md'
+    paths-ignore:
+      - 'docs/**'
+      - 'AGENTS.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/CODEOWNERS'
+      - '.github/dependabot.yml'
+      - '.github/issue-labeler.yml'
   workflow_dispatch:
   push:
     branches: [main]
@@ -19,10 +22,6 @@ on:
       - '.github/actions/rust-cache/**'
       - '.github/workflows/checks-release.yml'
       - '.github/workflows/native.yml'
-  schedule:
-    # Run full cross-platform release qualification 4 times daily
-    # (01:00, 07:00, 13:00, 19:00 UTC / 10:00, 16:00, 22:00, 04:00 KST).
-    - cron: '0 1,7,13,19 * * *'
 
 permissions:
   contents: read
@@ -37,10 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
       contents: read
-      deployments: read
-      pull-requests: read
     outputs:
       should_run: ${{ steps.decide.outputs.should_run }}
     steps:
@@ -52,43 +48,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           CURRENT_SHA: ${{ github.sha }}
-          CURRENT_RUN_ID: ${{ github.run_id }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            if [[ "$PR_BASE_REF" == "main" ]]; then
-              deployment=$(gh api "repos/$GH_REPO/deployments?environment=Release%20check&per_page=1")
-              last_id=$(jq -r '.[0].id // ""' <<< "$deployment")
-              last_sha=$(jq -r '.[0].sha // ""' <<< "$deployment")
-
-              if [[ -n "$last_id" && "$last_sha" == "$PR_BASE_SHA" ]]; then
-                latest_status=$(gh api "repos/$GH_REPO/deployments/$last_id/statuses?per_page=1")
-                last_state=$(jq -r '.[0].state // ""' <<< "$latest_status")
-                last_url=$(jq -r '.[0].environment_url // .[0].target_url // ""' <<< "$latest_status")
-
-                if [[ "$last_state" == "failure" || "$last_state" == "error" ]]; then
-                  touches_workflow=$(
-                    gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" |
-                      jq -rs '[add[] | select(.filename == ".github/workflows/checks-release.yml")] | length'
-                  )
-                  if [[ "$touches_workflow" == "0" ]]; then
-                    echo "::error::Release check environment is in '$last_state' state for main commit $PR_BASE_SHA. Fix main (or re-run Checks / Release on main if transient) before opening or updating a release PR.${last_url:+ Failed run: $last_url}" >&2
-                    exit 1
-                  fi
-                  echo "Release check failed on $PR_BASE_SHA ($last_state), but allowing PR because it modifies .github/workflows/checks-release.yml."
-                fi
-              fi
-            fi
-
-            echo "Running release qualification for pull_request #$PR_NUMBER (base: $PR_BASE_REF)."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
             touches_release_notes=$(
               gh api "repos/$GH_REPO/commits/$CURRENT_SHA" |
@@ -104,41 +66,7 @@ jobs:
             exit 0
           fi
 
-          if [[ "$EVENT_NAME" != "schedule" ]]; then
-            echo "Running release qualification for event '$EVENT_NAME'."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          active_run=$(
-            gh api "repos/$GH_REPO/actions/workflows/checks-release.yml/runs?branch=main&per_page=20" |
-              jq -r --arg sha "$CURRENT_SHA" --argjson run_id "$CURRENT_RUN_ID" \
-                '[.workflow_runs[] | select(.id != $run_id and .head_sha == $sha and (.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested"))] | length'
-          )
-          if [[ "$active_run" != "0" ]]; then
-            echo "Skipping scheduled run: another Checks / Release run is already active for commit $CURRENT_SHA."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          last_sha=$(
-            gh api "repos/$GH_REPO/deployments?environment=Release%20check&per_page=1" |
-              jq -r '.[0].sha // ""'
-          )
-          if [[ "$last_sha" == "$CURRENT_SHA" ]]; then
-            main_caches=$(gh api "repos/$GH_REPO/actions/caches?ref=refs/heads/main&per_page=100")
-            sources_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("cargo-sources-"))] | length' <<< "$main_caches")
-            source_pkg_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("source-packages-"))] | length' <<< "$main_caches")
-            desktop_caches=$(jq -r '[.actions_caches[]? | select(.key | startswith("desktop-"))] | length' <<< "$main_caches")
-            if (( sources_caches >= 3 && source_pkg_caches >= 3 && desktop_caches >= 5 )); then
-              echo "Skipping scheduled run: Release check already ran for commit $CURRENT_SHA and main caches are populated."
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Release check ran for commit $CURRENT_SHA, but refs/heads/main caches are incomplete (sources=$sources_caches source-packages=$source_pkg_caches desktop=$desktop_caches). Running to repopulate."
-          fi
-
-          echo "Running scheduled release qualification for commit $CURRENT_SHA (last recorded: ${last_sha:-none})."
+          echo "Running release qualification for event '$EVENT_NAME'."
           echo "should_run=true" >> "$GITHUB_OUTPUT"
 
   qualify:
@@ -191,27 +119,3 @@ jobs:
           sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           save-target: ${{ github.ref == 'refs/heads/main' || (runner.os == 'Linux' && github.event_name == 'push' && github.ref_type == 'tag') }}
           profile-dirs: target/crates-io/debug
-
-  record-environment:
-    name: Release check status
-    needs: [check, qualify, source-packages]
-    if: >-
-      always() &&
-      (github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) &&
-      needs.check.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment:
-      name: Release check
-      url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - name: Record qualification outcome
-        env:
-          QUALIFY_RESULT: ${{ needs.qualify.result }}
-          SOURCE_PACKAGES_RESULT: ${{ needs.source-packages.result }}
-        shell: bash
-        run: |
-          echo "qualify=$QUALIFY_RESULT source-packages=$SOURCE_PACKAGES_RESULT"
-          if [[ "$QUALIFY_RESULT" != "success" || "$SOURCE_PACKAGES_RESULT" != "success" ]]; then
-            exit 1
-          fi

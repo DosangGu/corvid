@@ -16,9 +16,6 @@ jobs:
     name: Release checks
     permissions:
       contents: read
-      actions: read
-      deployments: read
-      pull-requests: read
     uses: ./.github/workflows/checks-release.yml
 
   publish:

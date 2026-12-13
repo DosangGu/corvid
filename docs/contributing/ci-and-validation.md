@@ -4,28 +4,39 @@
 
 **Checks / Basics** runs automatically on PRs targeting `main`, `feature/**`,
 or `release/**` and verifies whitespace, Rust formatting, Python script syntax
-and undefined names (`pyflakes3`), and workspace version consistency. Component
-workflows and **Checks / Release** run automatically when the target branch is
-`main` (including the final `feature/<name>` → `main` PR) or `release/**` and,
-for component workflows, also require a path match for their source, shared
-dependencies, or build inputs. A documentation-only PR to `main` or
-`release/**` runs Basics.
+and undefined names (`pyflakes3`), and workspace version consistency.
+
+PRs targeting `feature/**` run lightweight path-filtered workflows:
+**Checks / Core and daemon**, **Checks / TUI**, **Checks / Desktop**,
+**Checks / Agent Deck**, **Checks / Plugin Platform**, **Checks / Packaging**,
+**Checks / Advisories**, **Checks / WSL 2**, and **Checks / UI** (when the UI
+test harness changes).
+
+PRs targeting `main` (including single-PR tasks and final `feature/<name>` → `main`
+PRs) or `release/**` run full release qualification (**Checks / Release**) for
+all non-documentation changes, alongside matching **Checks / Packaging**,
+**Checks / Advisories**, and **Checks / WSL 2** checks. A documentation-only PR
+to `main` or `release/**` runs **Checks / Basics**.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
-| **Checks / Core and daemon** | Linux Clippy and tests for async, core, wire protocol, daemon, and updater crates. Includes libghostty VT and history fixtures, the Compio-only protocol build, and a dependency graph check for Tokio. |
-| **Checks / TUI** | Linux client and companion tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `crates/corvid-tui/tests/interactive.py --tty-only`. |
-| **Checks / Desktop** | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
-| **Checks / Agent Deck** | Linux Agent Deck, Deck core, and presentation tests. |
-| **Checks / UI** | Desktop and Agent Deck smoke tests on all five release targets when the UI test harness changes. Also supports manual runs by platform and case. |
-| **Checks / Packaging** | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
+| **Checks / Core and daemon** (`feature/**` PRs) | Linux Clippy and tests for async, core, wire protocol, daemon, and updater crates. Includes libghostty VT and history fixtures, the Compio-only protocol build, and a dependency graph check for Tokio. |
+| **Checks / TUI** (`feature/**` PRs) | Linux client tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `crates/corvid-tui/tests/interactive.py --tty-only`. |
+| **Checks / Desktop** (`feature/**` PRs) | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
+| **Checks / Agent Deck** (`feature/**` PRs) | Linux Agent Deck, Deck core, and AI Agents tests. |
+| **Checks / Plugin Platform** (`feature/**` PRs) | Linux Clippy and tests for Hub, extension host, plugin SDK, and sandbox crates. |
+| **Checks / UI** (`feature/**` PRs) | Desktop and Agent Deck smoke tests on all five release targets when the UI test harness changes. Also supports manual runs by platform and case. |
+| **Checks / Packaging** (`main`, `feature/**`, `release/**` PRs) | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
+| **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit (`cargo-deny`) when `Cargo.toml`, `Cargo.lock`, or `deny.toml` changes (also runs daily on `main`). |
+| **Checks / WSL 2** (`main`, `feature/**`, `release/**` PRs) | Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test when WSL or endpoint code changes. |
+| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy, Linux SSH/UI suites, five-target packaged UI smoke tests, macOS DMG/Dock tests, Windows Setup tests, and Cargo source package verification. |
 
-Workspace manifest, lockfile, and Rust toolchain changes run the component
-workflows. GitHub does not create component workflow runs for PRs outside their
-path filters or targeting `feature/**`. Basics runs on every PR to `main` and
-`feature/**` and has a stable job name (`PR basics`) required by branch rulesets.
-Workflows with `workflow_dispatch` can be launched manually after they are
-available on `main`, including on `feature/*` or stacked branches.
+Workspace manifest, lockfile, and Rust toolchain changes trigger the matching
+workflows for the target branch. Basics runs on every PR to `main`,
+`feature/**`, and `release/**` and has a stable job name (`PR basics`) required
+by branch rulesets. Workflows with `workflow_dispatch` can be launched manually
+after they are available on `main`, including on `feature/*` or stacked
+branches.
 
 GitHub's native stack feature evaluates workflow branch filters against the
 stack's trunk for every entry. To run CI only as each PR reaches `main`,
@@ -52,20 +63,14 @@ Record the job link, runner label, and queue duration in [issue #399](https://gi
 
 ## Release qualification
 
-Update `deploy/release-notes.md` in the version preparation PR to `main` or
-`release/**` to trigger **Checks / Release**. The same workflow also runs on
-`main` four times daily (every 6 hours) and can be dispatched manually to
-validate packaging or runtime changes. Runs on `main` and `v*` tag runs of
-**Publish Corvid Release** (which reuses **Checks / Release**) record their
-overall outcome in the **Release check** GitHub Environment after their
-qualification jobs complete. Scheduled runs check outside that environment
-whether `Release check` already recorded the same commit or has an active run
-for it, and skip re-running when it matches so the environment status is not
-overwritten. Pull request runs targeting `main` fail fast if the PR's `main`
-base commit already failed in the `Release check` environment (unless the PR
-modifies `.github/workflows/checks-release.yml`). It builds and tests release packages for Linux and Windows x64 and ARM64 and for
-Apple Silicon macOS, and verifies Cargo source packages on Linux, Windows, and
-macOS.
+**Checks / Release** runs automatically on all non-documentation PRs targeting
+`main` or `release/**`, on `main` pushes that update lockfile, toolchain, or
+build configuration (skipped when `deploy/release-notes.md` changes to avoid
+overlapping with an immediate release tag push), on manual dispatch, and via
+**Publish Corvid Release** when pushing a `v*` tag. It builds and tests release
+packages for Linux and Windows x64 and ARM64 and for Apple Silicon macOS, runs
+all runtime, workspace, Clippy, Linux SSH, and Desktop/Agent Deck UI suites, and
+verifies Cargo source packages on Linux, Windows, and macOS.
 
 The workflows use `ubuntu-latest`, `windows-latest`, and `macos-latest` for the
 default images. Linux and Windows ARM64 use `ubuntu-26.04-arm` and
