@@ -236,7 +236,10 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                 if case == "desktop-paste":
                     verify_paste(ui, app, window, root, cli=cli, env=env)
                 elif case == "desktop-lifecycle":
-                    from macos.test_desktop_lifecycle import verify_lifecycle
+                    if os.name == "nt":
+                        from windows.test_desktop_lifecycle import verify_lifecycle
+                    else:
+                        from macos.test_desktop_lifecycle import verify_lifecycle
 
                     verify_lifecycle(
                         ui,
@@ -274,3 +277,39 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                         print(f"Could not capture fixture window: {error}", flush=True)
                 raise
     print(f"PASS {case}", flush=True)
+
+
+def run_direct_case(root, artifacts, paths, ui):
+    _, desktop, _ = paths
+    artifacts.mkdir(parents=True, exist_ok=True)
+    state = root / "c"
+    local = root / "local"
+    local.mkdir()
+    env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), LOCALAPPDATA=str(local),
+               APPDATA=str(local), CORVID_VIEW_STATE_DIR=str(root / "v"), CORVID_UI_ROOT=str(root))
+    env.pop("CORVID_RUNTIME_DIR", None)
+    if os.name != "nt":
+        env.update(SHELL="/bin/sh", ENV="/dev/null", LC_ALL="en_US.UTF-8")
+    log_path = artifacts / "process.log"
+    screenshot = artifacts / "failure.png"
+    screenshot.unlink(missing_ok=True)
+    with log_path.open("wb") as log, ExitStack() as processes:
+        window = None
+        try:
+            app = processes.enter_context(running([desktop, "--state-dir", state], env, root, log,
+                                                  children=(os.name != "nt")))
+            window = wait_for("Direct Desktop window", lambda: ui.window(app.pid), app)
+            if os.name == "nt":
+                from windows.test_desktop_direct import verify_direct
+            else:
+                from macos.test_desktop_direct import verify_direct
+            verify_direct(ui, app, window, root, desktop_bin=desktop, env=env,
+                          state=state, log=log, processes=processes)
+        except Exception:
+            if window:
+                try:
+                    ui.screenshot(window, screenshot)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(f"Could not capture fixture window: {error}", flush=True)
+            raise
+    print("PASS desktop-direct", flush=True)

@@ -93,16 +93,21 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo build --locked --release --target ${{ matrix.target }} -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
       - name: Run UI tests
-        timeout-minutes: 10
+        timeout-minutes: 15
         shell: bash
         env:
           TEST_CASE: ${{ inputs.case }}
+          TARGET: ${{ matrix.target }}
         run: |
-          args=(--suite smoke)
           if [[ -n "$TEST_CASE" ]]; then
-            args=(--case "$TEST_CASE")
+            python tests/ui/run.py --build "target/${TARGET}/release" --case "$TEST_CASE"
+            exit 0
           fi
-          python tests/ui/run.py --build target/${{ matrix.target }}/release "${args[@]}"
+          python tests/ui/run.py --build "target/${TARGET}/release" --suite smoke
+          if [[ "$TARGET" != "aarch64-pc-windows-msvc" ]]; then
+            python tests/ui/run.py --build "target/${TARGET}/release" --case desktop-lifecycle
+            python tests/ui/run.py --build "target/${TARGET}/release" --case desktop-direct
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:

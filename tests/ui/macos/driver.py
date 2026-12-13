@@ -78,6 +78,19 @@ class Desktop:
     def click(self, window, x, y):
         subprocess.run([self.helper, "click", *window, str(x), str(y)], check=True, timeout=5)
 
+    def drag(self, window, x1, y1, x2, y2):
+        subprocess.run([self.helper, "drag", *window, str(x1), str(y1), str(x2), str(y2)],
+                       check=True, timeout=10)
+
+    def reopen(self, pid):
+        subprocess.run([self.helper, "reopen", str(pid)], check=True, timeout=5)
+
+    def ax_button(self, pid, label):
+        output = subprocess.check_output([self.helper, "ax-button", str(pid), label],
+                                         text=True, timeout=5).strip()
+        if output:
+            return tuple(map(int, output.split()))
+
     def scroll(self, window, x, y, delta_y, count=1):
         subprocess.run([self.helper, "scroll", *window, str(x), str(y), str(delta_y), str(count)],
                        check=True, timeout=10)

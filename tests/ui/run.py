@@ -23,9 +23,9 @@ SMOKE = {
     "Darwin": ("desktop-paste", "deck-window"),
 }
 CASES = {
-    "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "deck-focus", "deck-ui"),
-    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "deck-tray"),
-    "Darwin": (*SMOKE["Darwin"], "desktop-lifecycle", "deck-focus", "dmg-windows"),
+    "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "desktop-direct", "deck-focus", "deck-ui"),
+    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "desktop-lifecycle", "desktop-direct", "deck-tray"),
+    "Darwin": (*SMOKE["Darwin"], "desktop-lifecycle", "desktop-direct", "deck-focus", "dmg-windows"),
 }
 
 
@@ -56,6 +56,10 @@ def linux(case, build, assets, artifacts):
         ]:
             if destination := env.get(variable):
                 args += [flag, destination]
+    elif case == "desktop-direct":
+        args = [HERE / "linux/test_desktop_direct.py", "--build", build] if build else [
+            HERE / "linux/test_desktop_direct.py", assets,
+        ]
     else:
         args = [HERE / "linux/test_desktop.py", "--build", build] if build else [
             HERE / "linux/test_desktop.py", assets,
@@ -126,7 +130,7 @@ def fixture_directory(parent):
 
 
 def native(system, cases, build, assets, artifacts):
-    from scenario import run_case
+    from scenario import run_case, run_direct_case
 
     if system == "Darwin":
         from macos.driver import Desktop, bundle_desktop
@@ -146,7 +150,7 @@ def native(system, cases, build, assets, artifacts):
         with ExitStack() as stack:
             root = stack.enter_context(fixture_directory(parent))
             paths = binaries(stack, system, build, assets, root)
-            if build and system == "Darwin" and case in ("deck-window", "deck-focus"):
+            if build and system == "Darwin" and case in ("deck-window", "deck-focus", "desktop-lifecycle", "desktop-direct"):
                 cli, desktop, deck = paths
                 paths = bundle_desktop(cli, desktop, deck, root)
             if case == "deck-tray":
@@ -156,7 +160,10 @@ def native(system, cases, build, assets, artifacts):
                                cwd=ROOT, env=env, check=True)
                 continue
             ui = Desktop(root) if system == "Darwin" else Desktop()
-            run_case(case, root, artifacts / case, paths, ui, verify_paste)
+            if case == "desktop-direct":
+                run_direct_case(root, artifacts / case, paths, ui)
+            else:
+                run_case(case, root, artifacts / case, paths, ui, verify_paste)
 
 
 def main():

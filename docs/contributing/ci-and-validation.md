@@ -17,7 +17,7 @@ dependencies, or build inputs. A documentation-only PR to `main` or
 | **Checks / TUI** | Linux client and companion tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `crates/corvid-tui/tests/interactive.py --tty-only`. |
 | **Checks / Desktop** | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
 | **Checks / Agent Deck** | Linux Agent Deck, Deck core, and presentation tests. |
-| **Checks / UI** | Desktop and Agent Deck smoke tests on all five release targets when the UI test harness changes. Also supports manual runs by platform and case. |
+| **Checks / UI** | Desktop and Agent Deck smoke, `desktop-lifecycle`, and `desktop-direct` tests across release targets (ARM64 Windows runs `desktop-window` smoke) when the UI test harness changes. Also supports manual runs by platform and case. |
 | **Checks / Packaging** | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
 
 Workspace manifest, lockfile, and Rust toolchain changes run the component
@@ -150,8 +150,9 @@ python tests/ui/run.py --assets target/dist --suite smoke
 
 `--assets` takes a release asset directory containing the Linux Desktop archive,
 Windows Desktop ZIP, or macOS DMG for the current platform. `--suite full`
-includes Linux window and Deck focus tests for a build, the Windows Deck tray
-test, and the macOS `desktop-lifecycle`, `deck-focus`, and DMG verification
+includes Linux window, `desktop-direct`, and Deck focus tests for a build, the
+Windows `desktop-lifecycle`, `desktop-direct`, and Deck tray tests, and the
+macOS `desktop-lifecycle`, `desktop-direct`, `deck-focus`, and DMG verification
 cases. The DMG verification requires a DMG. The Windows tray case compiles the
 Rust integration test and uses the selected Deck executable.
 Run it in a session with a Windows notification area to verify hiding, reopening,
