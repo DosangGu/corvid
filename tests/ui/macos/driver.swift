@@ -150,9 +150,11 @@ if command == "ax-button" {
         idx += 1
         var titleVal: CFTypeRef?
         var descVal: CFTypeRef?
+        var valueVal: CFTypeRef?
         let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleVal) == .success ? titleVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let desc = (AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &descVal) == .success ? descVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if title == label || desc == label {
+        let val = (AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valueVal) == .success ? valueVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title == label || desc == label || val == label {
             var posVal: CFTypeRef?
             var sizeVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,

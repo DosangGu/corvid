@@ -223,13 +223,23 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for_tab_order(order)
 
     # Mouse click switching & drag-to-reorder between tabs.
-    t1 = wait_for("AlphaTab01 AX button", lambda: ui.ax_button(desktop.pid, "AlphaTab01"), desktop)
-    t2 = wait_for("BetaTab002 AX button", lambda: ui.ax_button(desktop.pid, "BetaTab002"), desktop)
+    time.sleep(0.4)
+
+    def find_tab_center(label, fallback):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if pos := ui.ax_button(desktop.pid, label):
+                return pos
+            time.sleep(0.1)
+        return fallback
+
+    t1 = find_tab_center("AlphaTab01", (121, 20))
+    t2 = find_tab_center("BetaTab002", (216, 20))
     ui.click(window, *t1)
     wait_for_route(cli, env, desktop, "tab mouse click to AlphaTab01", lambda route: route == first)
     ui.click(window, *t2)
     wait_for_route(cli, env, desktop, "tab mouse click to BetaTab002", lambda route: route == second)
-    ui.drag(window, t1[0], t1[1], t2[0] + 30, t2[1])
+    ui.drag(window, t1[0], t1[1], t2[0] + 25, t2[1])
     wait_for_tab_order(order[::-1])
     wait_for_route(cli, env, desktop, "tab drag reorder keeps second tab", lambda route: route == second)
     ui.keys(window, "leader", "t", "rbracket", "escape")

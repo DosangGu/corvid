@@ -67,7 +67,7 @@ def main():
     source.add_argument("assets", nargs="?", type=Path)
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="corvid-direct-ui-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="corvid-direct-ui-", dir=Path.home()) as tmp:
         root = Path(tmp)
         if args.build:
             desktop_bin = args.build / "corvid-desktop"
