@@ -39,16 +39,6 @@ pub struct SandboxStatus {
     pub detail: Option<String>,
 }
 
-impl SandboxStatus {
-    pub fn badge_label(&self) -> String {
-        match self.mode {
-            SandboxEnforceMode::Enforced => format!("Sandboxed ({})", self.backend),
-            SandboxEnforceMode::Degraded => format!("Degraded ({})", self.backend),
-            SandboxEnforceMode::Unsupported => format!("Unsandboxed ({})", self.backend),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct SandboxPolicy {
     pub plugin_id: String,
