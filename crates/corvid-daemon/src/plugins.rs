@@ -1025,15 +1025,24 @@ mod tests {
                             ))
                             .await
                             .unwrap();
-                        assert!(matches!(
-                            reader
-                                .next_envelope()
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|e| e.body),
-                            Some(Body::Pong(_))
-                        ));
+                        loop {
+                            match reader.next_envelope().await.ok().flatten() {
+                                Some(reply) if matches!(reply.body, Some(Body::Pong(_))) => break,
+                                Some(reply) if matches!(reply.body, Some(Body::Ping(_))) => {
+                                    writer
+                                        .envelope(
+                                            &session
+                                                .envelope(reply.request_id, Body::Pong(Pong {})),
+                                        )
+                                        .await
+                                        .unwrap();
+                                }
+                                Some(_) => {}
+                                None => panic!(
+                                    "extension connection closed before PresentPluginLauncher Pong"
+                                ),
+                            }
+                        }
                         break;
                     }
                     Some(Body::Ping(_)) => {
