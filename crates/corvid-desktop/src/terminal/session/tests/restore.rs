@@ -183,14 +183,13 @@ impl AttachedSession {
     }
 
     fn with_destination(
-        state: &Path,
+        _state: &Path,
         store: ViewStore,
         target: AttachTarget,
         destination: Destination,
     ) -> Result<Self> {
         let (session, job, _prompts, _activations) = Session::start(
             destination,
-            state.to_owned(),
             store,
             target,
             false,

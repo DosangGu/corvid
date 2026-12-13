@@ -1041,7 +1041,6 @@ mod tests {
             let (mut view, metadata, store_task) = metadata::start(directory, lock)?;
             let workspaces = Workspaces::new(metadata.clone());
 
-            let (focus_tx, _focus_rx) = corvid_async::mpsc::channel(1);
             let active = workspaces
                 .attach(
                     Uuid::new_v4(),
@@ -1077,7 +1076,6 @@ mod tests {
                         offer_recovery: false,
                         terminal_colors: None,
                     },
-                    focus_tx,
                     None,
                 )
                 .await

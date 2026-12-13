@@ -39,7 +39,7 @@ pub(crate) async fn create(runtime: Option<PathBuf>, name: String) -> Result<u32
     #[cfg(unix)]
     {
         crate::daemon::bootstrap::ensure_cli(&runtime).await?;
-        crate::attach_monitored(&runtime, options).await
+        corvid_client::attach(&runtime, options).await
     }
 }
 
@@ -61,10 +61,10 @@ pub(crate) async fn attach_existing(runtime: &Path, mut options: AttachOptions) 
     #[cfg(unix)]
     let result = {
         let start_if_missing = options.workspace.is_none() && options.launch.is_none();
-        match crate::attach_monitored(runtime, options.clone()).await {
+        match corvid_client::attach(runtime, options.clone()).await {
             Err(error) if start_if_missing && corvid_client::daemon_missing(&error) => {
                 crate::daemon::bootstrap::ensure_cli(runtime).await?;
-                crate::attach_monitored(runtime, options).await
+                corvid_client::attach(runtime, options).await
             }
             result => result,
         }

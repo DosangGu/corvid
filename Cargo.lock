@@ -1215,12 +1215,10 @@ dependencies = [
  "compio",
  "corvid-ai-agents",
  "corvid-async",
- "corvid-companion",
  "corvid-core",
  "corvid-extension-host",
  "corvid-hub",
  "corvid-plugin-sdk",
- "corvid-presentation",
  "corvid-protocol",
  "embed-resource",
  "gpui",
@@ -1298,28 +1296,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvid-companion"
-version = "0.17.0"
-dependencies = [
- "anyhow",
- "async-process",
- "compio",
- "corvid-async",
- "corvid-client",
- "corvid-hub",
- "corvid-protocol",
- "futures-util",
- "nix 0.32.0",
- "semver",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "corvid-core"
 version = "0.17.0"
 dependencies = [
@@ -1374,7 +1350,6 @@ dependencies = [
  "compio",
  "corvid-async",
  "corvid-client",
- "corvid-companion",
  "corvid-core",
  "corvid-daemon",
  "corvid-extension-host",
@@ -1472,18 +1447,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvid-presentation"
-version = "0.17.0"
-dependencies = [
- "anyhow",
- "compio",
- "corvid-async",
- "corvid-companion",
- "corvid-protocol",
- "uuid",
-]
-
-[[package]]
 name = "corvid-protocol"
 version = "0.17.0"
 dependencies = [
@@ -1528,12 +1491,10 @@ dependencies = [
  "compio",
  "corvid-async",
  "corvid-client",
- "corvid-companion",
  "corvid-core",
  "corvid-daemon",
  "corvid-extension-host",
  "corvid-plugin-sdk",
- "corvid-presentation",
  "corvid-protocol",
  "corvid-update",
  "crossterm",

@@ -3,17 +3,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use corvid_agent_deck_ui::deck_core::model::{
+    Completion, ConnectionState, DeckRun, DeckRunKey, Link, Snapshot,
+};
 use corvid_ai_agents::intelligence::AgentSnapshot;
 use corvid_async::{mpsc, watch};
 use corvid_plugin_sdk::{AgentKey, AttentionKey, FocusTarget};
-use corvid_presentation::ipc::{Completion, Link};
-use corvid_presentation::model::Snapshot;
-use corvid_protocol::wire::edit_slot_layout;
-use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    AckPresentedAttention, CompanionConnection, EditSlotLayout, PinSlot, PresentedRun,
-    PresentedRunKey,
-};
 use uuid::Uuid;
 
 use crate::app::signal::UiSignal;
@@ -50,7 +45,7 @@ impl Host {
             })
     }
 
-    pub fn runs(&self) -> impl Iterator<Item = (&Arc<Snapshot>, &PresentedRun)> {
+    pub fn runs(&self) -> impl Iterator<Item = (&Arc<Snapshot>, &DeckRun)> {
         self.pages
             .first()
             .into_iter()
@@ -70,7 +65,7 @@ impl Host {
             }))
     }
 
-    pub fn focus_snapshot(&self, key: &PresentedRunKey) -> Option<&Arc<Snapshot>> {
+    pub fn focus_snapshot(&self, key: &DeckRunKey) -> Option<&Arc<Snapshot>> {
         self.runs()
             .find(|(snapshot, run)| snapshot.live_key(run) == Some(key))
             .map(|(snapshot, _)| snapshot)
@@ -83,27 +78,33 @@ impl Host {
         self.link == Link::Online
             && self.pages.first().is_some_and(|snapshot| {
                 matches!(
-                    CompanionConnection::try_from(snapshot.data.connection),
-                    Ok(CompanionConnection::Offline
-                        | CompanionConnection::Error
-                        | CompanionConnection::Connecting)
+                    snapshot.data.connection,
+                    ConnectionState::Offline | ConnectionState::Connecting
                 )
             })
     }
 }
 
-enum Action {
+#[derive(Clone)]
+pub(crate) enum DeckAction {
     Focus {
-        run: PresentedRunKey,
+        run: DeckRunKey,
         require_card: bool,
     },
-    Companion(Box<Body>),
+    SetPinned {
+        run: DeckRunKey,
+        pinned: bool,
+    },
+    AcknowledgeAttention {
+        run: DeckRunKey,
+        attention_id: String,
+    },
 }
 
 struct Request {
     id: Uuid,
     snapshot: Arc<Snapshot>,
-    action: Action,
+    action: DeckAction,
 }
 
 enum Control {
@@ -147,14 +148,14 @@ impl Catalog {
         &self,
         id: Uuid,
         snapshot: Arc<Snapshot>,
-        run: PresentedRunKey,
+        run: DeckRunKey,
         require_card: bool,
     ) -> bool {
-        self.enqueue(id, snapshot, Action::Focus { run, require_card })
+        self.enqueue(id, snapshot, DeckAction::Focus { run, require_card })
     }
 
-    pub fn submit(&self, id: Uuid, snapshot: Arc<Snapshot>, body: Body) -> bool {
-        self.enqueue(id, snapshot, Action::Companion(Box::new(body)))
+    pub fn submit(&self, id: Uuid, snapshot: Arc<Snapshot>, action: DeckAction) -> bool {
+        self.enqueue(id, snapshot, action)
     }
 
     pub fn refresh_hosts(&self) {
@@ -165,7 +166,7 @@ impl Catalog {
         self.refresh_hosts();
     }
 
-    fn enqueue(&self, id: Uuid, snapshot: Arc<Snapshot>, action: Action) -> bool {
+    fn enqueue(&self, id: Uuid, snapshot: Arc<Snapshot>, action: DeckAction) -> bool {
         self.controls
             .try_send(Control::Action(Request {
                 id,
@@ -253,7 +254,6 @@ async fn run_sdk(
                                 id,
                                 message: error.to_string(),
                                 failed: true,
-                                paired: None,
                             });
                         let _ = completions.try_send(completion);
                         ctx.notify();
@@ -287,7 +287,7 @@ async fn execute_sdk(
         .filter(|host| host.accepts(&snapshot))
         .context("The host connection changed. Review the updated agents and try again.")?;
     match action {
-        Action::Focus { run, require_card } => {
+        DeckAction::Focus { run, require_card } => {
             ensure!(
                 !require_card || host.focus_snapshot(&run).is_some(),
                 "The agent is no longer available."
@@ -318,65 +318,43 @@ async fn execute_sdk(
                 id,
                 message: "Focused in Corvid Desktop.".into(),
                 failed: false,
-                paired: None,
             })
         }
-        Action::Companion(body) => match *body {
-            Body::EditSlotLayout(EditSlotLayout {
-                action:
-                    Some(edit_slot_layout::Action::Pin(PinSlot {
-                        slot: Some(slot_token),
-                        pinned: Some(pinned),
-                    })),
-                ..
-            }) => {
-                let run = slot_token
-                    .run
-                    .context("The agent is no longer available.")?;
-                let agent_key = parse_sdk_agent_key(&run)?;
-                let ai = ai_agents.clone();
-                corvid_async::task::spawn_blocking(move || ai.set_pinned(agent_key, pinned))
-                    .await??;
-                Ok(Completion {
-                    id,
-                    message: if pinned {
-                        "Pinned agent."
-                    } else {
-                        "Unpinned agent."
-                    }
-                    .into(),
-                    failed: false,
-                    paired: None,
-                })
-            }
-            Body::AckPresentedAttention(AckPresentedAttention {
-                run: Some(run),
+        DeckAction::SetPinned { run, pinned } => {
+            let agent_key = parse_sdk_agent_key(&run)?;
+            let ai = ai_agents.clone();
+            corvid_async::task::spawn_blocking(move || ai.set_pinned(agent_key, pinned)).await??;
+            Ok(Completion {
+                id,
+                message: if pinned {
+                    "Pinned agent."
+                } else {
+                    "Unpinned agent."
+                }
+                .into(),
+                failed: false,
+            })
+        }
+        DeckAction::AcknowledgeAttention { run, attention_id } => {
+            let agent_key = parse_sdk_agent_key(&run)?;
+            let att_key = AttentionKey {
+                host_id: agent_key.host_id,
+                epoch: agent_key.epoch,
+                agent_run_id: agent_key.agent_run_id,
                 attention_id,
-                ..
-            }) => {
-                let agent_key = parse_sdk_agent_key(&run)?;
-                let att_key = AttentionKey {
-                    host_id: agent_key.host_id,
-                    epoch: agent_key.epoch,
-                    agent_run_id: agent_key.agent_run_id,
-                    attention_id,
-                };
-                let ai = ai_agents.clone();
-                corvid_async::task::spawn_blocking(move || ai.acknowledge_attention(att_key))
-                    .await??;
-                Ok(Completion {
-                    id,
-                    message: "Notification acknowledged.".into(),
-                    failed: false,
-                    paired: None,
-                })
-            }
-            _ => anyhow::bail!("This action is only supported via the Desktop ExtensionHost."),
-        },
+            };
+            let ai = ai_agents.clone();
+            corvid_async::task::spawn_blocking(move || ai.acknowledge_attention(att_key)).await??;
+            Ok(Completion {
+                id,
+                message: "Notification acknowledged.".into(),
+                failed: false,
+            })
+        }
     }
 }
 
-fn parse_sdk_agent_key(run: &PresentedRunKey) -> Result<AgentKey> {
+fn parse_sdk_agent_key(run: &DeckRunKey) -> Result<AgentKey> {
     Ok(AgentKey {
         host_id: Uuid::parse_str(&run.host_id).context("Invalid agent host ID")?,
         epoch: Uuid::parse_str(&run.remote_epoch).context("Invalid agent epoch ID")?,

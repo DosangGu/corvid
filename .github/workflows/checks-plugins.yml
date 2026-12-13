@@ -1,0 +1,67 @@
+name: Checks / Plugin Platform
+
+on:
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - '.github/workflows/checks-plugins.yml'
+      - '.github/actions/rust-cache/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'crates/corvid-async/**'
+      - 'crates/corvid-core/**'
+      - 'crates/corvid-protocol/**'
+      - 'crates/corvid-hub/**'
+      - 'crates/corvid-extension-host/**'
+      - 'crates/corvid-plugin-sdk/**'
+      - 'crates/corvid-sandbox/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  plugins:
+    name: Plugin Platform
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare private test directory
+        run: |
+          mkdir -m 700 "$HOME/.corvid-tests"
+          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &plugins-cache-paths |
+            target/debug
+          target-key: checks-plugins-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-plugins.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-plugins-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/checks-plugins.yml') }}-
+      - run: cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *plugins-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          profile-dirs: target/debug

@@ -269,7 +269,6 @@ jobs:
       - name: Linux Agent Deck card focus
         timeout-minutes: 5
         env:
-          CORVID_DECK_HISTORY_SCREENSHOT: target/agent-deck-run-history.png
           CORVID_DECK_TOOLTIP_SCREENSHOT: target/agent-deck-tooltip.png
         run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case deck-focus
       - name: Linux Agent Deck UI tests
@@ -291,7 +290,6 @@ jobs:
           path: |
             target/agent-deck-ready.png
             target/agent-deck-settings.png
-            target/agent-deck-run-history.png
             target/agent-deck-multi-host.png
             target/agent-deck-tooltip.png
           if-no-files-found: error

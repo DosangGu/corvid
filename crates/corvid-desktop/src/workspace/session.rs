@@ -416,7 +416,6 @@ impl WorkspaceView {
         let destination = destination.with_daemon_mode(false);
         let result = Session::start(
             destination.clone(),
-            self.monitor_settings.clone(),
             self.store.clone(),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -460,7 +459,6 @@ impl WorkspaceView {
         }
         let result = Session::start(
             destination.clone(),
-            self.monitor_settings.clone(),
             self.store.clone(),
             target,
             explicit,

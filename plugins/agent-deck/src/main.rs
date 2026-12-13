@@ -39,7 +39,7 @@ fn main() -> Result<()> {
     let data_dir = match std::env::var_os("CORVID_PLUGIN_DATA_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => corvid_protocol::paths::state_directory(
-            corvid_protocol::paths::StateRole::Companion,
+            corvid_protocol::paths::StateRole::Desktop,
             None,
         )?
         .join("plugin-data")

@@ -2,7 +2,6 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result, bail, ensure};
 use corvid_core::Viewport;
-use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attach, AttachRole, LaunchCommand, RouteToken, Viewport as WireViewport,
@@ -48,7 +47,6 @@ pub(super) async fn request_attach(
     check_viewport_support(connection.session(), viewport)?;
     let mut terminal_capabilities = vec!["legacy_vt.v1".into(), "tabs.v1".into()];
     for capability in [
-        PAIR_CAPABILITY,
         STATUS_BAR_CAPABILITY,
         corvid_protocol::VIEW_TITLES_CAPABILITY,
         CLOSE_VIEW_CAPABILITY,

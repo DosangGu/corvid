@@ -1,8 +1,7 @@
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attach, AttachRole, FocusAgentRequest, FocusSlot, GetCapabilities, GetPresentationAttention,
-    GetPresentationRuns, GetPresentationSlots, InputChunk, ListHosts, OpenAgentDeck, Ping,
-    ProviderAdapter, ProviderExecutionMode, ProviderProfile, StopAgentMonitor, UpgradeDaemon,
+    Attach, AttachRole, GetCapabilities, InputChunk, Ping, ProviderAdapter, ProviderExecutionMode,
+    ProviderProfile, UpgradeDaemon,
 };
 use corvid_protocol::{
     PeerRole, accept_hello, accept_hello_with_profiles, check_hello_result, decode_envelope, hello,
@@ -18,12 +17,7 @@ fn agent_restore_requires_interactive_role_capability_and_current_epoch() {
         mode: corvid_protocol::wire::AgentRestoreMode::Resume as i32,
         ..Default::default()
     });
-    for role in [
-        PeerRole::Control,
-        PeerRole::Presentation,
-        PeerRole::Collector,
-        PeerRole::Upgrade,
-    ] {
+    for role in [PeerRole::Control, PeerRole::Collector, PeerRole::Upgrade] {
         let (session, _) = accept_hello(
             &greeting,
             role,
@@ -175,12 +169,7 @@ fn hello_preserves_an_additive_profile_and_rejects_duplicate_profile_identity() 
 #[test]
 fn only_the_control_role_can_query_capabilities() {
     let request = hello("hello".into(), Some("controller".into()), vec![]);
-    for role in [
-        PeerRole::Control,
-        PeerRole::Tui,
-        PeerRole::Presentation,
-        PeerRole::Collector,
-    ] {
+    for role in [PeerRole::Control, PeerRole::Tui, PeerRole::Collector] {
         let (session, _) = accept_hello(&request, role, "host", "epoch", &[]).unwrap();
         let request = session.envelope(
             Some("query".into()),
@@ -281,7 +270,6 @@ fn only_the_local_upgrade_role_accepts_daemon_upgrade() {
         PeerRole::Control,
         PeerRole::Tui,
         PeerRole::Collector,
-        PeerRole::Presentation,
     ] {
         let (session, _) = accept_hello(&request, role, "host", "epoch", &[]).unwrap();
         let request = session.envelope(
@@ -291,74 +279,6 @@ fn only_the_local_upgrade_role_accepts_daemon_upgrade() {
         assert_eq!(
             session.validate_request(&request).is_ok(),
             role == PeerRole::Upgrade
-        );
-    }
-}
-
-#[test]
-fn presentation_accepts_host_and_slot_requests_without_remote_control_or_terminal_input() {
-    let request = hello("hello".into(), None, vec![]);
-    let (session, _) =
-        accept_hello(&request, PeerRole::Presentation, "host", "local-epoch", &[]).unwrap();
-    for body in [
-        Body::ListHosts(ListHosts {}),
-        Body::GetPresentationSlots(GetPresentationSlots::default()),
-        Body::GetPresentationRuns(GetPresentationRuns::default()),
-        Body::WaitPresentationChange(corvid_protocol::wire::WaitPresentationChange::default()),
-        Body::GetPresentationAttention(GetPresentationAttention {}),
-        Body::FocusSlot(FocusSlot::default()),
-        Body::StopAgentMonitor(StopAgentMonitor {}),
-        Body::ReconnectAgentMonitor(corvid_protocol::wire::ReconnectAgentMonitor {}),
-    ] {
-        let request = session.envelope(Some("presentation".into()), body);
-        assert!(session.validate_request(&request).is_ok());
-    }
-    for body in [
-        Body::FocusAgent(FocusAgentRequest::default()),
-        Body::InputChunk(InputChunk::default()),
-        Body::OpenAgentDeck(OpenAgentDeck::default()),
-    ] {
-        let request = session.envelope(Some("presentation".into()), body);
-        assert_eq!(
-            session.validate_request(&request).unwrap_err().code,
-            "UnsupportedCapability"
-        );
-    }
-
-    let request = hello("hello".into(), Some("controller".into()), vec![]);
-    let (session, _) =
-        accept_hello(&request, PeerRole::Control, "host", "remote-epoch", &[]).unwrap();
-    for body in [
-        Body::ListHosts(ListHosts {}),
-        Body::StopAgentMonitor(StopAgentMonitor {}),
-        Body::ReconnectAgentMonitor(corvid_protocol::wire::ReconnectAgentMonitor {}),
-        Body::FocusSlot(FocusSlot::default()),
-        Body::GetPresentationAttention(GetPresentationAttention {}),
-        Body::OpenAgentDeck(OpenAgentDeck::default()),
-    ] {
-        let request = session.envelope(Some("presentation".into()), body);
-        assert_eq!(
-            session.validate_request(&request).unwrap_err().code,
-            "UnsupportedCapability"
-        );
-    }
-}
-
-#[test]
-fn current_run_pages_are_only_available_to_presentation_peers() {
-    for role in [
-        PeerRole::Tui,
-        PeerRole::Control,
-        PeerRole::Collector,
-        PeerRole::Upgrade,
-    ] {
-        let greeting = hello("hello".into(), Some("controller".into()), vec![]);
-        let (session, _) = accept_hello(&greeting, role, "host", "epoch", &[]).unwrap();
-        let body = Body::GetPresentationRuns(GetPresentationRuns::default());
-        let request = session.envelope(Some("runs".into()), body);
-        assert_eq!(
-            session.validate_request(&request).unwrap_err().code,
-            "UnsupportedCapability"
         );
     }
 }

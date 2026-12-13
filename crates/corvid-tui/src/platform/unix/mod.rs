@@ -18,7 +18,6 @@ use corvid_protocol::wire::{
 use uuid::Uuid;
 
 use crate::cli::{ControlRequest, ControllerAction};
-use crate::read_pairing_code;
 
 pub(crate) use start::{desktop_handoff, ensure, start, upgrade};
 
@@ -102,10 +101,7 @@ pub(crate) async fn run_control_request(runtime: PathBuf, request: ControlReques
                     print!(" mode={mode:?}");
                 }
                 if let Some(keymap) = client.keymap {
-                    print!(
-                        " keymap_tabs={} keymap_pairing={}",
-                        keymap.tabs, keymap.pairing
-                    );
+                    print!(" keymap_tabs={}", keymap.tabs);
                 }
                 for lease in client.writer_leases {
                     print!(" writer={}/{}", lease.workspace_id, lease.generation);
@@ -116,12 +112,6 @@ pub(crate) async fn run_control_request(runtime: PathBuf, request: ControlReques
                     print!(
                         " pane-writer={}/{}",
                         location.pane_id, view.lease_generation
-                    );
-                }
-                for binding in client.bindings {
-                    print!(
-                        " binding={}/{}",
-                        binding.controller_id, binding.binding_revision
                     );
                 }
                 println!();
@@ -242,16 +232,6 @@ pub(crate) async fn controller_action(
     action: ControllerAction,
 ) -> Result<u32> {
     let command = match action {
-        ControllerAction::Pair => ControllerRequest::Register {
-            code: read_pairing_code()?,
-        },
-        ControllerAction::Unpair {
-            client_id,
-            binding_revision,
-        } => ControllerRequest::Unregister {
-            client: client_id,
-            revision: binding_revision,
-        },
         ControllerAction::Ack {
             run_id,
             attention_id,
@@ -259,45 +239,13 @@ pub(crate) async fn controller_action(
             run: run_id,
             attention: attention_id,
         },
-        ControllerAction::Focus {
-            client_id,
-            binding_revision,
-            run_id,
-        } => ControllerRequest::Focus {
-            client: client_id,
-            run: run_id,
-            revision: binding_revision,
-        },
     };
     let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     match corvid_client::controller(runtime, scope, request_id, command).await? {
-        Body::ClientBindingRegistered(binding) => println!(
-            "client_id={} binding_revision={} sequence={}",
-            binding.client_id, binding.binding_revision, binding.commit_sequence,
-        ),
-        Body::ClientBindingUnregistered(binding) => {
-            println!("sequence={}", binding.commit_sequence)
-        }
         Body::AttentionAcknowledged(ack) => println!(
             "attention_id={} acknowledged_unix_ms={} sequence={}",
             ack.attention_id, ack.acknowledged_unix_ms, ack.commit_sequence,
         ),
-        Body::FocusApplied(applied) => {
-            let selection = applied
-                .selection
-                .context("focus response is missing a selection")?;
-            println!(
-                "client_id={} run_id={} terminal_id={} workspace_id={} tab_id={} pane_id={} view_revision={} sequence={}",
-                applied.client_id,
-                applied.agent_run_id,
-                applied.terminal_id,
-                selection.workspace_id,
-                selection.tab_id,
-                selection.pane_id,
-                applied.view_revision,
-                applied.commit_sequence,
-            );
-        }
         _ => bail!("unexpected controller response"),
     }
     Ok(0)

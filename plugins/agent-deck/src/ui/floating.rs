@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use corvid_companion::{
-    PRESENTATION_PAGE_SIZE,
-    priority::{Priority, prioritize},
+use corvid_agent_deck_ui::deck_core::model::{
+    DeckRun, Link, PRESENTATION_PAGE_SIZE, Priority, RunAvailability, prioritize,
 };
 
 use super::*;
@@ -93,8 +92,7 @@ impl DeckView {
     }
 
     pub(super) fn queue_pages(&self) -> u32 {
-        let suppressed = self.hidden_runs().count();
-        (self.queue_len().max(suppressed) as u32)
+        (self.queue_len() as u32)
             .div_ceil(PRESENTATION_PAGE_SIZE)
             .max(1)
     }
@@ -107,20 +105,6 @@ impl DeckView {
             .take(count)
             .filter_map(|key| available.get(key).copied())
             .collect()
-    }
-
-    pub(super) fn hidden_runs(&self) -> impl Iterator<Item = (&Arc<Snapshot>, &PresentedRunKey)> {
-        self.catalog_view
-            .hosts
-            .values()
-            .flat_map(|host| host.pages.iter())
-            .flat_map(|snapshot| {
-                snapshot
-                    .data
-                    .suppressed
-                    .iter()
-                    .map(move |key| (snapshot, key))
-            })
     }
 
     fn available_tiles(&self) -> Vec<(RunKey, Tile<'_>)> {
@@ -207,7 +191,6 @@ impl DeckView {
                 let display = Display {
                     link: host.link,
                     snapshot: host.pages.first().cloned(),
-                    ..Default::default()
                 };
                 connection_text(&display).map(|text| format!("{}: {text}", host.label))
             });
@@ -288,13 +271,13 @@ impl DeckView {
 
 #[derive(Clone, Copy)]
 pub(super) enum Tile<'a> {
-    Slot(&'a Arc<Snapshot>, &'a PresentedSlot),
-    Queued(&'a Arc<Snapshot>, &'a PresentedRun),
+    Slot(&'a Arc<Snapshot>, &'a DeckSlot),
+    Queued(&'a Arc<Snapshot>, &'a DeckRun),
     Empty,
 }
 
 impl<'a> Tile<'a> {
-    fn run(self) -> Option<&'a PresentedRun> {
+    fn run(self) -> Option<&'a DeckRun> {
         match self {
             Self::Slot(_, slot) => slot.run.as_ref(),
             Self::Queued(_, run) => Some(run),
@@ -311,7 +294,7 @@ impl<'a> Tile<'a> {
 
     fn waiting(self) -> bool {
         self.run().is_some_and(|run| {
-            run.availability == RunAvailability::Available as i32 && run.pending_requests > 0
+            run.availability == RunAvailability::Available && run.pending_requests > 0
         })
     }
 }
@@ -374,8 +357,8 @@ mod tests {
     use super::*;
     use crate::runtime::catalog::{Host, View};
 
-    fn run(host: Uuid, epoch: u128, id: u128) -> PresentedRun {
-        PresentedRun {
+    fn run(host: Uuid, epoch: u128, id: u128) -> DeckRun {
+        DeckRun {
             key: Some(
                 RunKey {
                     host,
@@ -384,26 +367,24 @@ mod tests {
                 }
                 .into(),
             ),
-            availability: RunAvailability::Available as i32,
+            availability: RunAvailability::Available,
             ..Default::default()
         }
     }
 
     fn page(host: Uuid, page: u32, epoch: u128) -> Snapshot {
-        use corvid_protocol::wire::CompanionConnection;
+        use corvid_agent_deck_ui::deck_core::model::{ConnectionState, DeckSlots};
 
         Snapshot {
             link: Uuid::from_u128(1),
             host,
             page,
-            data: corvid_protocol::wire::PresentationSlots {
-                connection: CompanionConnection::Ready as i32,
+            data: DeckSlots {
+                connection: ConnectionState::Ready,
                 control_generation: Some(Uuid::new_v4().to_string()),
                 remote_epoch: Some(Uuid::from_u128(epoch).to_string()),
                 ..Default::default()
             },
-            #[cfg(windows)]
-            can_pair_wezterm: false,
         }
     }
 
@@ -412,12 +393,12 @@ mod tests {
         let local = Uuid::from_u128(1);
         let remote = Uuid::from_u128(2);
         let mut local_page = page(local, 0, 1);
-        local_page.data.slots.push(PresentedSlot {
+        local_page.data.slots.push(DeckSlot {
             run: Some(run(local, 1, 1)),
             ..Default::default()
         });
         let mut remote_page = page(remote, 0, 1);
-        remote_page.data.slots.push(PresentedSlot {
+        remote_page.data.slots.push(DeckSlot {
             pinned: true,
             run: Some(run(remote, 1, 1)),
             ..Default::default()

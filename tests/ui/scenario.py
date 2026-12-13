@@ -4,9 +4,6 @@ import os
 import signal
 import subprocess
 import time
-from uuid import uuid4
-
-import monitor_fixture
 
 
 def wait_for(description, probe, process, timeout=25):
@@ -85,7 +82,6 @@ def competing_desktop(ui, cli, desktop, root, env, log):
         wait_for("competing Desktop daemon", lambda: subprocess.run(
             [cli, "control", "ping"], env=env, capture_output=True, timeout=5
         ).returncode == 0, daemon)
-        processes.callback(monitor_fixture.stop, cli, state, env)
         other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log,
                                                 children=(os.name != "nt")))
         wait_for("competing Desktop window", lambda: ui.window(other.pid), other)
@@ -136,33 +132,25 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                  capture_output=True, timeout=5).returncode == 0, daemon)
         window = None
         with ExitStack() as processes:
-            # The automatic monitor is detached from the Desktop process.
-            processes.callback(monitor_fixture.stop, cli, state, env)
             try:
                 if case == "deck-focus":
-                    home_companion = root / "Library/Application Support/Corvid/companion"
-                    processes.callback(monitor_fixture.stop, cli, home_companion, env)
                     names = launch_agents(cli, env, root, daemon)
                 command = [desktop, "--state-dir", state]
-                if os.name == "nt":
-                    command += ["--pipe-instance", uuid4().hex]
                 app = processes.enter_context(running(command, env, root, log,
                                                       children=(os.name != "nt")))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
-                reader, epoch = monitor_fixture.ready(cli, state, env)
                 if case == "desktop-paste":
                     verify_paste(ui, app, window, root, cli=cli, env=env)
                 elif case == "deck-focus":
                     deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
                     verify_focus(ui, app, window, deck_pid, root,
-                                 cli=cli, env=env, reader=reader, names=names)
+                                 cli=cli, env=env, names=names)
                     with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
                         verify_focus(ui, app, window, deck_pid, root,
-                                     cli=cli, env=env, reader=reader, names=names, other=other)
+                                     cli=cli, env=env, names=names, other=other)
                 elif case == "deck-window":
                     shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
                     window = open_deck_from_desktop(ui, app, window)
-                    monitor_fixture.assert_same(reader, epoch, env)
                     if os.name == "nt":
                         assert ui.agent_deck_shortcuts() == shortcuts
             except Exception:

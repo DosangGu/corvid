@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,7 +45,6 @@ const MAX_PENDING_TAB_REORDERS: usize = 32;
 
 pub(super) struct DaemonDriver {
     destination: Destination,
-    state_dir: PathBuf,
     target: AttachTarget,
     explicit: bool,
     requests: Option<Requests>,
@@ -58,7 +56,6 @@ pub(super) struct DaemonDriver {
 impl DaemonDriver {
     pub(super) fn new(
         destination: Destination,
-        state_dir: PathBuf,
         target: AttachTarget,
         explicit: bool,
         requests: Requests,
@@ -68,7 +65,6 @@ impl DaemonDriver {
         let restoring = matches!(target, AttachTarget::Restore(_));
         Self {
             destination,
-            state_dir,
             target,
             explicit,
             requests: Some(requests),
@@ -96,7 +92,6 @@ impl SessionDriver for DaemonDriver {
         let close = self.close.take();
         let client = run_reconnecting(
             self.destination.clone(),
-            self.state_dir.clone(),
             self.target.clone(),
             self.explicit,
             requests,
@@ -156,7 +151,6 @@ impl SessionDriver for DaemonDriver {
 }
 
 pub(super) struct Requests {
-    pub(super) monitor: super::MonitorSettings,
     pub(super) recorder: Option<Recorder>,
     pub(super) view_store: ViewStore,
     pub(super) actions: mpsc::Receiver<Action>,
@@ -169,7 +163,6 @@ pub(super) struct Requests {
     pub(super) closing: oneshot::Receiver<bool>,
     pub(super) parked: ParkedConnections,
     pub(super) attached: Option<oneshot::Sender<()>>,
-    pub(super) wake_monitor: bool,
 }
 
 struct Client<'a> {
@@ -223,11 +216,9 @@ enum Operation {
 
 pub(super) async fn run(
     destination: Destination,
-    state_dir: PathBuf,
     target: AttachTarget,
     explicit: bool,
     Requests {
-        monitor,
         recorder,
         view_store,
         actions,
@@ -240,7 +231,6 @@ pub(super) async fn run(
         closing,
         parked,
         attached: attach_ready,
-        wake_monitor,
     }: &mut Requests,
     shared: &Arc<Shared>,
 ) -> Result<String> {
@@ -252,11 +242,9 @@ pub(super) async fn run(
         selected,
         route,
         grid,
-        reconnect_attempt,
         record_navigation,
     } = match attach_session(
         &destination,
-        &state_dir,
         target,
         explicit,
         view_store,
@@ -273,16 +261,6 @@ pub(super) async fn run(
         AttachOutcome::Attached(session) => *session,
         AttachOutcome::Finished(message) => return Ok(message),
     };
-    let monitor_host = Uuid::parse_str(&host)?;
-    let wake_monitor = std::mem::take(wake_monitor) || reconnect_attempt;
-    let mut monitor_reconnect = shared.ssh_control_reconnect.subscribe();
-    let mut monitor_tasks = corvid_async::task::JoinSet::new();
-    monitor_tasks.spawn(refresh_agent_monitor(
-        monitor.clone(),
-        endpoint.clone(),
-        monitor_host,
-        wake_monitor,
-    ));
     let mut client = Client {
         recorder: recorder.as_ref(),
         record_navigation,
@@ -317,19 +295,6 @@ pub(super) async fn run(
     let keep_connection = loop {
         corvid_async::select! {
             close = &mut *closing => break close.unwrap_or(false),
-            Ok(()) = monitor_reconnect.changed() if monitor_tasks.is_empty() => {
-                monitor_tasks.spawn(refresh_agent_monitor(
-                    monitor.clone(),
-                    endpoint.clone(),
-                    monitor_host,
-                    true,
-                ));
-            }
-            Some(result) = monitor_tasks.join_next() if !monitor_tasks.is_empty() => {
-                if let Err(error) = result.unwrap_or_else(|error| Err(error.into())) {
-                    shared.update_ui(move |ui| ui.message = format!("Agent monitor unavailable: {error:#}"));
-                }
-            }
             frame = client.link.receive() => {
                 if let Some(message) = client.receive(frame?).await? {
                     return Ok(message);
@@ -423,23 +388,6 @@ pub(super) async fn run(
         Err(_) => eprintln!("Timed out waiting for Desktop detach"),
     }
     Ok("Detached from Corvid.".into())
-}
-
-async fn refresh_agent_monitor(
-    settings: super::MonitorSettings,
-    endpoint: ControlEndpoint,
-    host: Uuid,
-    reconnect: bool,
-) -> Result<()> {
-    let scope = settings.scope(&endpoint, host)?;
-    scope.configure(&endpoint)?;
-    scope
-        .ensure_running(&corvid_tui::monitor_executable()?)
-        .await?;
-    if reconnect {
-        scope.reconnect().await?;
-    }
-    Ok(())
 }
 
 impl Client<'_> {

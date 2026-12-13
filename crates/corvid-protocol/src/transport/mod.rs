@@ -121,59 +121,6 @@ pub mod local {
             }
         }
 
-        pub async fn bind_named(
-            unix_dir: &Path,
-            win_prefix: &str,
-            win_instance: &str,
-        ) -> Result<Self> {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                let _ = (win_prefix, win_instance);
-                Ok(Self {
-                    inner: crate::unix::OwnedCompioSocket::bind(
-                        unix_dir,
-                        crate::unix::SocketRole::Presentation,
-                    )
-                    .await?,
-                })
-            }
-            #[cfg(windows)]
-            {
-                let _ = unix_dir;
-                let listener =
-                    crate::windows::CompioPipeListener::bind_scoped(win_prefix, win_instance)?;
-                Ok(Self {
-                    inner: corvid_async::Mutex::new(listener),
-                    _lock: None,
-                    _runtime: None,
-                })
-            }
-        }
-
-        pub async fn bind_presentation(unix_dir: &Path, win_instance: &str) -> Result<Self> {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                let _ = win_instance;
-                Ok(Self {
-                    inner: crate::unix::OwnedCompioSocket::bind(
-                        unix_dir,
-                        crate::unix::SocketRole::Presentation,
-                    )
-                    .await?,
-                })
-            }
-            #[cfg(windows)]
-            {
-                let _ = unix_dir;
-                let listener = crate::windows::CompioPipeListener::bind(win_instance)?;
-                Ok(Self {
-                    inner: corvid_async::Mutex::new(listener),
-                    _lock: None,
-                    _runtime: None,
-                })
-            }
-        }
-
         pub async fn accept(&self) -> Result<LocalServerStream> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
@@ -201,51 +148,6 @@ pub mod local {
         #[cfg(windows)]
         {
             role.into_windows().connect_compio(dir).await
-        }
-    }
-
-    pub async fn connect_named(
-        unix_dir: &Path,
-        win_prefix: &str,
-        win_instance: &str,
-    ) -> Result<LocalClientStream> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let _ = (win_prefix, win_instance);
-            crate::unix::RuntimeDir::open(unix_dir)?
-                .connect_compio(crate::unix::SocketRole::Presentation)
-                .await
-        }
-        #[cfg(windows)]
-        {
-            let _ = unix_dir;
-            compio::time::timeout(
-                COMMAND_TIMEOUT,
-                crate::windows::open_scoped(win_prefix, win_instance),
-            )
-            .await?
-        }
-    }
-
-    pub async fn connect_presentation(
-        unix_dir: &Path,
-        win_instance: &str,
-    ) -> Result<LocalClientStream> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let _ = win_instance;
-            crate::unix::RuntimeDir::open(unix_dir)?
-                .connect_compio(crate::unix::SocketRole::Presentation)
-                .await
-        }
-        #[cfg(windows)]
-        {
-            let _ = unix_dir;
-            compio::time::timeout(
-                COMMAND_TIMEOUT,
-                crate::windows::open_compio_pipe(win_instance),
-            )
-            .await?
         }
     }
 
@@ -328,11 +230,9 @@ pub mod local {
         match role {
             PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),
             PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
-            PeerRole::Control
-            | PeerRole::Upgrade
-            | PeerRole::Presentation
-            | PeerRole::Hub
-            | PeerRole::Extension => (FrameRole::StructuredOnly, FrameRole::StructuredOnly),
+            PeerRole::Control | PeerRole::Upgrade | PeerRole::Hub | PeerRole::Extension => {
+                (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
+            }
         }
     }
 

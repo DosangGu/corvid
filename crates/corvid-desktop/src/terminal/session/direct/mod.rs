@@ -88,7 +88,6 @@ mod tests {
     async fn direct_local_session_runs_shell_tabs_and_splits_without_daemon() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -202,7 +201,6 @@ mod tests {
         let requested_id = "direct-workspace-123".to_owned();
         let (session, mut job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: Some(requested_id.clone()),
@@ -257,7 +255,6 @@ mod tests {
 
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -369,7 +366,6 @@ mod tests {
     async fn direct_session_forwards_clipboard_and_notifications() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -428,7 +424,6 @@ mod tests {
     async fn direct_session_reorders_tabs_without_bumping_view_epoch() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -496,7 +491,6 @@ mod tests {
     async fn direct_session_wraps_bracketed_paste_and_checks_epoch() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -566,7 +560,6 @@ mod tests {
     async fn direct_session_flushes_stalled_synchronized_output_after_hold_timeout() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -620,7 +613,6 @@ mod tests {
     async fn direct_session_resizes_switched_tab_to_latest_grid() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -726,7 +718,6 @@ mod tests {
     async fn direct_session_splits_explicit_target_pane() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,
@@ -784,7 +775,6 @@ mod tests {
     async fn direct_session_renames_and_resets_tab_name_without_bumping_epoch() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
             Destination::DirectLocal,
-            std::env::temp_dir(),
             corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
             AttachTarget::Direct {
                 workspace_id: None,

@@ -116,7 +116,6 @@ pub(crate) enum Event {
     Click(Uuid, Mouse),
     Close(corvid_core::layout::CloseTarget),
     Restart(corvid_core::layout::Location),
-    PairController,
     DisconnectOthers,
 }
 

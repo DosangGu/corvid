@@ -20,7 +20,6 @@ on:
       - 'crates/corvid-daemon/**'
       - 'crates/corvid-update/**'
       - 'crates/corvid-client/**'
-      - 'crates/corvid-companion/**'
       - 'crates/corvid-tui/**'
 
 permissions:
@@ -62,8 +61,8 @@ jobs:
             target/debug
           target-key: checks-tui-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-tui.yml') }}-${{ hashFiles('Cargo.lock') }}
           target-restore-keys: checks-tui-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-tui.yml') }}-
-      - run: cargo clippy --locked -p corvid-tui -p corvid-client -p corvid-companion --all-targets -- -D warnings
-      - run: cargo test --locked -p corvid-client -p corvid-companion
+      - run: cargo clippy --locked -p corvid-tui -p corvid-client --all-targets -- -D warnings
+      - run: cargo test --locked -p corvid-client
       - run: cargo test --locked -p corvid-tui --lib --bins
       - name: Verify client dependency graphs
         shell: bash

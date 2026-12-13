@@ -101,7 +101,7 @@ fn build_plugin_focus_request(
     let (result, done) = oneshot::channel();
     (
         FocusRequest {
-            run: corvid_protocol::wire::PresentedRunKey {
+            run: crate::terminal::session::focus::FocusRunKey {
                 host_id: host_id.to_string(),
                 remote_epoch: remote_epoch.to_string(),
                 agent_run_id: agent_run_id.to_string(),

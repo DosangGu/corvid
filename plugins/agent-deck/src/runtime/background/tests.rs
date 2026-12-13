@@ -25,10 +25,6 @@ impl NativeServices for FakeNative {
             "fixture notification rejected".into(),
         ))
     }
-
-    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
-        Err(NativeError::Unsupported)
-    }
 }
 
 fn start_fixture(
@@ -74,14 +70,12 @@ fn native_start_failure_leaves_an_operating_monitor_without_hidden_mode() -> Res
 }
 
 #[compio::test]
-async fn settings_persist_without_unsupported_login_toggle_and_summary_opens_settings() -> Result<()>
-{
+async fn settings_persist_and_summary_opens_settings() -> Result<()> {
     let (callbacks, received) = std::sync::mpsc::sync_channel(1);
     let (root, background, signal) = start_fixture(move |native| {
         native.capabilities.send_replace(Capabilities {
             notifications: Availability::Ready,
             activation: Availability::Ready,
-            login_startup: Availability::Unavailable,
             ..Default::default()
         });
         callbacks.send(native.clone()).unwrap();
@@ -106,7 +100,6 @@ async fn settings_persist_without_unsupported_login_toggle_and_summary_opens_set
     .await??;
 
     background.configure(Settings {
-        start_at_login: true,
         enabled: false,
         ..Default::default()
     });
@@ -115,7 +108,6 @@ async fn settings_persist_without_unsupported_login_toggle_and_summary_opens_set
         view.wait_for(|state| !state.settings.enabled),
     )
     .await??;
-    assert!(!updated.settings.start_at_login);
     drop(updated);
     assert_eq!(
         signal.take_presentation(),
@@ -124,7 +116,6 @@ async fn settings_persist_without_unsupported_login_toggle_and_summary_opens_set
     let file = std::fs::read(root.path().join("data/agent-deck/notifications.json"))?;
     let saved = serde_json::from_slice::<Ledger>(&file)?;
     assert!(!saved.settings.enabled);
-    assert!(!saved.settings.start_at_login);
 
     drop(background);
     assert_eq!(

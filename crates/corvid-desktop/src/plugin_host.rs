@@ -64,7 +64,7 @@ impl DesktopWindows {
         let registry = ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
         let mut supervisor =
             PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
-        let storage_dir = self.0.settings.state_dir().join("plugin-storage");
+        let storage_dir = self.0.state_dir.join("plugin-storage");
         let (ext_server, extension_handle, ext_events) = ExtensionServer::new_with_storage_dir(
             &ext_runtime_dir,
             &storage_dir,

@@ -51,7 +51,6 @@ pub(crate) fn start(callbacks: Callbacks) -> Result<Windows> {
         notifications: Availability::Starting,
         activation: Availability::Starting,
         sound: Availability::Starting,
-        login_startup: Availability::Unavailable,
     });
     let pending = Arc::new(Mutex::new(Pending::default()));
     let worker_pending = pending.clone();
@@ -129,10 +128,6 @@ impl NativeServices for Windows {
         }
         self.request(|reply| Command::Notify(notice, sound, reply))
             .await
-    }
-
-    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
-        Err(NativeError::Unsupported)
     }
 }
 
@@ -235,7 +230,6 @@ fn run(
         notifications: toast_state,
         activation: toast_state,
         sound: toast_state,
-        login_startup: Availability::Unavailable,
     });
     if ready.send(Ok(window as usize)).is_err() {
         unsafe {

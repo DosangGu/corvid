@@ -85,7 +85,6 @@ fn spawn_tui(runtime: &Path, views: &Path, allow_clipboard: bool) -> Result<(Chi
         .arg("--runtime-dir")
         .arg(runtime)
         .arg("attach")
-        .env("CORVID_AGENT_MONITOR", "0")
         .env("CORVID_VIEW_STATE_DIR", views);
     if allow_clipboard {
         command.env_remove("CORVID_ALLOW_CLIPBOARD_WRITE");

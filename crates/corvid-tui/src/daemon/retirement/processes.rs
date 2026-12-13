@@ -65,14 +65,6 @@ impl Running {
         self.args.get(idx).is_some_and(|a| a == "daemon")
             && self.args[idx + 1..].iter().any(|a| a == "--autostarted")
     }
-
-    pub fn monitor(&self) -> bool {
-        let Some(idx) = self.subcommand_index() else {
-            return false;
-        };
-        self.args.get(idx).is_some_and(|a| a == "companion")
-            && self.args[idx + 1..].iter().any(|a| a == "run")
-    }
 }
 
 pub(crate) fn snapshot(packages: &[PathBuf], runtime: &Path) -> Result<Vec<Running>> {
@@ -178,19 +170,6 @@ pub(crate) async fn handoff(process: &Running, runtime: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn monitor(process: &Running, executable: &Path) -> Result<()> {
-    let Some(state) = process.option("--state-dir").map(Path::new) else {
-        return Ok(());
-    };
-    let scope = corvid_companion::monitor::discover(state)?
-        .into_iter()
-        .find(|s| s.state == state);
-    if let Some(scope) = scope {
-        scope.refresh_running(executable).await?;
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 pub(crate) async fn legacy_desktop(
     process: &Running,
@@ -263,15 +242,5 @@ mod tests {
             daemon_eq.option("--runtime-dir").and_then(|v| v.to_str()),
             Some("/tmp/rt2")
         );
-
-        let monitor = running(&[
-            "--runtime-dir",
-            "/tmp/rt",
-            "companion",
-            "run",
-            "--state-dir",
-            "/tmp/state",
-        ]);
-        assert!(monitor.monitor());
     }
 }

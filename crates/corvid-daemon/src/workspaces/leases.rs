@@ -131,7 +131,6 @@ impl Workspaces {
         self.registry
             .request(move |registry| {
                 registry.release_claims(client);
-                registry.controllers.disconnect(client);
                 if registry.clients.remove(&client).is_some() {
                     registry.publish(vec![(super::Group::Client(client), Vec::new())]);
                 }

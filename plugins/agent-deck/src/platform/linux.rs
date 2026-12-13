@@ -28,10 +28,6 @@ impl NativeServices for Linux {
         Err(NativeError::Unsupported)
     }
 
-    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
-        Err(NativeError::Unsupported)
-    }
-
     async fn notify(&mut self, notice: Notice, sound: bool) -> Result<(), NativeError> {
         if sound {
             return Err(NativeError::Unsupported);

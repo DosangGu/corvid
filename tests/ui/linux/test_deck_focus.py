@@ -14,7 +14,6 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY / "tests/ui"))
-import monitor_fixture
 from deck_focus_fixture import agent_environment, launch_agent
 
 WAIT = 15
@@ -153,9 +152,8 @@ def prepare_handoff(command, runtime, schema):
     return identity
 
 
-def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, slots, control):
-    previous = {fields(line)["run"] for line in slots().splitlines()
-                if line.startswith("slot=") and "availability=Available" in line}
+def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control):
+    previous = {line.split()[0] for line in control("agents").splitlines() if line}
     assert len(previous) == 2, previous
     identity = prepare_handoff([corvid, "--runtime-dir", str(runtime)], runtime,
                                REPOSITORY / "crates/corvid-protocol/proto/corvid.proto")
@@ -166,41 +164,27 @@ def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, slots, c
     ).returncode == 0)
 
     def recovered():
-        header, *lines = slots().splitlines()
-        header = fields(header)
-        if header.get("connection") != "Ready" or header.get("remote_epoch") == identity["server_epoch"]:
+        host = fields(control("host"))
+        if host.get("server_epoch") == identity["server_epoch"]:
             return None
-        assert header["host_id"] == identity["host_id"], header
-        cards = [fields(line) for line in lines if line.startswith("slot=") and " run=" in line]
-        history = {fields(line)["run"] for line in lines if line.startswith("ended ")}
-        if len(cards) != 2 or not previous <= history:
+        assert host["host_id"] == identity["host_id"], host
+        agents = [line for line in control("agents").splitlines() if line]
+        current = {line.split()[0] for line in agents if "process=Running" in line}
+        history = {
+            fields(line)["run"] for line in control("history").splitlines()
+            if "run=" in line
+        }
+        if len(current) != 2 or not previous <= history or not previous.isdisjoint(current):
             return None
-        assert all(card["availability"] == "Available" for card in cards), cards
-        assert previous.isdisjoint(card["run"] for card in cards), cards
-        return {card["run"].rsplit("/", 1)[-1]: int(card["slot"]) - 1 for card in cards}
+        by_terminal = {fields(line)["terminal"]: line.split()[0] for line in agents}
+        if set(by_terminal) != set(terminals.values()):
+            return None
+        return by_terminal
 
-    indices = until("two recovered cards and both prior runs in history", recovered)
-    by_terminal = {
-        fields(line)["terminal"]: line.split()[0]
-        for line in control("agents").splitlines()
-        if line
-    }
-    assert set(by_terminal) == set(terminals.values()), (by_terminal, terminals)
-    return {name: indices[by_terminal[terminal]] for name, terminal in terminals.items()}
+    until("two recovered agents and both prior runs in history", recovered)
 
 
-def capture_history(deck, scale, screenshot):
-    run("xdotool", "windowactivate", "--sync", deck)
-    width = int(geometry(deck)["WIDTH"])
-    click(deck, width - round(57 * scale), round(18 * scale))
-    until("expanded Deck", lambda: int(geometry(deck)["WIDTH"]) > width)
-    click(deck, round(197 * scale), round(153 * scale))
-    run("xdotool", "mousemove", "--window", deck, str(round(246 * scale)), str(round(176 * scale)))
-    time.sleep(0.2)
-    run("scrot", "--overwrite", "--focused", str(screenshot))
-
-
-def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_screenshot):
+def main(build, screenshot, tooltip_screenshot, failure_screenshot):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".deck-focus-", dir=Path.home())))
         runtime = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".cvf-", dir=Path.home())))
@@ -209,7 +193,6 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
                    CORVID_VIEW_STATE_DIR=str(root / "views"), XDG_STATE_HOME=str(root / "state"),
                    SHELL="/bin/sh", TERM="xterm-256color", XDG_RUNTIME_DIR=str(runtime))
         env = agent_environment(corvid, root, env)
-        state = root / "state/corvid/companion"
         daemon = processes(stack, corvid, "daemon", "--autostarted", env=env)
         processes(stack, "openbox", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until("daemon", lambda: subprocess.run(
@@ -236,8 +219,6 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
                 time.sleep(0.05)
         processes(stack, str(build / "corvid-desktop"), env=env)
         desktop = until("Desktop window", lambda: window("Corvid Desktop"))
-        reader, _ = monitor_fixture.ready(corvid, state, env)
-        stack.callback(monitor_fixture.stop, corvid, state, env)
 
         def capture_failure(exc_type, _value, _traceback):
             if exc_type is not None and failure_screenshot:
@@ -248,13 +229,13 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
 
         stack.push(capture_failure)
 
-        def slots():
-            return run(*reader, "slots", env=env, capture_output=True, text=True).stdout
-
         try:
-            until("two agent cards", lambda: slots().count("availability=Available") == 2)
+            until(
+                "two running agents",
+                lambda: sum(1 for line in control("agents").splitlines() if "process=Running" in line) == 2,
+            )
         except AssertionError as error:
-            raise AssertionError(f"{error}\n{slots()}\n{control('agents')}") from error
+            raise AssertionError(f"{error}\n{control('agents')}") from error
         until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
         deck = open_deck(desktop)
         run("xdotool", "windowactivate", "--sync", deck)
@@ -306,11 +287,11 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
                 if screenshot:
                     run("scrot", "--overwrite", "--focused", str(screenshot))
                 markers = {path.name: path.read_text() for path in root.glob("input-*")}
-                raise AssertionError(f"{error}\n{control('clients')}\n{slots()}\nFixture input: {markers!r}") from error
+                raise AssertionError(f"{error}\n{control('clients')}\n{control('agents')}\nFixture input: {markers!r}") from error
         if screenshot:
             run("scrot", "--overwrite", "--focused", str(screenshot))
 
-        recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, slots, control)
+        recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, control)
         focused = set()
         expected_terminals = set(terminals.values())
         for slot_index in (0, 1):
@@ -330,8 +311,6 @@ def main(build, screenshot, history_screenshot, tooltip_screenshot, failure_scre
             focused_terminal = until(f"Deck card {slot_index} focused a retained terminal", focus_recovered)
             focused.add(focused_terminal)
         assert focused == expected_terminals, (focused, terminals)
-        if history_screenshot:
-            capture_history(deck, scale, history_screenshot)
         print("PASS Deck followed live prompts and focused both retained agents after daemon handoff")
 
 
@@ -339,9 +318,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--screenshot", type=Path)
-    parser.add_argument("--history-screenshot", type=Path)
     parser.add_argument("--tooltip-screenshot", type=Path)
     parser.add_argument("--failure-screenshot", type=Path)
     args = parser.parse_args()
-    main(args.build.resolve(), args.screenshot, args.history_screenshot, args.tooltip_screenshot,
-         args.failure_screenshot)
+    main(args.build.resolve(), args.screenshot, args.tooltip_screenshot, args.failure_screenshot)

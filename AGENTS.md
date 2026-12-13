@@ -14,13 +14,11 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-extension-host/`: plugin process host and permissions.
 - `crates/corvid-plugin-sdk/`: Rust SDK for external Corvid plugins.
 - `crates/corvid-sandbox/`: sandbox helpers for plugin and tool execution.
-- `crates/corvid-companion/`: controller state.
-- `crates/corvid-presentation/`: shared presentation clients.
 - `crates/corvid-protocol/`: Protobuf schemas and local transport.
 - `crates/corvid-async/`: shared async runtime helpers.
 - `crates/corvid-update/`: self-update and release verification.
 - `crates/corvid-desktop/`: Corvid Desktop GUI.
-- `plugins/agent-deck/`: Agent Deck plugin UI, shared policy (`deck_core`), and standalone/companion runtime.
+- `plugins/agent-deck/`: Agent Deck plugin UI and shared policy (`deck_core`).
 - `plugins/ai-agents/`: bundled AI agents plugin.
 - `deploy/cargo-desktop/`: Desktop/installer packaging helper.
 - `spikes/terminal/`: VT engine benchmark helper.

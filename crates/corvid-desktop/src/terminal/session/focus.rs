@@ -1,10 +1,16 @@
 use corvid_async::oneshot;
 use corvid_protocol::ProtocolFault;
-use corvid_protocol::wire::PresentedRunKey;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusRunKey {
+    pub host_id: String,
+    pub remote_epoch: String,
+    pub agent_run_id: String,
+}
 
 /// Internal Desktop focus request routed from ExtensionHost / Hub to a workspace pane.
 pub struct FocusRequest {
-    pub run: PresentedRunKey,
+    pub run: FocusRunKey,
     pub result: FocusReply,
 }
 

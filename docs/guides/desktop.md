@@ -1,47 +1,17 @@
 # Corvid Desktop Guide
 
-> Covers Linux, Windows, and macOS Desktop configuration, SSH connections, terminal preferences,
-> and WezTerm focus pairing. For platform verification logs and deferred checks, see
-> [Platform Qualification](../qualification/platforms.md).
+> Covers Linux, Windows, and macOS Desktop configuration, SSH connections, and terminal preferences.
+> For platform verification logs and deferred checks, see [Platform Qualification](../qualification/platforms.md).
 
 ## Configure and Run
 
-### Linux
-
-Read the daemon's `host_id` with `corvid control host` on the execution host.
-For a local daemon, initialize the companion with that ID. The global
-`--runtime-dir` flag selects a local daemon's socket directory when needed.
-
-```sh
-corvid companion init --host-id "$HOST_ID" --count 8
-corvid companion run
-```
-
-For a remote daemon, add `--ssh-alias work-host` to `init`. Configure the alias
-in OpenSSH and establish host-key trust and noninteractive authentication first.
-Install `corvid` on the remote command PATH and start its daemon. The companion
-opens a separate `ssh -T` link with the fixed remote command `corvid control --stdio`.
-The relay finds the daemon's sockets through the default XDG runtime path or
-the remote command environment's `CORVID_RUNTIME_DIR`.
-
-Defaults are `$XDG_RUNTIME_DIR/corvid-companion` for the presentation socket and
-`$XDG_STATE_HOME/corvid/companion` for state, with `$HOME/.local/state` as the
-state base fallback. Override with `companion --socket-dir` and `--state-dir`.
-Point subsequent commands at the same socket directory.
-
-Linux companion CLI and Agent Deck presentation endpoints use
-`XDG_RUNTIME_DIR` directly. The daemon uses its `corvid` subdirectory by
-default. The agent monitor can also use an existing `/run/user/<uid>` if
-the session has no `XDG_RUNTIME_DIR`. If neither is available, it uses
-the configured local daemon runtime or, for a remote host, the local
-`CORVID_RUNTIME_DIR` override.
-
-On macOS the default socket directories are scoped to the current boot
-under `~/.corvid/`. Agent Deck's login startup configuration uses a
-socket name for those endpoints so the directory is resolved again at
-login. Companion state remains under `~/Library/Application Support/Corvid/companion`.
-
 ### Linux Desktop quick start
+
+Defaults for Desktop state are `$XDG_STATE_HOME/corvid/companion`, falling back to
+`$HOME/.local/state/corvid/companion`. Override with `--state-dir`.
+
+On macOS the default daemon socket directory is scoped to the current boot under
+`~/.corvid/`. Desktop state remains under `~/Library/Application Support/Corvid/companion`.
 
 Build the Desktop app with the repository's pinned Rust toolchain and a C/C++
 toolchain. On Debian or Ubuntu, install `build-essential`, `ncurses-bin`, `libxcb1-dev`,
@@ -58,8 +28,7 @@ or starts its own daemon process from the Desktop executable. It uses the same
 runtime directory as the TUI. Open **Settings → Connections** from the command list (`Ctrl+]` then `?`) to select
 an SSH alias
 from `~/.ssh/config` or enter one. Pass `-- --ssh-alias work-host` to the Cargo
-command to open SSH directly. When an alias matches the companion configuration,
-Desktop checks its expected Corvid host ID.
+command to open SSH directly.
 
 An explicit connection starts an installed daemon if needed. Desktop asks for
 confirmation before installing or updating an SSH daemon. Put the target bundle
@@ -107,7 +76,7 @@ watch loses the connection, Desktop marks its last workspace list **Cached**.
 The watch checks the previously verified host ID and holds no writer lease.
 Select a workspace to open it directly. Switching connections detaches the
 current view and keeps its daemon's terminals running.
-You can also launch with `--ssh-alias work-host` or use `corvid companion open work-host`.
+You can also launch with `--ssh-alias work-host`.
 
 On Windows, **Settings → Connections → WSL** lists installed distributions.
 Select a distribution
@@ -357,12 +326,10 @@ one input owner at a time, and the daemon rejects input from retired routes.
 Automatic Desktop reconnection does not take a pane back from another client.
 External agent-focus controls cannot transfer input ownership.
 
-Desktop and the companion try to recover an SSH connection for up to 60 seconds
+Desktop tries to recover an SSH connection for up to 60 seconds
 after a detected interruption. When retries stop, choose **Reconnect** in the
 Desktop terminal window after the host is reachable. Desktop reconnects to the
-same pane and uses saved conversation recovery if the host rebooted. For a
-standalone companion, run `corvid companion reconnect` with the same profile
-options used to start it. For a TUI launched inside a separate SSH terminal,
+same pane and uses saved conversation recovery if the host rebooted. For a TUI launched inside a separate SSH terminal,
 reopen that SSH connection and run `corvid attach`.
 
 A writer can use **⋯ → Disconnect other clients** in Desktop or
@@ -394,28 +361,15 @@ processes started inside a Corvid shell, including through a launcher that
 keeps the process ancestry intact. It checks ancestry back to the owned ConPTY
 child and keeps a handle to each observed agent. The host samples once a
 second, so a process that starts and exits between samples may be missed.
-The adapter reports process state and exit status. Configure
-[Windows provider hooks](../guides/providers.md#windows-hook-setup-and-fixture-coverage)
-for activity, requests, and response notifications.
+The adapter reports process state and exit status.
 
-To pair a WezTerm terminal, open a working TUI with `ssh -tt work-host corvid`,
-press Ctrl-] then r, and use **Pair WezTerm…** in Corvid Agent Deck to register
-that terminal.
+### Windows state settings
 
-### Windows state and pipe settings
+Desktop state defaults to `%LOCALAPPDATA%\Corvid\companion`. With a custom
+`--state-dir`, pass an absolute directory on a local fixed drive with
+persistent ACLs granting access only to the current user.
 
-State defaults to `%LOCALAPPDATA%\Corvid\companion` and the pipe instance to
-`main`. With a custom `--state-dir`, give `open` or `init` a new absolute
-directory on a local fixed drive with persistent ACLs. Use the same path
-with `open`, `run`, and `doctor`. The state directory and files require a
-protected DACL granting access only to the current user.
-
-For a second instance, use a different state directory and `--pipe-instance`
-value. Pass that pipe instance to the companion, its CLI clients, and the
-board. Both ends check the pipe owner and DACL before exchanging frames.
-[Named pipe access controls](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
-
-### Windows package and login startup
+### Windows packaging
 
 For published packages and update behavior, use the
 [release distribution guide](../guides/release-and-install.md). The current packaging
@@ -448,7 +402,7 @@ The packager writes versioned `corvid-desktop-VERSION-x86_64-pc-windows-msvc.zip
 and `corvid-tui-VERSION-x86_64-pc-windows-msvc.zip` archives under
 `target/windows-dist`, or the corresponding `CARGO_TARGET_DIR`. The Desktop
 archive contains `corvid.exe`, `corvid-desktop.exe`, the license, launchers,
-package metadata, and `Set-CorvidStartup.ps1`. Corvid Agent Deck
+and package metadata. Corvid Agent Deck
 is under `plugins/agent-deck/`; `-WithoutAgentDeck` is available for local
 packaging through `Package-Corvid.ps1`.
 
@@ -470,21 +424,6 @@ ten Desktop/TUI archives, x64 and ARM64 Windows Setup, and the unsigned macOS DM
 after all platform checks and package assembly succeed. See the
 [distribution guide](../guides/release-and-install.md#build-and-publish) for details.
 
-Extract the archive to a stable directory and use `companion open` to check
-the connection. Run one of the following commands from the extracted
-directory to manage the current user's startup shortcut.
-
-```powershell
-powershell -File .\Set-CorvidStartup.ps1 -Mode Enable
-powershell -File .\Set-CorvidStartup.ps1 -Mode Status
-powershell -File .\Set-CorvidStartup.ps1 -Mode Disable
-```
-
-At the next login, the enabled shortcut starts `corvid.exe companion run`
-with the default state directory and pipe instance in a minimized console.
-Open the deck to pair the newly attached TUI when
-ready. Rerun `-Mode Enable` after moving the package.
-
 ## Windows process and state ownership
 
 Desktop attaches to the Linux daemon as an interactive writer and watches its
@@ -494,13 +433,8 @@ layout and agent observations through a separate control connection.
 flowchart LR
     subgraph Windows
         Desktop["corvid-desktop.exe"]
-        Board["corvid-agent-deck.exe"]
-        CLI["corvid.exe companion CLI"]
-        Companion["corvid.exe companion run"]
-        WezTerm["WezTerm pane"]
-        Board -->|"private named pipe"| Companion
-        CLI -->|"private named pipe"| Companion
-        Companion -->|"verified pane selection"| WezTerm
+        Plugins["corvid-ai-agents / corvid-agent-deck"]
+        Desktop -->|"ExtensionHost / Hub"| Plugins
     end
     subgraph Linux
         WriterRelay["corvid terminal-relay"]
@@ -515,27 +449,18 @@ flowchart LR
     end
     Desktop -->|"SSH writer"| WriterRelay
     Desktop -->|"SSH snapshot watch"| Relay
-    Companion -->|"noninteractive SSH -T"| Relay
-    WezTerm -->|"working SSH -tt"| TUI
 ```
 
 | Component | Responsibility | Source |
 | --- | --- | --- |
-| Linux daemon | Owns PTYs, workspaces, writer leases, agent state, and the authoritative snapshot. Issues and consumes TUI pairing codes. | [corvid-daemon](../../crates/corvid-daemon/src/lib.rs) |
-| SSH client and relay | Carry the interactive TUI and the companion's separate control connection. The control connection uses `corvid control --stdio` directly or through the remote Corvid launcher. | [corvid-client](../../crates/corvid-client/src/lib.rs) |
-| Windows companion | Watches one configured daemon, assigns slots, serves the private named pipe, and verifies local WezTerm registrations before remote focus. | [corvid-companion](../../crates/corvid-companion/src/lib.rs) |
-| Desktop app | Attaches as a writer to the daemon, displays its tabs and split panes, and opens agent panes requested by Corvid Agent Deck. | [corvid-desktop](../../crates/corvid-desktop/src/main.rs) |
+| Linux daemon | Owns PTYs, workspaces, writer leases, agent state, and the authoritative snapshot. | [corvid-daemon](../../crates/corvid-daemon/src/lib.rs) |
+| SSH client and relay | Carry the interactive TUI and control connections. The control connection uses `corvid control --stdio` directly or through the remote Corvid launcher. | [corvid-client](../../crates/corvid-client/src/lib.rs) |
+| Desktop app | Attaches as a writer to the daemon, displays its tabs and split panes, hosts ExtensionHost/Hub plugins, and opens agent panes requested by Corvid Agent Deck. | [corvid-desktop](../../crates/corvid-desktop/src/main.rs) |
 | Corvid Agent Deck | Displays slots and queue as a Desktop-hosted `ui-surface` plugin, watches attention via `corvid.ai-agents`, and owns Windows tray/toasts/settings. | [corvid-agent-deck](../../plugins/agent-deck/src/main.rs) |
-| Windows CLI and deployment | Expose setup, inspection, diagnosis, and CLI pairing. The deployment scripts package the applications and manage optional login startup. | [CLI](../../crates/corvid-tui/src/cli/companion/mod.rs) · [deployment](../../deploy/windows/) |
-| Wire contract | Defines the bounded Protobuf messages shared by the presentation and control connections. | [corvid.proto](../../crates/corvid-protocol/proto/corvid.proto) |
+| Wire contract | Defines the bounded Protobuf messages shared by daemon and client connections. | [corvid.proto](../../crates/corvid-protocol/proto/corvid.proto) |
 
-The companion stores its host and controller identity in `config.json` and
-its slot layout, pins, and last-known observations in `slots.json`. Local
-terminal registrations live in a private volatile registry key scoped to the
-Windows logon. A companion restart in the same logon can restore a binding
-when the TUI and pane are still live. A Windows logoff or reboot keeps the
-saved slot layout and requires a fresh TUI pairing. The Linux PTYs and
-agents survive the loss of either Windows connection while the daemon and
+The Linux PTYs and
+agents survive the loss of the Windows connection while the daemon and
 its host remain alive.
 
 ### Planned desktop convergence
@@ -656,44 +581,11 @@ the cause or resolution of the original Claude Code SSH freeze in
 
 ![Synthetic native rendering probe](../images/desktop-terminal/rendering-probe.png)
 
-## Windows diagnostics
-
-Run `corvid.exe companion doctor` to check system OpenSSH, private state, the
-named pipe, the configured remote host, and saved local registrations. Use
-the same `--state-dir` and `--pipe-instance` as `run`. The command exits with
-an error if a check fails. When the companion is unavailable or syncing, the
-command can open a read-only SSH snapshot watch to test the configured host.
-
-| Symptom | What to check |
-| --- | --- |
-| Named pipe missing | Start `companion run` and use the same pipe instance in the CLI and board. |
-| Remote host unavailable | Run `ssh -T -oBatchMode=yes -oStrictHostKeyChecking=yes work-host corvid control host` and compare the returned `host_id` with the configured host. |
-| Empty slots while the host is ready | Start a managed agent and use `corvid control agents` on Linux to check its run state. |
-| Local registration unavailable | Refresh the WezTerm pane list, generate a new code in the attached TUI, and pair that pane again. |
-| Pane selected with foreground unknown | Bring the registered WezTerm window forward manually. The remote TUI and pane were selected. |
-
-## Inspect the Configured Host
-
-Run `corvid companion hosts` against the running companion. The `ListHosts`
-presentation request returns one configured HostId, the endpoint type (`local`
-or `ssh` with its alias), and the control connection state with any issue code.
-When the watch is ready, the row also includes the verified remote epoch and
-snapshot sequence. The query reads the companion's current state without opening
-an additional control connection. The presentation capability is `list_hosts.v1`.
-
 ## Built-in Agents window
 
 Open a local or SSH terminal in Desktop and choose **Agents** in the top bar
-(or **Settings → Agents → Open Agents**). The Deck opens in an independent
-process and stays alive when Desktop detaches or switches
-hosts. Desktop checks the companion host and controller IDs before opening the
-window. A matching configured companion keeps its existing state. Other hosts
-get their own companion state below `slot-board/` in Desktop's state directory.
-Desktop and TUI automatically start the headless companion when connecting to a
-verified host, before the Agents window is opened. The monitor retains Desktop's
-verified SSH/WSL launcher and runtime selection in private monitor metadata.
-It watches all workspaces on that host and survives closing the UI or terminal
-client. Reopening a display reads the same controller and slot state.
+(or **Settings → Agents → Open Agents**). Agent Deck runs as a Desktop-hosted
+`ui-surface` plugin communicating over the ExtensionHost and Hub bus.
 On Linux Agent Deck requires `XDG_RUNTIME_DIR`.
 
 Desktop archives include Agent Deck as a built-in Desktop-hosted plugin. For source builds, run
@@ -701,139 +593,24 @@ Desktop archives include Agent Deck as a built-in Desktop-hosted plugin. For sou
 the plugin manifests and executables next to itself or in the workspace. Linux uses
 the same X11 or XWayland and Vulkan requirements as Corvid Desktop.
 
-To stop a monitor,
-use `corvid companion --state-dir STATE --pipe-instance INSTANCE stop` on Windows
-or `--socket-dir SOCKET` on Unix. This leaves the execution daemon and agents running.
-After upgrading from a UI-owned companion, stop the old companion process once
-before reconnecting; older companions cannot accept the new monitor connection metadata.
-
-When launched from Desktop, click a key in **Deck** or an agent in **Queue** to
+Click a key in **Deck** or an agent in **Queue** to
 focus its pane and bring Desktop forward. With a working tray and Always on top
 disabled, a successful focus hides the Deck. Linux keeps its window available.
-When running Agent Deck directly,
-choose a paired TUI in **Target terminal**, then click the agent's key.
-The result bar reports the outcome.
 **Acknowledge alert** marks that alert seen. Answer questions and grant
 permissions in the terminal. A completed response keeps its card. When the
 daemon confirms that the agent process exited, Deck removes its card even if
 the pane stays open. Additional agents queue in arrival order. Process exit and
 pane closure shift following cards forward and fill vacancies from the queue.
-Pins follow their cards. **Run history** shows recent runs retired after process
-exit, pane closure, or daemon replacement. Manually suppressed runs
-from the current epoch can still be re-added.
+Pins follow their cards.
 
 On Windows, closing the Deck window hides it to the tray. **Notifications &
-settings** controls categories, sound, pause, and optional login startup. Use
+settings** controls categories, sound, and pauses. Use
 **Quit Corvid Agent Deck** to exit. Linux currently supports `notify-send`
 notifications without a tray; closing its window exits. Details and limits are
 in [Agent Deck](../guides/agent-deck.md).
 
 On disconnection the board keeps the last snapshot visible and disables its
-actions. Reconnection loads a fresh snapshot. When focusing a paired TUI,
-select the target again. A gesture uses the slot and terminal revisions visible
-when it began. A stale action is rejected and can be retried as a new click after
-reviewing the refreshed board.
-
-## Pair and Focus
-
-In the intended attached TUI, press Ctrl-] then r. Run `corvid companion pair`
-and enter its private code on stdin. The code expires in 60 seconds. Dismiss
-the modal with Enter or Esc and keep that TUI attached.
-
-```sh
-corvid companion slots --count 8
-corvid companion focus-slot --slot "$SLOT_CAPTURE" --binding "$BINDING_CAPTURE"
-```
-
-Copy `capture=` from the desired `slot=` line and the explicitly chosen
-`binding` line. The TUI must already hold the target workspace's writer lease.
-`remote_selection=Applied local_activation=ManualRequired` means the existing
-TUI selected the run. Bring that terminal forward manually. Refresh the
-captures after reconnect, restart, or reassignment. A stale click is rejected.
-
-To acknowledge one alert, use the displayed `control_capture`, `run`, and
-`latest_attention_id` with `companion ack --control`, `--run`, and
-`--attention-id`. An input request stays pending until the provider reports a
-matching result. Use `companion unpair --binding "$BINDING_CAPTURE"` to revoke
-one registration.
-
-### WezTerm on Windows
-
-Keep the SSH TUI attached in WezTerm. In the desktop board, open **Pair
-WezTerm…**, choose the pane by its GUI, window, tab and pane IDs, and enter the
-one-time code from Ctrl-] then r in that TUI. The pane title helps identify the
-pane. The companion checks the exact process, socket file, and pane location
-shown in the chooser before sending the code to the configured host. After a
-pane moves, refresh the list and pair it again. Choose the new binding under
-**Target terminal** before focusing a slot.
-
-Keep the ordinary SSH session and its Corvid TUI open. In a separate local
-shell in the same WezTerm GUI, the CLI can also list panes and pair the
-selected numeric ID. Read its pairing code as above and use the chosen ID in
-`$PaneId`.
-
-```powershell
-wezterm --skip-config cli --no-auto-start list --format json
-corvid.exe companion pair --wezterm-pane $PaneId
-```
-
-Use `--wezterm-socket` with that GUI's `WEZTERM_UNIX_SOCKET` value when the
-pairing shell is outside the target WezTerm instance. The companion checks
-the running GUI's user, process, and socket peer and records the exact
-window, tab, and pane IDs. It uses its pairing record before and after remote
-focus. If the pane moves, closes, or belongs to a replacement process,
-pair the intended pane again. [WezTerm CLI instance selection](https://wezterm.org/cli/cli/index.html)
-
-The same `focus-slot` command selects the registered WezTerm pane after
-remote focus succeeds. `Activated` means Windows reported the registered
-window in the foreground. `PaneSelectedForegroundUnknown` means the pane
-selection succeeded and Windows foreground activation could not be confirmed.
-The slot output shows the registered PID and window/tab/pane IDs to locate
-it. Windows activation is attempted only for a single unambiguous GUI window
-with WezTerm's default window class.
-`Unavailable` after `Applied` means the remote selection succeeded but the
-local activation could not be completed. [WezTerm pane activation](https://wezterm.org/cli/cli/activate-pane.html)
-[Windows foreground restrictions](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)
-
-Local WezTerm and manual registrations are kept in a protected, volatile registry key
-for the current Windows logon. After a companion restart, refresh the slot
-and binding captures once the daemon synchronizes. A matching remote binding
-can recover automatic activation in the same logon. Before remote focus the
-companion checks the process creation time, socket file identity and peer PID,
-and the exact window, tab, and pane. If the local record is missing or
-unreadable, focus returns `LocalTerminalUnavailable` before changing the
-remote view. Pair again after a failed identity check, logoff, or reboot.
-Manual bindings created by older versions require a fresh pairing once.
-If the registry is unavailable, a new pairing works for the current
-companion process.
-[Volatile registry keys](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regcreatekeyexw)
-[Windows logon identity](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_statistics)
-
-## Slot Management and Recovery
-
-- `slots --overflow-page 0` shows the first overflow page. Use `pin` and `unpin`
-  with `--slot "$SLOT_CAPTURE"` to reserve or release an empty placement.
-- `remove --slot "$SLOT_CAPTURE"` suppresses that run. Use `remove-overflow --run`
-  for an overflow entry and `readd --run` to make a current suppressed run
-  eligible again. `place --slot "$EMPTY_CAPTURE" --run "$RUN_KEY"` assigns a
-  current overflow run to an explicitly selected empty slot.
-- The companion keeps stable IDs and slot revisions in private JSON files.
-  Windows flushes a same-directory temporary file before replacing the
-  destination with `MoveFileExW`. The optional cache in `slots.json` stores
-  up to 512 last-known observations, with assigned slots first and overflow
-  in eligibility order. It stores badges, evidence, counts, and timestamps.
-  The companion groups observation saves on a one-second timer and flushes
-  pending observations on clean exit. Existing placement files load with an
-  empty cache. Synchronizing with a new daemon epoch for the same host moves
-  previous runs from slots and the queue into run history. Rediscovered
-  agents enter as new runs.
-  [Windows file replacement flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
-- During a control outage, desktop cards show the last known badge and
-  observation age. `companion slots` prints `last_observed_unix_ms`. A fresh
-  snapshot revalidates surviving registrations and enables focus and alert
-  acknowledgment with new captures. A TUI detach retires its registration.
-  Pair the replacement TUI after reattaching.
-
+actions. Reconnection loads a fresh snapshot.
 
 ## macOS
 
@@ -844,7 +621,7 @@ companion process.
 | Unix sockets | `~/.corvid/r-BOOT_PREFIX/` (changes each boot) |
 | Daemon state | `~/Library/Application Support/Corvid/daemon/` |
 | TUI views | `~/Library/Application Support/Corvid/clients/` |
-| Companion and Desktop views | `~/Library/Application Support/Corvid/companion/` |
+| Desktop state and views | `~/Library/Application Support/Corvid/companion/` |
 | Script installations | `~/Library/Application Support/Corvid/install/PRODUCT/` |
 
 `CORVID_RUNTIME_DIR`, `--runtime-dir`, and explicit state paths remain available.

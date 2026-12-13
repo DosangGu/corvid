@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 60, 61, 62, 63, 114, 124;
-  reserved "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "read_pane_preview", "request_writer_handoff";
+  reserved 20, 25, 26, 27, 28, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 114, 116, 117, 118, 119, 124, 131, 137, 139, 140, 144, 145;
+  reserved "focus_agent", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "request_writer_handoff", "stop_agent_monitor", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -24,15 +24,10 @@ message Envelope {
     ConnectionStatus connection_status = 17;
     ListWorkspaces list_workspaces = 18;
     WorkspaceList workspace_list = 19;
-    FocusAgentRequest focus_agent = 20;
     ListAgents list_agents = 21;
     AgentList agent_list = 22;
     ListClients list_clients = 23;
     ClientList client_list = 24;
-    RegisterClientBinding register_client_binding = 25;
-    ClientBindingRegistered client_binding_registered = 26;
-    UnregisterClientBinding unregister_client_binding = 27;
-    ClientBindingUnregistered client_binding_unregistered = 28;
     Attach attach = 30;
     Attached attached = 31;
     InputChunk input_chunk = 32;
@@ -47,14 +42,11 @@ message Envelope {
     SelectView select_view = 41;
     ClaimWorkspaceWriter claim_workspace_writer = 42;
     WriterClaimed writer_claimed = 43;
-    IssuePairingCode issue_pairing_code = 44;
-    PairingCode pairing_code = 45;
     RedrawView redraw_view = 46;
     MoveTab move_tab = 47;
     TabMoved tab_moved = 48;
     AcknowledgeAttention acknowledge_attention = 50;
     AttentionAcknowledged attention_acknowledged = 51;
-    FocusApplied focus_applied = 52;
     GetCapabilities get_capabilities = 53;
     HelloResult capabilities = 54;
     GetSnapshot get_snapshot = 70;
@@ -67,37 +59,17 @@ message Envelope {
     UpgradeDaemon upgrade_daemon = 80;
     DaemonUpgradeReady daemon_upgrade_ready = 81;
     RpcError error = 90;
-    GetPresentationSlots get_presentation_slots = 100;
-    PresentationSlots presentation_slots = 101;
-    PairTerminal pair_terminal = 102;
-    UnpairTerminal unpair_terminal = 103;
-    FocusSlot focus_slot = 104;
-    SlotFocused slot_focused = 105;
-    EditSlotLayout edit_slot_layout = 106;
-    SlotLayoutEdited slot_layout_edited = 107;
-    AckPresentedAttention ack_presented_attention = 108;
-    ListHosts list_hosts = 109;
-    HostList host_list = 110;
     AgentResponded agent_responded = 111;
     CreateView create_view = 112;
     FocusViewAgent focus_view_agent = 113;
     CloseView close_view = 115;
-    FocusDesktopAgent focus_desktop_agent = 116;
-    DesktopAgentFocused desktop_agent_focused = 117;
-    GetPresentationAttention get_presentation_attention = 118;
-    PresentationAttention presentation_attention = 119;
     OpenAgentDeck open_agent_deck = 120;
     AgentDeckOpened agent_deck_opened = 121;
     RetireAgentDeck retire_agent_deck = 135;
     AgentDeckRetired agent_deck_retired = 136;
-    ReconnectAgentMonitor reconnect_agent_monitor = 137;
     ClipboardWrite clipboard_write = 138;
-    GetPresentationRuns get_presentation_runs = 139;
-    PresentationRuns presentation_runs = 140;
     ReorderTab reorder_tab = 141;
     TabReordered tab_reordered = 142;
-    WaitPresentationChange wait_presentation_change = 144;
-    PresentationChanged presentation_changed = 145;
     ReadTerminalHistory read_terminal_history = 122;
     TerminalHistory terminal_history = 123;
     DisconnectWorkspaceClients disconnect_workspace_clients = 125;
@@ -106,7 +78,6 @@ message Envelope {
     ViewRenamed view_renamed = 128;
     RestoreWorkspace restore_workspace = 129;
     WorkspaceRestored workspace_restored = 130;
-    StopAgentMonitor stop_agent_monitor = 131;
     BrowseDirectories browse_directories = 132;
     DirectoryListing directory_listing = 133;
     GracefulDetach graceful_detach = 134;
@@ -255,10 +226,6 @@ message RpcError {
 
 message Ping {}
 message Pong {}
-// Presentation socket only. Stops the local companion, never the execution daemon.
-message StopAgentMonitor {}
-// Presentation socket only. Wakes a paused watch for the companion's configured host.
-message ReconnectAgentMonitor {}
 message GetHost {}
 message GetCapabilities {}
 message UpgradeDaemon {
@@ -330,6 +297,8 @@ message ClientList {
 }
 
 message ClientState {
+  reserved 8;
+  reserved "bindings";
   string client_id = 1;
   uint64 connection_generation = 2;
   optional string terminal_id = 3;
@@ -337,7 +306,6 @@ message ClientState {
   optional uint64 view_revision = 5;
   Viewport viewport = 6;
   repeated WriterLeaseState writer_leases = 7;
-  repeated ClientBindingState bindings = 8;
   optional TuiInputMode input_mode = 9;
   ClientKeymap keymap = 10;
   // Kept separate from legacy exclusive workspace leases.
@@ -360,21 +328,10 @@ enum TuiInputMode {
 }
 
 message ClientKeymap {
+  reserved 2;
+  reserved "pairing";
   bool tabs = 1;
-  bool pairing = 2;
   bool panes = 3;
-}
-
-message ClientBindingState {
-  string controller_id = 1;
-  uint64 binding_revision = 2;
-}
-
-message IssuePairingCode {}
-
-message PairingCode {
-  string code = 1;
-  uint32 expires_in_seconds = 2;
 }
 
 message AgentResponded {
@@ -384,27 +341,6 @@ message AgentResponded {
 
 message RedrawView {
   optional uint64 view_revision = 1;
-}
-
-message RegisterClientBinding {
-  string controller_id = 1;
-  string code = 2;
-}
-
-message ClientBindingRegistered {
-  string client_id = 1;
-  uint64 binding_revision = 2;
-  uint64 commit_sequence = 3;
-}
-
-message UnregisterClientBinding {
-  string controller_id = 1;
-  string client_id = 2;
-  optional uint64 binding_revision = 3;
-}
-
-message ClientBindingUnregistered {
-  uint64 commit_sequence = 1;
 }
 
 message AcknowledgeAttention {
@@ -420,93 +356,7 @@ message AttentionAcknowledged {
   uint64 commit_sequence = 4;
 }
 
-message FocusAgentRequest {
-  string controller_id = 1;
-  string client_id = 2;
-  string agent_run_id = 3;
-  optional uint64 binding_revision = 4;
-}
-
-message FocusApplied {
-  string client_id = 1;
-  string agent_run_id = 2;
-  string terminal_id = 3;
-  ViewSelection selection = 4;
-  uint64 view_revision = 5;
-  uint64 commit_sequence = 6;
-}
-
-message GetPresentationSlots {
-  optional uint32 count = 1;
-  uint32 overflow_page = 2;
-}
-
-// Pages of a host's current runs, with the corresponding slot and action metadata.
-message GetPresentationRuns {
-  uint32 page = 1;
-}
-
-message PresentationRuns {
-  PresentationSlots page = 1;
-  // Compare with the connection generation and remote sequence across pages.
-  uint64 layout_revision = 2;
-  uint64 state_revision = 3;
-}
-
-message WaitPresentationChange {
-  uint64 after_revision = 1;
-}
-
-message PresentationChanged {
-  uint64 revision = 1;
-}
-
-enum CompanionConnection {
-  COMPANION_CONNECTION_UNSPECIFIED = 0;
-  COMPANION_CONNECTION_CONNECTING = 1;
-  COMPANION_CONNECTION_SYNCING = 2;
-  COMPANION_CONNECTION_READY = 3;
-  COMPANION_CONNECTION_OFFLINE = 4;
-  COMPANION_CONNECTION_INCOMPATIBLE = 5;
-  COMPANION_CONNECTION_ERROR = 6;
-}
-
-message ListHosts {}
-
-message HostList {
-  repeated PresentedHost hosts = 1;
-}
-
-message PresentedHost {
-  string host_id = 1;
-  oneof endpoint {
-    string ssh_alias = 2;
-    LocalHostEndpoint local = 3;
-    string wsl_distribution = 8;
-  }
-  CompanionConnection connection = 4;
-  optional string issue_code = 5;
-  // Present together only when the companion has a ready control watch.
-  optional string remote_epoch = 6;
-  optional uint64 remote_sequence = 7;
-}
-
-message LocalHostEndpoint {}
-
-message PresentedRunKey {
-  string host_id = 1;
-  string remote_epoch = 2;
-  string agent_run_id = 3;
-}
-
-// Used only over Agent Deck's private activation/registered-Desktop connection.
-message FocusDesktopAgent {
-  PresentedRunKey run = 1;
-}
-
-message DesktopAgentFocused {}
-
-// Private plugin endpoint; unavailable on daemon and companion connections.
+// Private plugin endpoint; unavailable on daemon connections.
 message OpenAgentDeck {
   string host_id = 1;
   string controller_id = 2;
@@ -521,181 +371,6 @@ message RetireAgentDeck {
 }
 
 message AgentDeckRetired {}
-
-message GetPresentationAttention {}
-
-message PresentedAttention {
-  PresentedRunKey run = 1;
-  string attention_id = 2;
-  AttentionReason reason = 3;
-  uint64 created_unix_ms = 4;
-  AgentProvider provider = 5;
-  optional InputRequestStatus request_status = 6;
-  optional InputRequestKind request_kind = 7;
-  optional string session_title = 8;
-  optional string provider_id = 9;
-}
-
-message PresentationAttention {
-  string controller_id = 1;
-  CompanionConnection connection = 2;
-  optional string control_generation = 3;
-  optional string remote_epoch = 4;
-  optional uint64 remote_sequence = 5;
-  repeated PresentedAttention attention = 6;
-  uint32 omitted_count = 7;
-}
-
-enum RunAvailability {
-  RUN_AVAILABILITY_UNSPECIFIED = 0;
-  RUN_AVAILABILITY_AVAILABLE = 1;
-  RUN_AVAILABILITY_CHECK_NEEDED = 2;
-  RUN_AVAILABILITY_HISTORICAL = 3;
-  RUN_AVAILABILITY_OFFLINE = 4;
-}
-
-message PresentedRun {
-  PresentedRunKey key = 1;
-  RunAvailability availability = 2;
-  AgentBadge last_badge = 3;
-  AgentProvider provider = 4;
-  EvidenceConfidence confidence = 5;
-  AgentCollection collection = 6;
-  uint32 pending_requests = 7;
-  uint32 unverified_requests = 8;
-  uint32 unseen_attention = 9;
-  optional string latest_unseen_attention_id = 10;
-  optional uint64 last_response_unix_ms = 11;
-  optional uint64 last_observed_unix_ms = 12;
-  PromptObservation prompt_observation = 13;
-  // Opening time of the oldest confirmed request that is still pending.
-  optional uint64 pending_since_unix_ms = 14;
-  // Time of the latest unacknowledged result or failure when the run is idle.
-  optional uint64 new_result_unix_ms = 15;
-  // Display title of the run's pane, or the custom name of its single-pane tab.
-  optional string session_title = 16;
-  optional uint64 prompt_observed_unix_ms = 17;
-  ProgramStatus program_status = 18;
-  optional string provider_id = 19;
-}
-
-message PresentedSlot {
-  uint32 slot_id = 1;
-  uint64 revision = 2;
-  bool pinned = 3;
-  PresentedRun run = 4;
-  reserved 5;
-}
-
-message PresentedBinding {
-  string client_id = 1;
-  uint64 revision = 2;
-  WezTermLocation wezterm = 3;
-}
-
-message PresentationSlots {
-  string controller_id = 1;
-  CompanionConnection connection = 2;
-  optional string issue_code = 3;
-  optional string remote_epoch = 4;
-  optional uint64 remote_sequence = 5;
-  optional string control_generation = 6;
-  repeated PresentedSlot slots = 7;
-  repeated PresentedRun overflow = 8;
-  uint32 overflow_count = 9;
-  repeated PresentedBinding bindings = 10;
-  repeated PresentedRunKey recent_ended = 11;
-  repeated PresentedRunKey suppressed = 12;
-  uint32 suppressed_count = 13;
-  LayoutRecovery layout_recovery = 14;
-}
-
-message PairTerminal {
-  string code = 1;
-  WezTermTarget wezterm = 2;
-  optional string control_generation = 3;
-}
-
-message WezTermTarget {
-  string gui_socket = 1;
-  optional uint32 pane_id = 2;
-  WezTermSelection selection = 3;
-}
-
-message WezTermSelection {
-  WezTermLocation location = 1;
-  uint64 process_created = 2;
-  uint64 volume_id = 3;
-  bytes file_id = 4;
-}
-
-message WezTermLocation {
-  uint32 gui_pid = 1;
-  uint32 window_id = 2;
-  uint32 tab_id = 3;
-  uint32 pane_id = 4;
-}
-
-message UnpairTerminal {
-  string control_generation = 1;
-  PresentedBinding binding = 2;
-}
-
-message PresentedSlotToken {
-  uint32 slot_id = 1;
-  optional uint64 revision = 2;
-  PresentedRunKey run = 3;
-}
-
-message FocusSlot {
-  string control_generation = 1;
-  PresentedSlotToken slot = 2;
-  PresentedBinding binding = 3;
-}
-
-enum LocalActivation {
-  LOCAL_ACTIVATION_UNSPECIFIED = 0;
-  LOCAL_ACTIVATION_MANUAL_REQUIRED = 1;
-  LOCAL_ACTIVATION_ACTIVATED = 2;
-  LOCAL_ACTIVATION_PANE_SELECTED_FOREGROUND_UNKNOWN = 3;
-  LOCAL_ACTIVATION_UNAVAILABLE = 4;
-  LOCAL_ACTIVATION_NOT_ATTEMPTED = 5;
-}
-
-message SlotFocused {
-  FocusApplied remote = 1;
-  LocalActivation local_activation = 2;
-  WezTermLocation wezterm = 3;
-}
-
-message EditSlotLayout {
-  oneof action {
-    PinSlot pin = 1;
-    PresentedSlotToken remove = 2;
-    PresentedRunKey readd = 3;
-    PlaceSlot place = 4;
-    PresentedRunKey remove_overflow = 5;
-  }
-  optional string control_generation = 6;
-}
-
-message PinSlot {
-  PresentedSlotToken slot = 1;
-  optional bool pinned = 2;
-}
-
-message PlaceSlot {
-  PresentedSlotToken slot = 1;
-  PresentedRunKey run = 2;
-}
-
-message SlotLayoutEdited {}
-
-message AckPresentedAttention {
-  string control_generation = 1;
-  PresentedRunKey run = 2;
-  string attention_id = 3;
-}
 
 message WriterLeaseState {
   string workspace_id = 1;

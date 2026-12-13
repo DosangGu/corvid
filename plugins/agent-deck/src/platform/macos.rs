@@ -82,7 +82,6 @@ extern "C" fn corvid_native_ready(status_icon: bool, notifications: bool) {
         notifications: availability(notifications),
         activation: availability(notifications),
         sound: availability(notifications),
-        login_startup: Availability::Unavailable,
     });
     if !status_icon {
         bridge.callbacks.issue(NativeError::Rejected(
@@ -157,7 +156,6 @@ pub(crate) fn start(callbacks: Callbacks) -> Result<Macos> {
         notifications: Availability::Starting,
         activation: Availability::Starting,
         sound: Availability::Starting,
-        login_startup: Availability::Unavailable,
     });
     let mut bridge = BRIDGE
         .lock()
@@ -183,10 +181,6 @@ impl NativeServices for Macos {
         bridge.callbacks.capabilities.borrow().status_icon.check()?;
         unsafe { corvid_native_status(text.as_ptr(), status.attention) };
         Ok(())
-    }
-
-    async fn set_login_startup(&mut self, _: bool) -> Result<(), NativeError> {
-        Err(NativeError::Unsupported)
     }
 
     async fn notify(&mut self, notice: Notice, sound: bool) -> Result<(), NativeError> {

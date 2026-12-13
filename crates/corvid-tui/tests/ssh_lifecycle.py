@@ -16,9 +16,12 @@ import tempfile
 import time
 import uuid
 
-from companion_fixture import Companion, fields
 from input_latency import measure_input
 from interactive import OuterTerminal, stop, verify_osc_agent_notifications
+
+
+def fields(text):
+    return dict(part.split("=", 1) for part in text.split() if "=" in part)
 
 
 def key(path):
@@ -150,249 +153,35 @@ def progress_during_disconnect(progress):
     assert len(progress.read_text().splitlines()) > before
 
 
-def setup_companion_ssh(ssh, command, directory, *, relay_pids=None):
-    # The test key accepts exactly the production relay command and maps it to
-    # this fixture's isolated executable and runtime directory.
-    gate = directory / "relay"
-    blocked = directory / "relay-offline"
-    relay = [*map(os.fspath, command), "control", "--stdio"]
-    track_relay = ""
-    if relay_pids is not None:
-        track_relay = f'printf "%s\\n" "$$" >> {shlex.quote(str(relay_pids))}\n'
-    gate.write_text(
-        '#!/bin/sh\n[ "$SSH_ORIGINAL_COMMAND" = "corvid control --stdio" ] || exit 1\n'
-        f'[ ! -e {shlex.quote(str(blocked))} ] || exit 1\n'
-        f"{track_relay}exec {shlex.join(relay)}\n"
-    )
-    gate.chmod(0o700)
-    public = key(directory / "companion-key").read_text().strip()
-    with (directory / "client.pub").open("a") as authorized:
-        authorized.write(f'restrict,command="{shlex.quote(str(gate))}" {public}\n')
-
-    alias = "corvid-fixture"
-    account = ssh[-1].split("@", 1)[0]
-    config = directory / "ssh_config"
-    config.write_text(f"""Host {alias}
-    HostName 127.0.0.1
-    Port {ssh[ssh.index('-p') + 1]}
-    User {account}
-    IdentitiesOnly yes
-    IdentityFile {directory / 'companion-key'}
-    GlobalKnownHostsFile /dev/null
-    UserKnownHostsFile {directory / 'known_hosts'}
-""")
-    attempts = directory / "control-pids"
-    executable = directory / "ssh"
-    executable.write_text(
-        f'#!/bin/sh\nprintf "%s\\n" "$$" >> {shlex.quote(str(attempts))}\n'
-        f'exec /usr/bin/ssh -F {shlex.quote(str(config))} "$@"\n'
-    )
-    executable.chmod(0o700)
-    environment = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}")
-    companion = Companion(command, directory, alias, environment)
-    return companion, attempts, blocked
-
-
-def check_companion_ssh(ssh, command, directory):
-    companion, attempts, blocked = setup_companion_ssh(ssh, command, directory)
-    try:
-        first = companion.start()["header"]
-        assert first["host_id"] == companion.host
-        assert first["controller_id"] == companion.controller
-        initial_attempts = attempts.read_text()
-        control_pid, = [int(line) for line in initial_attempts.splitlines()]
-        row, = companion.run("hosts", env=companion.env).stdout.splitlines()
-        ready = fields(row)
-        endpoint = {"host_id": companion.host, "endpoint": "ssh", "ssh_alias": "corvid-fixture"}
-        assert int(ready.pop("remote_sequence")) >= int(first["remote_sequence"])
-        assert ready == endpoint | {
-            "connection": "Ready", "remote_epoch": first["remote_epoch"],
-        }, ready
-        assert attempts.read_text() == initial_attempts
-
-        blocked.touch()
-        os.kill(control_pid, signal.SIGKILL)
-        deadline = time.monotonic() + 8
-        while True:
-            row, = companion.run("hosts").stdout.splitlines()
-            offline = fields(row)
-            if offline["connection"] == "Offline":
-                break
-            assert time.monotonic() < deadline, offline
-            time.sleep(0.02)
-        assert offline == endpoint | {"connection": "Offline", "issue": "ConnectionRequired"}, offline
-        blocked.unlink()
-
-        second = companion.wait(
-            lambda view: view["header"]["connection"] == "Ready"
-            and view["header"].get("control_capture") != first["control_capture"]
-        )["header"]
-        assert second["remote_epoch"] == first["remote_epoch"]
-        assert second["companion_epoch"] == first["companion_epoch"]
-        stale = companion.run(
-            "unpair", "--binding", f"{first['control_capture']}/{uuid.uuid4()}/1", check=False,
-        )
-        assert stale.returncode != 0 and "StaleBinding" in stale.stderr
-
-        # A sustained outage pauses background SSH even after the server returns.
-        blocked.touch()
-        os.kill(int(attempts.read_text().splitlines()[-1]), signal.SIGKILL)
-        deadline = time.monotonic() + 75
-        while True:
-            offline = fields(companion.run("hosts").stdout.strip())
-            if offline.get("issue") == "SshRetryExhausted":
-                break
-            assert time.monotonic() < deadline, offline
-            time.sleep(0.2)
-        assert offline["connection"] == "Offline", offline
-        paused = attempts.read_text()
-        blocked.unlink()
-        time.sleep(3)
-        assert attempts.read_text() == paused
-
-        companion.run("reconnect")
-        resumed = companion.wait(
-            lambda view: view["header"]["connection"] == "Ready"
-        )["header"]
-        assert resumed["remote_epoch"] == first["remote_epoch"]
-        assert resumed["companion_epoch"] == first["companion_epoch"]
-        assert len(attempts.read_text().splitlines()) == len(paused.splitlines()) + 1
-    finally:
-        companion.close()
-
-    check_managed_companion_ssh(companion, command, directory, first["remote_epoch"])
-
-
-def check_managed_companion_ssh(companion, command, directory, epoch):
-    # Reopen the saved alias after removing Corvid from the remote command PATH.
-    # Keep the daemon and its epoch alive behind a Desktop-managed installation.
-    home = directory / "managed-home"
-    home.mkdir(mode=0o700)
-    install = home / ".corvid"
-    install.mkdir(mode=0o700)
-    binary = install / "corvid"
-    shutil.copyfile(command[0], binary)
-    binary.chmod(0o700)
-    path = directory / "managed-path"
-    path.mkdir(mode=0o700)
-    for name in ("sh", "id", "stat"):
-        (path / name).symlink_to(shutil.which(name))
-
-    endpoint_dir = Path(__file__).resolve().parents[2] / "corvid-client/src/endpoint"
-    script_text = (
-        (endpoint_dir / "bootstrap_linux.sh").read_text()
-        + (endpoint_dir / "bootstrap_common.sh").read_text()
-    )
-    quoted = script_text.replace("'", "'\\''")
-    auto_relay = f"sh -c '{quoted}' corvid-ssh auto control --stdio"
-    environment = shlex.join([
-        f"HOME={home}", f"PATH={path}", f"CORVID_RUNTIME_DIR={command[2]}",
-    ])
-    gate = directory / "relay"
-    gate.write_text(
-        '#!/bin/sh\ncase "$SSH_ORIGINAL_COMMAND" in\n'
-        "  'corvid control --stdio') printf 'corvid: not found\\n' >&2; exit 127 ;;\n"
-        "  'uname -s') exec uname -s ;;\n"
-        f'  {shlex.quote(auto_relay)}) exec env {environment} /bin/sh -c "$SSH_ORIGINAL_COMMAND" ;;\n'
-        "  *) exit 1 ;;\nesac\n"
-    )
-
-    try:
-        ready = companion.start()["header"]
-        assert ready["host_id"] == companion.host
-        assert ready["controller_id"] == companion.controller
-        assert ready["remote_epoch"] == epoch
-    finally:
-        companion.close()
-
-    # Also verify unified daemon-bin/<version>/<target>/corvidd resolution.
-    import platform as py_platform
-    target = f"{py_platform.machine()}-unknown-linux-musl"
-    xdg_state = directory / "managed-state"
-    store_dir = xdg_state / "corvid" / "daemon-bin" / "0.1.0" / target
-    store_dir.mkdir(parents=True, mode=0o700)
-    for d in (xdg_state, xdg_state / "corvid", xdg_state / "corvid" / "daemon-bin",
-              xdg_state / "corvid" / "daemon-bin" / "0.1.0", store_dir):
-        d.chmod(0o700)
-    store_bin = store_dir / "corvidd"
-    shutil.copyfile(command[0], store_bin)
-    store_bin.chmod(0o700)
-    (path / "uname").symlink_to(shutil.which("uname"))
-    binary.unlink()
-    environment = shlex.join([
-        f"HOME={home}", f"XDG_STATE_HOME={xdg_state}", f"PATH={path}",
-        f"CORVID_RUNTIME_DIR={command[2]}",
-    ])
-    gate.write_text(
-        '#!/bin/sh\ncase "$SSH_ORIGINAL_COMMAND" in\n'
-        "  'corvid control --stdio') printf 'corvid: not found\\n' >&2; exit 127 ;;\n"
-        "  'uname -s') exec uname -s ;;\n"
-        f'  {shlex.quote(auto_relay)}) exec env {environment} /bin/sh -c "$SSH_ORIGINAL_COMMAND" ;;\n'
-        "  *) exit 1 ;;\nesac\n"
-    )
-    try:
-        ready = companion.start()["header"]
-        assert ready["host_id"] == companion.host
-        assert ready["controller_id"] == companion.controller
-        assert ready["remote_epoch"] == epoch
-    finally:
-        companion.close()
-
-
 def check_working_ssh(ssh, command, directory):
-    state = directory / "monitor-state"
     runtime_dir = tempfile.TemporaryDirectory(prefix="cvm-", dir=Path.home())
     runtime = Path(runtime_dir.name)
-    state.mkdir(mode=0o700)
-    environment = ["env", "CORVID_AGENT_MONITOR=1", f"XDG_STATE_HOME={state}",
-                   f"XDG_RUNTIME_DIR={runtime}"]
-    monitored = [*environment, *command]
-    host = fields(subprocess.check_output([*command, "control", "host"], text=True))["host_id"]
-    scope = state / "corvid/companion/slot-board" / host.replace("-", "")
+    monitored = ["env", f"XDG_RUNTIME_DIR={runtime}", *command]
     try:
-        check_monitored_ssh(ssh, monitored, directory, scope, command)
+        check_monitored_ssh(ssh, monitored, directory, command)
     finally:
-        record = scope / "monitor/connection.json"
-        if record.exists():
-            address = json.loads(record.read_text())["address"]
-            subprocess.run([*command, "companion", "--socket-dir", address, "stop"],
-                           capture_output=True, check=True, timeout=8)
         runtime_dir.cleanup()
 
 
-def check_monitored_ssh(ssh, command, directory, scope, local):
+def check_monitored_ssh(ssh, command, directory, local):
     fixture = Path(__file__).with_name("interactive.py").resolve()
     progress = directory / "progress"
     attach = [*command, "attach"]
     start = [*attach, "--", sys.executable, str(fixture), "--child", str(progress)]
+    initial = fields(subprocess.check_output([*local, "control", "host"], text=True))
     with OuterTerminal([*ssh, "-tt", shlex.join(start)]) as first:
         ready = first.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
         pid = ready[1]
         first.send(b"a")
         first.expect("한글 e\u0301".encode())
-        deadline = time.monotonic() + 8
-        record_path = scope / "monitor/connection.json"
-        while not record_path.exists():
-            assert time.monotonic() < deadline, "TUI did not configure its agent monitor"
-            time.sleep(0.02)
-        record = json.loads(record_path.read_text())
-        reader = [*local, "companion", "--socket-dir", record["address"], "slots"]
-        while True:
-            reply = subprocess.run(reader, text=True, capture_output=True, timeout=3)
-            initial = fields(reply.stdout.splitlines()[0]) if reply.returncode == 0 else {}
-            if initial.get("connection") == "Ready":
-                break
-            assert time.monotonic() < deadline, (initial, reply.stderr)
-            time.sleep(0.02)
         assert first.process.poll() is None
         progress_during_disconnect(progress)
         first.send(b"\x1dd")
         first.wait(0)
     progress_during_disconnect(progress)
-    later = fields(subprocess.check_output(reader, text=True).splitlines()[0])
-    assert later["connection"] == "Ready", later
-    assert later["companion_epoch"] == initial["companion_epoch"]
-    assert later["controller_id"] == initial["controller_id"]
+    later = fields(subprocess.check_output([*local, "control", "host"], text=True))
+    assert later["host_id"] == initial["host_id"]
+    assert later["server_epoch"] == initial["server_epoch"]
 
     remote = [*ssh, "-tt", shlex.join(attach)]
     with OuterTerminal(remote) as second:
@@ -407,8 +196,8 @@ def check_monitored_ssh(ssh, command, directory, scope, local):
         third.send(b"q")
         third.expect(b"TERMINAL-EXIT")
         third.wait(7)
-    final = fields(subprocess.check_output(reader, text=True).splitlines()[0])
-    assert final["companion_epoch"] == initial["companion_epoch"]
+    final = fields(subprocess.check_output([*local, "control", "host"], text=True))
+    assert final["server_epoch"] == initial["server_epoch"]
 
 
 def unit_pid(unit):
@@ -452,7 +241,6 @@ def run(binary, *, measure_keys=False):
                 check_control(ssh, command, schema)
                 check_workspace_directories(ssh, command, schema, directory)
                 check_working_ssh(ssh, command, directory)
-                check_companion_ssh(ssh, command, directory)
                 verify_osc_agent_notifications(command[0], directory, ssh)
                 if measure_keys:
                     measure_input(ssh, command, directory)
@@ -461,7 +249,7 @@ def run(binary, *, measure_keys=False):
                 stop(server)
         finally:
             subprocess.run(["systemctl", "--user", "stop", unit], check=True, timeout=12)
-    print("OpenSSH lifecycle, companion resync, same-PTY reattach, and agent response bells verified.")
+    print("OpenSSH lifecycle, same-PTY reattach, and agent response bells verified.")
 
 
 if __name__ == "__main__":

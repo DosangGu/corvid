@@ -3,12 +3,10 @@ use std::time::{Duration, Instant};
 use crate::runtime::executor::time::timeout;
 use crate::runtime::platform::{FrameWriter, Stream, WriteHalf};
 use anyhow::Result;
-use corvid_async::{Semaphore, SemaphoreGuard, mpsc, oneshot};
+use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_protocol::RESPONSE_NOTIFICATION_CAPABILITY;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::PAIR_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attached, ClipboardWrite, Envelope, FocusViewAgent, MoveTab, Pong, ReorderTab, TabMoved,
@@ -29,9 +27,7 @@ use crate::server::control::handshake;
 use crate::server::incoming::Incoming;
 use crate::sync::projection::selection;
 use crate::terminal::{Action, Event};
-use crate::workspaces::{
-    Active, AttachFailure, Closed, Destination, FocusDispatch, FocusRecovery, Workspaces,
-};
+use crate::workspaces::{Active, AttachFailure, Closed, Destination, FocusRecovery, Workspaces};
 
 const CAPABILITIES: &[&str] = &[
     corvid_protocol::RESTORE_AGENTS_CAPABILITY,
@@ -64,8 +60,6 @@ const CAPABILITIES: &[&str] = &[
     CLIPBOARD_WRITE_CAPABILITY,
     MOVE_TAB_CAPABILITY,
     corvid_protocol::REORDER_TAB_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    PAIR_CAPABILITY,
     STATUS_BAR_CAPABILITY,
     corvid_protocol::WORKSPACE_UI_CAPABILITY,
     ADAPTIVE_VIEWPORT_CAPABILITY,
@@ -208,7 +202,6 @@ async fn serve_attachment(
     parked: ParkedTerminal,
 ) -> Result<ParkedTerminal> {
     let client = Uuid::new_v4();
-    let (focus_tx, focuses) = mpsc::channel(1);
     let (disconnect, disconnected) = oneshot::channel();
     let target = match session.validate_request(&request) {
         Ok(Body::Attach(attach)) => {
@@ -225,9 +218,7 @@ async fn serve_attachment(
     };
     let (active, pane_stream_enabled) = match target {
         Ok((target, pane_stream_enabled)) => {
-            let active = workspaces
-                .attach(client, target, focus_tx, Some(disconnect))
-                .await;
+            let active = workspaces.attach(client, target, Some(disconnect)).await;
             (active, pane_stream_enabled)
         }
         Err(error) => (Err(error.into()), false),
@@ -254,7 +245,6 @@ async fn serve_attachment(
         active,
         workspaces,
         ClientEvents {
-            focuses,
             disconnected,
             pane_stream_enabled,
         },
@@ -314,7 +304,6 @@ struct TuiConnection<'a> {
 }
 
 struct ClientEvents {
-    focuses: mpsc::Receiver<FocusDispatch>,
     disconnected: oneshot::Receiver<()>,
     pane_stream_enabled: bool,
 }
@@ -337,10 +326,6 @@ impl TuiConnection<'_> {
                 request = incoming.requests.recv() => {
                     let Some(request) = request else { return Ok(None) };
                     if self.request(request?).await? { return Ok(self.parked) }
-                }
-                command = self.client_events.focuses.recv() => {
-                    let Some(command) = command else { return Ok(None) };
-                    if self.focus(command).await? { return Ok(None) }
                 }
                 ready = self.pane_stream.next_ready() => {
                     if let Some((pane_id, handle, version)) = ready {
@@ -386,7 +371,6 @@ impl TuiConnection<'_> {
                 self.send(request.request_id, body).await?;
                 return Ok(true);
             }
-            Body::IssuePairingCode(_) => self.pair(request.request_id).await?,
             Body::SelectView(view) => {
                 let destination = exact_destination(view, self.active.route.view_revision);
                 match destination {
@@ -701,7 +685,6 @@ impl TuiConnection<'_> {
                     Err(fault) => self.fault(None, fault).await?,
                 }
             }
-            Event::PairController => self.pair(None).await?,
             Event::DisconnectOthers => self.disconnect_others(None).await?,
         }
         Ok(false)
@@ -720,45 +703,6 @@ impl TuiConnection<'_> {
             }
             Err(fault) => self.fault(id, fault).await,
         }
-    }
-
-    async fn pair(&mut self, id: Option<String>) -> Result<()> {
-        let route = self.active.route;
-        match self
-            .workspaces
-            .issue_pairing_code(route.client_id, route.connection_generation)
-            .await
-        {
-            Ok(code) => self.send(id, Body::PairingCode(code)).await,
-            Err(fault) => self.fault(id, fault).await,
-        }
-    }
-
-    async fn focus(&mut self, command: FocusDispatch) -> Result<bool> {
-        match self.workspaces.focus(&self.active, &command).await {
-            Ok(focused) => {
-                let changed = focused.active.is_some();
-                if let Some(active) = focused.active {
-                    self.active = active;
-                }
-                command.complete(Ok(focused.reply));
-                if changed {
-                    self.view_changed(None, false).await?;
-                }
-            }
-            Err(rejected) => {
-                command.complete(Err(rejected.fault));
-                match rejected.recovery {
-                    FocusRecovery::Unchanged => {}
-                    FocusRecovery::Restored(route) => {
-                        self.active.route = route;
-                        self.view_changed(None, false).await?;
-                    }
-                    FocusRecovery::Lost => return Ok(true),
-                }
-            }
-        }
-        Ok(false)
     }
 
     async fn focus_own_agent(

@@ -35,7 +35,7 @@ pub enum Destination {
 pub enum AttachTarget {
     Agent {
         endpoint: ControlEndpoint,
-        run: corvid_protocol::wire::PresentedRunKey,
+        run: super::focus::FocusRunKey,
     },
     ResumeAgents {
         view: ViewSelection,

@@ -162,7 +162,7 @@ async fn reconcile(
     #[cfg(windows)]
     let copies = runtime_images::Copies::identify(installation, root, runtime, &obsolete)?;
     #[cfg(unix)]
-    let _ = deferred;
+    let _ = (executable, deferred);
     let mut pinned = HashSet::new();
     let running = processes::snapshot(&obsolete, runtime)?;
     for process in &running {
@@ -176,8 +176,6 @@ async fn reconcile(
         }
         let result = if process.daemon() {
             processes::handoff(process, runtime).await
-        } else if process.monitor() {
-            processes::monitor(process, executable).await
         } else {
             #[cfg(windows)]
             if let Some(dir) = package

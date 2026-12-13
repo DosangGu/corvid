@@ -17,7 +17,6 @@ sys.path[:0] = [str(UI_TESTS), str(UI_TESTS.parents[1] / "deploy")]
 from macos.driver import Desktop
 from package import MACOS, RUNTIME_TARGETS, WINDOWS_TARGETS, digest
 from scenario import open_deck_from_desktop, wait_for
-import monitor_fixture
 
 
 def run(*arguments):
@@ -110,7 +109,6 @@ def check_window(binaries, directory, environment, log):
             if screenshot := os.environ.get("CORVID_DESKTOP_MACOS_SCREENSHOT"):
                 subprocess.run(["screencapture", "-x", "-l", window[1], screenshot],
                                timeout=10, check=False)
-            reader, epoch = monitor_fixture.ready(binaries / "corvid", directory / "state", environment)
             deck_window = open_deck_from_desktop(ui, desktop, window)
             panel_id = check_panel_placement(query, int(deck_window[0]))
             if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
@@ -119,8 +117,6 @@ def check_window(binaries, directory, environment, log):
                 preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
                 subprocess.run(["screencapture", "-x", "-D", "1", preview],
                                timeout=10, check=False)
-            monitor_fixture.assert_same(reader, epoch, environment)
-        monitor_fixture.assert_same(reader, epoch, environment)
 
 
 def check_panel_placement(query, pid):
@@ -171,10 +167,7 @@ def check(assets):
             environment = dict(os.environ, HOME=str(directory), CORVID_RUNTIME_DIR=str(directory / "r"),
                                CORVID_VIEW_STATE_DIR=str(directory / "views"))
             with (directory / "desktop.log").open("w+") as log:
-                try:
-                    check_window(binaries, directory, environment, log)
-                finally:
-                    monitor_fixture.stop(binaries / "corvid", directory / "state", environment)
+                check_window(binaries, directory, environment, log)
         finally:
             run("hdiutil", "detach", mount)
     print("PASS macOS: DMG, signatures, architecture, bundled runtimes, Desktop window, hosted Agent Deck")

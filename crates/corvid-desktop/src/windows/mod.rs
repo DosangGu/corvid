@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
@@ -14,7 +15,7 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::plugin_host::PluginServices;
-use crate::terminal::session::{Destination, MonitorSettings};
+use crate::terminal::session::Destination;
 use crate::workspace::{Lifetime, WorkspaceView};
 
 mod focus;
@@ -54,7 +55,7 @@ pub struct DesktopWindows(pub(crate) Rc<Inner>);
 pub(crate) struct Inner {
     storage: WindowStorage,
     pub(super) opening: Cell<usize>,
-    pub(crate) settings: MonitorSettings,
+    pub(crate) state_dir: PathBuf,
     pub(crate) entries: RefCell<HashMap<Uuid, Entry>>,
     pub(super) quitting: Cell<bool>,
     pub(super) applying: Cell<bool>,
@@ -69,14 +70,12 @@ pub(crate) struct Inner {
 }
 
 impl DesktopWindows {
-    pub fn new(settings: MonitorSettings) -> Result<Self> {
-        let storage = WindowStorage::start(WindowRegistry::new(
-            settings.state_dir().join("desktop-view"),
-        ))?;
+    pub fn new(state_dir: PathBuf) -> Result<Self> {
+        let storage = WindowStorage::start(WindowRegistry::new(state_dir.join("desktop-view")))?;
         Ok(Self(Rc::new(Inner {
             storage,
             opening: Cell::new(0),
-            settings,
+            state_dir,
             entries: RefCell::new(HashMap::new()),
             quitting: Cell::new(false),
             applying: Cell::new(false),
@@ -186,10 +185,6 @@ impl DesktopWindows {
         let entity = cx.new(|_| crate::windows::update::DesktopUpdate::new(windows));
         *self.0.update.borrow_mut() = Some(entity.clone());
         entity
-    }
-
-    pub fn settings(&self) -> MonitorSettings {
-        self.0.settings.clone()
     }
 
     pub(crate) fn set_theme(

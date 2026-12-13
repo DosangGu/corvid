@@ -556,9 +556,6 @@ fn choices(
             if keymap.close {
                 commands.push(("End workspace…".into(), Choice::EndWorkspace));
             }
-            if keymap.pairing {
-                commands.push(("Pair external controller".into(), Choice::Command(b'r')));
-            }
             if keymap.disconnect {
                 commands.push(("Disconnect other clients".into(), Choice::Command(b'D')));
             }

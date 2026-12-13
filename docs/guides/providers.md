@@ -12,7 +12,7 @@ hooks, shell wrappers, or separate collector sockets are required.
 
 Any program running inside a Corvid PTY (launched via `corvid attach -- <program>`,
 a plugin-provided TUI/Desktop launcher, or typed directly in a shell) automatically
-surfaces in `Snapshot`, `corvid-companion`, **Agent Deck**, **Corvid Desktop**,
+surfaces in `Snapshot`, **Agent Deck**, **Corvid Desktop**,
 and the **TUI** as soon as it emits supported OSC status or notification
 sequences.
 

@@ -105,13 +105,8 @@ impl DesktopWindows {
             .collect();
         let args = vec![
             std::ffi::OsString::from("--state-dir"),
-            self.0.settings.state_dir().to_path_buf().into_os_string(),
+            self.0.state_dir.clone().into_os_string(),
         ];
-        #[cfg(windows)]
-        let args = args.into_iter().chain([
-            "--pipe-instance".into(),
-            self.0.settings.pipe_instance().into(),
-        ]);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| {
             wait_for_shutdown(pending).await;
@@ -217,7 +212,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::terminal::session::MonitorSettings;
     use gpui::AppContext;
 
     #[test]
@@ -228,7 +222,7 @@ mod tests {
         std::fs::write(&desktop, "#!/bin/sh\n: > \"${0%/*}/restarted\"\n")?;
         std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o700))?;
         let cli = package.path().join("corvid");
-        let windows = DesktopWindows::new(MonitorSettings::from(package.path().join("state")))?;
+        let windows = DesktopWindows::new(package.path().join("state"))?;
         let timed_out = Rc::new(Cell::new(false));
         let expired = timed_out.clone();
 

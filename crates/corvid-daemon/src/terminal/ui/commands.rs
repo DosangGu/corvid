@@ -36,9 +36,6 @@ pub(in crate::terminal) fn paint(
             lines.push("R  Restart pane (upgrade terminal host)");
             lines.push("   Ending a view stops its terminals and jobs.");
         }
-        if keymap.pairing {
-            lines.push("r  Pair external controller");
-        }
         lines.push("Ctrl-]  Send a literal Ctrl-] to the terminal");
     }
     lines.push("d  Detach (keep terminals running)");

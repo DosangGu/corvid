@@ -16,6 +16,12 @@ def agents_by_run(cli, env):
     return {line.split()[0]: fields(line) for line in agents.splitlines() if line}
 
 
+def available_agents(cli, env):
+    by_run = agents_by_run(cli, env)
+    running = [run for run in by_run.values() if run.get("process") == "Running"]
+    return running if len(running) == 2 else None
+
+
 def launch_agents(cli, env, root, daemon):
     names = {}
 
@@ -67,13 +73,13 @@ def activate_finder(ui, desktop):
              lambda: ui.frontmost()[1] == "com.apple.finder", desktop)
 
 
-def verify_focus(ui, desktop, window, deck_pid, root, *, cli, env, reader, names,
+def verify_focus(ui, desktop, window, deck_pid, root, *, cli, env, names,
                  other=None):
     layouts = ((False, False), (True, False), (True, True), (False, True))
     numbered_layouts = enumerate(layouts) if other is None else [(len(layouts), layouts[0])]
     for scenario, (expanded, minimized) in numbered_layouts:
-        wait_for("two occupied Agent Deck slots",
-                 lambda: occupied_cards(cli, env, reader), desktop)
+        wait_for("two running agents",
+                 lambda: available_agents(cli, env), desktop)
         by_name = {name: terminal for terminal, name in names.items()}
         ordered = [by_name["first"], by_name["second"]]
         initial = wait_for_route(cli, env, desktop, "initial Desktop writer", lambda route: True)

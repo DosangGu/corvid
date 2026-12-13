@@ -31,7 +31,6 @@ pub enum PeerRole {
     Tui,
     Control,
     Collector,
-    Presentation,
     Upgrade,
     Hub,
     Extension,
@@ -289,11 +288,7 @@ impl Session {
                 }
             }
             (
-                PeerRole::Tui
-                | PeerRole::Control
-                | PeerRole::Presentation
-                | PeerRole::Hub
-                | PeerRole::Extension,
+                PeerRole::Tui | PeerRole::Control | PeerRole::Hub | PeerRole::Extension,
                 Body::Ping(_),
             )
             | (
@@ -340,21 +335,6 @@ impl Session {
             )
             | (PeerRole::Upgrade, Body::UpgradeDaemon(_))
             | (
-                PeerRole::Presentation,
-                Body::GetPresentationSlots(_)
-                | Body::GetPresentationRuns(_)
-                | Body::WaitPresentationChange(_)
-                | Body::StopAgentMonitor(_)
-                | Body::ReconnectAgentMonitor(_)
-                | Body::GetPresentationAttention(_)
-                | Body::ListHosts(_)
-                | Body::PairTerminal(_)
-                | Body::UnpairTerminal(_)
-                | Body::FocusSlot(_)
-                | Body::EditSlotLayout(_)
-                | Body::AckPresentedAttention(_),
-            )
-            | (
                 PeerRole::Control,
                 Body::GetHost(_)
                 | Body::GetCapabilities(_)
@@ -364,10 +344,7 @@ impl Session {
                 | Body::ListClients(_)
                 | Body::GetSnapshot(_)
                 | Body::SnapshotWatch(_)
-                | Body::RegisterClientBinding(_)
-                | Body::UnregisterClientBinding(_)
                 | Body::AcknowledgeAttention(_)
-                | Body::FocusAgent(_)
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
@@ -405,7 +382,6 @@ impl Session {
                 | Body::DisconnectWorkspaceClients(_)
                 | Body::ClaimWorkspaceWriter(_)
                 | Body::MoveTab(_)
-                | Body::IssuePairingCode(_)
                 | Body::RedrawView(_)
                 | Body::GracefulDetach(_)
                 | Body::FrameApplied(_)

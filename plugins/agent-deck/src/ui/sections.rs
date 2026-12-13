@@ -53,24 +53,7 @@ impl DeckView {
                     .map(|(index, tile)| self.tile_card(*tile, index, 150., window, cx)),
             ),
         );
-        let page_size = corvid_companion::PRESENTATION_PAGE_SIZE as usize;
-        let mut suppressed = false;
-        for (index, (snapshot, run)) in self
-            .hidden_runs()
-            .skip(self.page as usize * page_size)
-            .take(page_size)
-            .enumerate()
-        {
-            suppressed = true;
-            view = view.child(self.action_button(
-                ("readd", index),
-                format!("Re-add {}", short_id(&run.agent_run_id)),
-                snapshot,
-                snapshot.readd(run),
-                cx,
-            ));
-        }
-        if tiles.is_empty() && !suppressed {
+        if tiles.is_empty() {
             view = view.child(colors.muted("No queued agents on this page."));
         }
         view
@@ -91,7 +74,6 @@ impl DeckView {
             let display = Display {
                 link: host.link,
                 snapshot: host.pages.first().cloned(),
-                ..Default::default()
             };
             let mut header_row = row()
                 .child(host.label.clone())
@@ -147,7 +129,6 @@ impl DeckView {
             ("New responses", settings.responses),
             ("Errors", settings.failures),
             ("Sound", settings.sound),
-            ("Start Agent Deck at login", settings.start_at_login),
         ];
         let mut view = column()
             .when(cfg!(target_os = "macos"), |view| {
@@ -160,21 +141,14 @@ impl DeckView {
                         .child(
                             colors
                                 .muted(self.status_message().unwrap_or_else(|| "Connected".into())),
-                        )
-                        .when_some(self.connection_issue(), |status, code| {
-                            status.child(colors.muted(format!("Connection issue ({code})")))
-                        }),
+                        ),
                 )
             })
             .children(
                 choices
                     .into_iter()
                     .enumerate()
-                    .filter(|(index, _)| match index {
-                        4 => capabilities.sound.ready(),
-                        5 => capabilities.login_startup.ready(),
-                        _ => true,
-                    })
+                    .filter(|(index, _)| *index != 4 || capabilities.sound.ready())
                     .map(|(index, (label, enabled))| {
                         colors
                             .button(
@@ -190,8 +164,7 @@ impl DeckView {
                                     1 => &mut settings.input,
                                     2 => &mut settings.responses,
                                     3 => &mut settings.failures,
-                                    4 => &mut settings.sound,
-                                    _ => &mut settings.start_at_login,
+                                    _ => &mut settings.sound,
                                 };
                                 *value = !*value;
                                 view.session.background.configure(settings);
@@ -316,32 +289,5 @@ impl DeckView {
                     )
                 }),
         )
-    }
-
-    pub(super) fn history(&self) -> Div {
-        let colors = self.colors;
-        let multi_host = self.catalog_view.hosts.len() > 1;
-        let ended_entries: Vec<String> = self
-            .catalog_view
-            .hosts
-            .values()
-            .flat_map(|host| {
-                host.pages.first().into_iter().flat_map(move |snapshot| {
-                    snapshot.data.recent_ended.iter().map(move |run| {
-                        if multi_host {
-                            format!("{} · Run · {}", host.label, short_id(&run.agent_run_id))
-                        } else {
-                            format!("Run · {}", short_id(&run.agent_run_id))
-                        }
-                    })
-                })
-            })
-            .collect();
-        let empty = ended_entries.is_empty();
-        column()
-            .children(ended_entries.into_iter().map(|label| colors.muted(label)))
-            .when(empty, |view| {
-                view.child(colors.muted("No runs removed from the Deck yet."))
-            })
     }
 }

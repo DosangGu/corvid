@@ -1,4 +1,3 @@
-pub(crate) mod companion;
 pub(crate) mod directory_picker;
 pub(crate) mod hub;
 pub(crate) mod plugin;
@@ -159,7 +158,7 @@ pub(crate) enum PlatformCommand {
     /// Relay the interactive writer protocol over a non-PTY SSH connection.
     #[command(hide = true)]
     TerminalRelay,
-    /// Manage an explicit controller registration or acknowledge an alert.
+    /// Acknowledge an agent alert on an existing daemon.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Controller {
         #[arg(long)]
@@ -205,28 +204,11 @@ pub(crate) enum ControlRequest {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Subcommand)]
 pub(crate) enum ControllerAction {
-    /// Read the attached TUI's single-use pairing code from stdin.
-    Pair,
-    Unpair {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-    },
     Ack {
         #[arg(long)]
         run_id: Uuid,
         #[arg(long)]
         attention_id: Uuid,
-    },
-    /// Select the exact managed agent in an existing registered client.
-    Focus {
-        #[arg(long)]
-        client_id: Uuid,
-        #[arg(long)]
-        binding_revision: u64,
-        #[arg(long)]
-        run_id: Uuid,
     },
 }
 

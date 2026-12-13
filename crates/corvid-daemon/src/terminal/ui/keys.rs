@@ -9,7 +9,6 @@ pub(crate) struct Keymap {
     pub(crate) workspace_ui: bool,
     pub(crate) naming: bool,
     pub(crate) tabs: bool,
-    pub(crate) pairing: bool,
     pub(crate) panes: bool,
     pub(crate) close: bool,
     pub(crate) pane_writer: bool,
@@ -63,7 +62,6 @@ pub(in crate::terminal) enum KeyCommand {
     CopyLastOutput,
     End(CloseTarget),
     Click(Uuid, super::navigation::Mouse),
-    PairController,
     DisconnectOthers,
 }
 
@@ -148,7 +146,6 @@ impl Keymap {
                 usize::from(digit - b'1'),
             ))),
             b"w" if self.tabs => Some(KeyCommand::PickTab),
-            b"r" if self.pairing => Some(KeyCommand::PairController),
             b"D" if self.disconnect => Some(KeyCommand::DisconnectOthers),
             _ => None,
         }
