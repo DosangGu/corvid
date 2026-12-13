@@ -974,10 +974,24 @@ impl Workspaces {
         )
         .await
         .context("workspace registry shutdown timed out")?;
+        let mut phases = Vec::with_capacity(slots.len());
         for slot in slots.into_values() {
+            phases.push(slot.terminal.worker_phase());
             workers.push(slot.task);
         }
-        shutdown_workers(workers, WORKSPACE_SHUTDOWN_TIMEOUT).await
+        shutdown_workers(workers, WORKSPACE_SHUTDOWN_TIMEOUT)
+            .await
+            .with_context(|| {
+                let states: Vec<_> = phases
+                    .iter()
+                    .map(|phase| {
+                        crate::terminal::worker_phase_name(
+                            phase.load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
+                format!("worker phases: {states:?}")
+            })
     }
 }
 
@@ -1866,7 +1880,11 @@ mod restart_tests {
                         cell_width_px: 0,
                         cell_height_px: 0,
                     },
-                    launch: Some(crate::terminal::Launch::default()),
+                    launch: Some(crate::terminal::Launch {
+                        #[cfg(unix)]
+                        argv: ["/bin/sleep", "30"].map(std::ffi::OsString::from).to_vec(),
+                        ..Default::default()
+                    }),
                     take_over: false,
                     resume_token: None,
                     expected_terminal: None,

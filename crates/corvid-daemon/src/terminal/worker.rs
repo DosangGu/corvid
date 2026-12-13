@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -32,6 +32,35 @@ use corvid_vt::input::{Kind, WriteFailure};
 const TICK: Duration = Duration::from_millis(8);
 pub(super) const MAX_ANSI: usize = RENDER_LIMIT - 16 * 1024 - 5;
 
+pub(super) const PHASE_INIT: u8 = 0;
+pub(super) const PHASE_IDLE_RECV: u8 = 1;
+pub(super) const PHASE_RESTART_STOP: u8 = 2;
+pub(super) const PHASE_RESTART_SPAWN: u8 = 3;
+pub(super) const PHASE_HANDLE_COMMAND: u8 = 4;
+pub(super) const PHASE_ADVANCE_POLL: u8 = 5;
+pub(super) const PHASE_ADVANCE_RENDER: u8 = 6;
+pub(super) const PHASE_TICK_SLEEP: u8 = 7;
+pub(super) const PHASE_DROP_STOP: u8 = 8;
+pub(super) const PHASE_DROP_REGISTRY: u8 = 9;
+pub(super) const PHASE_EXITED: u8 = 10;
+
+pub(super) fn phase_name(code: u8) -> &'static str {
+    match code {
+        PHASE_INIT => "init",
+        PHASE_IDLE_RECV => "idle_recv",
+        PHASE_RESTART_STOP => "restart_stop",
+        PHASE_RESTART_SPAWN => "restart_spawn",
+        PHASE_HANDLE_COMMAND => "handle_command",
+        PHASE_ADVANCE_POLL => "advance_poll",
+        PHASE_ADVANCE_RENDER => "advance_render",
+        PHASE_TICK_SLEEP => "tick_sleep",
+        PHASE_DROP_STOP => "drop_stop",
+        PHASE_DROP_REGISTRY => "drop_registry",
+        PHASE_EXITED => "exited",
+        _ => "unknown",
+    }
+}
+
 pub(super) fn run_worker(
     scope: LaunchScope,
     recovery: Option<(RetainedTerminal, oneshot::Sender<Result<()>>)>,
@@ -39,6 +68,7 @@ pub(super) fn run_worker(
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
+    phase: Arc<AtomicU8>,
 ) {
     let mut worker = Worker {
         scope,
@@ -47,6 +77,7 @@ pub(super) fn run_worker(
         live,
         viewing,
         screen_version,
+        phase: Arc::clone(&phase),
         retaining: false,
     };
     if let Some((saved, ready)) = recovery {
@@ -58,10 +89,16 @@ pub(super) fn run_worker(
         let recovered = result.is_ok();
         let _ = ready.send(result);
         if !recovered {
+            phase.store(PHASE_EXITED, Ordering::Relaxed);
             return;
         }
     }
     worker.run(receiver);
+    phase.store(PHASE_DROP_STOP, Ordering::Relaxed);
+    worker.terminal = None;
+    phase.store(PHASE_DROP_REGISTRY, Ordering::Relaxed);
+    drop(worker);
+    phase.store(PHASE_EXITED, Ordering::Relaxed);
 }
 
 struct Worker {
@@ -71,13 +108,19 @@ struct Worker {
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
+    phase: Arc<AtomicU8>,
     retaining: bool,
 }
 
 impl Worker {
+    fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Relaxed);
+    }
+
     fn run(&mut self, mut commands: mpsc::Receiver<Command>) {
         loop {
             if self.terminal.is_none() {
+                self.set_phase(PHASE_IDLE_RECV);
                 let Some(command) = commands.blocking_recv() else {
                     return;
                 };
@@ -94,12 +137,14 @@ impl Worker {
             self.advance();
             self.publish_mode_change(mode);
             if self.terminal.is_some() {
+                self.set_phase(PHASE_TICK_SLEEP);
                 std::thread::sleep(TICK);
             }
         }
     }
 
     fn handle(&mut self, command: Command) {
+        self.set_phase(PHASE_HANDLE_COMMAND);
         self.revoke_if_disconnected();
         let mode = self.input_mode();
         match command {
@@ -329,7 +374,7 @@ impl Worker {
             let route = lease.route;
             self.scope
                 .registry
-                .request(move |registry| registry.record_input_mode(route, mode));
+                .defer(move |registry| registry.record_input_mode(route, mode));
         }
     }
 
@@ -403,8 +448,10 @@ impl Worker {
             Viewport::new(80, 24).expect("default viewport")
         };
         if let Some(mut old) = self.terminal.take() {
+            self.set_phase(PHASE_RESTART_STOP);
             let _ = old.session.stop();
         }
+        self.set_phase(PHASE_RESTART_SPAWN);
         let launch = Launch {
             cwd,
             ..Default::default()
@@ -1013,6 +1060,7 @@ impl Worker {
         };
         let clipboard_route = self.lease.as_ref().and_then(Lease::clipboard_route);
         let notifications_route = self.lease.as_ref().and_then(Lease::notifications_route);
+        self.phase.store(PHASE_ADVANCE_POLL, Ordering::Relaxed);
         let AdvanceResult {
             failure,
             clipboard,
@@ -1104,9 +1152,13 @@ impl Worker {
                 }
             }
         }
-        if let Some(lease) = &mut self.lease
-            && lease.render(terminal, &self.scope).is_err()
-        {
+        let lease_result = if let Some(lease) = &mut self.lease {
+            self.phase.store(PHASE_ADVANCE_RENDER, Ordering::Relaxed);
+            lease.render(terminal, &self.scope)
+        } else {
+            Ok(())
+        };
+        if lease_result.is_err() {
             self.revoke();
         }
         self.finish_exited();
@@ -1248,7 +1300,7 @@ impl Running {
             let host_version = session.host_version();
             let host_outdated = session.host_outdated();
             let pty_pid = session.pid();
-            scope.registry.request(move |registry| {
+            scope.registry.defer(move |registry| {
                 registry.terminal_started(id, location, host_version, host_outdated);
                 registry.register_program_resume_terminal(id, pty_pid);
                 if let Some(cwd) = cwd {
@@ -1296,7 +1348,7 @@ impl Running {
             let location = scope.location;
             let host_version = started.host_version();
             let host_outdated = started.host_outdated();
-            scope.registry.request(move |registry| {
+            scope.registry.defer(move |registry| {
                 registry.terminal_started(id, location, host_version, host_outdated);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
@@ -1443,7 +1495,7 @@ impl Drop for Running {
         let clean_exit = self.exit.as_ref().is_some_and(ExitStatus::success);
         let id = self.id;
         self.registry
-            .request(move |registry| registry.terminal_closed_with_exit(id, None, clean_exit));
+            .defer(move |registry| registry.terminal_closed_with_exit(id, None, clean_exit));
     }
 }
 
