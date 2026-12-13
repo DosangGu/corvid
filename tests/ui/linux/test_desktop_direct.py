@@ -162,7 +162,10 @@ def main():
             else:
                 raise AssertionError("Direct new tab did not start")
 
-            key(window, "ctrl+bracketright", "t", "h", "Return")
+            key(window, "ctrl+bracketright", "bracketleft")
+            time.sleep(0.2)
+            subprocess.run(["xdotool", "mousemove", "--window", window, str(w // 4), str(h // 2), "click", "1"],
+                           check=True, timeout=5)
             retained = root / "retained"
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:

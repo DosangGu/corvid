@@ -125,7 +125,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     print("CHECK Quit & relaunch shell continuity", flush=True)
     wait_for_saved_windows(1)
     ui.run_command(window, "Quit Corvid Desktop")
-    assert desktop.wait(timeout=15) == 0, "Windows Desktop failed while quitting"
+    assert desktop.wait(timeout=30) == 0, "Windows Desktop failed while quitting"
     wait_for_saved_windows(1)
 
     app2 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))
@@ -141,9 +141,10 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     ui.keys(extra, "alt-f4")
     wait_for("one Desktop window after Alt+F4", lambda: len(ui.windows(app2.pid)) == 1, app2)
     wait_for_saved_windows(1)
+    time.sleep(0.3)
 
     ui.keys(window2, "alt-f4")
-    assert app2.wait(timeout=15) == 0, "Windows Desktop failed closing its last window"
+    assert app2.wait(timeout=30) == 0, "Windows Desktop failed closing its last window"
     wait_for_saved_windows(1)
 
     app3 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))

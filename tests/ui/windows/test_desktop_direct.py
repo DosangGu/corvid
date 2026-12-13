@@ -56,6 +56,7 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     wait_pid("pid3", excluded=(pid1, pid2))
 
     ui.keys(window, "leader", "t", "h", "return")
+    ui.click(window, w // 4, h // 2)
     retained = root / "retained"
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:

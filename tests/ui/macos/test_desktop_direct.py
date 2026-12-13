@@ -81,6 +81,7 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
         raise AssertionError("Direct new tab did not start a separate shell")
 
     ui.keys(window, "leader", "t", "h", "return")
+    ui.click(window, width // 4, height // 2)
     retained = root / "direct-retained"
     expect_shell_output(
         ui, desktop, window, retained,

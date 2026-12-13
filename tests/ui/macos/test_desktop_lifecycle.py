@@ -223,7 +223,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for_tab_order(order)
 
     # Mouse click switching & drag-to-reorder between tabs.
-    time.sleep(0.4)
+    time.sleep(0.5)
 
     def find_tab_center(label, fallback):
         deadline = time.monotonic() + 2
@@ -233,8 +233,8 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
             time.sleep(0.1)
         return fallback
 
-    t1 = find_tab_center("AlphaTab01", (121, 20))
-    t2 = find_tab_center("BetaTab002", (216, 20))
+    t1 = find_tab_center("AlphaTab01", (105, 20))
+    t2 = find_tab_center("BetaTab002", (195, 20))
     ui.click(window, *t1)
     wait_for_route(cli, env, desktop, "tab mouse click to AlphaTab01", lambda route: route == first)
     ui.click(window, *t2)

@@ -213,13 +213,21 @@ if command == "click" || command == "size" {
     }
     let point = CGPoint(x: rect.minX + Double(arguments[4])!, y: rect.minY + Double(arguments[5])!)
     guard rect.contains(point) else { fail("Click falls outside fixture window \(number)") }
-    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                          mouseCursorPosition: point, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    for (index, type) in [CGEventType.leftMouseDown, .leftMouseUp].enumerated() {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                   mouseCursorPosition: point, mouseButton: .left) else {
             fail("Could not create macOS mouse event")
         }
         event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.post(tap: .cghidEventTap)
+        if index == 0 {
+            Thread.sleep(forTimeInterval: 0.04)
+        }
     }
     exit(0)
 }
