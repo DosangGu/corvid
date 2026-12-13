@@ -9,14 +9,14 @@ and undefined names (`pyflakes3`), and workspace version consistency.
 PRs targeting `feature/**` run lightweight path-filtered workflows:
 **Checks / Core and daemon**, **Checks / TUI**, **Checks / Desktop**,
 **Checks / Agent Deck**, **Checks / Plugin Platform**, **Checks / Packaging**,
-**Checks / Advisories**, **Checks / WSL 2**, and **Checks / UI** (when the UI
-test harness changes).
+**Checks / Advisories**, and **Checks / WSL 2**.
 
-PRs targeting `main` (including single-PR tasks and final `feature/<name>` → `main`
-PRs) or `release/**` run full release qualification (**Checks / Release**) for
-all non-documentation changes, alongside matching **Checks / Packaging**,
-**Checks / Advisories**, and **Checks / WSL 2** checks. A documentation-only PR
-to `main` or `release/**` runs **Checks / Basics**.
+PRs targeting `main` (from any branch, including single-PR tasks and final
+`feature/<name>` → `main` PRs) or `release/**` run full release qualification
+(**Checks / Release**) and **Checks / UI** for all non-documentation changes,
+alongside matching **Checks / Packaging**, **Checks / Advisories**, and
+**Checks / WSL 2** checks. A documentation-only PR to `main` or `release/**`
+runs **Checks / Basics**.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
@@ -25,7 +25,7 @@ to `main` or `release/**` runs **Checks / Basics**.
 | **Checks / Desktop** (`feature/**` PRs) | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
 | **Checks / Agent Deck** (`feature/**` PRs) | Linux Agent Deck, Deck core, and AI Agents tests. |
 | **Checks / Plugin Platform** (`feature/**` PRs) | Linux Clippy and tests for Hub, extension host, plugin SDK, and sandbox crates. |
-| **Checks / UI** (`feature/**` PRs) | Desktop and Agent Deck smoke tests on all five release targets when the UI test harness changes. Also supports manual runs by platform and case. |
+| **Checks / UI** (`main`, `release/**` non-doc PRs) | Desktop and Agent Deck UI smoke tests on all five release targets. Also supports manual runs by platform and case. |
 | **Checks / Packaging** (`main`, `feature/**`, `release/**` PRs) | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit (`cargo-deny`) when `Cargo.toml`, `Cargo.lock`, or `deny.toml` changes (also runs daily on `main`). |
 | **Checks / WSL 2** (`main`, `feature/**`, `release/**` PRs) | Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test when WSL or endpoint code changes. |

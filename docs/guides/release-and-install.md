@@ -255,8 +255,8 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 | Change or trigger | Workflow and result |
 | --- | --- |
 | Any PR | **Checks / Basics** validates formatting, whitespace, and workspace version consistency. |
-| PR to `feature/**` changes matching inputs | Matching lightweight workflows run the [component, packaging, advisory, WSL, or UI checks](../contributing/ci-and-validation.md#pull-requests). |
-| Non-documentation PR to `main` or `release/**` | **Checks / Release** builds all five release targets, runs full runtime/workspace/UI/installer qualification, and verifies Cargo source packages (alongside matching packaging, advisory, and WSL checks). |
+| PR to `feature/**` changes matching inputs | Matching lightweight workflows run the [component, packaging, advisory, or WSL checks](../contributing/ci-and-validation.md#pull-requests). |
+| Non-documentation PR to `main` or `release/**` | **Checks / Release** and **Checks / UI** build all five release targets, run full runtime/workspace/UI/installer qualification, and verify Cargo source packages (alongside matching packaging, advisory, and WSL checks). |
 | Push to `main` updating lockfile, toolchain, or build configuration | **Checks / Release** warms release caches on `main` (skipped when `deploy/release-notes.md` changes to avoid overlapping with a release tag push). |
 | Manual **Run workflow** on **Checks / Release** | Full release qualification runs for the selected ref. |
 | Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release**, then publishes the GitHub release and Cargo source packages to crates.io. |
