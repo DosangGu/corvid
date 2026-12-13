@@ -141,8 +141,10 @@ pub(crate) struct TerminalNotificationEvent {
 
 pub(super) const MAX_PENDING_DND_REQUESTS: usize = 64;
 
+type StateEditMsg = (StateEdit, Option<ViewChange>, blocking::SyncSender<()>);
+
 pub(super) struct Shared {
-    pub(super) edits: mpsc::Sender<(StateEdit, blocking::SyncSender<()>)>,
+    pub(super) edits: mpsc::Sender<StateEditMsg>,
     pub(super) snapshots: watch::Receiver<Arc<Snapshot>>,
     pub(super) screen_changed: watch::Sender<()>,
     pub(super) view_changed: watch::Sender<()>,
@@ -178,7 +180,7 @@ impl Shared {
             revision: 0,
         };
         let (snapshots, latest) = watch::channel(Arc::new(state.clone()));
-        let (edits, mut incoming) = mpsc::channel::<(StateEdit, blocking::SyncSender<()>)>(2);
+        let (edits, mut incoming) = mpsc::channel::<StateEditMsg>(2);
         let (screen_changed, _) = watch::channel(());
         let (view_changed, _) = watch::channel(());
         let (ui_changed, _) = watch::channel(());
@@ -186,13 +188,20 @@ impl Shared {
         let view = view_changed.clone();
         let ui = ui_changed.clone();
         runtime.spawn(async move {
-            while let Some((edit, committed)) = incoming.recv().await {
+            while let Some((edit, release, committed)) = incoming.recv().await {
                 let changed = edit(&mut state);
-                snapshots.send_replace(Arc::new(state.clone()));
+                let next = Arc::new(state.clone());
+                let released_view_change = release.is_some();
+                snapshots.send_modify(move |stored| {
+                    *stored = next;
+                    if let Some(reservation) = release {
+                        reservation.release_without_notify();
+                    }
+                });
                 if matches!(changed, Changed::Screen | Changed::View) {
                     screen.send_replace(());
                 }
-                if matches!(changed, Changed::Ui | Changed::View) {
+                if released_view_change || matches!(changed, Changed::Ui | Changed::View) {
                     ui.send_replace(());
                 }
                 if matches!(changed, Changed::View) {
@@ -276,15 +285,31 @@ impl Shared {
     // The Desktop client and inventory each have a dedicated caller thread and
     // at most one outstanding edit. GPUI only reads the published snapshot.
     pub(super) fn edit(&self, edit: impl FnOnce(&mut Snapshot) -> Changed + Send + 'static) {
+        self.edit_releasing(None, edit);
+    }
+
+    pub(super) fn edit_releasing(
+        &self,
+        release: Option<ViewChange>,
+        edit: impl FnOnce(&mut Snapshot) -> Changed + Send + 'static,
+    ) {
         let (committed, confirmation) = blocking::sync_channel(1);
         self.edits
-            .try_send((Box::new(edit), committed))
+            .try_send((Box::new(edit), release, committed))
             .unwrap_or_else(|_| panic!("Desktop state actor unavailable"));
         confirmation.recv().expect("Desktop state actor stopped");
     }
 
     pub(super) fn update_ui(&self, edit: impl FnOnce(&mut Ui) + Send + 'static) {
-        self.edit(move |state| {
+        self.update_ui_releasing(None, edit);
+    }
+
+    pub(super) fn update_ui_releasing(
+        &self,
+        release: Option<ViewChange>,
+        edit: impl FnOnce(&mut Ui) + Send + 'static,
+    ) {
+        self.edit_releasing(release, move |state| {
             edit(Arc::make_mut(&mut state.ui));
             Changed::Ui
         });
@@ -297,6 +322,7 @@ impl Shared {
         Some(ViewChange {
             busy: Arc::clone(&self.view_change),
             changed: self.ui_changed.clone(),
+            released: false,
         })
     }
 
@@ -396,19 +422,20 @@ impl Shared {
         }
     }
 
-    pub(super) fn publish_inventory(
+    pub(super) fn update_inventory(&self, inventory: Arc<Inventory>, removed_panes: Vec<String>) {
+        self.update_inventory_releasing(inventory, removed_panes, None);
+    }
+
+    pub(super) fn update_inventory_releasing(
         &self,
         inventory: Arc<Inventory>,
         removed_panes: Vec<String>,
-        mark_ready: bool,
+        release: Option<ViewChange>,
     ) {
         self.evict_panes(&removed_panes);
-        self.edit(move |state| {
+        self.edit_releasing(release, move |state| {
             let ui = Arc::make_mut(&mut state.ui);
             ui.inventory = Some(inventory);
-            if mark_ready {
-                ui.inventory_ready = true;
-            }
             if !removed_panes.is_empty() {
                 let screens = Arc::make_mut(&mut state.pane_screens);
                 let images = Arc::make_mut(&mut state.pane_images);
@@ -424,16 +451,21 @@ impl Shared {
         });
     }
 
-    pub(super) fn update_inventory(&self, inventory: Arc<Inventory>, removed_panes: Vec<String>) {
-        self.publish_inventory(inventory, removed_panes, false);
+    #[cfg(test)]
+    pub(super) fn publish_view(&self, edit: impl FnOnce(&mut Snapshot) + Send + 'static) {
+        self.publish_view_releasing(None, edit);
     }
 
-    pub(super) fn publish_view(&self, edit: impl FnOnce(&mut Snapshot) + Send + 'static) {
+    pub(super) fn publish_view_releasing(
+        &self,
+        release: Option<ViewChange>,
+        edit: impl FnOnce(&mut Snapshot) + Send + 'static,
+    ) {
         self.clipboard.send_replace(None);
         if let Ok(mut queue) = self.dnd_requests.lock() {
             queue.clear();
         }
-        self.edit(move |state| {
+        self.edit_releasing(release, move |state| {
             edit(state);
             state.view_epoch = state.view_epoch.wrapping_add(1);
             Changed::View
@@ -490,12 +522,22 @@ impl Shared {
 pub(super) struct ViewChange {
     pub(super) busy: Arc<AtomicBool>,
     pub(super) changed: watch::Sender<()>,
+    pub(super) released: bool,
+}
+
+impl ViewChange {
+    fn release_without_notify(mut self) {
+        self.released = true;
+        self.busy.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for ViewChange {
     fn drop(&mut self) {
-        self.busy.store(false, Ordering::Release);
-        self.changed.send_replace(());
+        if !self.released {
+            self.busy.store(false, Ordering::Release);
+            self.changed.send_replace(());
+        }
     }
 }
 
