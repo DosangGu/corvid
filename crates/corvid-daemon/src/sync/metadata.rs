@@ -32,11 +32,6 @@ struct Version {
     schema_version: u32,
 }
 
-#[derive(Deserialize)]
-struct LegacyLayout {
-    layout: Layout,
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 struct Stored {
     layout: Arc<Layout>,
@@ -646,29 +641,12 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
         return Ok(Candidate::Damaged(bytes));
     };
     let stored = match version.schema_version {
-        1 => serde_json::from_slice::<LegacyLayout>(&bytes)
-            .map(|old| Stored::from_layout(old.layout)),
-        2 | 3 | 4 | SCHEMA_VERSION => serde_json::from_slice::<Stored>(&bytes),
+        4 | SCHEMA_VERSION => serde_json::from_slice::<Stored>(&bytes),
         version => bail!(
             "{name} uses unsupported layout schema {}; use a compatible Corvid version",
             version
         ),
     };
-    let stored = stored.map(|mut stored| {
-        if version.schema_version < 4 {
-            for workspace in &mut Arc::make_mut(&mut stored.layout).workspaces {
-                for tab in &mut workspace.tabs {
-                    let generated = tab.label == "Shell"
-                        || tab
-                            .label
-                            .strip_prefix("Shell ")
-                            .is_some_and(|suffix| suffix.parse::<usize>().is_ok());
-                    tab.manual_name = (!generated).then(|| tab.label.clone());
-                }
-            }
-        }
-        stored
-    });
     match stored {
         Ok(stored) if stored.layout.validate().is_ok() && valid_program_resumes(&stored) => {
             Ok(Candidate::Valid(stored, bytes))
@@ -799,30 +777,31 @@ mod tests {
     }
 
     #[test]
-    fn older_schemas_load_without_inventing_pane_sessions_and_newer_state_is_untouched() {
+    fn older_schemas_load_without_inventing_pane_sessions_and_unsupported_state_is_untouched() {
         let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
         let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
-        for schema in 1..=4 {
-            let mut value =
-                serde_json::to_value(Stored::from_layout(Layout::empty_terminal())).unwrap();
-            value["schema_version"] = schema.into();
-            let bytes = serde_json::to_vec(&value).unwrap();
+        let mut value =
+            serde_json::to_value(Stored::from_layout(Layout::empty_terminal())).unwrap();
+        value["schema_version"] = 4.into();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        directory.replace_private_file(STATE, &bytes).unwrap();
+        let Candidate::Valid(stored, _) = read(&directory, STATE).unwrap() else {
+            panic!("schema 4 state rejected")
+        };
+        assert!(stored.program_resumes.is_empty());
+        assert!(stored.layout.primary().is_some());
+
+        for unsupported in [1, 2, 3, 99] {
+            let bytes = format!(r#"{{"schema_version":{unsupported},"data":true}}"#).into_bytes();
             directory.replace_private_file(STATE, &bytes).unwrap();
-            let Candidate::Valid(stored, _) = read(&directory, STATE).unwrap() else {
-                panic!("legacy state rejected")
-            };
-            assert!(stored.program_resumes.is_empty());
-            assert!(stored.layout.primary().is_some());
+            assert!(load(&directory).is_err());
+            assert_eq!(
+                directory
+                    .read_private_file(STATE, MAX_BYTES)
+                    .unwrap()
+                    .unwrap(),
+                bytes
+            );
         }
-        let bytes = br#"{"schema_version":99,"future":true}"#;
-        directory.replace_private_file(STATE, bytes).unwrap();
-        assert!(load(&directory).is_err());
-        assert_eq!(
-            directory
-                .read_private_file(STATE, MAX_BYTES)
-                .unwrap()
-                .unwrap(),
-            bytes
-        );
     }
 }

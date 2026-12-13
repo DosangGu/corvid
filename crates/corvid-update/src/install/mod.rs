@@ -468,17 +468,6 @@ impl Prepared {
 }
 
 impl Installed {
-    pub fn start_desktop(&self) -> Result<()> {
-        self.start_desktop_with_args(env::args_os().skip(1))
-    }
-
-    pub fn start_desktop_with_args(
-        &self,
-        args: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> Result<()> {
-        self.start_desktop_restoring(args, &[])
-    }
-
     pub fn start_desktop_restoring(
         &self,
         args: impl IntoIterator<Item = std::ffi::OsString>,

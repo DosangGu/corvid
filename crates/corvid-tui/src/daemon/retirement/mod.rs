@@ -8,12 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use corvid_update::Installation;
 
-#[cfg(windows)]
-mod legacy_desktop;
 mod packages;
 mod processes;
-#[cfg(windows)]
-mod runtime_images;
 
 pub(crate) async fn run(retry: bool) -> Result<u32> {
     let installation = Installation::current()?;
@@ -33,7 +29,7 @@ pub(crate) async fn run(retry: bool) -> Result<u32> {
     let pending = match InstallLock::acquire(&root) {
         Ok(_lock) => {
             is_selected(&installation, &executable)?
-                && match reconcile(&installation, &root, &executable, false).await {
+                && match reconcile(&installation, &root, &executable).await {
                     Ok(false) => match fs::remove_file(&marker) {
                         Ok(()) => false,
                         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -91,10 +87,7 @@ async fn retry_pending(installation: &Installation, root: &Path, executable: &Pa
             if !is_selected(installation, executable)? {
                 break;
             }
-            if matches!(
-                reconcile(installation, root, executable, true).await,
-                Ok(false)
-            ) {
+            if matches!(reconcile(installation, root, executable).await, Ok(false)) {
                 drop(worker);
                 fs::remove_file(path)?;
                 return Ok(0);
@@ -143,12 +136,7 @@ impl InstallLock {
     }
 }
 
-async fn reconcile(
-    installation: &Installation,
-    root: &Path,
-    executable: &Path,
-    deferred: bool,
-) -> Result<bool> {
+async fn reconcile(installation: &Installation, root: &Path, executable: &Path) -> Result<bool> {
     packages::empty_trash(root)?;
     let obsolete = packages::obsolete(installation, root)?;
     if obsolete.is_empty() {
@@ -159,36 +147,13 @@ async fn reconcile(
         .map(|p| dunce::canonicalize(&p).unwrap_or(p));
     // No default runtime is needed for inspecting package directories on headless hosts.
     let runtime = runtime.as_deref().unwrap_or(Path::new(""));
-    #[cfg(windows)]
-    let copies = runtime_images::Copies::identify(installation, root, runtime, &obsolete)?;
-    #[cfg(unix)]
-    let _ = (executable, deferred);
     let mut pinned = HashSet::new();
-    let running = processes::snapshot(&obsolete, runtime)?;
+    let running = processes::snapshot(&obsolete)?;
     for process in &running {
-        let package = obsolete.iter().find(|dir| process.image.starts_with(dir));
-        #[cfg(windows)]
-        let owned = package.is_some() || copies.owners.contains_key(&process.image);
-        #[cfg(unix)]
-        let owned = package.is_some();
-        if !owned {
+        if obsolete.iter().all(|dir| !process.image.starts_with(dir)) || !process.daemon() {
             continue;
         }
-        let result = if process.daemon() {
-            processes::handoff(process, runtime).await
-        } else {
-            #[cfg(windows)]
-            if let Some(dir) = package
-                && deferred
-            {
-                processes::legacy_desktop(process, dir, executable).await
-            } else {
-                Ok(())
-            }
-            #[cfg(unix)]
-            Ok(())
-        };
-        if let Err(error) = result {
+        if let Err(error) = processes::handoff(process, runtime).await {
             eprintln!("Corvid process replacement pending: {error:#}");
         }
     }
@@ -196,20 +161,13 @@ async fn reconcile(
     // outlive a daemon; never unlink a Unix image merely because unlink succeeds.
     let mut roots = obsolete.clone();
     roots.push(root.join("versions").join(&installation.package.version));
-    let running = processes::snapshot(&roots, runtime)?;
-    #[cfg(windows)]
-    let copies_pending = {
-        runtime_images::pin_legacy_hosts(&running, &obsolete, executable, runtime, &mut pinned)?;
-        copies.sweep(&running, runtime, &mut pinned).await?
-    };
-    #[cfg(unix)]
-    let copies_pending = false;
+    let running = processes::snapshot(&roots)?;
     for process in running {
         if let Some(dir) = obsolete.iter().find(|d| process.image.starts_with(d)) {
             pinned.insert(dir.clone());
         }
     }
-    let mut pending = copies_pending || !pinned.is_empty();
+    let mut pending = !pinned.is_empty();
     for package in obsolete {
         if pinned.contains(&package) {
             continue;

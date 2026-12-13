@@ -843,9 +843,7 @@ async fn run(
                             let _ = read.reply.send(result);
                         }
                         Action::FocusAgent(request) => {
-                            let _ = request
-                                .result
-                                .send(Err("Agent focus is unavailable in Direct mode.".into()));
+                            request.result.finish();
                         }
                         Action::UpdateTerminalColors(colors) => {
                             workspace.terminal_colors = Some(colors.clone());

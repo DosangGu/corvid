@@ -6,8 +6,7 @@ param(
     [string]$WindowsDaemonDirectory,
     [string]$LinuxArm64DaemonDirectory,
     [string]$WindowsArm64DaemonDirectory,
-    [string]$WslDistribution,
-    [switch]$WithoutAgentDeck
+    [string]$WslDistribution
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -55,16 +54,13 @@ try {
     if (!$LinuxDaemonDirectory -or !$LinuxArm64DaemonDirectory -or !$WindowsDaemonDirectory -or !$WindowsArm64DaemonDirectory) {
         throw 'Supply revision-matched Linux and Windows daemon directories for both x64 and ARM64. Only native runtimes can be built here.'
     }
-    $packages = @('-p', 'corvid-desktop', '-p', 'corvid-update', '-p', 'corvid-ai-agents')
-    if (!$WithoutAgentDeck) { $packages += @('-p', 'corvid-agent-deck-ui') }
+    $packages = @('-p', 'corvid-desktop', '-p', 'corvid-update', '-p', 'corvid-ai-agents', '-p', 'corvid-agent-deck-ui')
     cargo build --locked --release --target $target @packages
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
     $output = Join-Path $metadata.target_directory 'windows-dist'
     python deploy/package.py package --product tui --target $target --runtime $nativeRuntime --build $build --output $output
     if ($LASTEXITCODE -ne 0) { throw 'TUI packaging failed' }
-    $options = @()
-    if ($WithoutAgentDeck) { $options += '--without-agent-deck' }
-    python deploy/package.py package --product desktop --target $target --runtime $nativeRuntime --linux-runtime $LinuxDaemonDirectory --windows-runtime $WindowsDaemonDirectory --linux-arm64-runtime $LinuxArm64DaemonDirectory --windows-arm64-runtime $WindowsArm64DaemonDirectory --macos-runtime $MacosDaemonDirectory --build $build --output $output @options
+    python deploy/package.py package --product desktop --target $target --runtime $nativeRuntime --linux-runtime $LinuxDaemonDirectory --windows-runtime $WindowsDaemonDirectory --linux-arm64-runtime $LinuxArm64DaemonDirectory --windows-arm64-runtime $WindowsArm64DaemonDirectory --macos-runtime $MacosDaemonDirectory --build $build --output $output
     if ($LASTEXITCODE -ne 0) { throw 'Desktop packaging failed' }
     Get-ChildItem -LiteralPath $output -Filter '*.zip'
 } finally { Pop-Location }

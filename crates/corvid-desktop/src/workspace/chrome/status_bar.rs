@@ -17,6 +17,7 @@ impl WorkspaceView {
         reconnect: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let theme = cx.global::<Appearance>().palette();
         div()
             .absolute()
             .bottom_0()
@@ -24,18 +25,15 @@ impl WorkspaceView {
             .right_0()
             .px(ui_px(12.))
             .py(ui_px(5.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.panel))
             .text_size(ui_px(12.))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme.text))
             .flex()
             .items_center()
             .justify_between()
             .gap(ui_px(8.))
             .child(message)
             .when(reconnect, |row| {
-                let theme = cx
-                    .global::<crate::config::appearance::Appearance>()
-                    .palette();
                 row.child(
                     button("reconnect-ssh", "Reconnect", true, theme).on_click(
                         cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),

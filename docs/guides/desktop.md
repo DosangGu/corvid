@@ -126,11 +126,10 @@ Existing provider processes retain their old observer environment; restart those
 agents to enable updated notification collection after a daemon upgrade.
 
 Linux provisioning uses a POSIX shell and Linux core utilities. The binary
-is installed at `${XDG_STATE_HOME:-$HOME/.local/state}/corvid/daemon-bin/<version>/<target>/corvidd`
-(migrating legacy `~/.corvid/corvid` installations on upgrade). Windows provisioning uses
-Windows PowerShell 5.1 and the system `tar.exe` through OpenSSH. It installs at
+is installed at `${XDG_STATE_HOME:-$HOME/.local/state}/corvid/daemon-bin/<version>/<target>/corvidd`.
+Windows provisioning uses Windows PowerShell 5.1 and the system `tar.exe` through OpenSSH. It installs at
 `%LOCALAPPDATA%\Corvid\daemon\daemon-bin\<version>\<target>\corvidd.exe` with an ACL for
-the SSH user (migrating legacy `%LOCALAPPDATA%\Corvid-SSH\corvid.exe` on upgrade). The Windows
+the SSH user. The Windows
 daemon runs outside the SSH session job and uses the same runtime and state
 paths as the local Windows TUI.
 

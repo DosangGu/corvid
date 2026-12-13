@@ -31,15 +31,12 @@ use gpui::{
     WindowHandle, div, prelude::*, rgb,
 };
 
-use crate::config::appearance::{self, Appearance, ui_px};
+use crate::config::appearance::{self, Appearance, ThemePalette, ui_px};
 use crate::config::shortcuts;
 use crate::connection::ssh_hosts;
 use crate::terminal::session::{AttachTarget, Connection, Destination, Inventory, Session, Ui};
 use crate::terminal::view::{PendingPanePointer, TerminalView, preview};
-use crate::ui::widgets::{
-    ACTIVE, ACTIVE_BORDER, ACTIVE_FILL, BACKGROUND, BORDER, HOVER_FILL, MUTED,
-    NAVIGATION_HIGHLIGHT, PANEL, TEXT, button, button_frame,
-};
+use crate::ui::widgets::{button, button_frame};
 use crate::windows::{DesktopWindows, WindowLaunch};
 use corvid_async::{oneshot, watch};
 

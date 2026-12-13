@@ -708,9 +708,7 @@ impl Session {
         if let Err(error) = self.actions.try_send(Action::FocusAgent(request))
             && let Action::FocusAgent(request) = error.into_inner()
         {
-            let _ = request
-                .result
-                .send(Err("Desktop is busy. Try again.".into()));
+            request.result.finish();
         }
     }
 

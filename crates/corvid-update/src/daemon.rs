@@ -20,23 +20,6 @@ pub const EXECUTABLE: &str = if cfg!(windows) {
     "corvidd"
 };
 
-/// Resolve bundled and managed daemons without making a network request.
-pub fn find(client: &Path, state: &Path, client_version: &str) -> Result<Option<PathBuf>> {
-    if let Some(bundled) = layout::bundled_daemon(client)? {
-        return Ok(Some(bundled));
-    }
-
-    let directory = install_directory(state, client_version)?;
-    match fs::symlink_metadata(&directory) {
-        Ok(_) => {
-            let _private = StateDirectory::open(&directory)?;
-            installed(&directory)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context("locating the installed Corvid daemon"),
-    }
-}
-
 /// Resolve a bundled or installed managed daemon whose version is at least
 /// `min_compatible_version`, preferring `target_version` and otherwise picking
 /// the highest compatible installed version.

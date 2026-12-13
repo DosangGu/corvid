@@ -51,10 +51,6 @@ safe_existing_ancestors() (
     return 1
 )
 
-private_root() {
-    private_dir "$root"
-}
-
 ensure_dir_step() {
     dir=$1
     require_private=$2
@@ -201,10 +197,6 @@ path_cli() {
     command -v corvid >/dev/null 2>&1 && printf 'corvid\n'
 }
 
-managed_binary() {
-    private_file "$root/corvid"
-}
-
 managed_daemon() {
     user=$(id -u) || return 1
     if sdir=$(state_dir 2>/dev/null); then
@@ -234,11 +226,6 @@ managed_daemon() {
                 fi
             fi
         fi
-    fi
-    if [ -e "$root/corvid" ] || [ -L "$root/corvid" ]; then
-        safe_home && private_root && managed_binary || exit 71
-        printf '%s\n' "$root/corvid"
-        return 0
     fi
     return 1
 }

@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn hello_response_carries_host_version_and_capabilities() {
-        let mut response = Response {
+        let response = Response {
             version: VERSION,
             host_version: env!("CARGO_PKG_VERSION").to_owned(),
             host_capabilities: host_capabilities(),
@@ -580,13 +580,5 @@ mod tests {
                 .iter()
                 .any(|cap| cap == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
         );
-
-        // Legacy pre-version hosts omit host_version (empty string).
-        response.host_version.clear();
-        let legacy_decoded = Response::decode(response.encode_to_vec().as_slice()).unwrap();
-        let legacy_version =
-            (!legacy_decoded.host_version.is_empty()).then_some(legacy_decoded.host_version);
-        assert!(legacy_version.is_none());
-        assert_ne!(legacy_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 }

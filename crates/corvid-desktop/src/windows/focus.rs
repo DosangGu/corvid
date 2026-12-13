@@ -1,4 +1,3 @@
-use anyhow::Result;
 use corvid_async::oneshot;
 use corvid_client::ControlEndpoint;
 use corvid_client::view_state::windows::WindowRegistry;
@@ -6,7 +5,7 @@ use gpui::App;
 use uuid::Uuid;
 
 use super::DesktopWindows;
-use crate::terminal::session::focus::{FocusFailure, FocusReply, FocusRequest};
+use crate::terminal::session::focus::{FocusReply, FocusRequest};
 
 impl DesktopWindows {
     pub(crate) fn route_plugin_focus(
@@ -44,18 +43,14 @@ impl DesktopWindows {
         }
         if self.0.entries.borrow().is_empty() {
             if self.0.opening.get() != 0 {
-                let _ = request
-                    .result
-                    .send(Err("Desktop is opening a window. Try again.".into()));
+                request.result.finish();
                 return;
             }
             let allocation = self.0.storage.request(WindowRegistry::create);
             let windows = self.clone();
             self.complete_open(allocation, cx, move |state, cx| {
                 if let Err(error) = state.and_then(|state| windows.open(state, None, true, cx)) {
-                    let _ = request
-                        .result
-                        .send(Err("Could not open a Desktop window.".into()));
+                    request.result.finish();
                     eprintln!("Could not open a Desktop window: {error:#}");
                     return;
                 }
@@ -85,9 +80,7 @@ impl DesktopWindows {
                 view.route_deck_focus(endpoint, request, window, cx)
             });
         } else {
-            let _ = request
-                .result
-                .send(Err("No Desktop window is available.".into()));
+            request.result.finish();
         }
     }
 }
@@ -97,7 +90,7 @@ fn build_plugin_focus_request(
     remote_epoch: Uuid,
     terminal_id: Uuid,
     peer_pid: Option<u32>,
-) -> (FocusRequest, oneshot::Receiver<Result<(), FocusFailure>>) {
+) -> (FocusRequest, oneshot::Receiver<()>) {
     let (result, done) = oneshot::channel();
     (
         FocusRequest {

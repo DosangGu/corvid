@@ -41,7 +41,7 @@ fn restores_independent_windows_and_skips_live_instances() -> Result<()> {
 }
 
 #[test]
-fn closing_one_window_keeps_other_windows_and_does_not_repeat_legacy_import() -> Result<()> {
+fn closing_one_window_keeps_other_windows_and_ignores_legacy_root_views() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let registry = WindowRegistry::new(fixture.path().join("desktop-view"));
     let legacy = ViewStore::new(registry.path.clone());
@@ -49,22 +49,24 @@ fn closing_one_window_keeps_other_windows_and_does_not_repeat_legacy_import() ->
     legacy.save(&old)?;
     let mut windows = registry.restore()?;
     let first = windows.pop().unwrap();
-    assert_eq!(first.store.last(), Some(old.clone()));
+    assert_eq!(first.store.last(), None);
+    let current = saved();
+    first.store.save(&current)?;
     let second = registry.create()?;
     let second_id = second.id;
     assert_eq!(second.store.last(), None);
     registry.close(first)?;
     assert_eq!(
-        second.store.shared_for_target(&old.target),
-        Some(old.clone())
+        second.store.shared_for_target(&current.target),
+        Some(current.clone())
     );
     assert_eq!(
         second.store.for_workspace(
-            &old.target,
-            &old.host_id.to_string(),
-            &old.location.workspace.to_string()
+            &current.target,
+            &current.host_id.to_string(),
+            &current.location.workspace.to_string()
         ),
-        Some(old.clone()),
+        Some(current),
     );
     drop(second);
     let mut windows = registry.restore()?;
