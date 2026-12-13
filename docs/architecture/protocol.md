@@ -179,18 +179,16 @@ hello_result {
 }
 ```
 
-Control and TUI HelloResult messages include the daemon build's exact release profiles
-with adapter revisions, qualified events, correlation fields, and capability levels.
-GetCapabilities returns the same description for a control connection. Managed launches
-check the executable version and report collection state per run. Socket roles still
-restrict operations. A control client identifies its ControllerId during Hello.
-Peer authentication follows §8.1.
+Control and TUI HelloResult messages report negotiated capabilities, frame limits, and
+writer policy. GetCapabilities returns the same description for a control connection.
+Socket roles still restrict operations. A control client identifies its ControllerId
+during Hello. Peer authentication follows §8.1.
 
 | Method | Contract |
 |---|---|
 | `GetHost` | Stable HostId and current ServerEpoch |
-| `GetCapabilities` | Negotiated control features, limits, writer policy, and release-qualified provider profiles |
-| `GetConnectionStatus` | Live terminal and persistence status, current top-level run coverage, and collector traffic for this epoch. Clients track transport status separately. |
+| `GetCapabilities` | Negotiated control features, limits, and writer policy |
+| `GetConnectionStatus` | Live terminal and persistence status, and current top-level run coverage for this epoch. Clients track transport status separately. |
 | `ListAgents`, `ListClients`, `ListWorkspaces` | Host-scoped inventories from one revision, with current locations/evidence; no terminal text |
 | `SnapshotWatch` | Atomic snapshot plus changes after its barrier (§9) |
 | `GetSnapshot` | Consistent one-shot snapshot; must not be followed by a separate unguarded Subscribe |
@@ -282,10 +280,7 @@ revision, render generation, frame ID, optional base-frame ID (absent for a full
 and ANSI byte length. Check the inner/outer lengths agree before emitting any ANSI.
 Apply the §7 redraw, generation, and target-validation rules before emitting a frame.
 
-Control, collector, and companion-presentation streams use kind 1 only. Each has a
-role-specific set of body types and operations. The collector has an 8 KiB limit
-and accepts one observation per authenticated connection. Use ordinary Protobuf
-encode/decode within a frame, without adding a
+Control and companion-presentation streams use kind 1 only. Each has a role-specific set of body types and operations. Use ordinary Protobuf encode/decode within a frame, without adding a
 second codec-specific length-delimited wrapper. A future framing change needs separate
 negotiation; the fixed bootstrap Hello/Error subset must remain readable before application
 version agreement. Unsupported framing fails locally as ProtocolMismatch without touching
@@ -307,7 +302,6 @@ PasteChunk { paste_id, bytes }
 PasteEnd { paste_id }
 ResizeViewport { client_id, connection_generation, viewport }
 SelectView { expected_view_revision, workspace_id, tab_id, pane_id }
-ClaimWorkspaceWriter { workspace_id } // explicit user action, never via control socket
 FrameApplied { render_generation, frame_id }
 Detach
 
@@ -322,12 +316,8 @@ ProtocolError { code, supported_versions }
 InputChunk and PasteChunk use Protobuf `bytes` fields without base64. Each envelope
 fits the control-frame limit; a paste may span several chunks while retaining the §7.4
 transaction/target rules. Separate per-client I/O tasks and queues prevent a blocked TUI
-from blocking control replies. External watches never carry RenderFrame. EOF or protocol
-error cleans up only that connection and its input leases.
-
-The TUI Hello advertises `adaptive_viewport.v1` when the daemon accepts outer dimensions
-beyond the legacy 300×120 bounds. Clients report an upgrade requirement before sending
-an oversized Attach or ResizeViewport to a legacy daemon.
+external watches never carry RenderFrame. EOF or protocol error cleans up only that
+connection and its input leases.
 
 ### 8.4 Schema evolution and code generation
 
@@ -377,7 +367,7 @@ storage schema.
 
 ### 8.1 Extensible providers and `corvid-hub` Event Bus
 
-- **Provider registry (`provider_registry.v1`)**: `HelloResult`, `AgentInfo`, `HistoricalRun`, `PresentedRun`, and `PresentedAttention` carry additive optional `provider_id` / `ProviderDescriptor` fields while preserving `AgentProvider` wire compatibility.
+- **Optional provider identifiers**: `AgentInfo` and `HistoricalRun` carry additive optional `provider_id` fields alongside `AgentProvider` wire compatibility.
 - **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags `200..=210` (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubAgents`, `ListHubAttention`, `HubFocusAgent`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping`. `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
 - **Extension Host & plugin surfaces (`PeerRole::Extension`, `extension_host.v1`, `desktop_focus_target.v1`)**: `Envelope.body` tags `240..=249` (`RegisterPlugin`, `PluginRegistered`, `OpenPluginSurface`, `PluginSurfaceOpened`, `RetirePlugin`, `PluginRetired`, `UpsertToolbarItem`, `RemoveToolbarItem`, `InvokePluginAction`, `FocusDesktopTarget`) coordinate out-of-process plugins loaded from `plugin.json` manifests via `corvid-extension-host`. `PeerRole::Extension` strictly allows only ExtensionHost RPCs and `Ping`.
 

@@ -1,6 +1,5 @@
 mod start;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,10 +9,8 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentInfo, AgentLifecycle,
-    AgentProcessState, AgentProvider, AttentionReason, HelloResult, HookEvent, InputRequestKind,
-    InputRequestStatus, LayoutRecovery, PersistenceState, PromptObservation,
-    ProviderCapabilityKind, ProviderCorrelation, ProviderExecutionMode, ProviderQualification,
-    TuiInputMode,
+    AgentProcessState, AgentProvider, AttentionReason, HelloResult, LayoutRecovery,
+    PersistenceState, TuiInputMode,
 };
 use uuid::Uuid;
 
@@ -89,30 +86,21 @@ pub(crate) async fn run_control_request(runtime: PathBuf, request: ControlReques
                 if let Some(terminal) = client.active_terminal() {
                     print!(" terminal={terminal}");
                 }
-                let pane_view = client.pane_writer_view.as_ref();
-                if let Some(revision) = pane_view
-                    .map(|view| view.view_revision)
-                    .or(client.view_revision)
-                {
-                    print!(" view_revision={revision}");
-                }
-                if let Some(mode) = pane_view.map(|view| view.input_mode).or(client.input_mode) {
-                    let mode = TuiInputMode::try_from(mode)?;
+                if let Some(view) = client.pane_writer_view.as_ref() {
+                    print!(" view_revision={}", view.view_revision);
+                    let mode = TuiInputMode::try_from(view.input_mode)?;
                     print!(" mode={mode:?}");
-                }
-                if let Some(keymap) = client.keymap {
+                    if let Some(keymap) = client.keymap {
+                        print!(" keymap_tabs={}", keymap.tabs);
+                    }
+                    if let Some(location) = &view.selection {
+                        print!(
+                            " pane-writer={}/{}",
+                            location.pane_id, view.lease_generation
+                        );
+                    }
+                } else if let Some(keymap) = client.keymap {
                     print!(" keymap_tabs={}", keymap.tabs);
-                }
-                for lease in client.writer_leases {
-                    print!(" writer={}/{}", lease.workspace_id, lease.generation);
-                }
-                if let Some(view) = pane_view
-                    && let Some(location) = &view.selection
-                {
-                    print!(
-                        " pane-writer={}/{}",
-                        location.pane_id, view.lease_generation
-                    );
                 }
                 println!();
             }
@@ -143,85 +131,22 @@ fn print_capabilities(description: HelloResult) -> Result<()> {
     for feature in description.capabilities {
         println!("capability={feature}");
     }
-
-    for profile in description.provider_profiles {
-        let adapter = profile
-            .adapter
-            .context("provider profile lacks an adapter")?;
-        println!(
-            "provider={} qualified_version={} adapter={} adapter_schema={}",
-            enum_name::<AgentProvider>(profile.provider),
-            profile.version,
-            enum_name::<ProviderExecutionMode>(adapter.mode),
-            adapter.schema_revision,
-        );
-        for event in adapter.qualified_events {
-            println!("  event={}", enum_name::<HookEvent>(event));
-        }
-        for field in adapter.correlation {
-            println!("  correlation={}", enum_name::<ProviderCorrelation>(field));
-        }
-        for capability in adapter.capabilities {
-            println!(
-                "  observation={} qualification={} reason={:?}",
-                enum_name::<ProviderCapabilityKind>(capability.kind),
-                enum_name::<ProviderQualification>(capability.qualification),
-                capability.reason,
-            );
-        }
-    }
     Ok(())
 }
 
-fn enum_name<T: TryFrom<i32> + std::fmt::Debug>(value: i32) -> String {
-    match T::try_from(value) {
-        Ok(value) => format!("{value:?}"),
-        Err(_) => format!("Unknown({value})"),
-    }
-}
-
 fn print_attention(cache: &SynchronizedSnapshot) {
-    let requests: BTreeMap<_, _> = cache
-        .snapshot()
-        .entities()
-        .filter_map(|entry| {
-            let Some(EntityBody::Request(request)) = &entry.body else {
-                return None;
-            };
-            Some((
-                (request.agent_run_id.as_str(), request.request_id.as_str()),
-                request,
-            ))
-        })
-        .collect();
     for entry in cache.snapshot().entities() {
         let Some(EntityBody::Attention(alert)) = &entry.body else {
             continue;
         };
         let reason =
             AttentionReason::try_from(alert.reason).unwrap_or(AttentionReason::Unspecified);
-        let request = alert
-            .request_id
-            .as_deref()
-            .and_then(|id| requests.get(&(alert.agent_run_id.as_str(), id)));
-        let kind = request
-            .and_then(|request| InputRequestKind::try_from(request.kind).ok())
-            .unwrap_or(InputRequestKind::Unspecified);
-        print!(
-            "run_id={} attention_id={} reason={reason:?} request_kind={kind:?} acknowledged={}",
+        println!(
+            "run_id={} attention_id={} reason={reason:?} acknowledged={}",
             alert.agent_run_id,
             alert.attention_id,
             alert.acknowledged_unix_ms.is_some(),
         );
-        if let Some(request) = request {
-            print!(" request_id={}", request.request_id);
-            if let Ok(status) = InputRequestStatus::try_from(request.status) {
-                print!(" request_status={status:?}");
-            } else {
-                print!(" request_status=Unknown");
-            }
-        }
-        println!();
     }
 }
 
@@ -256,7 +181,6 @@ fn print_snapshot(cache: &SynchronizedSnapshot) {
     let mut terminals = 0;
     let mut clients = 0;
     let mut agents = 0;
-    let mut requests = 0;
     let mut attention = 0;
     for entry in cache.snapshot().entities() {
         match &entry.body {
@@ -264,13 +188,12 @@ fn print_snapshot(cache: &SynchronizedSnapshot) {
             Some(EntityBody::Terminal(_)) => terminals += 1,
             Some(EntityBody::Client(_)) => clients += 1,
             Some(EntityBody::Agent(_)) => agents += 1,
-            Some(EntityBody::Request(_)) => requests += 1,
             Some(EntityBody::Attention(_)) => attention += 1,
             None => {}
         }
     }
     println!(
-        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients} agents={agents} requests={requests} attention={attention}",
+        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients} agents={agents} attention={attention}",
         cache.session().host_id,
         cache.session().server_epoch,
         cache.snapshot().sequence(),
@@ -296,21 +219,13 @@ fn print_history(cache: &SynchronizedSnapshot) -> Result<()> {
             .as_ref()
             .context("historical evidence is missing")?;
         println!(
-            "{} epoch={} run={} terminal={} provider={provider:?} state=Historical process=Unknown last_lifecycle={lifecycle:?} last_process={process:?} last_activity={activity:?} observed_unix_ms={}",
+            "{} epoch={} run={} terminal={} provider={provider:?} state=Historical last_lifecycle={lifecycle:?} last_process={process:?} last_activity={activity:?} observed_unix_ms={}",
             cache.session().host_id,
             run.server_epoch,
             run.agent_run_id,
             run.terminal_id,
             evidence.observed_unix_ms,
         );
-        for request in &run.requests {
-            let kind = InputRequestKind::try_from(request.kind)?;
-            let status = InputRequestStatus::try_from(request.status)?;
-            println!(
-                "  request={} kind={kind:?} status={status:?}",
-                request.request_id
-            );
-        }
         for attention in &run.attention {
             let reason = AttentionReason::try_from(attention.reason)?;
             print!("  attention={} reason={reason:?}", attention.attention_id);
@@ -337,45 +252,15 @@ fn print_agent(agent: AgentInfo) {
         AgentCollection::try_from(agent.collection).unwrap_or(AgentCollection::Unspecified);
     let end = AgentEndReason::try_from(agent.end_reason).unwrap_or(AgentEndReason::Unspecified);
     print!(
-        "{} terminal={} provider={provider:?} process={process:?} badge={badge:?} collection={collection:?} end={end:?} pending={} unverified={} resolved={} cancelled={} response={}",
+        "{} terminal={} provider={provider:?} process={process:?} badge={badge:?} collection={collection:?} end={end:?} pending={} response={}",
         agent.agent_run_id,
         agent.terminal_id,
         agent.pending_requests,
-        agent.unverified_requests,
-        agent.resolved_requests,
-        agent.cancelled_requests,
         agent.response_observed_unix_ms.is_some(),
     );
-    if let Some(time) = agent.prompt_observed_unix_ms {
-        let signal = PromptObservation::try_from(agent.prompt_observation).unwrap_or_default();
-        print!(" prompt_observation={signal:?} prompt_observed_unix_ms={time}");
-    }
-    if let Some(process) = agent.process_identity {
-        print!(" pid={}", process.pid);
-    }
     if let Some(session) = agent.provider_session_id {
         // Explicit local CLI inventory output (not routine daemon logs).
         print!(" session={session}");
-    }
-    if let Some(parent) = agent.parent_run_id {
-        print!(" parent_run={parent}");
-    }
-    if let Some(actor) = agent.actor_id {
-        print!(" actor={actor}");
-    }
-    if agent.child_coverage_gap {
-        print!(" child_coverage_gap=true");
-    }
-    if let Some(version) = agent.qualified_provider_version {
-        print!(" version={version}");
-    }
-    if let Some(adapter) = agent.adapter {
-        let mode = ProviderExecutionMode::try_from(adapter.mode)
-            .unwrap_or(ProviderExecutionMode::Unspecified);
-        print!(
-            " adapter={mode:?} adapter_schema={}",
-            adapter.schema_revision
-        );
     }
     println!();
 }

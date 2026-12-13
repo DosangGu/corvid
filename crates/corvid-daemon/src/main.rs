@@ -28,9 +28,6 @@ mod cli {
         /// Disable automatic restoration of saved sessions on daemon startup.
         #[arg(long, global = true)]
         no_auto_restore: bool,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, global = true, hide = true)]
-        inherit_terminfo: bool,
         #[command(subcommand)]
         command: Option<Command>,
     }
@@ -95,8 +92,6 @@ mod cli {
         let runtime = options.runtime_dir;
         match options.command {
             None | Some(Command::Daemon) => {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let _ = options.inherit_terminfo;
                 let runtime = corvid_client::runtime_path(runtime)?;
                 let state = daemon_control::state_path(options.state_dir)?;
                 let policy = if options.no_auto_restore {

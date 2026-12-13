@@ -25,7 +25,7 @@ clap.workspace = true
 corvid-client.workspace = true
 corvid-extension-host = { workspace = true, default-features = false, features = ["installer"] }
 corvid-plugin-sdk.workspace = true
-corvid-protocol = { workspace = true, features = ["compio", "borrowed-io"] }
+corvid-protocol = { workspace = true, features = ["compio"] }
 corvid-update.workspace = true
 corvid-core.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "events", "windows"] }

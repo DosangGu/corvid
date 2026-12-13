@@ -216,9 +216,7 @@ pub fn run() -> ExitCode {
             let runtime = runtime_path(daemon_runtime)?;
             daemon_bootstrap::ensure_cli(&runtime).await?;
             let endpoint = corvid_client::ControlEndpoint::Local(runtime);
-            let mut connection = endpoint
-                .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
-                .await?;
+            let mut connection = endpoint.interactive(Vec::new()).await?;
             let mode = if inspect {
                 AgentRestoreMode::Inspect
             } else if retry {

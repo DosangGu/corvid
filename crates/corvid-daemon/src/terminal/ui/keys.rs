@@ -1,4 +1,4 @@
-use corvid_core::layout::{Axis, CloseTarget, Location};
+use corvid_core::layout::{Axis, CloseTarget};
 use corvid_core::shortcuts::dubeolsik_key;
 use uuid::Uuid;
 
@@ -11,7 +11,6 @@ pub(crate) struct Keymap {
     pub(crate) tabs: bool,
     pub(crate) panes: bool,
     pub(crate) close: bool,
-    pub(crate) pane_writer: bool,
     pub(crate) disconnect: bool,
     pub(crate) clipboard_write: bool,
     pub(crate) terminal_notifications: bool,
@@ -49,10 +48,8 @@ pub(in crate::terminal) enum KeyCommand {
     RenameTab(String),
     Detach,
     Tab(TabCommand),
-    Close(CloseKind),
     RequestRestartPane,
     ConfirmRestartPane,
-    PickTab,
     Browse(super::navigation::Kind),
     InvokeLeaderPlugin {
         plugin_id: String,
@@ -63,25 +60,6 @@ pub(in crate::terminal) enum KeyCommand {
     End(CloseTarget),
     Click(Uuid, super::navigation::Mouse),
     DisconnectOthers,
-}
-
-pub(in crate::terminal) enum CloseKind {
-    Pane,
-    Tab,
-    Workspace,
-}
-
-impl CloseKind {
-    pub(in crate::terminal) fn target(self, location: Location) -> CloseTarget {
-        match self {
-            Self::Pane => CloseTarget::Pane(location),
-            Self::Tab => CloseTarget::Tab {
-                workspace: location.workspace,
-                tab: location.tab,
-            },
-            Self::Workspace => CloseTarget::Workspace(location.workspace),
-        }
-    }
 }
 
 impl Keymap {
@@ -124,10 +102,6 @@ impl Keymap {
                     });
                 }
             }
-            // Workspace navigation handles closure through the visible selectors.
-            if matches!(bytes, b"X" | b"T" | b"S") {
-                return None;
-            }
         }
         match bytes {
             b"." if self.naming => Some(KeyCommand::BeginRename),
@@ -138,14 +112,10 @@ impl Keymap {
             b"%" if self.panes => Some(KeyCommand::Tab(TabCommand::Split(Axis::Horizontal))),
             b"\"" if self.panes => Some(KeyCommand::Tab(TabCommand::Split(Axis::Vertical))),
             b"o" if self.panes => Some(KeyCommand::Tab(TabCommand::NextPane)),
-            b"X" if self.close => Some(KeyCommand::Close(CloseKind::Pane)),
             b"R" if self.close => Some(KeyCommand::RequestRestartPane),
-            b"T" if self.close => Some(KeyCommand::Close(CloseKind::Tab)),
-            b"S" if self.close => Some(KeyCommand::Close(CloseKind::Workspace)),
             [digit @ b'1'..=b'9'] if self.tabs => Some(KeyCommand::Tab(TabCommand::Index(
                 usize::from(digit - b'1'),
             ))),
-            b"w" if self.tabs => Some(KeyCommand::PickTab),
             b"D" if self.disconnect => Some(KeyCommand::DisconnectOthers),
             _ => None,
         }

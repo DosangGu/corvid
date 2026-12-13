@@ -411,9 +411,7 @@ allocating a terminal. The client requests resume for that pane. If recovery fai
 or is unavailable, the client shows the reason and lets the user open a shell.
 
 Run these commands on the daemon host. Desktop provides the same action over its
-Local, SSH, or WSL interactive connection. The protocol capability is
-`workspace.restore_agents.v1`; the read-only control and external presentation
-roles cannot start restoration. Inspection never launches a process.
+Local, SSH, or WSL interactive connection (`RestoreAgents`); the read-only control and external presentation roles cannot start restoration. Inspection never launches a process.
 
 Live terminals are reused, including terminal hosts recovered through planned daemon
 replacement. Empty panes with authenticated **`OSC 7577` (`program_resume.v1`)**

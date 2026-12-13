@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::runtime::platform::decode_os_string;
@@ -7,13 +6,13 @@ use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentProvider, Attach, AttachRole, CloseView, CreateView, LaunchCommand, RouteToken, SplitAxis,
+    Attach, AttachRole, CloseView, CreateView, LaunchCommand, RouteToken, SplitAxis,
     Viewport as WireViewport,
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY,
-    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, LEGACY_DEFAULT_LAUNCH_CAPABILITY,
-    STATUS_BAR_CAPABILITY, WRITER_RESUME_CAPABILITY,
+    CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, STATUS_BAR_CAPABILITY,
+    WRITER_RESUME_CAPABILITY,
 };
 use uuid::Uuid;
 
@@ -34,47 +33,6 @@ pub(super) fn exact_destination(
     }))
 }
 
-fn legacy_wire_agent(raw: i32) -> Result<(&'static str, &'static str), ProtocolFault> {
-    match AgentProvider::try_from(raw) {
-        Ok(AgentProvider::Claude) => Ok(("claude", "Claude Code")),
-        Ok(AgentProvider::Codex) => Ok(("codex", "Codex")),
-        Ok(AgentProvider::Antigravity) => Ok(("agy", "Antigravity")),
-        _ => Err(invalid("unsupported managed agent provider")),
-    }
-}
-
-fn legacy_wire_agent_id(id: &str) -> Result<(&'static str, &'static str), ProtocolFault> {
-    match id {
-        "claude" => Ok(("claude", "Claude Code")),
-        "codex" => Ok(("codex", "Codex")),
-        "antigravity" => Ok(("agy", "Antigravity")),
-        _ => Err(invalid("unknown or non-launchable agent_provider_id")),
-    }
-}
-
-fn legacy_agent_launch(view: &CreateView) -> Result<Option<Launch>, ProtocolFault> {
-    if let Some(raw) = view.agent_provider_id.as_deref() {
-        let id = corvid_core::agent::ProviderId::parse(raw)
-            .ok_or_else(|| invalid("invalid agent_provider_id"))?;
-        let (program, label) = legacy_wire_agent_id(id.as_str())?;
-        return Ok(Some(Launch {
-            argv: vec![OsString::from(program)],
-            cwd: None,
-            display_label: Some(label.to_owned()),
-            if_empty: false,
-            use_shell_env: true,
-        }));
-    }
-    let legacy = view.agent_provider.map(legacy_wire_agent).transpose()?;
-    Ok(legacy.map(|(program, label)| Launch {
-        argv: vec![OsString::from(program)],
-        cwd: None,
-        display_label: Some(label.to_owned()),
-        if_empty: false,
-        use_shell_env: true,
-    }))
-}
-
 pub(super) async fn create_destination(
     view: &CreateView,
     revision: u64,
@@ -82,12 +40,6 @@ pub(super) async fn create_destination(
     use corvid_protocol::wire::create_view::Target;
 
     require_view(view.expected_view_revision, revision)?;
-    if view.launch.is_some() && (view.agent_provider.is_some() || view.agent_provider_id.is_some())
-    {
-        return Err(invalid(
-            "cannot combine generic launch with legacy agent provider fields",
-        ));
-    }
     let launch_spec = if let Some(command) = &view.launch {
         let mut decoded = launch(command, false)?;
         if decoded.argv.is_empty() {
@@ -96,7 +48,7 @@ pub(super) async fn create_destination(
         decoded.use_shell_env = true;
         Some(decoded)
     } else {
-        legacy_agent_launch(view)?
+        None
     };
     match view
         .target
@@ -272,13 +224,10 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         ));
     }
 
-    // Older clients can request the same conditional shell with the old flag.
-    let launch_if_empty = attach.terminal_capabilities.iter().any(|capability| {
-        matches!(
-            capability.as_str(),
-            DEFAULT_SHELL_CAPABILITY | LEGACY_DEFAULT_LAUNCH_CAPABILITY
-        )
-    });
+    let launch_if_empty = attach
+        .terminal_capabilities
+        .iter()
+        .any(|capability| capability == DEFAULT_SHELL_CAPABILITY);
     if launch_if_empty
         && (attach.workspace_id.is_some()
             || attach.tab_id.is_some()
@@ -288,7 +237,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
             || attach
                 .launch
                 .as_ref()
-                .is_none_or(|launch| !launch.argv.is_empty() || launch.agent_provider.is_some()))
+                .is_none_or(|launch| !launch.argv.is_empty()))
     {
         return Err(invalid(
             "default shell requires the default workspace and no program",
@@ -298,25 +247,16 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         && (attach.requested_role != AttachRole::Writer as i32
             || (attach.launch.is_some() && !launch_if_empty)
             || attach.create_workspace.is_some()
-            || attach.create_tab.is_some()
-            || !attach
-                .terminal_capabilities
-                .iter()
-                .any(|cap| cap == corvid_protocol::PANE_WRITERS_CAPABILITY))
+            || attach.create_tab.is_some())
     {
         return Err(invalid(
             "pane takeover requires a writer attach to an existing pane",
         ));
     }
-    let pane_writer = attach
+    let issue_resume_token = attach
         .terminal_capabilities
         .iter()
-        .any(|name| name == corvid_protocol::PANE_WRITERS_CAPABILITY);
-    let issue_resume_token = pane_writer
-        && attach
-            .terminal_capabilities
-            .iter()
-            .any(|name| name == WRITER_RESUME_CAPABILITY);
+        .any(|name| name == WRITER_RESUME_CAPABILITY);
     let resume_token = if let Some(token) = &attach.writer_resume_token {
         if !issue_resume_token
             || attach.take_over
@@ -392,7 +332,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
             && attach
                 .launch
                 .as_ref()
-                .is_none_or(|launch| launch.argv.is_empty() && launch.agent_provider.is_none())
+                .is_none_or(|launch| launch.argv.is_empty())
             && attach
                 .terminal_capabilities
                 .iter()
@@ -422,11 +362,10 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
                 .terminal_capabilities
                 .iter()
                 .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY),
-            workspace_ui: pane_writer
-                && attach
-                    .terminal_capabilities
-                    .iter()
-                    .any(|cap| cap == corvid_protocol::WORKSPACE_UI_CAPABILITY),
+            workspace_ui: attach
+                .terminal_capabilities
+                .iter()
+                .any(|cap| cap == corvid_protocol::WORKSPACE_UI_CAPABILITY),
             naming: attach
                 .terminal_capabilities
                 .iter()
@@ -435,7 +374,6 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
                 .terminal_capabilities
                 .iter()
                 .any(|cap| cap == corvid_protocol::SESSION_CLIENTS_CAPABILITY),
-            pane_writer,
             tabs: attach
                 .terminal_capabilities
                 .iter()
@@ -494,11 +432,10 @@ pub(super) fn viewport(value: Option<&WireViewport>) -> Result<Viewport, Protoco
 }
 
 pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, ProtocolFault> {
-    let legacy = command.agent_provider.map(legacy_wire_agent).transpose()?;
     let total: usize = command.argv.iter().map(Vec::len).sum();
     if command.argv.len() > 128
         || total > 64 * 1024
-        || (legacy.is_none() && command.argv.first().is_some_and(Vec::is_empty))
+        || command.argv.first().is_some_and(Vec::is_empty)
         || command.argv.iter().any(|arg| arg.contains(&0))
     {
         return Err(invalid("invalid launch arguments"));
@@ -521,10 +458,7 @@ pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, 
     {
         return Err(invalid("invalid launch working directory"));
     }
-    let mut argv = Vec::with_capacity(usize::from(legacy.is_some()) + command.argv.len());
-    if let Some((program, _)) = legacy {
-        argv.push(OsString::from(program));
-    }
+    let mut argv = Vec::with_capacity(command.argv.len());
     for bytes in &command.argv {
         argv.push(
             decode_os_string(bytes).ok_or_else(|| invalid("invalid launch argument encoding"))?,
@@ -537,9 +471,9 @@ pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, 
     Ok(Launch {
         argv,
         cwd,
-        display_label: legacy.map(|(_, label)| label.to_owned()),
+        display_label: None,
         if_empty,
-        use_shell_env: legacy.is_some() || bare_command,
+        use_shell_env: bare_command,
     })
 }
 
@@ -577,118 +511,21 @@ pub(super) fn paste_id(id: &str) -> Result<Uuid, ProtocolFault> {
 mod tests {
     use super::*;
     use corvid_protocol::wire::create_view::Target;
-    use corvid_protocol::wire::{AgentProvider, SplitPane, ViewSelection};
+    use corvid_protocol::wire::{SplitPane, ViewSelection};
+    use std::ffi::OsString;
 
     #[compio::test]
-    async fn create_destination_handles_agent_provider_targets() {
+    async fn create_destination_handles_launch_targets() {
         let pane_id = Uuid::new_v4();
         let tab_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
 
-        let new_tab = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::TabLabel(String::new())),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: None,
-            launch: None,
-        };
-        assert!(matches!(
-            create_destination(&new_tab, 2).await,
-            Ok(Destination::CreateTab(ref label, Some(ref launch)))
-                if label.is_empty()
-                    && launch.argv == vec![OsString::from("claude")]
-                    && launch.display_label.as_deref() == Some("Claude Code")
-        ));
-
-        let split = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
-            agent_provider: Some(AgentProvider::Codex as i32),
-            agent_provider_id: None,
-            launch: None,
-        };
-        assert!(matches!(
-            create_destination(&split, 2).await,
-            Ok(Destination::Split(Axis::Horizontal, Some(ref launch)))
-                if launch.argv == vec![OsString::from("codex")]
-                    && launch.display_label.as_deref() == Some("Codex")
-        ));
-
-        let split_pane = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::SplitPane(SplitPane {
-                pane_id: pane_id.to_string(),
-                axis: SplitAxis::Vertical as i32,
-            })),
-            agent_provider: Some(AgentProvider::Antigravity as i32),
-            agent_provider_id: None,
-            launch: None,
-        };
-        assert!(matches!(
-            create_destination(&split_pane, 2).await,
-            Ok(Destination::SplitPane(id, Axis::Vertical, Some(ref launch)))
-                if id == pane_id
-                    && launch.argv == vec![OsString::from("agy")]
-                    && launch.display_label.as_deref() == Some("Antigravity")
-        ));
-
-        let open_pane = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::OpenPane(ViewSelection {
-                workspace_id: workspace_id.to_string(),
-                tab_id: tab_id.to_string(),
-                pane_id: pane_id.to_string(),
-            })),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: None,
-            launch: None,
-        };
-        assert!(matches!(
-            create_destination(&open_pane, 2).await,
-            Ok(Destination::Open(_, Some(ref launch)))
-                if launch.argv == vec![OsString::from("claude")]
-        ));
-
-        let workspace_target = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::WorkspaceLabel("ws".into())),
-            agent_provider: Some(AgentProvider::Claude as i32),
-            agent_provider_id: None,
-            launch: None,
-        };
-        assert!(create_destination(&workspace_target, 2).await.is_err());
-
-        let custom_ok = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::TabLabel(String::new())),
-            agent_provider: None,
-            agent_provider_id: Some("claude".into()),
-            launch: None,
-        };
-        assert!(matches!(
-            create_destination(&custom_ok, 2).await,
-            Ok(Destination::CreateTab(ref label, Some(ref launch)))
-                if label.is_empty() && launch.argv == vec![OsString::from("claude")]
-        ));
-
-        let custom_bad = CreateView {
-            expected_view_revision: Some(2),
-            target: Some(Target::TabLabel(String::new())),
-            agent_provider: None,
-            agent_provider_id: Some("nonexistent-provider".into()),
-            launch: None,
-        };
-        assert!(create_destination(&custom_bad, 2).await.is_err());
-
         let generic_tab = CreateView {
             expected_view_revision: Some(2),
             target: Some(Target::TabLabel(String::new())),
-            agent_provider: None,
-            agent_provider_id: None,
             launch: Some(LaunchCommand {
                 argv: vec![b"claude".to_vec(), b"--resume".to_vec(), b"abc".to_vec()],
                 cwd: Some(b"/tmp".to_vec()),
-                ..Default::default()
             }),
         };
         assert!(matches!(
@@ -708,7 +545,6 @@ mod tests {
                 argv: vec![b"codex".to_vec()],
                 ..Default::default()
             }),
-            ..Default::default()
         };
         assert!(matches!(
             create_destination(&generic_split, 2).await,
@@ -716,25 +552,47 @@ mod tests {
                 if launch.use_shell_env && launch.argv == vec![OsString::from("codex")]
         ));
 
-        let generic_empty = CreateView {
+        let split_pane = CreateView {
             expected_view_revision: Some(2),
-            target: Some(Target::TabLabel(String::new())),
-            launch: Some(LaunchCommand::default()),
-            ..Default::default()
+            target: Some(Target::SplitPane(SplitPane {
+                pane_id: pane_id.to_string(),
+                axis: SplitAxis::Vertical as i32,
+            })),
+            launch: Some(LaunchCommand {
+                argv: vec![b"agy".to_vec()],
+                ..Default::default()
+            }),
         };
-        assert!(create_destination(&generic_empty, 2).await.is_err());
+        assert!(matches!(
+            create_destination(&split_pane, 2).await,
+            Ok(Destination::SplitPane(id, Axis::Vertical, Some(ref launch)))
+                if id == pane_id && launch.argv == vec![OsString::from("agy")]
+        ));
 
-        let generic_combined = CreateView {
+        let open_pane = CreateView {
             expected_view_revision: Some(2),
-            target: Some(Target::TabLabel(String::new())),
-            agent_provider: Some(AgentProvider::Claude as i32),
+            target: Some(Target::OpenPane(ViewSelection {
+                workspace_id: workspace_id.to_string(),
+                tab_id: tab_id.to_string(),
+                pane_id: pane_id.to_string(),
+            })),
             launch: Some(LaunchCommand {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
-            ..Default::default()
         };
-        assert!(create_destination(&generic_combined, 2).await.is_err());
+        assert!(matches!(
+            create_destination(&open_pane, 2).await,
+            Ok(Destination::Open(_, Some(ref launch)))
+                if launch.argv == vec![OsString::from("claude")]
+        ));
+
+        let generic_empty = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand::default()),
+        };
+        assert!(create_destination(&generic_empty, 2).await.is_err());
 
         let generic_workspace = CreateView {
             expected_view_revision: Some(2),
@@ -743,7 +601,6 @@ mod tests {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
-            ..Default::default()
         };
         assert!(create_destination(&generic_workspace, 2).await.is_err());
     }

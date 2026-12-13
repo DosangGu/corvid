@@ -626,19 +626,8 @@ impl Session {
         self.change(Action::Create(target, None));
     }
 
-    pub fn create_with_launch(
-        &self,
-        target: Target,
-        argv: Vec<String>,
-        legacy_provider_id: Option<String>,
-    ) {
-        self.change(Action::Create(
-            target,
-            Some(state::CreateLaunch {
-                argv,
-                legacy_provider_id,
-            }),
-        ));
+    pub fn create_with_launch(&self, target: Target, argv: Vec<String>) {
+        self.change(Action::Create(target, Some(state::CreateLaunch { argv })));
     }
 
     pub fn view_revision(&self) -> u64 {
@@ -697,7 +686,6 @@ impl Session {
     pub fn rename_tab(&self, name: String, revision: u64) {
         self.change(Action::Rename(corvid_protocol::wire::RenameView {
             expected_view_revision: Some(revision),
-            pane: false,
             name,
         }));
     }

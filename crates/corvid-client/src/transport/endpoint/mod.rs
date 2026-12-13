@@ -246,17 +246,6 @@ impl InteractiveConnection {
         &mut self,
         query: corvid_protocol::wire::BrowseDirectories,
     ) -> Result<corvid_protocol::wire::DirectoryListing> {
-        ensure!(
-            self.0
-                .session()
-                .capabilities
-                .iter()
-                .any(|cap| cap == corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY),
-            ProtocolFault::new(
-                "UnsupportedCapability",
-                "Update Corvid on this host to choose a workspace folder."
-            )
-        );
         let reply = self.0.exchange(Body::BrowseDirectories(query)).await?;
         match reply.body {
             Some(Body::DirectoryListing(listing)) => Ok(listing),

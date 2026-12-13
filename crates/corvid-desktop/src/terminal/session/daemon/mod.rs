@@ -12,9 +12,9 @@ use corvid_protocol::ansi_screen::Decoder;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    ClaimWorkspaceWriter, CloseView, CreateView, DisconnectWorkspaceClients, FocusViewAgent,
-    FrameApplied, InputChunk, LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory,
-    ResizeViewport, RouteToken, SelectView, SetPreviewTab, ViewSelection,
+    CreateView, DisconnectWorkspaceClients, FocusViewAgent, FrameApplied, InputChunk,
+    LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory, ResizeViewport,
+    RouteToken, SelectView, SetPreviewTab, ViewSelection,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, Frame, GRACEFUL_DETACH_CAPABILITY, ProtocolFault, RenderFrame,
@@ -205,8 +205,6 @@ struct Pending {
 
 enum Operation {
     Rename,
-    Claim(ViewSelection, bool, Option<String>),
-    ClaimClose(CloseView),
     View,
     Close,
     RestartTerminal(ViewSelection),
@@ -587,17 +585,8 @@ impl Client<'_> {
                         .await?;
                 }
             }
-            Action::Select(selection, open) => self.begin_select(selection, open, None).await?,
+            Action::Select(selection, open) => self.select(selection, open, None).await?,
             Action::Create(target, launch) => self.create(target, launch).await?,
-            Action::Close(target) if target.workspace_id != self.selected.workspace_id => {
-                self.request(
-                    Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                        workspace_id: target.workspace_id.clone(),
-                    }),
-                    Operation::ClaimClose(target),
-                )
-                .await?;
-            }
             Action::Close(target) => {
                 self.request(Body::CloseView(target), Operation::Close)
                     .await?
@@ -703,8 +692,7 @@ impl Client<'_> {
         self.view_change = Some(reservation);
         self.shared.ui_changed.send_replace(());
         self.deck_result = Some(request.result);
-        self.begin_select(selection, false, Some(run.agent_run_id))
-            .await
+        self.select(selection, false, Some(run.agent_run_id)).await
     }
 
     fn finish_deck_focus(&mut self, result: Result<(), FocusFailure>) {
@@ -726,35 +714,6 @@ impl Client<'_> {
                 .reply
                 .send(Err("Desktop could not receive focus.".into()));
         }
-    }
-
-    async fn begin_select(
-        &mut self,
-        selection: ViewSelection,
-        open: bool,
-        run: Option<String>,
-    ) -> Result<()> {
-        if selection.workspace_id != self.selected.workspace_id {
-            let body = Body::ClaimWorkspaceWriter(ClaimWorkspaceWriter {
-                workspace_id: selection.workspace_id.clone(),
-            });
-            self.request(body, Operation::Claim(selection, open, run))
-                .await
-        } else {
-            self.select(selection, open, run).await
-        }
-    }
-
-    fn has_run(&self, run: &str, selection: &ViewSelection) -> bool {
-        let buffer = self.shared.snapshot();
-        buffer.ui.inventory_ready
-            && buffer.ui.inventory.as_ref().is_some_and(|inventory| {
-                inventory.agents.iter().any(|agent| {
-                    agent.agent_run_id == run
-                        && agent.terminal_available
-                        && agent.location.as_ref() == Some(selection)
-                })
-            })
     }
 
     async fn select(
@@ -792,38 +751,21 @@ impl Client<'_> {
 
     async fn create(&mut self, target: Target, launch: Option<CreateLaunch>) -> Result<()> {
         let ui = self.shared.snapshot().ui.clone();
-        let target = if matches!(target, Target::TabLabel(_)) && ui.naming_supported {
+        let target = if matches!(target, Target::TabLabel(_)) {
             Target::TabLabel(String::new())
         } else {
             target
         };
-        let (launch, agent_provider, agent_provider_id) = match launch {
-            Some(spec) if ui.create_view_launch_supported && !spec.argv.is_empty() => (
-                Some(LaunchCommand {
-                    argv: spec.argv.into_iter().map(String::into_bytes).collect(),
-                    ..Default::default()
-                }),
-                None,
-                None,
-            ),
-            Some(spec) => {
-                use corvid_protocol::wire::AgentProvider;
-                let legacy_provider = spec.legacy_provider_id.as_deref().and_then(|id| match id {
-                    "claude" => Some(AgentProvider::Claude as i32),
-                    "codex" => Some(AgentProvider::Codex as i32),
-                    "antigravity" => Some(AgentProvider::Antigravity as i32),
-                    _ => None,
-                });
-                (None, legacy_provider, spec.legacy_provider_id)
-            }
-            None => (None, None, None),
-        };
+        let launch = launch
+            .filter(|spec| ui.create_view_launch_supported && !spec.argv.is_empty())
+            .map(|spec| LaunchCommand {
+                argv: spec.argv.into_iter().map(String::into_bytes).collect(),
+                ..Default::default()
+            });
         self.request(
             Body::CreateView(CreateView {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
-                agent_provider,
-                agent_provider_id,
                 launch,
             }),
             Operation::View,
@@ -1028,38 +970,6 @@ impl Client<'_> {
                 }
                 if pending {
                     self.finish_deck_focus(Ok(()));
-                }
-            }
-            Body::WriterClaimed(claim) => {
-                let pending = self.pending.take().context("unsolicited writer claim")?;
-                if let Operation::ClaimClose(target) = pending.kind {
-                    ensure!(
-                        id.as_deref() == Some(&pending.id)
-                            && claim.workspace_id == target.workspace_id
-                            && claim.generation > 0,
-                        "invalid writer claim"
-                    );
-                    self.request(Body::CloseView(target), Operation::Close)
-                        .await?;
-                    return Ok(None);
-                }
-                let Operation::Claim(selection, open, run) = pending.kind else {
-                    bail!("unexpected writer claim");
-                };
-                ensure!(
-                    id.as_deref() == Some(&pending.id)
-                        && claim.workspace_id == selection.workspace_id
-                        && claim.generation > 0,
-                    "invalid writer claim"
-                );
-                if run.as_ref().is_none_or(|run| self.has_run(run, &selection)) {
-                    self.select(selection, open, run).await?;
-                } else {
-                    self.shared.update_ui(|ui| {
-                        ui.changing = false;
-                        ui.message = "The selected agent has moved or ended.".into();
-                    });
-                    self.finish_deck_focus(Err("The selected agent has moved or ended.".into()));
                 }
             }
             Body::Pong(_) => {

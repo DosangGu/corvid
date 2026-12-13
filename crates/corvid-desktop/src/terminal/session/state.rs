@@ -502,7 +502,6 @@ impl Drop for ViewChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CreateLaunch {
     pub(crate) argv: Vec<String>,
-    pub(crate) legacy_provider_id: Option<String>,
 }
 
 pub(super) enum Action {

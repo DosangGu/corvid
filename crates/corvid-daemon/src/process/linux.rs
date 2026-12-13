@@ -1,55 +1,20 @@
+use super::Stat;
 use super::inspection::{
     ARGUMENT_LIMIT, BirthIdentity, Observation, ObservationError, ProcessInspector,
     ProcessObservation,
 };
-use super::{Executable, Stat};
 use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
-use nix::sys::stat::{Mode, SFlag, fstatat};
-use std::ffi::OsString;
-use std::fs::{self, File};
+use nix::sys::stat::{Mode, fstatat};
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use uuid::Uuid;
-
-pub(crate) fn boot_id() -> Option<Uuid> {
-    Uuid::parse_str(
-        fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()?
-            .trim(),
-    )
-    .ok()
-}
 
 /// Retains a procfs directory: relative queries cannot follow PID reuse. Exec
 /// and directory changes remain possible during this handle's lifetime.
 pub(super) struct ProcessDirectory {
     pid: u32,
     pub(super) directory: File,
-}
-
-#[allow(dead_code)]
-impl ProcessDirectory {
-    fn environment(&self) -> Option<Vec<u8>> {
-        let fd = openat(
-            &self.directory,
-            "environ",
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?;
-        let limit = 128 * 1024;
-        let mut bytes = Vec::new();
-        File::from(fd)
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= limit && bytes.ends_with(&[0])).then_some(bytes)
-    }
-
-    pub(super) fn search_path(&self) -> Option<OsString> {
-        super::environment_path(&self.environment()?)
-    }
 }
 
 pub(super) struct Inspector;
@@ -108,17 +73,6 @@ impl ProcessObservation for ProcessDirectory {
         parsed.uid = self.directory.metadata().ok().map(|meta| meta.uid());
         Ok(parsed)
     }
-
-    fn executable(&self) -> Observation<Executable> {
-        // Read both entries through one directory so PID reuse cannot mix samples.
-        let stat = fstatat(&self.directory, "exe", AtFlags::empty())?;
-        (SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFREG)
-            .then_some(Executable {
-                device: stat.st_dev,
-                inode: stat.st_ino,
-            })
-            .ok_or(ObservationError::Invalid)
-    }
 }
 
 pub(super) fn parse_stat(bytes: &[u8], pid: u32) -> Option<Stat> {
@@ -138,21 +92,14 @@ pub(super) fn parse_stat(bytes: &[u8], pid: u32) -> Option<Stat> {
     let mut fields = fields.split_ascii_whitespace();
     let state = fields.next()?;
     let parent_pid = fields.next()?.parse().ok()?;
-    let process_group = fields.next()?.parse().ok()?;
+    let _process_group: i32 = fields.next()?.parse().ok()?;
     let _session = fields.next()?;
-    let tty = fields.next()?.parse().ok()?;
-    let foreground_group = fields
-        .next()?
-        .parse::<i32>()
-        .ok()
-        .filter(|group| *group > 0);
+    let _tty: i32 = fields.next()?.parse().ok()?;
+    let _foreground_group = fields.next()?;
     let birth = BirthIdentity::from_raw(fields.nth(13)?.parse().ok()?);
     Some(Stat {
         parent_pid,
-        process_group,
-        tty,
         birth,
-        foreground_group,
         exited: matches!(state, "Z" | "X" | "x"),
         uid: None,
     })

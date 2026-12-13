@@ -232,7 +232,7 @@ fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
         AgentBadge::Working => WireAgentBadge::Working,
         AgentBadge::Ready => WireAgentBadge::Ready,
         AgentBadge::ResponseObserved => WireAgentBadge::ResponseObserved,
-        AgentBadge::Interrupted => WireAgentBadge::Interrupted,
+        AgentBadge::Interrupted => WireAgentBadge::Unspecified,
         AgentBadge::Error => WireAgentBadge::Error,
     }
 }

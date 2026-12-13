@@ -23,7 +23,7 @@ use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentList, ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalState,
-    TuiInputMode, Viewport as WireViewport, WriterLeaseState,
+    TuiInputMode, Viewport as WireViewport,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::agents::Agents;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::process::{self, ProbeBudget};
+use crate::process::ProbeBudget;
 use crate::sync::metadata::MetadataUpdates;
 use crate::sync::projection;
 use crate::sync::publication::{Capture, Group, Projection, Publication};
@@ -145,8 +145,6 @@ pub(crate) struct Workspaces {
     registry: RegistryActor,
     metadata: MetadataUpdates,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    boot_id: Option<Uuid>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
     plugins: crate::plugins::PluginBridge,
@@ -162,7 +160,6 @@ pub(crate) struct Registry {
     clients: HashMap<Uuid, Client>,
     controllers: Controllers,
     generation: u64,
-    claims: HashMap<Uuid, Claim>,
     pane_claims: HashMap<Uuid, Claim>,
     closing: Vec<CloseTarget>,
     slots: HashMap<Uuid, Slot>,
@@ -258,7 +255,6 @@ impl Workspaces {
                 clients: HashMap::new(),
                 controllers: Controllers::default(),
                 generation: 0,
-                claims: HashMap::new(),
                 pane_claims: HashMap::new(),
                 closing: Vec::new(),
                 slots: HashMap::new(),
@@ -267,8 +263,6 @@ impl Workspaces {
                 program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
             }),
             metadata,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            boot_id: process::boot_id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
@@ -290,7 +284,6 @@ impl Workspaces {
             .request(move |registry| {
                 registry.sweep();
                 registry.clients.is_empty()
-                    && registry.claims.is_empty()
                     && registry.pane_claims.is_empty()
                     && registry.slots.is_empty()
                     && registry.retired.is_empty()
@@ -376,8 +369,6 @@ impl Workspaces {
             location,
             metadata: self.metadata.clone(),
             registry: self.registry.downgrade(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            boot_id: self.boot_id,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::clone(&self.probes),
             host: self.host.clone(),
@@ -535,18 +526,12 @@ impl Workspaces {
                         active.resume_token = resume_token;
                         if let Some(previous) = previous {
                             registry.pane_claims.remove(&location.pane);
-                            registry.claims.remove(&location.workspace);
-                            registry.insert_claim(location, target.keymap, client, generation);
+                            registry.insert_claim(location, client, generation);
                             if let Some(client) = registry.clients.get_mut(&previous.client_id) {
                                 client.view = None;
                                 disconnect_client(&mut client.disconnect);
                             }
                         }
-                        registry.resize_hidden(
-                            client,
-                            active.viewport.content(),
-                            Some(active.location.pane),
-                        );
                         registry.clients.insert(
                             client,
                             Client {
@@ -573,7 +558,7 @@ impl Workspaces {
                         Ok((active, false))
                     }
                     Err(fault) => {
-                        registry.release_claims(client);
+                        registry.release_pane_claims(client);
                         if (target.new_workspace.is_some() || target.new_tab.is_some())
                             && !registry.has_live_at(location)
                         {
@@ -622,12 +607,7 @@ impl Workspaces {
         let mut location = if let Some(run) = target.agent_run {
             registry.agent_terminal(run)?.0
         } else {
-            resolve(
-                registry,
-                &mut layout,
-                target,
-                target.keymap.pane_writer && !target.take_over,
-            )?
+            resolve(registry, &mut layout, target, !target.take_over)?
         };
         if target.take_over
             && target.tab.is_none()
@@ -659,7 +639,7 @@ impl Workspaces {
             None
         };
         if previous.is_none() {
-            registry.check_attach(location, target.keymap)?;
+            registry.check_attach(location)?;
         }
         if target.offer_recovery
             && let Some(pane) = registry.attach_recovery(location)
@@ -691,7 +671,7 @@ impl Workspaces {
             registry.publish_layout(layout, Vec::new());
         }
         if previous.is_none() {
-            registry.insert_claim(location, target.keymap, client, generation);
+            registry.insert_claim(location, client, generation);
         }
         Ok(ReservedAttach {
             location,
@@ -702,9 +682,7 @@ impl Workspaces {
             reservation: SlotReservation {
                 registry: self.registry.clone(),
                 pane: location.pane,
-                release_pane_claim: None,
-                release_all_claims: previous.is_none().then_some(client),
-                release_workspace_claim: None,
+                release_pane_claim: previous.is_none().then_some(client),
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
@@ -740,12 +718,6 @@ impl Workspaces {
                 let source_workspace = active.location.workspace;
                 let client = active.route.client_id;
                 registry.require_pane_writer(client, active.location)?;
-                let pane_writer = registry.clients[&client].keymap.pane_writer;
-                if pane_writer {
-                    registry.check_workspace_writer(client, destination)?;
-                } else {
-                    registry.require_writer(client, destination)?;
-                }
 
                 let mut layout = registry.metadata.layout();
                 let source = layout
@@ -817,15 +789,10 @@ impl Workspaces {
         client_id: Uuid,
         target: Location,
     ) -> Reply<(Uuid, Option<InputRoute>)> {
-        let (handle, cwd, old_view, pane_writer, client_resume_token, mut reservation) = self
+        let (handle, cwd, old_view, client_resume_token, mut reservation) = self
             .transaction(move |registry, workspaces| {
                 let client = registry.clients.get(&client_id).ok_or_else(target_gone)?;
-                let pane_writer = client.keymap.pane_writer;
-                if pane_writer {
-                    registry.require_pane_writer(client_id, target)?;
-                } else {
-                    registry.require_writer(client_id, target.workspace)?;
-                }
+                registry.require_pane_writer(client_id, target)?;
                 let layout = registry.metadata.layout();
                 if !layout.contains(target) {
                     return Err(target_gone());
@@ -857,7 +824,6 @@ impl Workspaces {
                     slot.terminal.clone(),
                     cwd,
                     old_view,
-                    pane_writer,
                     client_resume_token,
                     SlotReservation::for_pane(workspaces.registry.clone(), target.pane),
                 ))
@@ -882,15 +848,13 @@ impl Workspaces {
                     viewport,
                     input_mode,
                 });
-                if pane_writer {
-                    registry.pane_claims.insert(
-                        target.pane,
-                        Claim {
-                            client: client_id,
-                            generation: route.writer_lease_generation,
-                        },
-                    );
-                }
+                registry.pane_claims.insert(
+                    target.pane,
+                    Claim {
+                        client: client_id,
+                        generation: route.writer_lease_generation,
+                    },
+                );
                 if let Some(slot) = registry.slots.get_mut(&target.pane) {
                     slot.resume_token = client_resume_token.map(|token| (new_id, token));
                 }
@@ -913,15 +877,10 @@ impl Workspaces {
             .await
     }
 
-    pub(crate) async fn resize_hidden(&self, active: &Active) {
+    pub(crate) async fn record_view(&self, active: &Active) {
         let active = active.view();
         self.registry
             .request(move |registry| {
-                registry.resize_hidden(
-                    active.route.client_id,
-                    active.viewport.content(),
-                    Some(active.location.pane),
-                );
                 registry.record_view(&active);
             })
             .await
@@ -978,14 +937,6 @@ impl Workspaces {
                 registry.record_view(&switched.active.view());
             } else {
                 registry.remove_pane_claim(location.pane, client);
-                if registry
-                    .claims
-                    .get(&location.workspace)
-                    .is_some_and(|claim| claim.client == client)
-                    && !workspaces.metadata.layout().contains(location)
-                {
-                    registry.claims.remove(&location.workspace);
-                }
                 if created_layout && !registry.has_live_at(location) {
                     if let Some(slot) = registry.slots.remove(&location.pane) {
                         registry.retired.push(slot.task);
@@ -996,18 +947,6 @@ impl Workspaces {
                         .is_ok()
                     {
                         registry.publish_layout(current, Vec::new());
-                    }
-                    if registry
-                        .claims
-                        .get(&location.workspace)
-                        .is_some_and(|claim| claim.client == client)
-                        && workspaces
-                            .metadata
-                            .layout()
-                            .locate(Some(location.workspace), None)
-                            .is_none()
-                    {
-                        registry.claims.remove(&location.workspace);
                     }
                 }
             }
@@ -1036,22 +975,10 @@ impl Workspaces {
                 return Ok(None);
             }
             let client = old.route.client_id;
-            let creates_workspace = workspaces
-                .metadata
-                .layout()
-                .locate(Some(location.workspace), None)
-                .is_none();
-            let pane_writer = registry.clients[&client].keymap.pane_writer;
-            let lease_generation = if pane_writer {
-                registry.check_pane_available(client, location)?;
-                old.route.writer_lease_generation
-            } else if creates_workspace {
-                registry.next_generation()?
-            } else {
-                registry.require_writer(client, location.workspace)?
-            };
+            registry.check_pane_available(client, location)?;
+            let lease_generation = old.route.writer_lease_generation;
             let existed = workspaces.metadata.layout().contains(location);
-            let mut reserved = workspaces.reserve_view(
+            let reserved = workspaces.reserve_view(
                 registry,
                 &old,
                 location,
@@ -1059,16 +986,6 @@ impl Workspaces {
                 launch,
                 !existed,
             )?;
-            if creates_workspace && !pane_writer {
-                registry.claims.insert(
-                    location.workspace,
-                    Claim {
-                        client,
-                        generation: lease_generation,
-                    },
-                );
-                reserved.reservation.release_workspace_claim = Some((location.workspace, client));
-            }
             if reserved.spec.launch.is_some() {
                 registry.publish_layout(layout, Vec::new());
             }
@@ -1644,16 +1561,6 @@ impl Registry {
     fn client_state(&self, id: Uuid) -> Option<ClientState> {
         let client = self.clients.get(&id)?;
         let view = client.view.as_ref();
-        let mut writer_leases: Vec<_> = self
-            .claims
-            .iter()
-            .filter(|(_, claim)| claim.client == id)
-            .map(|(workspace, claim)| WriterLeaseState {
-                workspace_id: workspace.to_string(),
-                generation: claim.generation,
-            })
-            .collect();
-        writer_leases.sort_by(|first, second| first.workspace_id.cmp(&second.workspace_id));
         let viewport = |view: &ClientView| WireViewport {
             cols: u32::from(view.viewport.cols.get()),
             rows: u32::from(view.viewport.rows.get()),
@@ -1664,45 +1571,22 @@ impl Registry {
             InputMode::Passthrough => TuiInputMode::Passthrough as i32,
             InputMode::Command => TuiInputMode::Command as i32,
         };
-        let legacy = view.filter(|_| !client.keymap.pane_writer);
         Some(ClientState {
             client_id: id.to_string(),
             connection_generation: client.generation,
-            terminal_id: legacy.map(|view| view.route.terminal_id.to_string()),
-            selection: legacy.map(|view| projection::selection(view.location)),
-            view_revision: legacy.map(|view| view.route.view_revision),
-            viewport: legacy.map(viewport),
-            writer_leases,
-            input_mode: legacy.map(mode),
             keymap: Some(ClientKeymap {
                 tabs: client.keymap.tabs,
                 panes: client.keymap.panes,
             }),
-            pane_writer_view: view.filter(|_| client.keymap.pane_writer).map(|view| {
-                PaneWriterView {
-                    terminal_id: view.route.terminal_id.to_string(),
-                    selection: Some(projection::selection(view.location)),
-                    view_revision: view.route.view_revision,
-                    viewport: Some(viewport(view)),
-                    input_mode: mode(view),
-                    lease_generation: view.route.writer_lease_generation,
-                }
+            pane_writer_view: view.map(|view| PaneWriterView {
+                terminal_id: view.route.terminal_id.to_string(),
+                selection: Some(projection::selection(view.location)),
+                view_revision: view.route.view_revision,
+                viewport: Some(viewport(view)),
+                input_mode: mode(view),
+                lease_generation: view.route.writer_lease_generation,
             }),
         })
-    }
-
-    fn resize_hidden(&self, client: Uuid, viewport: Viewport, visible: Option<Uuid>) {
-        for (pane, slot) in &self.slots {
-            if Some(*pane) != visible
-                && !slot.reserved
-                && self
-                    .claims
-                    .get(&slot.workspace)
-                    .is_some_and(|claim| claim.client == client)
-            {
-                slot.terminal.resize_hidden(viewport);
-            }
-        }
     }
 
     pub(crate) fn live_tab(&self, layout: &Layout, workspace: Uuid, tab: Uuid) -> Option<Location> {
@@ -1897,7 +1781,6 @@ mod observation_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
@@ -2000,7 +1883,6 @@ mod restart_tests {
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
-            claims: HashMap::new(),
             pane_claims: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
@@ -2053,10 +1935,7 @@ mod restart_tests {
                     workspace_directory: None,
                     new_tab: None,
                     fallback_directory: None,
-                    keymap: Keymap {
-                        pane_writer: true,
-                        ..Default::default()
-                    },
+                    keymap: Keymap::default(),
                     viewport: super::TuiViewport {
                         outer: Viewport::new(80, 24).unwrap(),
                         status_bar: false,

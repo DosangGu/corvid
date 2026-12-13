@@ -21,11 +21,6 @@ pub struct UpgradeTarget {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub async fn prepare_upgrade(runtime: &RuntimeDir) -> Result<UpgradeTarget> {
-    prepare_upgrade_for(runtime, None).await
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn prepare_upgrade_for(
     runtime: &RuntimeDir,
     expected_host: Option<Uuid>,

@@ -20,7 +20,6 @@ use super::ui::keys::{InputMode, KeyCommand, Keymap, TabCommand};
 use super::ui::navigation::{self, Mouse, Overlay};
 use super::ui::paste::Paste;
 use super::ui::status::{self, TuiViewport};
-use super::ui::tabs::{PickerAction, TabPicker};
 use super::worker::{MAX_ANSI, Running};
 use crate::sync::metadata::MetadataUpdates;
 
@@ -45,7 +44,6 @@ pub(super) struct Lease {
     pub(super) next_frame: Instant,
     pub(super) paste: Option<Paste>,
     pub(super) leader: Option<Instant>,
-    pub(super) picker: Option<TabPicker>,
     pub(super) overlay: Option<Overlay>,
     pub(super) history: Option<HistoryView>,
     pub(super) notice: Option<Notice>,
@@ -76,7 +74,6 @@ pub(super) struct Notice {
 pub(super) enum LastFrame {
     Naming,
     Terminal(Option<Box<ScreenSnapshot>>),
-    Picker,
     Commands(bool),
     History,
     Notice,
@@ -111,7 +108,6 @@ impl Lease {
             next_frame: Instant::now(),
             paste: None,
             leader: None,
-            picker: None,
             overlay: None,
             history: None,
             notice: None,
@@ -148,7 +144,6 @@ impl Lease {
 
     pub(super) fn input_mode(&self) -> InputMode {
         if self.leader.is_some()
-            || self.picker.is_some()
             || self.overlay.is_some()
             || self.history.is_some()
             || self.command_help
@@ -352,20 +347,6 @@ impl Lease {
                 super::ui::rename::Edit::Save(name) => {
                     self.naming = None;
                     Some(KeyCommand::RenameTab(name))
-                }
-            });
-        }
-        if let Some(picker) = &mut self.picker {
-            self.input_sequence = sequence;
-            return Ok(match picker.key(&bytes) {
-                PickerAction::Keep => None,
-                PickerAction::Cancel => {
-                    self.picker = None;
-                    None
-                }
-                PickerAction::Select(tab) => {
-                    self.picker = None;
-                    Some(KeyCommand::Tab(TabCommand::Select(tab)))
                 }
             });
         }
@@ -728,21 +709,6 @@ impl Lease {
             let (mut ansi, _) = terminal.session.render(None, self.viewport.outer, None)?;
             ansi.push_str(&editor.paint(self.viewport.outer));
             return Ok(Some((ansi, LastFrame::Naming)));
-        }
-        if let Some(picker) = &mut self.picker {
-            let layout = metadata.display().layout;
-            if let Some(workspace) = layout
-                .workspaces
-                .iter()
-                .find(|workspace| workspace.id == self.location.workspace)
-            {
-                picker.refresh(workspace);
-            }
-            if !picker.dirty && matches!(self.previous, Some(LastFrame::Picker)) {
-                return Ok(None);
-            }
-            let ansi = picker.paint(self.viewport.outer)?;
-            return Ok(Some((ansi, LastFrame::Picker)));
         }
 
         if let Some(history) = &self.history {

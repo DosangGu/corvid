@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_process::{Child, Command};
+use compio::runtime::fd::AsyncFd;
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::history::{
     command_output, jumpable_commands, last_command_output, validate_history,
@@ -21,7 +22,7 @@ use corvid_protocol::wire::{
     Viewport,
 };
 use corvid_protocol::{
-    COMMAND_HISTORY_CAPABILITY, Frame, FrameReader, FrameRole, FrameWriter, PeerRole,
+    COMMAND_HISTORY_CAPABILITY, CompioFrameReader, CompioFrameWriter, Frame, FrameRole, PeerRole,
     TERMINAL_HISTORY_CAPABILITY, check_hello_result, decode_envelope, hello,
 };
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
@@ -44,9 +45,10 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut writer =
-            FrameWriter::start(relay.stdin.take().unwrap(), FrameRole::StructuredOnly).await?;
-        let mut reader = FrameReader::start(relay.stdout.take().unwrap(), FrameRole::TuiOutput).await?;
+        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap())?)?;
+        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap())?)?;
+        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly).await?;
+        let mut reader = CompioFrameReader::start(stdout, FrameRole::TuiOutput).await?;
         let greeting = hello(
             "history-probe".into(),
             None,
@@ -252,7 +254,7 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
 
 async fn next_history(
     session: &corvid_protocol::Session,
-    reader: &mut FrameReader<async_process::ChildStdout>,
+    reader: &mut CompioFrameReader<impl compio::io::AsyncRead>,
     request_id: &str,
 ) -> Result<corvid_protocol::wire::TerminalHistory> {
     loop {

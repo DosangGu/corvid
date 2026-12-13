@@ -57,19 +57,11 @@ pub fn valid_session_id(id: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Confirmed,
-    Inferred,
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    Launch,
-    ProviderHook,
-    ProviderNotify,
-    ProcessProbe,
-    ChildExit,
-    Collector,
     TerminalOsc,
 }
 
@@ -78,11 +70,7 @@ pub struct Evidence {
     pub source: Source,
     pub source_version: String,
     pub observed_unix_ms: u64,
-    pub provider_unix_ms: Option<u64>,
-    pub provider_event_id: Option<String>,
     pub confidence: Confidence,
-    pub uncertainty: Option<String>,
-    pub coverage_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +92,6 @@ impl<T> Observed<T> {
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
     ProcessExited,
-    ContextEnded,
-    ContextReplaced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,15 +99,13 @@ pub enum EndReason {
 pub enum Lifecycle {
     Live,
     Ended(EndReason),
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessLiveness {
     Running,
-    Exited { code: Option<u32> },
-    Unknown,
+    Exited,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,49 +113,24 @@ pub enum ProcessLiveness {
 pub enum Activity {
     Working,
     AwaitingPrompt,
-    Interrupted,
     Error,
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Collection {
-    NotRegistered,
     Healthy,
-    Degraded,
-    GapDetected,
-    Unsupported,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestKind {
-    Question,
-    PlanApproval,
-    Permission,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestStatus {
-    Pending,
-    Resolved,
-    Cancelled,
-    Unverified,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseOutcome {
     Observed,
-    Interrupted,
     Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
-    pub turn: Option<String>,
     pub outcome: ResponseOutcome,
 }
 
@@ -189,15 +148,12 @@ pub struct Attention {
     pub cause: AttentionCause,
     pub created_unix_ms: u64,
     pub acknowledged_unix_ms: Option<u64>,
-    pub request_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
     Ended,
     NeedsInput(usize),
-    Unknown,
-    Interrupted,
     Error,
     Working,
     ResponseObserved,
@@ -235,8 +191,7 @@ pub struct AgentRun {
 }
 
 impl AgentRun {
-    pub fn new_osc(identity: RunIdentity, mut evidence: Evidence) -> Self {
-        evidence.coverage_generation = 0;
+    pub fn new_osc(identity: RunIdentity, evidence: Evidence) -> Self {
         Self {
             identity,
             lifecycle: Observed::new(Lifecycle::Live, &evidence),
@@ -278,7 +233,6 @@ impl AgentRun {
                 self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
                 self.recent_response = Some(Observed::new(
                     Response {
-                        turn: None,
                         outcome: ResponseOutcome::Observed,
                     },
                     &evidence,
@@ -291,7 +245,6 @@ impl AgentRun {
                 self.activity = Observed::new(Activity::Error, &evidence);
                 self.recent_response = Some(Observed::new(
                     Response {
-                        turn: None,
                         outcome: ResponseOutcome::Failed,
                     },
                     &evidence,
@@ -316,7 +269,6 @@ impl AgentRun {
         self.activity = Observed::new(Activity::AwaitingPrompt, &evidence);
         self.recent_response = Some(Observed::new(
             Response {
-                turn: None,
                 outcome: ResponseOutcome::Observed,
             },
             &evidence,
@@ -327,7 +279,7 @@ impl AgentRun {
     pub fn retire_osc(&mut self, evidence: Evidence) {
         self.osc_blocked = false;
         self.lifecycle = Observed::new(Lifecycle::Ended(EndReason::ProcessExited), &evidence);
-        self.process = Observed::new(ProcessLiveness::Exited { code: None }, &evidence);
+        self.process = Observed::new(ProcessLiveness::Exited, &evidence);
     }
 
     fn push_osc_attention(&mut self, cause: AttentionCause, evidence: &Evidence) -> Uuid {
@@ -349,7 +301,6 @@ impl AgentRun {
                 cause,
                 created_unix_ms: evidence.observed_unix_ms,
                 acknowledged_unix_ms: None,
-                request_id: None,
             },
         );
         id
@@ -362,15 +313,8 @@ impl AgentRun {
         if self.osc_blocked {
             return Badge::NeedsInput(1);
         }
-        if self.lifecycle.value == Lifecycle::Unknown
-            || self.collection.value != Collection::Healthy
-            || self.activity.evidence.confidence != Confidence::Confirmed
-        {
-            return Badge::Unknown;
-        }
         match self.activity.value {
             Activity::Working => Badge::Working,
-            Activity::Interrupted => Badge::Interrupted,
             Activity::Error => Badge::Error,
             Activity::AwaitingPrompt => {
                 if self.correlation.response_for_prompt {
@@ -379,7 +323,6 @@ impl AgentRun {
                     Badge::Ready
                 }
             }
-            Activity::Unknown => Badge::Unknown,
         }
     }
 

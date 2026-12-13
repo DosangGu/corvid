@@ -6,9 +6,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use super::{Executable, Stat};
+use super::Stat;
 
 pub(super) const ARGUMENT_LIMIT: usize = 4096;
 
@@ -74,16 +73,11 @@ pub(super) trait ProcessInspector {
     /// Bind a handle to the process currently named by pid. A successful open
     /// alone does not establish that it is the process the caller expects.
     fn open(&self, pid: u32) -> Observation<Self::Handle>;
-
-    fn helper_image(&self) -> Option<Executable> {
-        Executable::read(&std::env::current_exe().ok()?)
-    }
 }
 
 #[allow(dead_code)]
 pub(super) trait ProcessObservation {
     fn stat(&self) -> Observation<Stat>;
-    fn executable(&self) -> Observation<Executable>;
     fn path(&self) -> Observation<PathBuf>;
 
     /// NUL-separated argv, at most ARGUMENT_LIMIT bytes; never a truncated
@@ -93,23 +87,4 @@ pub(super) trait ProcessObservation {
     /// Return a directory only after its named device/inode matches the
     /// observed directory. Deleted or replaced paths must not be published.
     fn cwd(&self) -> Observation<PathBuf>;
-}
-
-#[allow(dead_code)]
-pub(super) trait Clock {
-    fn now(&self) -> Instant;
-    fn sleep(&self, duration: Duration);
-}
-
-#[allow(dead_code)]
-pub(super) struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
 }

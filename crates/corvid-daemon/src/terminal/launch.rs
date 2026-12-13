@@ -18,7 +18,6 @@ use super::shell_env;
 use super::ui::composition::Composition;
 use super::ui::keys::Keymap;
 use super::ui::status::TuiViewport;
-use super::ui::tabs::TabPicker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::{Probe, ProbeBudget};
 use crate::sync::metadata::MetadataUpdates;
@@ -37,8 +36,6 @@ pub(crate) struct LaunchScope {
     pub(crate) location: Location,
     pub(crate) metadata: MetadataUpdates,
     pub(crate) registry: WeakRegistry,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) boot_id: Option<Uuid>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) probes: Arc<ProbeBudget>,
     pub(crate) host: Option<HostConfig>,
@@ -72,22 +69,6 @@ impl LaunchScope {
         } else {
             viewport.content()
         }
-    }
-
-    pub(super) fn tab_picker(&self, location: Location) -> Option<TabPicker> {
-        let metadata = self.metadata.clone();
-        self.registry
-            .request(move |registry| {
-                let layout = metadata.display().layout;
-                let workspace = layout
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.id == location.workspace)?;
-                TabPicker::new(workspace, location.tab, |tab| {
-                    registry.live_tab(&layout, workspace.id, tab).is_some()
-                })
-            })
-            .flatten()
     }
 
     pub(super) fn leader_commands(&self) -> Vec<crate::plugins::LeaderCommand> {
@@ -173,12 +154,11 @@ impl TerminalProcess {
 
     pub(super) fn started(session: &Backend, scope: &LaunchScope, terminal: Uuid) -> Self {
         let expected_parent_pid = session.expected_parent_pid();
-        let probe = session.pid().zip(scope.boot_id).map(|(pid, boot)| {
+        let probe = session.pid().map(|pid| {
             Probe::new(
                 Arc::clone(&scope.probes),
                 pid,
                 expected_parent_pid,
-                boot,
                 terminal,
             )
         });

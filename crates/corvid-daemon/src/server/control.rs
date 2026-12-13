@@ -14,7 +14,7 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, COMMAND_TIMEOUT, CONTROL_LIMIT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_REGISTRY_CAPABILITY, PeerRole, ProtocolFault, Session,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session,
     WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
 };
 use prost::Message;
@@ -37,7 +37,6 @@ const CAPABILITIES: &[&str] = &[
     SNAPSHOT_CAPABILITY,
     WATCH_CAPABILITY,
     HISTORY_CAPABILITY,
-    PROVIDER_REGISTRY_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -431,7 +430,6 @@ async fn handshake_inner(
             (FrameRole::StructuredOnly, FrameRole::StructuredOnly)
         }
         PeerRole::Tui => (FrameRole::StructuredOnly, FrameRole::TuiOutput),
-        PeerRole::Collector => (FrameRole::Collector, FrameRole::Collector),
     };
     let mut writer = FrameWriter::start(write, output).await?;
     let mut reader = FrameReader::start(read, input).await?;
@@ -440,14 +438,12 @@ async fn handshake_inner(
         .await?
         .context("missing control Hello")?;
     let mediation_requested = requests_workspace_mediation(&request);
-    let profiles = &[];
     match accept_hello_with_compatibility(
         &request,
         role,
         &identity.host_id,
         &identity.epoch,
         capabilities,
-        profiles,
         Some(env!("CARGO_PKG_VERSION")),
         Some(MIN_COMPATIBLE_CLIENT_VERSION),
     ) {

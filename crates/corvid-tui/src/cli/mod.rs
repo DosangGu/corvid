@@ -122,20 +122,16 @@ pub(crate) enum PlatformCommand {
     Attach {
         #[command(flatten)]
         common: CommonAttachArgs,
-        /// Explicitly claim an additional unowned workspace for this TUI.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, value_name = "WORKSPACE_ID", conflicts_with = "take_over")]
-        claim_workspace: Vec<Uuid>,
         /// Move a hidden live tab from the attached workspace.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(
             long,
             value_name = "TAB_ID",
-            requires_all = ["to_workspace", "claim_workspace"],
+            requires = "to_workspace",
             conflicts_with_all = ["new", "take_over", "new_workspace", "new_tab", "argv"]
         )]
         move_tab: Option<Uuid>,
-        /// Destination for --move-tab. Claim it with --claim-workspace.
+        /// Destination for --move-tab.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, value_name = "WORKSPACE_ID", requires = "move_tab")]
         to_workspace: Option<Uuid>,
@@ -317,8 +313,6 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
         PlatformCommand::Attach {
             mut common,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            claim_workspace,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             move_tab,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             to_workspace,
@@ -348,7 +342,6 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
                 let mut options = common.into_attach_options(workspace, workspace_directory);
                 options.restore_cwd = restore_cwd;
                 options.escape_delay = Duration::from_millis(escape_delay_ms);
-                options.claim_workspaces = claim_workspace;
                 options.move_tab = move_tab.zip(to_workspace);
                 options
             };

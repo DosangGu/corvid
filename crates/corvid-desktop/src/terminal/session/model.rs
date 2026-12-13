@@ -271,7 +271,7 @@ impl Inventory {
                     inventory.workspaces.push(workspace.clone())
                 }
                 Some(EntityBody::Terminal(terminal)) => inventory.terminals.push(terminal.clone()),
-                Some(EntityBody::Agent(agent)) if agent.parent_run_id.is_none() => {
+                Some(EntityBody::Agent(agent)) => {
                     inventory.agents.extend(agent.summary.clone());
                 }
                 Some(EntityBody::Client(client)) => inventory.clients.push(client.clone()),
@@ -304,11 +304,7 @@ pub struct Ui {
     pub recovery_supported: bool,
     pub restore_results: Vec<corvid_protocol::wire::PaneRestoreResult>,
     pub restore_unavailable: bool,
-    pub naming_supported: bool,
-    pub split_target_supported: bool,
-    pub create_view_agent_supported: bool,
     pub create_view_launch_supported: bool,
-    pub command_history_supported: bool,
     pub host_id: Option<String>,
     pub epoch: Option<String>,
     pub endpoint: Option<ControlEndpoint>,
@@ -319,10 +315,7 @@ pub struct Ui {
     pub message: String,
     pub connected: bool,
     pub changing: bool,
-    pub close_supported: bool,
     pub restart_supported: bool,
-    pub reorder_supported: bool,
-    pub tab_preview_supported: bool,
     pub session_clients_supported: bool,
     pub closed_view: bool,
     pub reconnecting: bool,
@@ -341,11 +334,7 @@ impl Ui {
             recovery_supported: false,
             restore_results: Vec::new(),
             restore_unavailable: false,
-            naming_supported: false,
-            split_target_supported: false,
-            create_view_agent_supported: false,
             create_view_launch_supported: false,
-            command_history_supported: false,
             host_id: None,
             epoch: None,
             endpoint: None,
@@ -364,10 +353,7 @@ impl Ui {
             },
             connected: false,
             changing: true,
-            close_supported: false,
             restart_supported: false,
-            reorder_supported: false,
-            tab_preview_supported: false,
             session_clients_supported: false,
             closed_view: false,
             reconnecting: false,
@@ -385,7 +371,7 @@ impl Ui {
     }
 
     pub fn can_close(&self) -> bool {
-        self.can_write() && self.close_supported && !self.changing
+        self.can_write() && !self.changing
     }
 
     pub fn can_restart(&self) -> bool {
@@ -393,7 +379,7 @@ impl Ui {
     }
 
     pub fn can_reorder_tabs(&self) -> bool {
-        self.can_write() && self.reorder_supported && self.inventory_ready && !self.changing
+        self.can_write() && self.inventory_ready && !self.changing
     }
 
     pub fn keeps_terminal_view(&self) -> bool {

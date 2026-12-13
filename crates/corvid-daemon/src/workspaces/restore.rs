@@ -1052,10 +1052,7 @@ mod tests {
                         workspace_directory: None,
                         fallback_directory: Some(work_dir.clone()),
                         new_tab: None,
-                        keymap: crate::workspaces::Keymap {
-                            pane_writer: true,
-                            ..Default::default()
-                        },
+                        keymap: crate::workspaces::Keymap::default(),
                         viewport: crate::workspaces::TuiViewport {
                             outer: Viewport::new(80, 24).unwrap(),
                             status_bar: false,
@@ -1363,9 +1360,7 @@ mod tests {
             }
 
             let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir.clone());
-            let mut client = endpoint
-                .interactive(vec![corvid_protocol::RESTORE_AGENTS_CAPABILITY.into()])
-                .await?;
+            let mut client = endpoint.interactive(Vec::new()).await?;
             let inspected = loop {
                 let reply = client
                     .restore_workspace(RestoreWorkspace {

@@ -39,16 +39,6 @@ pub fn run_helper() -> Option<ExitCode> {
     None
 }
 
-/// Serve a runtime until it stops or receives an OS shutdown signal.
-pub fn run_foreground(runtime: &Path, state: &Path, autostarted: bool) -> Result<()> {
-    run_foreground_with_policy(
-        runtime,
-        state,
-        autostarted,
-        crate::AutoRestorePolicy::from_env(),
-    )
-}
-
 /// Serve a runtime with an explicit startup [`crate::AutoRestorePolicy`].
 pub fn run_foreground_with_policy(
     runtime: &Path,

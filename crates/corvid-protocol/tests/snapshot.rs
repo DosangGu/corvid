@@ -6,11 +6,10 @@ use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentInfo, AgentLifecycle, AgentProcessState,
-    AgentProvider, AgentState, ClientState, Envelope, EvidenceConfidence, EvidenceSource,
-    EvidenceState, HistoricalRequest, HistoricalRun, InputRequestKind, InputRequestStatus,
-    LayoutNodeState, RequestState, SnapshotBegin, SnapshotChunk, SnapshotDelta, SnapshotEnd,
-    SnapshotEntity, TabState, TerminalState, ViewSelection, Viewport, WatchReady, WorkspaceState,
-    WriterLeaseState,
+    AgentProvider, AgentState, ClientKeymap, ClientState, Envelope, EvidenceConfidence,
+    EvidenceSource, EvidenceState, HistoricalRun, LayoutNodeState, PaneWriterView, SnapshotBegin,
+    SnapshotChunk, SnapshotDelta, SnapshotEnd, SnapshotEntity, TabState, TerminalState,
+    TuiInputMode, ViewSelection, Viewport, WatchReady, WorkspaceState,
 };
 use corvid_protocol::{PeerRole, Session, accept_hello, decode_envelope, hello};
 use prost::Message;
@@ -59,7 +58,6 @@ fn workspace() -> SnapshotEntity {
                 label: "Example tab".into(),
                 nodes: vec![LayoutNodeState {
                     title: String::new(),
-                    manual_name: None,
                     resume_info: None,
                     body: Some(NodeBody::PaneId("pane".into())),
                 }],
@@ -88,7 +86,7 @@ fn terminal() -> SnapshotEntity {
 
 fn live_agent() -> AgentState {
     let evidence = EvidenceState {
-        source: EvidenceSource::ProviderHook as i32,
+        source: EvidenceSource::TerminalOsc as i32,
         source_version: "fixture".into(),
         confidence: EvidenceConfidence::Confirmed as i32,
         ..Default::default()
@@ -100,13 +98,13 @@ fn live_agent() -> AgentState {
             location: Some(location()),
             provider: AgentProvider::Claude as i32,
             process: AgentProcessState::Running as i32,
-            badge: AgentBadge::Unknown as i32,
+            badge: AgentBadge::Ready as i32,
             collection: AgentCollection::Healthy as i32,
             terminal_available: true,
             ..Default::default()
         }),
         lifecycle: AgentLifecycle::Live as i32,
-        activity: AgentActivity::Unknown as i32,
+        activity: AgentActivity::AwaitingPrompt as i32,
         lifecycle_evidence: Some(evidence.clone()),
         process_evidence: Some(evidence.clone()),
         activity_evidence: Some(evidence.clone()),
@@ -118,23 +116,25 @@ fn live_agent() -> AgentState {
 fn client() -> SnapshotEntity {
     SnapshotEntity {
         body: Some(EntityBody::Client(ClientState {
-            pane_writer_view: None,
             client_id: "client".into(),
             connection_generation: 2,
-            terminal_id: Some("terminal".into()),
-            selection: Some(location()),
-            view_revision: Some(1),
-            viewport: Some(Viewport {
-                cols: 80,
-                rows: 24,
-                cell_width_px: None,
-                cell_height_px: None,
+            keymap: Some(ClientKeymap {
+                tabs: true,
+                panes: true,
             }),
-            writer_leases: vec![WriterLeaseState {
-                workspace_id: "workspace".into(),
-                generation: 2,
-            }],
-            ..Default::default()
+            pane_writer_view: Some(PaneWriterView {
+                terminal_id: "terminal".into(),
+                selection: Some(location()),
+                view_revision: 1,
+                viewport: Some(Viewport {
+                    cols: 80,
+                    rows: 24,
+                    cell_width_px: None,
+                    cell_height_px: None,
+                }),
+                input_mode: TuiInputMode::Passthrough as i32,
+                lease_generation: 2,
+            }),
         })),
     }
 }
@@ -171,16 +171,11 @@ fn historical_run() -> HistoricalRun {
         last_process: AgentProcessState::Running as i32,
         last_activity: AgentActivity::Working as i32,
         last_evidence: Some(EvidenceState {
-            source: EvidenceSource::ProviderHook as i32,
+            source: EvidenceSource::TerminalOsc as i32,
             source_version: "fixture".into(),
             confidence: EvidenceConfidence::Confirmed as i32,
             ..Default::default()
         }),
-        requests: vec![HistoricalRequest {
-            request_id: "old-question".into(),
-            kind: InputRequestKind::Question as i32,
-            status: InputRequestStatus::Unverified as i32,
-        }],
         ..Default::default()
     }
 }
@@ -227,18 +222,12 @@ fn prior_epoch_runs_stay_outside_the_live_entity_graph() {
 }
 
 #[test]
-fn a_snapshot_rejects_current_epoch_runs_and_pending_requests_in_history() {
+fn a_snapshot_rejects_current_epoch_and_duplicate_runs_in_history() {
     let session = session();
     let mut wrong_epoch = historical_run();
     wrong_epoch.server_epoch.clone_from(&session.server_epoch);
-    let mut pending = historical_run();
-    pending.requests[0].status = InputRequestStatus::Pending as i32;
     let duplicate = historical_run();
-    for history in [
-        vec![wrong_epoch],
-        vec![pending],
-        vec![duplicate.clone(), duplicate],
-    ] {
+    for history in [vec![wrong_epoch], vec![duplicate.clone(), duplicate]] {
         let mut assembler = begin_history(&session);
         let chunk = Body::SnapshotChunk(SnapshotChunk {
             index: 1,
@@ -368,41 +357,6 @@ fn unknown_live_lifecycle_invalidates_watch_and_rolls_back_the_transaction() {
     assert!(!cache.is_valid());
     assert_eq!(cache.snapshot().sequence(), BASE + 1);
     assert!(cache.snapshot().entities().eq(&before));
-}
-
-#[test]
-fn unknown_request_status_during_catch_up_prevents_watch_readiness() {
-    let session = session();
-    let mut assembler = staged(&session);
-    let agent = live_agent();
-    let request = RequestState {
-        agent_run_id: "run".into(),
-        request_id: "question".into(),
-        kind: InputRequestKind::Question as i32,
-        status: 999,
-        evidence: agent.activity_evidence.clone(),
-    };
-    let delta = SnapshotDelta {
-        upsert: vec![
-            terminal(),
-            SnapshotEntity {
-                body: Some(EntityBody::Agent(Box::new(agent))),
-            },
-            SnapshotEntity {
-                body: Some(EntityBody::Request(request)),
-            },
-        ],
-        remove: Vec::new(),
-    };
-    let Err(fault) = assembler.push(event(&session, BASE + 1, Body::SnapshotDelta(delta))) else {
-        panic!("unknown request status was accepted");
-    };
-    assert_eq!(fault.code, "ResyncRequired");
-    let Err(fault) = assembler.push(event(&session, BASE + 1, Body::WatchReady(WatchReady {})))
-    else {
-        panic!("an incompatible watch became ready");
-    };
-    assert_eq!(fault.code, "ResyncRequired");
 }
 
 #[test]

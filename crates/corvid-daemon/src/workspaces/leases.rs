@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use corvid_async::mpsc;
+use corvid_core::InputRoute;
 use corvid_core::layout::{CloseTarget, Location};
-use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::ProtocolFault;
 use uuid::Uuid;
 
@@ -12,14 +12,12 @@ use super::{
     Workspaces, busy, disconnect_client, input_busy, limit, target_gone, writer_required,
 };
 use crate::runtime::executor::Task;
-use crate::terminal::{AttachSpec, Keymap, Launch, TerminalHandle};
+use crate::terminal::{AttachSpec, Launch, TerminalHandle};
 
 pub(super) struct SlotReservation {
     pub(super) registry: RegistryActor,
     pub(super) pane: Uuid,
     pub(super) release_pane_claim: Option<Uuid>,
-    pub(super) release_all_claims: Option<Uuid>,
-    pub(super) release_workspace_claim: Option<(Uuid, Uuid)>,
     pub(super) cleanup_created_layout: Option<Location>,
     pub(super) armed: bool,
 }
@@ -30,8 +28,6 @@ impl SlotReservation {
             registry,
             pane,
             release_pane_claim: None,
-            release_all_claims: None,
-            release_workspace_claim: None,
             cleanup_created_layout: None,
             armed: true,
         }
@@ -49,8 +45,6 @@ impl Drop for SlotReservation {
         }
         let pane = self.pane;
         let release_pane_claim = self.release_pane_claim;
-        let release_all_claims = self.release_all_claims;
-        let release_workspace_claim = self.release_workspace_claim;
         let cleanup_created_layout = self.cleanup_created_layout;
         self.registry.defer(move |registry| {
             if let Some(slot) = registry.slots.get_mut(&pane) {
@@ -58,17 +52,6 @@ impl Drop for SlotReservation {
             }
             if let Some(client) = release_pane_claim {
                 registry.remove_pane_claim(pane, client);
-            }
-            if let Some(client) = release_all_claims {
-                registry.release_claims(client);
-            }
-            if let Some((workspace, client)) = release_workspace_claim
-                && registry
-                    .claims
-                    .get(&workspace)
-                    .is_some_and(|claim| claim.client == client)
-            {
-                registry.claims.remove(&workspace);
             }
             if let Some(location) = cleanup_created_layout
                 && !registry.has_live_at(location)
@@ -130,51 +113,10 @@ impl Workspaces {
     pub(crate) async fn release(&self, client: Uuid) {
         self.registry
             .request(move |registry| {
-                registry.release_claims(client);
+                registry.release_pane_claims(client);
                 if registry.clients.remove(&client).is_some() {
                     registry.publish(vec![(super::Group::Client(client), Vec::new())]);
                 }
-            })
-            .await
-    }
-
-    pub(crate) async fn claim(
-        &self,
-        client: Uuid,
-        workspace: Uuid,
-        viewport: Viewport,
-    ) -> Reply<u64> {
-        self.registry
-            .request(move |registry| {
-                if registry
-                    .metadata
-                    .layout()
-                    .locate(Some(workspace), None)
-                    .is_none()
-                {
-                    return Err(target_gone());
-                }
-                if registry.clients[&client].keymap.pane_writer {
-                    registry.check_workspace_writer(client, workspace)?;
-                    return Ok(registry.clients[&client].generation);
-                }
-                if let Some(claim) = registry.claims.get(&workspace) {
-                    return if claim.client == client {
-                        Ok(claim.generation)
-                    } else {
-                        Err(busy())
-                    };
-                }
-                if registry.has_shared_writer_or_reservation(workspace) {
-                    return Err(busy());
-                }
-                let generation = registry.next_generation()?;
-                registry
-                    .claims
-                    .insert(workspace, Claim { client, generation });
-                registry.resize_hidden(client, viewport, None);
-                registry.publish_client(client);
-                Ok(generation)
             })
             .await
     }
@@ -195,9 +137,7 @@ impl Workspaces {
             .clone();
         registry.check_not_closing(location)?;
         let terminal = self.reserve_slot(registry, location, launch.is_some())?;
-        if keymap.pane_writer {
-            registry.insert_claim(location, keymap, old.route.client_id, lease_generation);
-        }
+        registry.insert_claim(location, old.route.client_id, lease_generation);
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
         let spec = AttachSpec {
             location,
@@ -221,9 +161,7 @@ impl Workspaces {
             reservation: SlotReservation {
                 registry: self.registry.clone(),
                 pane: location.pane,
-                release_pane_claim: keymap.pane_writer.then_some(old.route.client_id),
-                release_workspace_claim: None,
-                release_all_claims: None,
+                release_pane_claim: Some(old.route.client_id),
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
@@ -286,38 +224,16 @@ impl Registry {
         }
     }
 
-    pub(super) fn check_attach(&self, location: Location, keymap: Keymap) -> Reply<()> {
+    pub(super) fn check_attach(&self, location: Location) -> Reply<()> {
         self.check_not_closing(location)?;
-        if self.claims.contains_key(&location.workspace)
-            || if keymap.pane_writer {
-                self.pane_claims.contains_key(&location.pane)
-            } else {
-                self.has_shared_writer_or_reservation(location.workspace)
-            }
-        {
+        if self.pane_claims.contains_key(&location.pane) {
             return Err(busy());
         }
         Ok(())
     }
 
-    pub(super) fn require_writer(&self, client: Uuid, workspace: Uuid) -> Reply<u64> {
-        let claim = self.claims.get(&workspace).ok_or_else(writer_required)?;
-        if claim.client != client {
-            return Err(busy());
-        }
-        Ok(claim.generation)
-    }
-
-    fn has_shared_writer_or_reservation(&self, workspace: Uuid) -> bool {
-        self.slots.iter().any(|(pane, slot)| {
-            slot.workspace == workspace && (slot.reserved || self.pane_claims.contains_key(pane))
-        })
-    }
-
     fn writer_at(&self, location: Location) -> Option<&Claim> {
-        self.claims
-            .get(&location.workspace)
-            .or_else(|| self.pane_claims.get(&location.pane))
+        self.pane_claims.get(&location.pane)
     }
 
     pub(super) fn writer_view(&self, workspace: Uuid) -> Option<&ClientView> {
@@ -370,17 +286,6 @@ impl Registry {
         Ok(claim.generation)
     }
 
-    pub(super) fn check_workspace_writer(&self, client: Uuid, workspace: Uuid) -> Reply<()> {
-        if self
-            .claims
-            .get(&workspace)
-            .is_some_and(|claim| claim.client != client)
-        {
-            return Err(busy());
-        }
-        Ok(())
-    }
-
     pub(super) fn check_not_closing(&self, location: Location) -> Reply<()> {
         if self.closing.iter().any(|target| target.contains(location)) {
             return Err(input_busy());
@@ -399,19 +304,9 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) fn insert_claim(
-        &mut self,
-        location: Location,
-        keymap: Keymap,
-        client: Uuid,
-        generation: u64,
-    ) {
-        let claim = Claim { client, generation };
-        if keymap.pane_writer {
-            self.pane_claims.insert(location.pane, claim);
-        } else {
-            self.claims.insert(location.workspace, claim);
-        }
+    pub(super) fn insert_claim(&mut self, location: Location, client: Uuid, generation: u64) {
+        self.pane_claims
+            .insert(location.pane, Claim { client, generation });
     }
 
     pub(super) fn remove_pane_claim(&mut self, pane: Uuid, client: Uuid) {
@@ -424,8 +319,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn release_claims(&mut self, client: Uuid) {
-        self.claims.retain(|_, claim| claim.client != client);
+    pub(super) fn release_pane_claims(&mut self, client: Uuid) {
         self.pane_claims.retain(|_, claim| claim.client != client);
     }
 

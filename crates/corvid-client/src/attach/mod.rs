@@ -6,8 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use compio::time::timeout;
 use corvid_protocol::wire::PaneRestoreStatus;
 use corvid_protocol::{
-    CLAIM_WORKSPACE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, MOVE_TAB_CAPABILITY,
-    PANE_WRITERS_CAPABILITY, ProtocolFault,
+    COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, MOVE_TAB_CAPABILITY, ProtocolFault,
 };
 use uuid::Uuid;
 
@@ -31,12 +30,10 @@ use pump::Interactive;
 use recovery::{
     can_restore, can_use_saved_focus, check_recovery_scope, confirm_recovery_shell, restore_pane,
 };
-use tty_ui::ResponseNotification;
+use tty_ui::TerminalNotificationMode;
 
 pub(super) const INPUT_CHUNK: usize = 8192;
 pub(super) const RESIZE_INTERVAL: Duration = Duration::from_millis(50);
-pub(super) const LEGACY_MAX_COLS: u16 = 300;
-pub(super) const LEGACY_MAX_ROWS: u16 = 120;
 
 #[derive(Clone)]
 pub struct AttachOptions {
@@ -54,7 +51,6 @@ pub struct AttachOptions {
     pub new_workspace: Option<String>,
     pub workspace_directory: Option<String>,
     pub new_tab: Option<String>,
-    pub claim_workspaces: Vec<Uuid>,
     /// The tab ID and its destination workspace ID.
     pub move_tab: Option<(Uuid, Uuid)>,
 }
@@ -74,7 +70,6 @@ impl Default for AttachOptions {
             new_workspace: None,
             workspace_directory: None,
             new_tab: None,
-            claim_workspaces: Vec::new(),
             move_tab: None,
         }
     }
@@ -123,21 +118,16 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
     Tty::check()?;
     let (viewport, mut cell_width_px, mut cell_height_px) = Tty::viewport_with_cell_size()?;
     let mut required = vec!["attach.v1".into(), "render.v1".into(), "paste.v1".into()];
-    if options.workspace_directory.is_some() {
-        required.push(corvid_protocol::WORKSPACE_DIRECTORY_CAPABILITY.into());
-    }
     if options.take_over {
         ensure!(
             options.launch.is_none()
                 && !options.launch_if_empty
                 && options.new_workspace.is_none()
                 && options.new_tab.is_none()
-                && options.claim_workspaces.is_empty()
                 && options.move_tab.is_none(),
             "pane takeover requires an existing terminal"
         );
         required.push(corvid_protocol::SESSION_CLIENTS_CAPABILITY.into());
-        required.push(PANE_WRITERS_CAPABILITY.into());
     }
     let store = options.remember_view.then(view_state::tui_store).flatten();
     let saved_target = view_state::tui_target(runtime)?;
@@ -156,12 +146,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             None
         }
     });
-    let claims = std::mem::take(&mut options.claim_workspaces);
     let move_tab = options.move_tab;
-    let pane_writer = claims.is_empty() && move_tab.is_none();
-    if !claims.is_empty() {
-        required.push(CLAIM_WORKSPACE_CAPABILITY.into());
-    }
     if move_tab.is_some() {
         required.push(MOVE_TAB_CAPABILITY.into());
     }
@@ -235,7 +220,6 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             cell_size,
             &probe,
             initial,
-            pane_writer,
             offer_recovery,
             true,
         ),
@@ -258,7 +242,6 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                         cell_size,
                         &probe,
                         options.clone(),
-                        pane_writer,
                         false,
                         true,
                     ),
@@ -310,14 +293,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             let attached = timeout(
                 COMMAND_TIMEOUT,
                 request_attach(
-                    connection,
-                    viewport,
-                    cell_size,
-                    &probe,
-                    options,
-                    pane_writer,
-                    false,
-                    false,
+                    connection, viewport, cell_size, &probe, options, false, false,
                 ),
             )
             .await??;
@@ -331,7 +307,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             attached
         }
     };
-    let notification = ResponseNotification::negotiate(connection.session());
+    let notification = TerminalNotificationMode::negotiate(connection.session());
     let initial_pane = selection
         .as_ref()
         .map(|s| s.pane_id.clone())
@@ -361,7 +337,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         biased;
         result = &mut shutdown => result.map(|()| 0),
         result = async {
-            let mouse = workspace_ui(&connection, pane_writer);
+            let mouse = workspace_ui(&connection);
             let tty = Tty::enter(mouse)?;
             if kitty_graphics_enabled {
                 tty.enable_kitty_graphics();
@@ -384,7 +360,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                 cell_size,
             );
             client.saved_view = recorder.map(|recorder| (recorder, saved_target));
-            client.configure_layout(&tty, claims, move_tab).await?;
+            client.configure_layout(&tty, move_tab).await?;
             client.run(&tty).await
         } => result,
     }
@@ -460,7 +436,6 @@ mod restore_tests {
                 server_epoch: Uuid::new_v4().to_string(),
                 controller_id: None,
                 capabilities: Vec::new(),
-                provider_profiles: Vec::new(),
                 daemon_version: None,
                 client_version: None,
                 min_compatible_client_version: None,
@@ -546,7 +521,6 @@ mod restore_tests {
                 server_epoch: Uuid::new_v4().to_string(),
                 controller_id: None,
                 capabilities: Vec::new(),
-                provider_profiles: Vec::new(),
                 daemon_version: None,
                 client_version: None,
                 min_compatible_client_version: None,
@@ -656,10 +630,6 @@ mod restore_tests {
             },
             AttachOptions {
                 new_tab: Some("Example".into()),
-                ..remembered()
-            },
-            AttachOptions {
-                claim_workspaces: vec![Uuid::new_v4()],
                 ..remembered()
             },
         ] {

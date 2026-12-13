@@ -13,14 +13,12 @@ description = "Local transport and wire protocol for Corvid"
 publish = ["crates-io"]
 
 [features]
-default = ["compio", "borrowed-io"]
+default = ["compio"]
 ansi-screen = ["dep:smol_str", "dep:unicode-segmentation", "dep:unicode-width", "dep:vte"]
 compio = ["dep:compio"]
-borrowed-io = ["compio"]
 
 [dependencies]
 base64.workspace = true
-corvid-async.workspace = true
 prost.workspace = true
 semver.workspace = true
 smol_str = { workspace = true, optional = true }
@@ -44,6 +42,7 @@ rustix.workspace = true
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 compio = { workspace = true, optional = true, features = ["fs"] }
+corvid-async.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
     "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes",
@@ -53,6 +52,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow.workspace = true
+corvid-async.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -10,15 +10,8 @@ use super::state::Shared;
 pub(super) struct DriverCapabilities {
     pub(super) restore_supported: bool,
     pub(super) recovery_supported: bool,
-    pub(super) naming_supported: bool,
-    pub(super) split_target_supported: bool,
-    pub(super) create_view_agent_supported: bool,
     pub(super) create_view_launch_supported: bool,
-    pub(super) command_history_supported: bool,
-    pub(super) close_supported: bool,
     pub(super) restart_supported: bool,
-    pub(super) reorder_supported: bool,
-    pub(super) tab_preview_supported: bool,
     pub(super) session_clients_supported: bool,
 }
 
@@ -26,17 +19,10 @@ impl DriverCapabilities {
     pub(super) fn from_daemon_session(capabilities: &[String], recovery_supported: bool) -> Self {
         let has = |name: &str| capabilities.iter().any(|cap| cap == name);
         Self {
-            restore_supported: has(corvid_protocol::RESTORE_AGENTS_CAPABILITY),
+            restore_supported: true,
             recovery_supported,
-            naming_supported: has(corvid_protocol::VIEW_TITLES_CAPABILITY),
-            split_target_supported: has(corvid_protocol::WORKSPACE_UI_CAPABILITY),
-            create_view_agent_supported: has(corvid_protocol::CREATE_VIEW_AGENT_CAPABILITY),
             create_view_launch_supported: has(corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY),
-            command_history_supported: has(corvid_protocol::COMMAND_HISTORY_CAPABILITY),
-            close_supported: has(corvid_protocol::CLOSE_VIEW_CAPABILITY),
             restart_supported: has(corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY),
-            reorder_supported: has(corvid_protocol::REORDER_TAB_CAPABILITY),
-            tab_preview_supported: has(corvid_protocol::TAB_PREVIEW_CAPABILITY),
             session_clients_supported: has(corvid_protocol::SESSION_CLIENTS_CAPABILITY),
         }
     }
@@ -44,15 +30,8 @@ impl DriverCapabilities {
     pub(super) fn apply_to(self, ui: &mut Ui) {
         ui.restore_supported = self.restore_supported;
         ui.recovery_supported = self.recovery_supported;
-        ui.naming_supported = self.naming_supported;
-        ui.split_target_supported = self.split_target_supported;
-        ui.create_view_agent_supported = self.create_view_agent_supported;
         ui.create_view_launch_supported = self.create_view_launch_supported;
-        ui.command_history_supported = self.command_history_supported;
-        ui.close_supported = self.close_supported;
         ui.restart_supported = self.restart_supported;
-        ui.reorder_supported = self.reorder_supported;
-        ui.tab_preview_supported = self.tab_preview_supported;
         ui.session_clients_supported = self.session_clients_supported;
     }
 }
@@ -126,24 +105,23 @@ mod tests {
     fn capabilities_from_daemon_session_and_apply_to_ui() {
         let caps = DriverCapabilities::from_daemon_session(
             &[
-                corvid_protocol::RESTORE_AGENTS_CAPABILITY.into(),
-                corvid_protocol::CLOSE_VIEW_CAPABILITY.into(),
-                corvid_protocol::TAB_PREVIEW_CAPABILITY.into(),
+                corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY.into(),
+                corvid_protocol::SESSION_CLIENTS_CAPABILITY.into(),
             ],
             true,
         );
         assert!(caps.restore_supported);
         assert!(caps.recovery_supported);
-        assert!(caps.close_supported);
-        assert!(caps.tab_preview_supported);
+        assert!(caps.create_view_launch_supported);
+        assert!(caps.session_clients_supported);
         assert!(!caps.restart_supported);
 
         let mut ui = Ui::initial(&Destination::Local);
         caps.apply_to(&mut ui);
         assert!(ui.restore_supported);
         assert!(ui.recovery_supported);
-        assert!(ui.close_supported);
-        assert!(ui.tab_preview_supported);
+        assert!(ui.create_view_launch_supported);
+        assert!(ui.session_clients_supported);
         assert!(!ui.restart_supported);
     }
 

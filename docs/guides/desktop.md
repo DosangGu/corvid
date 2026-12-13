@@ -212,8 +212,8 @@ saved-window recovery.
 If the selected conversation cannot be recovered, Desktop shows the pane error
 and offers **Restore / retry agent session** and **Open shell**. Choose **⋯ →
 Restore workspace agent sessions** to restore the verified conversations in other
-empty panes. These actions use the daemon's `workspace.restore_agents.v1`
-capability. See [saved conversation restoration](../guides/daemon.md#restore-saved-agent-conversations)
+empty panes. These actions use the daemon's `RestoreAgents` command.
+See [saved conversation restoration](../guides/daemon.md#restore-saved-agent-conversations)
 for provider setup, identity rules, and unsupported conversation transitions.
 
 These preferences are independent of TUI navigation and daemon metadata. Desktop
