@@ -145,7 +145,7 @@ async fn serve(
 ) -> Result<()> {
     #[cfg(windows)]
     let mut listener = corvid_protocol::windows::DaemonPipe::Control
-        .bind(&corvid_protocol::windows::StateDirectory::create_all(path)?)?;
+        .bind_compio(&corvid_protocol::windows::StateDirectory::create_all(path)?)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let directory = corvid_protocol::unix::RuntimeDir::create_all(path)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
