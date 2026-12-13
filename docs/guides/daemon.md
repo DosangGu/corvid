@@ -241,18 +241,17 @@ that already points to the run can focus it in the claimed workspace.
 
 Run `corvid attach -- claude [CLI arguments]` to start the Claude Code
 executable from the daemon's PATH in a dedicated PTY. The arguments after `--`
-go directly to the provider. `corvid control agents` lists the resulting run and
-terminal IDs with their observed process state. The Protobuf inventory includes
+go directly to the program. `corvid control terminals` lists the resulting terminal
+and pane IDs with their observed program status. The Protobuf snapshot includes
 the exact pane location, boot ID, PID, Linux start ticks, and foreground group
 when available. Corvid keeps the latest 64 retired runs in memory within the
 current daemon epoch. Process probing is staggered at roughly two seconds per
 managed terminal and limited to 20 procfs samples per second across the daemon.
 The retained child handle supplies exit evidence, including the normal exit code.
 
-A managed launch detects the provider release and adds observation hooks to
-the new session when the release is qualified. Codex asks you to review and
-trust new hooks through its own UI. `corvid control agents` shows collection
-health, pending and unverified requests, and whether a response was observed.
+A managed launch detects the provider release and starts it cleanly inside a
+dedicated pane. `corvid control terminals` shows observed `app`, `phase`,
+and `response_pending` state.
 Claude Code and Codex can run in separate tabs of the same workspace. Detach
 between the following commands, then use Ctrl-] followed by n or p to switch tabs.
 
@@ -294,12 +293,7 @@ messages through `control.sock`.
 Run `corvid control capabilities` to list the negotiated control features,
 command limits, writer policy, and the daemon build's exact provider profiles.
 The profiles include adapter schema revisions, event and correlation fields,
-and qualification levels with their reasons. A control or TUI Hello reports
-the same provider profiles. A managed launch checks the provider executable,
-and `corvid control agents` reports the resulting adapter and collection state
-for that run.
-
-Run `corvid control agents` to inspect active OSC-observed runs and `corvid control attention` for pending attention records.
+and qualification levels with their reasons. Run `corvid control terminals` to inspect active OSC-observed terminals and `corvid control attention` for pending attention records.
 
 The Unix socket checks both filesystem ownership and peer UID. A rejected
 peer is dropped before the handshake. Frame assembly has a five-second
@@ -334,14 +328,14 @@ corvid controller --controller-id ID --host-id HOST --server-epoch EPOCH pair
 `controller ... unpair --client-id CLIENT --binding-revision REVISION` revokes
 that registration. `corvid control attention` lists alert IDs and the IDs,
 kinds, and statuses of associated requests.
-Use `controller ... ack --run-id RUN --attention-id ALERT` to acknowledge one
-alert. Its input request remains pending until the provider reports a result.
+Use `controller ... ack --terminal-id TERMINAL --attention-id ALERT` to acknowledge one
+alert. Its attention record clears or marks acknowledged until a new episode arrives.
 
-Use `corvid control agents` to find the run ID, then select it in the paired TUI.
+Use `corvid control terminals` to find the terminal ID, then select it in the paired TUI.
 
 ```sh
 corvid controller --controller-id ID --host-id HOST --server-epoch EPOCH \
-  focus --client-id CLIENT --binding-revision REVISION --run-id RUN
+  focus --client-id CLIENT --binding-revision REVISION --terminal-id TERMINAL
 ```
 
 The client must already hold the destination workspace's writer lease. Successful
@@ -368,12 +362,9 @@ preserves bounded corrupt primary bytes in
 `state.json.corrupt`, then loads a valid backup or opens an empty layout. Newer
 schemas require a compatible binary. The status command reports the recovery source.
 
-Run `corvid control history` after a daemon restart to inspect saved records
-under their original epochs. History includes the last observed state, request
-kinds and statuses, and attention acknowledgments. The current process state of
-a historical run is Unknown, and an unresolved request is Unverified. Snapshot
-clients request this separate archive with `include_history`. It shares the
-snapshot transfer limit and stays outside the live entity and focus graph.
+Run `corvid control terminals` and `corvid control attention` against a live daemon
+to inspect current terminal/program observations and attention records; historical AI
+agent sessions and provider metadata are retained by the `corvid.ai-agents` plugin.
 
 The next terminal is created by an explicit launch. Use `attach --new --restore-cwd`
 to choose the recorded directory when it still exists. The daemon records the

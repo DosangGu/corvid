@@ -154,7 +154,7 @@ pub(crate) enum PlatformCommand {
     /// Relay the interactive writer protocol over a non-PTY SSH connection.
     #[command(hide = true)]
     TerminalRelay,
-    /// Acknowledge an agent alert on an existing daemon.
+    /// Acknowledge a terminal alert on an existing daemon.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Controller {
         #[arg(long)]
@@ -183,10 +183,7 @@ pub(crate) enum ControlRequest {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Workspaces,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Agents,
-    /// Show recorded runs and requests from earlier daemon epochs.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    History,
+    Terminals,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Attention,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -202,7 +199,7 @@ pub(crate) enum ControlRequest {
 pub(crate) enum ControllerAction {
     Ack {
         #[arg(long)]
-        run_id: Uuid,
+        terminal_id: Uuid,
         #[arg(long)]
         attention_id: Uuid,
     },

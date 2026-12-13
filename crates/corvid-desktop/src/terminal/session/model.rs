@@ -10,7 +10,7 @@ use corvid_client::{ControlEndpoint, RemoteHost, SshAlias};
 use corvid_protocol::snapshot::SynchronizedSnapshot;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentInfo, ClientState, TerminalHistory, TerminalState, ViewSelection, Viewport, WheelEncoding,
+    ClientState, TerminalHistory, TerminalState, ViewSelection, Viewport, WheelEncoding,
     WorkspaceState,
 };
 pub use corvid_vt::mouse::{MouseAction, MouseButtonCode, MouseEventReport};
@@ -42,7 +42,7 @@ pub enum AttachTarget {
         host_id: String,
         pane_only: bool,
         automatic_epoch: Option<String>,
-        mode: Option<corvid_protocol::wire::AgentRestoreMode>,
+        mode: Option<corvid_protocol::wire::SessionRestoreMode>,
     },
     Default,
     Direct {
@@ -237,7 +237,6 @@ impl Grid {
 pub struct Inventory {
     pub workspaces: Vec<WorkspaceState>,
     pub terminals: Vec<TerminalState>,
-    pub agents: Vec<AgentInfo>,
     pub clients: Vec<ClientState>,
     pub attention: Vec<corvid_protocol::wire::AttentionState>,
     pub hub_snapshot: Option<corvid_hub::HostSnapshot>,
@@ -256,10 +255,11 @@ impl Inventory {
     }
 
     pub fn pending_input_at(&self, selection: &ViewSelection) -> bool {
-        self.agents.iter().any(|agent| {
-            agent.terminal_available
-                && agent.badge == corvid_protocol::wire::AgentBadge::NeedsInput as i32
-                && agent.location.as_ref() == Some(selection)
+        self.terminals.iter().any(|terminal| {
+            terminal.location.as_ref() == Some(selection)
+                && terminal.program_status.as_ref().is_some_and(|status| {
+                    status.phase == corvid_protocol::wire::ProgramPhase::Blocked as i32
+                })
         })
     }
 
@@ -271,9 +271,6 @@ impl Inventory {
                     inventory.workspaces.push(workspace.clone())
                 }
                 Some(EntityBody::Terminal(terminal)) => inventory.terminals.push(terminal.clone()),
-                Some(EntityBody::Agent(agent)) => {
-                    inventory.agents.extend(agent.summary.clone());
-                }
                 Some(EntityBody::Client(client)) => inventory.clients.push(client.clone()),
                 Some(EntityBody::Attention(attention)) => {
                     inventory.attention.push(attention.clone());

@@ -30,7 +30,7 @@ impl Key {
         DeckRunKey {
             host_id: self.host.to_string(),
             remote_epoch: self.epoch.to_string(),
-            agent_run_id: self.run.to_string(),
+            terminal_id: self.run.to_string(),
         }
     }
 }
@@ -239,7 +239,7 @@ fn notice(
     let key = Key {
         host,
         epoch,
-        run: id(&run.agent_run_id)?,
+        run: id(&run.terminal_id)?,
         attention: id(&item.attention_id)?,
     };
     let provider = crate::deck_core::provider::known_display_name(item.provider_id.as_deref())
@@ -355,7 +355,7 @@ mod tests {
             run: Some(DeckRunKey {
                 host_id: host.to_string(),
                 remote_epoch: snapshot.remote_epoch.clone().unwrap(),
-                agent_run_id: Uuid::new_v4().to_string(),
+                terminal_id: Uuid::new_v4().to_string(),
             }),
             attention_id: Uuid::new_v4().to_string(),
             created_unix_ms: time,

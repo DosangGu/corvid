@@ -101,7 +101,7 @@ impl DeckView {
                     "{} · {} · {} pending",
                     run.key
                         .as_ref()
-                        .map_or_else(|| "unknown".into(), |key| short_id(&key.agent_run_id)),
+                        .map_or_else(|| "unknown".into(), |key| short_id(&key.terminal_id)),
                     status(run, snapshot.generation().is_none()).0,
                     run.pending_requests
                 )));

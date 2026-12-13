@@ -16,10 +16,10 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AgentInfo, Attach, AttachRole, ClientState, CloseView, CreateView, EntityKind, Envelope,
-    FrameApplied, GetSnapshot, InputChunk, LaunchCommand, ListClients, MoveTab, PasteBegin,
-    PasteChunk, PasteEnd, Ping, ReorderTab, ResizeViewport, RouteToken, SelectView, SnapshotWatch,
-    SplitAxis, TabStep, TuiInputMode, ViewSelection, Viewport,
+    Attach, AttachRole, ClientState, CloseView, CreateView, EntityKind, Envelope, FrameApplied,
+    GetSnapshot, InputChunk, LaunchCommand, ListClients, MoveTab, PasteBegin, PasteChunk, PasteEnd,
+    Ping, ReorderTab, ResizeViewport, RouteToken, SelectView, SessionRestoreMode, SnapshotWatch,
+    SplitAxis, TabStep, TerminalState, TuiInputMode, ViewSelection, Viewport,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CONTROL_LIMIT, CREATE_VIEW_CAPABILITY, CompioFrameReader, CompioFrameWriter,
@@ -690,7 +690,7 @@ async fn managed_upgrade_preserves_the_installation_until_the_daemon_accepts() {
         .restore_workspace(corvid_protocol::wire::RestoreWorkspace {
             workspace_id: client.selection.workspace_id.clone(),
             pane_id: Some(client.selection.pane_id.clone()),
-            mode: corvid_protocol::wire::AgentRestoreMode::Retry as i32,
+            mode: SessionRestoreMode::Retry as i32,
         })
         .await
         .unwrap();
@@ -1475,7 +1475,7 @@ async fn layout_recovery_preserves_evidence_and_future_schema() {
         let updated: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
         assert_eq!(updated["schema_version"], 5);
-        assert_eq!(updated["history"], serde_json::json!([]));
+        assert!(updated.get("history").is_none());
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
         migrated.kill().unwrap();
         migrated.status().await.unwrap();
@@ -1540,19 +1540,27 @@ fn echo_fixture(label: &str) -> LaunchCommand {
     }
 }
 
-async fn wait_for_agent(
+async fn wait_for_terminal(
     runtime: &Path,
-    terminal: &str,
-    condition: impl Fn(&AgentInfo) -> bool,
-) -> AgentInfo {
+    terminal_id: &str,
+    condition: impl Fn(&TerminalState) -> bool,
+) -> TerminalState {
     loop {
-        let agents = corvid_client::agents(runtime).await.unwrap();
-        if let Some(agent) = agents
-            .agents
-            .into_iter()
-            .find(|agent| agent.terminal_id == terminal && condition(agent))
+        let snapshot = corvid_client::snapshot(runtime).await.unwrap();
+        if let Some(terminal) =
+            snapshot
+                .snapshot()
+                .entities()
+                .find_map(|entity| match &entity.body {
+                    Some(EntityBody::Terminal(t))
+                        if t.terminal_id == terminal_id && condition(t) =>
+                    {
+                        Some(t.clone())
+                    }
+                    _ => None,
+                })
         {
-            return agent;
+            return terminal;
         }
         sleep(Duration::from_millis(25)).await;
     }
@@ -2692,8 +2700,8 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         assert_ne!(tui.selection.tab_id, original.tab_id);
         assert_ne!(tui.selection.pane_id, original.pane_id);
         wait_for_text(&mut tui, &mut output, "READY-claude").await;
-        let launched = wait_for_agent(&runtime, &tui.route.terminal_id, |agent| {
-            agent.terminal_available
+        let launched = wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+            t.program_status.is_some()
         })
         .await;
         assert_eq!(launched.location, Some(tui.selection.clone()));
@@ -2712,8 +2720,8 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         tui.route = modal_view.route_token.unwrap();
         assert_ne!(tui.selection.tab_id, after_create.tab_id);
         wait_for_text(&mut tui, &mut output, "READY-claude").await;
-        let modal_launched = wait_for_agent(&runtime, &tui.route.terminal_id, |agent| {
-            agent.terminal_available
+        let modal_launched = wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+            t.program_status.is_some()
         })
         .await;
         assert_eq!(modal_launched.location, Some(tui.selection.clone()));

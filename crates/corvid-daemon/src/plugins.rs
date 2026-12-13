@@ -634,7 +634,7 @@ mod tests {
                         "scope": {scope_json},
                         "min_corvid_version": "0.14.0",
                         "entrypoint": {{ "unix": "run.sh" }},
-                        "permissions": ["read.hosts", "read.agents"]
+                        "permissions": ["read.hosts", "read.terminals"]
                     }}"#
                 ),
             )?;
@@ -785,7 +785,7 @@ mod tests {
                 "scope": ["remote"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "run.sh" },
-                "permissions": ["read.agents"]
+                "permissions": ["read.terminals"]
             }"#,
         )?;
 

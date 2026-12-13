@@ -6,9 +6,9 @@ use anyhow::{Context, Result, ensure};
 use corvid_agent_deck_ui::deck_core::model::{
     Completion, ConnectionState, DeckRun, DeckRunKey, Link, Snapshot,
 };
-use corvid_ai_agents::intelligence::AgentSnapshot;
+use corvid_ai_agents::intelligence::{AgentKey, AgentSnapshot};
 use corvid_async::{mpsc, watch};
-use corvid_plugin_sdk::{AgentKey, AttentionKey, FocusTarget};
+use corvid_plugin_sdk::{AttentionKey, FocusTarget};
 use uuid::Uuid;
 
 use crate::app::signal::UiSignal;
@@ -309,7 +309,7 @@ async fn execute_sdk(
                 ai.focus_target(FocusTarget {
                     host_id: agent_key.host_id,
                     remote_epoch: agent_key.epoch,
-                    agent_run_id: Some(agent_key.agent_run_id),
+                    terminal_id: Some(agent_key.terminal_id),
                     pane_id,
                 })
             })
@@ -340,7 +340,7 @@ async fn execute_sdk(
             let att_key = AttentionKey {
                 host_id: agent_key.host_id,
                 epoch: agent_key.epoch,
-                agent_run_id: agent_key.agent_run_id,
+                terminal_id: agent_key.terminal_id,
                 attention_id,
             };
             let ai = ai_agents.clone();
@@ -358,6 +358,6 @@ fn parse_sdk_agent_key(run: &DeckRunKey) -> Result<AgentKey> {
     Ok(AgentKey {
         host_id: Uuid::parse_str(&run.host_id).context("Invalid agent host ID")?,
         epoch: Uuid::parse_str(&run.remote_epoch).context("Invalid agent epoch ID")?,
-        agent_run_id: Uuid::parse_str(&run.agent_run_id).context("Invalid agent run ID")?,
+        terminal_id: Uuid::parse_str(&run.terminal_id).context("Invalid agent terminal ID")?,
     })
 }

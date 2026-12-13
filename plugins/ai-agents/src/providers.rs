@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use corvid_core::agent::valid_session_id;
 use corvid_plugin_sdk::LauncherItem;
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.starts_with('-') && !id.chars().any(char::is_control)
+}
 
 /// Extensible provider identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

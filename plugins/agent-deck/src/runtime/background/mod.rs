@@ -333,7 +333,7 @@ impl<N: NativeServices> Monitor<N> {
                     .map(|notice| NotificationKey {
                         host_id: notice.key.host,
                         epoch: notice.key.epoch,
-                        agent_run_id: notice.key.run,
+                        terminal_id: notice.key.run,
                         attention_id: notice.key.attention.to_string(),
                     })
                     .collect();
@@ -348,7 +348,7 @@ impl<N: NativeServices> Monitor<N> {
                                     set.contains(&NotificationKey {
                                         host_id: notice.key.host,
                                         epoch: notice.key.epoch,
-                                        agent_run_id: notice.key.run,
+                                        terminal_id: notice.key.run,
                                         attention_id: notice.key.attention.to_string(),
                                     })
                                 })
@@ -516,7 +516,7 @@ impl<N: NativeServices> Monitor<N> {
                 let target = FocusTarget {
                     host_id: notice.key.host,
                     remote_epoch: notice.key.epoch,
-                    agent_run_id: Some(notice.key.run),
+                    terminal_id: Some(notice.key.run),
                     pane_id: None,
                 };
                 let outcome = corvid_async::task::spawn_blocking(move || ai.focus_target(target))
@@ -599,7 +599,7 @@ fn claim_in_memory(seen: &mut BTreeSet<NotificationKey>, notices: Vec<Notice>) -
             seen.insert(NotificationKey {
                 host_id: notice.key.host,
                 epoch: notice.key.epoch,
-                agent_run_id: notice.key.run,
+                terminal_id: notice.key.run,
                 attention_id: notice.key.attention.to_string(),
             })
         })

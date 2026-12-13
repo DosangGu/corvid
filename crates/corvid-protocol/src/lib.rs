@@ -101,7 +101,6 @@ pub use extension::{
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
     valid_toolbar_item, valid_workspace_relative_path,
 };
-pub use schema::provider::valid_provider_id;
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;

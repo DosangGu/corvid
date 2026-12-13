@@ -12,7 +12,7 @@ use corvid_protocol::ansi_screen::Decoder;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    CreateView, DisconnectWorkspaceClients, FocusViewAgent, FrameApplied, InputChunk,
+    CreateView, DisconnectWorkspaceClients, FocusViewTerminal, FrameApplied, InputChunk,
     LaunchCommand, PasteBegin, PasteChunk, PasteEnd, ReadTerminalHistory, ResizeViewport,
     RouteToken, SelectView, SetPreviewTab, ViewSelection,
 };
@@ -678,11 +678,12 @@ impl Client<'_> {
             .as_ref()
             .filter(|_| state.ui.inventory_ready)
             .and_then(|inventory| {
-                inventory.agents.iter().find(|agent| {
-                    agent.agent_run_id == run.agent_run_id && agent.terminal_available
-                })
+                inventory
+                    .terminals
+                    .iter()
+                    .find(|terminal| terminal.terminal_id == run.terminal_id)
             })
-            .and_then(|agent| agent.location.clone());
+            .and_then(|terminal| terminal.location.clone());
         let Some(selection) = selection else {
             let _ = request
                 .result
@@ -692,7 +693,7 @@ impl Client<'_> {
         self.view_change = Some(reservation);
         self.shared.ui_changed.send_replace(());
         self.deck_result = Some(request.result);
-        self.select(selection, false, Some(run.agent_run_id)).await
+        self.select(selection, false, Some(run.terminal_id)).await
     }
 
     fn finish_deck_focus(&mut self, result: Result<(), FocusFailure>) {
@@ -720,14 +721,14 @@ impl Client<'_> {
         &mut self,
         selection: ViewSelection,
         open: bool,
-        run: Option<String>,
+        terminal_id: Option<String>,
     ) -> Result<()> {
-        if let Some(run) = run {
+        if let Some(terminal_id) = terminal_id {
             return self
                 .request(
-                    Body::FocusViewAgent(FocusViewAgent {
+                    Body::FocusViewTerminal(FocusViewTerminal {
                         expected_view_revision: Some(self.route.view_revision),
-                        agent_run_id: run,
+                        terminal_id,
                         expected_location: Some(selection),
                     }),
                     Operation::View,

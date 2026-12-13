@@ -613,7 +613,7 @@ mod tests {
                 "kind": ["background-service"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "bin" },
-                "permissions": ["read.agents", "ui.toolbar"],
+                "permissions": ["read.terminals", "ui.toolbar"],
                 "contributions": {
                     "toolbar": [
                         { "id": "badge", "default_label": "Badge", "position": "right", "action": "refresh" }
@@ -668,7 +668,7 @@ mod tests {
                         "scope": {scope_json},
                         "min_corvid_version": "0.14.0",
                         "entrypoint": {{ "unix": "bin" }},
-                        "permissions": ["read.agents"]
+                        "permissions": ["read.terminals"]
                     }}"#
                 ),
             )

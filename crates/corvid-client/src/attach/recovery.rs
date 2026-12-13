@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use corvid_protocol::wire::{AgentRestoreMode, PaneRestoreResult, RestoreWorkspace, ViewSelection};
+use corvid_protocol::wire::{
+    PaneRestoreResult, RestoreWorkspace, SessionRestoreMode, ViewSelection,
+};
 use corvid_protocol::{ProtocolFault, Session};
 
 use super::AttachOptions;
@@ -65,7 +67,7 @@ pub(super) async fn restore_pane(
         .restore_workspace(RestoreWorkspace {
             workspace_id: view.workspace_id.clone(),
             pane_id: Some(view.pane_id.clone()),
-            mode: AgentRestoreMode::Resume as i32,
+            mode: SessionRestoreMode::Resume as i32,
         })
         .await?;
     let pane = result

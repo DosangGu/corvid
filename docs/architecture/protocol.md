@@ -189,10 +189,10 @@ during Hello. Peer authentication follows §8.1.
 | `GetHost` | Stable HostId and current ServerEpoch |
 | `GetCapabilities` | Negotiated control features, limits, and writer policy |
 | `GetConnectionStatus` | Live terminal and persistence status, and current top-level run coverage for this epoch. Clients track transport status separately. |
-| `ListAgents`, `ListClients`, `ListWorkspaces` | Host-scoped inventories from one revision, with current locations/evidence; no terminal text |
+| `ListClients`, `ListWorkspaces` | Host-scoped inventories from one revision, with current locations/evidence; no terminal text |
 | `SnapshotWatch` | Atomic snapshot plus changes after its barrier (§9) |
-| `GetSnapshot` | Consistent one-shot snapshot; must not be followed by a separate unguarded Subscribe |
-| `FocusAgent` | Exact existing-client selection under explicit registration (§10) |
+| `GetSnapshot` | Consistent one-shot snapshot (`Workspace`, `Tab`, `Pane`, `TerminalState`, `AttentionState`, `Client`); must not be followed by a separate unguarded Subscribe |
+| `FocusViewTerminal` | Exact existing-client selection targeting a live `terminal_id` |
 | `AcknowledgeAttention` | Idempotent acknowledgment by AttentionId, scoped to the named run/epoch |
 | `RegisterClientBinding`, `UnregisterClientBinding` | Explicit single-use pairing or removal of one controller/client association; no input rights |
 | `Ping` | Link health only |
@@ -367,8 +367,8 @@ storage schema.
 
 ### 8.1 Extensible providers and `corvid-hub` Event Bus
 
-- **Provider identifiers**: `AgentInfo` and `HistoricalRun` carry `provider_id` fields (`AgentProvider` removed/reserved).
-- **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags `200..=210` (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubAgents`, `ListHubAttention`, `HubFocusAgent`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping`. `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
+- **Program and provider identifiers**: Core `TerminalState.program_status.app` carries the generic observed app identifier string, while provider identity resolution and AI session history live in the `corvid.ai-agents` plugin (`AgentInfo`, `HistoricalRun`, and `AgentProvider` removed/reserved).
+- **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubTerminals`, `ListHubAttention`, `HubFocusTerminal`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping` (`ListHubAgents` and `HubFocusAgent` removed/reserved). `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
 - **Extension Host & actions (`PeerRole::Extension`, `extension_host.v1`, `desktop_focus_target.v1`)**: `Envelope.body` tags `240..=249` (`RegisterPlugin`, `PluginRegistered`, `RetirePlugin`, `PluginRetired`, `UpsertToolbarItem`, `RemoveToolbarItem`, `InvokePluginAction`, `FocusDesktopTarget`; tags `242..=243` reserved) coordinate out-of-process plugins loaded from `plugin.json` manifests via `corvid-extension-host`. `PeerRole::Extension` strictly allows only ExtensionHost RPCs and `Ping`.
 
 ## 9. Snapshot and watch consistency

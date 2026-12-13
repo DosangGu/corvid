@@ -5,9 +5,11 @@ use corvid_agent_deck_ui::deck_core::model::{
     ConnectionState, DeckAttention, DeckAttentionItem, DeckRun, DeckRunKey, DeckSlot, DeckSlots,
     Link, MAX_SLOTS, PRESENTATION_PAGE_SIZE, RunAvailability, Snapshot,
 };
-use corvid_ai_agents::intelligence::{AgentSnapshot, NormalizedAttention, NormalizedAvailability};
-use corvid_plugin_sdk::{AgentBadge, AgentKey, AttentionReason, HostConnection, HostInfo};
-use corvid_protocol::wire::{AgentBadge as WireAgentBadge, AttentionReason as WireAttentionReason};
+use corvid_ai_agents::intelligence::{
+    AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
+};
+use corvid_plugin_sdk::{AttentionReason, HostConnection, HostInfo};
+use corvid_protocol::wire::AttentionReason as WireAttentionReason;
 use uuid::Uuid;
 
 use crate::runtime::catalog::Host;
@@ -174,7 +176,7 @@ fn project_host_attention(
             run: Some(DeckRunKey {
                 host_id: att.key.host_id.to_string(),
                 remote_epoch: att.key.epoch.to_string(),
-                agent_run_id: att.key.agent_run_id.to_string(),
+                terminal_id: att.key.terminal_id.to_string(),
             }),
             attention_id: att.key.attention_id.clone(),
             reason: to_wire_attention_reason(att.reason),
@@ -199,7 +201,7 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
         key: Some(DeckRunKey {
             host_id: agent.key.host_id.to_string(),
             remote_epoch: agent.key.epoch.to_string(),
-            agent_run_id: agent.key.agent_run_id.to_string(),
+            terminal_id: agent.key.terminal_id.to_string(),
         }),
         availability: match agent.availability {
             NormalizedAvailability::Available => RunAvailability::Available,
@@ -207,7 +209,7 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
             NormalizedAvailability::Offline => RunAvailability::Offline,
             NormalizedAvailability::CheckNeeded => RunAvailability::CheckNeeded,
         },
-        last_badge: to_wire_badge(agent.badge),
+        last_badge: agent.badge,
         provider_id: Some(agent.provider_id.clone()),
         pending_requests: agent.pending_requests,
         unverified_requests: agent.unverified_requests,
@@ -217,19 +219,6 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
         last_observed_unix_ms: agent.last_observed_unix_ms,
         session_title: agent.session_title.clone(),
         ..Default::default()
-    }
-}
-
-fn to_wire_badge(badge: AgentBadge) -> WireAgentBadge {
-    match badge {
-        AgentBadge::Unknown => WireAgentBadge::Unspecified,
-        AgentBadge::Ended => WireAgentBadge::Ended,
-        AgentBadge::NeedsInput => WireAgentBadge::NeedsInput,
-        AgentBadge::Working => WireAgentBadge::Working,
-        AgentBadge::Ready => WireAgentBadge::Ready,
-        AgentBadge::ResponseObserved => WireAgentBadge::ResponseObserved,
-        AgentBadge::Interrupted => WireAgentBadge::Unspecified,
-        AgentBadge::Error => WireAgentBadge::Error,
     }
 }
 
@@ -245,14 +234,14 @@ fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_ai_agents::intelligence::NormalizedAgent;
+    use corvid_ai_agents::intelligence::{AgentBadge, NormalizedAgent};
 
     fn sample_agent(host_id: Uuid, epoch: Uuid, id: u128, pinned: bool) -> NormalizedAgent {
         NormalizedAgent {
             key: AgentKey {
                 host_id,
                 epoch,
-                agent_run_id: Uuid::from_u128(id),
+                terminal_id: Uuid::from_u128(id),
             },
             terminal_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
@@ -320,7 +309,7 @@ mod tests {
                 key: corvid_plugin_sdk::AttentionKey {
                     host_id: host_ready,
                     epoch: epoch_ready,
-                    agent_run_id: Uuid::from_u128(1),
+                    terminal_id: Uuid::from_u128(1),
                     attention_id: att_id.clone(),
                 },
                 reason: AttentionReason::Input,
@@ -356,7 +345,7 @@ mod tests {
             projected.pane_ids[&AgentKey {
                 host_id: host_ready,
                 epoch: epoch_ready,
-                agent_run_id: Uuid::from_u128(1),
+                terminal_id: Uuid::from_u128(1),
             }],
             Uuid::from_u128(1001)
         );

@@ -573,7 +573,7 @@ mod tests {
                     "unix": "sample-bin",
                     "windows": "sample-bin.exe"
                 }},
-                "permissions": ["read.hosts", "read.agents"]
+                "permissions": ["read.hosts", "read.terminals"]
             }}"#
         )
     }

@@ -12,7 +12,7 @@ use crate::terminal::InputMode;
 #[derive(Clone)]
 pub(super) struct FocusTarget {
     pub(super) client: Uuid,
-    pub(super) run: Uuid,
+    pub(super) terminal: Uuid,
     pub(super) authorization: FocusAuthorization,
     pub(super) expires: Instant,
 }
@@ -59,15 +59,15 @@ enum Prepared {
 }
 
 impl Workspaces {
-    pub(crate) async fn focus_own_agent(
+    pub(crate) async fn focus_own_terminal(
         &self,
         old: &Active,
-        run: Uuid,
+        terminal: Uuid,
         location: Location,
     ) -> Result<Focused, Box<FocusRejected>> {
         let target = FocusTarget {
             client: old.route.client_id,
-            run,
+            terminal,
             authorization: FocusAuthorization::Writer { location },
             expires: Instant::now() + COMMAND_TIMEOUT,
         };
@@ -265,7 +265,7 @@ impl Registry {
             .filter(|client| client.view.is_some())
             .ok_or_else(no_client)?;
 
-        let (location, terminal) = self.agent_terminal(target.run)?;
+        let (location, terminal) = self.live_terminal(target.terminal)?;
         let FocusAuthorization::Writer { location: expected } = target.authorization;
         if location != expected {
             return Err(target_gone());
@@ -284,9 +284,8 @@ impl Registry {
         })
     }
 
-    pub(super) fn agent_terminal(&self, run: Uuid) -> Reply<(Location, Uuid)> {
+    pub(super) fn live_terminal(&self, terminal: Uuid) -> Reply<(Location, Uuid)> {
         self.require_publication()?;
-        let terminal = self.agents.focus_terminal(run).ok_or_else(target_gone)?;
         let location = *self.terminals.get(&terminal).ok_or_else(target_gone)?;
         if !self
             .slots
@@ -332,9 +331,9 @@ mod tests {
         Workspaces::new(metadata)
     }
 
-    fn attach_target(tab: Option<&str>, agent_run: Option<Uuid>) -> AttachTarget {
+    fn attach_target(tab: Option<&str>, terminal_id: Option<Uuid>) -> AttachTarget {
         AttachTarget {
-            agent_run,
+            terminal_id,
             pane: None,
             take_over: false,
             expected_terminal: None,
@@ -355,7 +354,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
             },
-            launch: agent_run.is_none().then(|| Launch {
+            launch: terminal_id.is_none().then(|| Launch {
                 argv: ["/bin/sleep", "30"].map(OsString::from).to_vec(),
                 cwd: None,
                 if_empty: false,
@@ -371,7 +370,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn observe_agent(workspaces: &Workspaces, target: &Active) -> Uuid {
+    async fn observe_terminal(workspaces: &Workspaces, target: &Active) -> Uuid {
         let terminal = target.route.terminal_id;
         workspaces
             .registry
@@ -391,19 +390,19 @@ mod tests {
                 );
             })
             .await;
-        Uuid::parse_str(&workspaces.agents().await.agents[0].agent_run_id).unwrap()
+        terminal
     }
 
     #[compio::test]
-    async fn attaching_by_run_opens_its_exact_pane_and_respects_the_existing_writer() {
+    async fn attaching_by_terminal_id_opens_its_exact_pane_and_respects_the_existing_writer() {
         let workspaces = workspaces();
         let target = attach(&workspaces, Some("Agent")).await;
-        let run = observe_agent(&workspaces, &target).await;
+        let term_id = observe_terminal(&workspaces, &target).await;
         let fault = workspaces
-            .attach(Uuid::new_v4(), attach_target(None, Some(run)), None)
+            .attach(Uuid::new_v4(), attach_target(None, Some(term_id)), None)
             .await
             .err()
-            .expect("an attached agent pane must keep its writer");
+            .expect("an attached pane must keep its writer");
         assert!(
             matches!(fault, crate::workspaces::AttachFailure::Fault(fault) if fault.code == "WorkspaceBusy")
         );
@@ -416,7 +415,7 @@ mod tests {
             )
             .await
             .err()
-            .expect("an unknown run must never attach a default pane");
+            .expect("an unknown terminal must never attach a default pane");
         assert!(
             matches!(fault, crate::workspaces::AttachFailure::Fault(fault) if fault.code == "TargetGone")
         );
@@ -425,7 +424,7 @@ mod tests {
         target.terminal.retire_view(target.route).await.unwrap();
         workspaces.release(target.route.client_id).await;
         let active = workspaces
-            .attach(Uuid::new_v4(), attach_target(None, Some(run)), None)
+            .attach(Uuid::new_v4(), attach_target(None, Some(term_id)), None)
             .await
             .unwrap();
         assert_eq!(active.location, location);
@@ -436,7 +435,7 @@ mod tests {
     async fn expired_focus_after_fence_restores_source_with_a_new_input_token() {
         let workspaces = workspaces();
         let target = attach(&workspaces, None).await;
-        let run = observe_agent(&workspaces, &target).await;
+        let term_id = observe_terminal(&workspaces, &target).await;
         let expected_location = target.location;
         workspaces.release(target.route.client_id).await;
         drop(target);
@@ -445,7 +444,7 @@ mod tests {
         let client = old.route.client_id;
         let focus = FocusTarget {
             client,
-            run,
+            terminal: term_id,
             authorization: FocusAuthorization::Writer {
                 location: expected_location,
             },

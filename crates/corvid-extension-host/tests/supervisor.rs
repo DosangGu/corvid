@@ -42,7 +42,7 @@ fn spawns_plugin_with_env_vars_and_shuts_down() {
             "kind": ["background-service"],
             "min_corvid_version": "0.13.0",
             "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.agents"]
+            "permissions": ["read.terminals"]
         }"#,
     )
     .unwrap();
@@ -102,7 +102,7 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
         "kind": ["background-service"],
         "min_corvid_version": "0.14.0",
         "entrypoint": { "unix": "run.sh" },
-        "permissions": ["read.agents"]
+        "permissions": ["read.terminals"]
     }"#;
     std::fs::write(plugin_dir.join("plugin.json"), manifest_v1).unwrap();
 
@@ -183,7 +183,7 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
                     "scope": {scope_json},
                     "min_corvid_version": "0.14.0",
                     "entrypoint": {{ "unix": "run.sh" }},
-                    "permissions": ["read.agents"]
+                    "permissions": ["read.terminals"]
                 }}"#
             ),
         )
@@ -251,7 +251,7 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
             "kind": ["background-service"],
             "min_corvid_version": "0.14.0",
             "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.agents"]
+            "permissions": ["read.terminals"]
         }"#,
     )
     .unwrap();
@@ -354,7 +354,7 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
             "kind": ["background-service"],
             "min_corvid_version": "0.14.0",
             "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.agents"]
+            "permissions": ["read.terminals"]
         }"#,
     )
     .unwrap();
@@ -458,7 +458,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     };
     std::fs::write(
         plugin_dir.join("plugin.json"),
-        manifest_with_perms(r#"["read.hosts", "read.agents"]"#),
+        manifest_with_perms(r#"["read.hosts", "read.terminals"]"#),
     )
     .unwrap();
 

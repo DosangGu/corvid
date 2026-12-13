@@ -211,7 +211,7 @@ async fn notification_clicks_route_through_extension_host_and_record_disconnecte
                 plugin_id,
                 host_id,
                 remote_epoch,
-                agent_run_id,
+                terminal_id,
                 pane_id,
                 peer_pid: _,
             } = event
@@ -219,7 +219,7 @@ async fn notification_clicks_route_through_extension_host_and_record_disconnecte
                 assert_eq!(plugin_id, "corvid.agent-deck");
                 assert_eq!(host_id, notice.key.host);
                 assert_eq!(remote_epoch, notice.key.epoch);
-                assert_eq!(agent_run_id, Some(notice.key.run));
+                assert_eq!(terminal_id, Some(notice.key.run));
                 assert_eq!(pane_id, None);
                 observed = true;
                 break;

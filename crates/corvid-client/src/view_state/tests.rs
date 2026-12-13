@@ -327,7 +327,6 @@ fn snapshot(host: Uuid, workspaces: Vec<WorkspaceState>) -> SynchronizedSnapshot
                     body: Some(Entity::Workspace(workspace)),
                 })
                 .collect(),
-            ..Default::default()
         }),
         Body::SnapshotEnd(SnapshotEnd {}),
     ] {

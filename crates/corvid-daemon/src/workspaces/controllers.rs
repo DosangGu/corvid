@@ -15,7 +15,7 @@ const RPC_LIFETIME: Duration = Duration::from_secs(600);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ControllerCommand {
-    Acknowledge { run: Uuid, attention: Uuid },
+    Acknowledge { terminal: Uuid, attention: Uuid },
 }
 
 impl ControllerCommand {
@@ -24,7 +24,7 @@ impl ControllerCommand {
             Body::AcknowledgeAttention(ack) => (
                 &ack.controller_id,
                 Self::Acknowledge {
-                    run: parse_uuid(&ack.agent_run_id)?,
+                    terminal: parse_uuid(&ack.terminal_id)?,
                     attention: parse_uuid(&ack.attention_id)?,
                 },
             ),
@@ -150,15 +150,18 @@ impl Registry {
     fn execute_controller(&mut self, _controller: &str, command: ControllerCommand) -> Outcome {
         self.require_publication()?;
         match command {
-            ControllerCommand::Acknowledge { run, attention } => {
+            ControllerCommand::Acknowledge {
+                terminal,
+                attention,
+            } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let acknowledged = self.agents.acknowledge(run, attention);
+                let acknowledged = self.attention.acknowledge(terminal, attention);
                 #[cfg(windows)]
                 let acknowledged = None;
                 let acknowledged = acknowledged.ok_or_else(super::target_gone)?;
                 self.publish(Vec::new());
                 Ok(Body::AttentionAcknowledged(AttentionAcknowledged {
-                    agent_run_id: run.to_string(),
+                    terminal_id: terminal.to_string(),
                     attention_id: attention.to_string(),
                     acknowledged_unix_ms: acknowledged,
                     commit_sequence: self.publication.sequence()?,

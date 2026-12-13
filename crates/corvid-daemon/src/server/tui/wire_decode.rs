@@ -267,7 +267,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
             || attach.launch.is_some()
             || attach.create_workspace.is_some()
             || attach.create_tab.is_some()
-            || attach.agent_run_id.is_some()
+            || attach.terminal_id.is_some()
         {
             return Err(invalid("writer resume requires an exact terminal attach"));
         }
@@ -283,7 +283,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
             "terminal identity requires an exact pane takeover or resume",
         ));
     }
-    if attach.agent_run_id.is_some()
+    if attach.terminal_id.is_some()
         && (attach.take_over
             || attach.workspace_id.is_some()
             || attach.tab_id.is_some()
@@ -293,7 +293,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
             || attach.create_tab.is_some()
             || attach.requested_role != AttachRole::Writer as i32)
     {
-        return Err(invalid("agent attach requires a run and a writer role"));
+        return Err(invalid("terminal attach requires an id and a writer role"));
     }
     if let Some(colors) = &attach.terminal_colors
         && !corvid_protocol::valid_terminal_colors(colors)
@@ -301,7 +301,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         return Err(invalid("invalid terminal colors"));
     }
     Ok(AttachTarget {
-        agent_run: parse_optional_id(attach.agent_run_id.as_deref())?,
+        terminal_id: parse_optional_id(attach.terminal_id.as_deref())?,
         workspace: parse_optional_id(attach.workspace_id.as_deref())?,
         tab: parse_optional_id(attach.tab_id.as_deref())?,
         pane: parse_optional_id(attach.pane_id.as_deref())?,
@@ -326,7 +326,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         take_over: attach.take_over,
         offer_recovery: attach.create_workspace.is_none()
             && attach.create_tab.is_none()
-            && attach.agent_run_id.is_none()
+            && attach.terminal_id.is_none()
             && attach.expected_terminal_id.is_none()
             && attach.requested_role == AttachRole::Writer as i32
             && attach

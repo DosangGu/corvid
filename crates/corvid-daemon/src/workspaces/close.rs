@@ -211,20 +211,19 @@ impl Registry {
         }
 
         let mut projections = Vec::new();
-        let mut retired_records = Vec::new();
-        let epoch = self.epoch;
+        let mut any_retired = false;
         self.terminals.retain(|id, location| {
             if !panes.contains(&location.pane) {
                 return true;
             }
-            if let Some(record) = self.agents.retire_osc_terminal(*id, epoch) {
-                retired_records.push(record);
-            }
+            any_retired |= self.attention.retire_terminal(*id);
+            self.terminal_hosts.remove(id);
             projections.push((Group::Terminal(*id), Vec::new()));
             false
         });
-        if !retired_records.is_empty() {
-            self.metadata.update(None, retired_records.into_iter());
+        if any_retired {
+            self.metadata
+                .publish_pending_input_panes(self.attention.pending_input_panes());
         }
         if let Some(next) = next {
             self.set_view(next);

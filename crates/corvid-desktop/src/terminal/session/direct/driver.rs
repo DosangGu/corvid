@@ -301,6 +301,9 @@ impl DirectWorkspace {
                 user_vars: pane.screen.user_vars(),
                 host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 host_outdated: false,
+                program_observed_unix_ms: None,
+                response_observed_unix_ms: None,
+                response_pending: false,
             });
         }
         Arc::new(Inventory {
@@ -310,7 +313,6 @@ impl DirectWorkspace {
                 tabs,
             }],
             terminals,
-            agents: Vec::new(),
             clients: Vec::new(),
             attention: Vec::new(),
             hub_snapshot: None,

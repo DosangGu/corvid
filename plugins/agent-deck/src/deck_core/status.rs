@@ -1,6 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use corvid_protocol::wire::{AgentBadge, ProgramPhase};
+use corvid_ai_agents::intelligence::AgentBadge;
+use corvid_protocol::wire::ProgramPhase;
 use uuid::Uuid;
 
 use crate::deck_core::model::{ConnectionState, DeckRun, DeckSlot, Display, Link, RunAvailability};
@@ -22,7 +23,7 @@ pub fn badge(badge: AgentBadge) -> (&'static str, StatusColor) {
         AgentBadge::Ready => ("Ready", StatusColor::Muted),
         AgentBadge::Error => ("Error", StatusColor::Error),
         AgentBadge::Ended => ("Ended", StatusColor::Muted),
-        AgentBadge::Unspecified => ("Unknown", StatusColor::Muted),
+        AgentBadge::Unknown | AgentBadge::Interrupted => ("Unknown", StatusColor::Muted),
     }
 }
 
@@ -50,7 +51,7 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
     {
         return (status.label(), StatusColor::Attention);
     }
-    if run.last_badge == AgentBadge::Unspecified
+    if run.last_badge == AgentBadge::Unknown
         && let Some(status) = run.program_status.as_ref()
     {
         return (status.label(), StatusColor::Muted);
@@ -152,7 +153,7 @@ mod tests {
 
     #[test]
     fn app_status_is_passive_and_unverified_requests_prompt_inspection() {
-        let mut run = available(AgentBadge::Unspecified);
+        let mut run = available(AgentBadge::Unknown);
         run.program_status = Some(ProgramStatus {
             phase: ProgramPhase::Blocked as i32,
             wait_kind: ProgramWaitKind::Auth as i32,
@@ -166,7 +167,7 @@ mod tests {
         run.pending_requests = 1;
         assert_eq!(status(&run, false), ("Needs input", StatusColor::Attention));
         run.pending_requests = 0;
-        run.last_badge = AgentBadge::Unspecified;
+        run.last_badge = AgentBadge::Unknown;
         run.unverified_requests = 1;
         assert_eq!(
             status(&run, false),
@@ -251,10 +252,7 @@ mod tests {
         assert_eq!(badge(AgentBadge::Ready), ("Ready", StatusColor::Muted));
         assert_eq!(badge(AgentBadge::Error), ("Error", StatusColor::Error));
         assert_eq!(badge(AgentBadge::Ended), ("Ended", StatusColor::Muted));
-        assert_eq!(
-            badge(AgentBadge::Unspecified),
-            ("Unknown", StatusColor::Muted)
-        );
+        assert_eq!(badge(AgentBadge::Unknown), ("Unknown", StatusColor::Muted));
     }
 
     #[test]

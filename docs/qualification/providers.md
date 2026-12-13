@@ -28,4 +28,4 @@ provider hooks:
 3. **Live TTY & SSH Notification Suite (`crates/corvid-tui/tests/interactive.py`, `ssh_lifecycle.py`)**:
    - `verify_osc_agent_notifications`: exercises `OSC 7501` (`working` →
      `done`) inside a live `OuterTerminal` PTY locally and over loopback OpenSSH,
-     verifying `corvid control agents` and `corvid control attention` output.
+     verifying `corvid control terminals` and `corvid control attention` output.

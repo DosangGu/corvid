@@ -84,7 +84,7 @@ pub enum ExtensionHostEvent {
         plugin_id: String,
         host_id: Uuid,
         remote_epoch: Uuid,
-        agent_run_id: Option<Uuid>,
+        terminal_id: Option<Uuid>,
         pane_id: Option<Uuid>,
         peer_pid: Option<u32>,
     },

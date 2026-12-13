@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use corvid_plugin_sdk::{
-    AgentBadge, AgentInfo, AgentKey, AttentionInfo, AttentionReason, HostConnection, HostInfo,
-    HubEvent, ProgramResumeSummary, TerminalInfo,
+    AttentionInfo, AttentionReason, HostConnection, HostInfo, HubEvent, ProgramPhase,
+    ProgramResumeSummary, TerminalInfo,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,6 +14,7 @@ use crate::sessions::{SavedSessionRecord, SavedSessionStore, sanitize_bounded_di
 pub const TOPIC_AGENTS_UPDATED: &str = "agents.updated";
 
 const MAX_CLAIM_ENTRIES: usize = 4096;
+const RETAINED_ENDED_AGENTS: usize = 64;
 const MINUTE_MS: u64 = 60_000;
 const REQUEST_PEAK_MS: u64 = 30 * MINUTE_MS;
 
@@ -23,11 +24,32 @@ pub fn now_unix_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentBadge {
+    #[default]
+    Unknown,
+    Ended,
+    NeedsInput,
+    Working,
+    Ready,
+    ResponseObserved,
+    Interrupted,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AgentKey {
+    pub host_id: Uuid,
+    pub epoch: Uuid,
+    pub terminal_id: Uuid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NotificationKey {
     pub host_id: Uuid,
     pub epoch: Uuid,
-    pub agent_run_id: Uuid,
+    pub terminal_id: Uuid,
     pub attention_id: String,
 }
 
@@ -272,12 +294,27 @@ impl NotificationClaimStore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EndedAgentRecord {
+    key: AgentKey,
+    workspace_id: Uuid,
+    tab_id: Uuid,
+    pane_id: Uuid,
+    provider_id: String,
+    session_title: Option<String>,
+    program_resume: Option<ProgramResumeSummary>,
+    last_observed_unix_ms: Option<u64>,
+    response_observed_unix_ms: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct AgentStateEngine {
     hosts: BTreeMap<Uuid, HostInfo>,
-    agents: BTreeMap<(Uuid, Uuid, Uuid), AgentInfo>,
     attention: BTreeMap<(Uuid, Uuid, Uuid, String), AttentionInfo>,
     terminals: BTreeMap<(Uuid, Uuid, Uuid), TerminalInfo>,
+    live_providers: BTreeMap<(Uuid, Uuid, Uuid), String>,
+    ended_agents: BTreeMap<(Uuid, Uuid, Uuid), EndedAgentRecord>,
+    ended_order: VecDeque<(Uuid, Uuid, Uuid)>,
     pinned: Vec<AgentKey>,
     claims: NotificationClaimStore,
     saved_sessions: SavedSessionStore,
@@ -286,6 +323,32 @@ pub struct AgentStateEngine {
 const MAX_PINNED_AGENTS: usize = 256;
 const MAX_SESSION_TITLE_BYTES: usize = 256;
 const AGENT_SNAPSHOT_BUDGET_BYTES: usize = 60 * 1024;
+const TERMINAL_PROVIDER: &str = "terminal";
+
+fn live_terminal_title(term: &TerminalInfo) -> Option<String> {
+    let status_title = term
+        .program_status
+        .as_ref()
+        .map(|status| status.title.as_str())
+        .filter(|title| !title.is_empty());
+    let pane_title = term.pane_title.as_deref().filter(|title| !title.is_empty());
+    status_title.or(pane_title).map(str::to_owned)
+}
+
+struct NormalizedAgentInput<'a> {
+    catalog: &'a ProviderCatalog,
+    now_unix_ms: u64,
+    key: AgentKey,
+    location: (Uuid, Uuid, Uuid),
+    raw_provider_id: &'a str,
+    badge: AgentBadge,
+    pending_requests: u32,
+    terminal_available: bool,
+    session_title: Option<String>,
+    last_observed_unix_ms: Option<u64>,
+    response_observed_unix_ms: Option<u64>,
+    program_resume: Option<ProgramResumeSummary>,
+}
 
 impl AgentStateEngine {
     pub fn load_saved_sessions(&mut self, bytes: &[u8]) -> bool {
@@ -310,6 +373,104 @@ impl AgentStateEngine {
         self.apply_hub_events_with_catalog(events, &catalog, now_unix_ms() / 1000)
     }
 
+    fn has_attention_for(&self, host_id: Uuid, epoch: Uuid, terminal_id: Uuid) -> bool {
+        self.attention
+            .keys()
+            .any(|&(h, e, tid, _)| h == host_id && e == epoch && tid == terminal_id)
+    }
+
+    fn terminal_qualifies_as_agent(&self, term: &TerminalInfo) -> Option<Uuid> {
+        let tid = term.terminal_id?;
+        if !term.is_live {
+            return None;
+        }
+        let k = (term.key.host_id, term.key.epoch, tid);
+        (term.program_status.is_some()
+            || term.program_observed_unix_ms.is_some()
+            || term.response_observed_unix_ms.is_some()
+            || term.response_pending
+            || self.live_providers.contains_key(&k)
+            || self.has_attention_for(term.key.host_id, term.key.epoch, tid))
+        .then_some(tid)
+    }
+
+    fn terminal_provider_id(&self, term: &TerminalInfo, terminal_id: Uuid) -> String {
+        let k = (term.key.host_id, term.key.epoch, terminal_id);
+        if let Some(id) = self.live_providers.get(&k)
+            && id != TERMINAL_PROVIDER
+        {
+            return id.clone();
+        }
+        if let Some(status_app) = term
+            .program_status
+            .as_ref()
+            .and_then(|s| corvid_core::attention::normalize_app_id(&s.app))
+            && status_app != TERMINAL_PROVIDER
+        {
+            return status_app;
+        }
+        if let Some(att_app) = self
+            .attention
+            .values()
+            .filter(|att| {
+                att.key.host_id == term.key.host_id
+                    && att.key.epoch == term.key.epoch
+                    && att.key.terminal_id == terminal_id
+            })
+            .find_map(|att| {
+                att.app_id
+                    .as_deref()
+                    .and_then(corvid_core::attention::normalize_app_id)
+            })
+            && att_app != TERMINAL_PROVIDER
+        {
+            return att_app;
+        }
+        self.live_providers
+            .get(&k)
+            .cloned()
+            .unwrap_or_else(|| TERMINAL_PROVIDER.to_owned())
+    }
+
+    fn retire_terminal_agent(&mut self, term: &TerminalInfo) {
+        let Some(tid) = self.terminal_qualifies_as_agent(term) else {
+            return;
+        };
+        let k = (term.key.host_id, term.key.epoch, tid);
+        let provider_id = self.terminal_provider_id(term, tid);
+        self.live_providers.remove(&k);
+        let record = EndedAgentRecord {
+            key: AgentKey {
+                host_id: term.key.host_id,
+                epoch: term.key.epoch,
+                terminal_id: tid,
+            },
+            workspace_id: term.workspace_id,
+            tab_id: term.tab_id,
+            pane_id: term.key.pane_id,
+            provider_id,
+            session_title: live_terminal_title(term),
+            program_resume: term.program_resume.clone(),
+            last_observed_unix_ms: term.program_observed_unix_ms,
+            response_observed_unix_ms: term.response_observed_unix_ms,
+        };
+        self.ended_agents.insert(k, record);
+        if !self.ended_order.contains(&k) {
+            self.ended_order.push_back(k);
+            while self.ended_order.len() > RETAINED_ENDED_AGENTS {
+                if let Some(oldest) = self.ended_order.pop_front() {
+                    self.ended_agents.remove(&oldest);
+                    let oldest_key = AgentKey {
+                        host_id: oldest.0,
+                        epoch: oldest.1,
+                        terminal_id: oldest.2,
+                    };
+                    self.pinned.retain(|pinned| *pinned != oldest_key);
+                }
+            }
+        }
+    }
+
     pub fn apply_hub_events_with_catalog(
         &mut self,
         events: &[HubEvent],
@@ -320,26 +481,22 @@ impl AgentStateEngine {
         for event in events {
             match event {
                 HubEvent::HostStateChanged(host) => {
+                    let prev_epoch = self.hosts.get(&host.host_id).and_then(|h| h.epoch);
+                    if let (Some(prev), Some(next)) = (prev_epoch, host.epoch)
+                        && prev != next
+                    {
+                        self.live_providers
+                            .retain(|&(h, e, _), _| h != host.host_id || e == next);
+                        self.ended_agents
+                            .retain(|&(h, e, _), _| h != host.host_id || e == next);
+                        self.ended_order
+                            .retain(|&(h, e, _)| h != host.host_id || e == next);
+                        self.pinned
+                            .retain(|k| k.host_id != host.host_id || k.epoch == next);
+                        changed = true;
+                    }
                     if self.hosts.get(&host.host_id) != Some(host) {
                         self.hosts.insert(host.host_id, host.clone());
-                        changed = true;
-                    }
-                }
-                HubEvent::AgentUpserted(agent) => {
-                    let k = (agent.key.host_id, agent.key.epoch, agent.key.agent_run_id);
-                    if self.agents.get(&k) != Some(agent) {
-                        self.agents.insert(k, agent.clone());
-                        changed = true;
-                    }
-                }
-                HubEvent::AgentRemoved { key } => {
-                    let k = (key.host_id, key.epoch, key.agent_run_id);
-                    if self.agents.remove(&k).is_some() {
-                        changed = true;
-                    }
-                    let before = self.pinned.len();
-                    self.pinned.retain(|pinned| pinned != key);
-                    if self.pinned.len() != before {
                         changed = true;
                     }
                 }
@@ -347,7 +504,7 @@ impl AgentStateEngine {
                     let k = (
                         att.key.host_id,
                         att.key.epoch,
-                        att.key.agent_run_id,
+                        att.key.terminal_id,
                         att.key.attention_id.clone(),
                     );
                     if self.attention.get(&k) != Some(att) {
@@ -359,7 +516,7 @@ impl AgentStateEngine {
                     let k = (
                         key.host_id,
                         key.epoch,
-                        key.agent_run_id,
+                        key.terminal_id,
                         key.attention_id.clone(),
                     );
                     if self.attention.remove(&k).is_some() {
@@ -368,6 +525,36 @@ impl AgentStateEngine {
                 }
                 HubEvent::TerminalUpserted(term) => {
                     let k = (term.key.host_id, term.key.epoch, term.key.pane_id);
+                    if let Some(prev) = self.terminals.get(&k)
+                        && prev != term
+                    {
+                        let same_live_terminal =
+                            term.is_live && term.terminal_id == prev.terminal_id;
+                        if !same_live_terminal {
+                            let prev = prev.clone();
+                            self.retire_terminal_agent(&prev);
+                        }
+                    }
+                    if let Some(tid) = term.terminal_id
+                        && term.is_live
+                    {
+                        let agent_key = (term.key.host_id, term.key.epoch, tid);
+                        if self.ended_agents.remove(&agent_key).is_some() {
+                            self.ended_order.retain(|existing| *existing != agent_key);
+                        }
+                        if let Some(app_id) = term
+                            .program_status
+                            .as_ref()
+                            .and_then(|s| corvid_core::attention::normalize_app_id(&s.app))
+                            && (app_id != TERMINAL_PROVIDER
+                                || self
+                                    .live_providers
+                                    .get(&agent_key)
+                                    .is_none_or(|id| id == TERMINAL_PROVIDER))
+                        {
+                            self.live_providers.insert(agent_key, app_id);
+                        }
+                    }
                     if self.terminals.get(&k) != Some(term) {
                         self.terminals.insert(k, term.clone());
                         changed = true;
@@ -385,7 +572,8 @@ impl AgentStateEngine {
                 }
                 HubEvent::TerminalRemoved { key } => {
                     let k = (key.host_id, key.epoch, key.pane_id);
-                    if self.terminals.remove(&k).is_some() {
+                    if let Some(prev) = self.terminals.remove(&k) {
+                        self.retire_terminal_agent(&prev);
                         changed = true;
                     }
                     self.saved_sessions
@@ -538,9 +726,14 @@ impl AgentStateEngine {
     }
 
     pub fn pin(&mut self, key: AgentKey) -> bool {
-        let exists = self
-            .agents
-            .contains_key(&(key.host_id, key.epoch, key.agent_run_id));
+        let exists =
+            self.terminals.values().any(|term| {
+                term.key.host_id == key.host_id
+                    && term.key.epoch == key.epoch
+                    && self.terminal_qualifies_as_agent(term) == Some(key.terminal_id)
+            }) || self
+                .ended_agents
+                .contains_key(&(key.host_id, key.epoch, key.terminal_id));
         if !exists || self.pinned.contains(&key) || self.pinned.len() >= MAX_PINNED_AGENTS {
             return false;
         }
@@ -558,107 +751,163 @@ impl AgentStateEngine {
         self.claims.claim(keys)
     }
 
-    pub fn snapshot(&self, catalog: &ProviderCatalog, now_unix_ms: u64) -> AgentSnapshot {
-        let mut agents: Vec<(Option<usize>, f64, u32, u64, NormalizedAgent)> = self
-            .agents
-            .values()
-            .map(|agent| {
-                let host_conn = self
-                    .hosts
-                    .get(&agent.key.host_id)
-                    .map(|host| host.connection);
-                let online = host_conn == Some(HostConnection::Ready);
-                let availability = match host_conn {
-                    Some(HostConnection::Ready) => {
-                        if agent.terminal_available {
-                            NormalizedAvailability::Available
-                        } else {
-                            NormalizedAvailability::Historical
-                        }
-                    }
-                    Some(HostConnection::Connecting | HostConnection::Offline) => {
-                        NormalizedAvailability::Offline
-                    }
-                    Some(HostConnection::Incompatible) | None => {
-                        NormalizedAvailability::CheckNeeded
-                    }
-                };
-
-                let mut unseen_attention = 0_u32;
-                let mut latest_alert: Option<(u64, &str)> = None;
-                for att in self.attention.values() {
-                    if !att.acknowledged
-                        && att.key.host_id == agent.key.host_id
-                        && att.key.epoch == agent.key.epoch
-                        && att.key.agent_run_id == agent.key.agent_run_id
-                    {
-                        unseen_attention = unseen_attention.saturating_add(1);
-                        let candidate = (att.created_unix_ms, att.key.attention_id.as_str());
-                        if latest_alert.is_none_or(|current| candidate > current) {
-                            latest_alert = Some(candidate);
-                        }
-                    }
+    fn build_normalized_agent(
+        &self,
+        input: NormalizedAgentInput<'_>,
+    ) -> (Option<usize>, f64, u32, u64, NormalizedAgent) {
+        let NormalizedAgentInput {
+            catalog,
+            now_unix_ms,
+            key,
+            location: (workspace_id, tab_id, pane_id),
+            raw_provider_id,
+            badge,
+            pending_requests,
+            terminal_available,
+            session_title,
+            last_observed_unix_ms,
+            response_observed_unix_ms,
+            program_resume,
+        } = input;
+        let host_conn = self.hosts.get(&key.host_id).map(|host| host.connection);
+        let online = host_conn == Some(HostConnection::Ready);
+        let availability = match host_conn {
+            Some(HostConnection::Ready) => {
+                if terminal_available {
+                    NormalizedAvailability::Available
+                } else {
+                    NormalizedAvailability::Historical
                 }
+            }
+            Some(HostConnection::Connecting | HostConnection::Offline) => {
+                NormalizedAvailability::Offline
+            }
+            Some(HostConnection::Incompatible) | None => NormalizedAvailability::CheckNeeded,
+        };
 
-                let pin_index = self.pinned.iter().position(|p| *p == agent.key);
-                let pending_since = latest_alert.map(|(ts, _)| ts);
-                let priority_score = score_run_priority(
-                    &ScoreRunInput {
-                        online,
-                        available: availability == NormalizedAvailability::Available,
-                        pending_requests: agent.pending_requests,
-                        pending_since_unix_ms: pending_since,
-                        new_result_unix_ms: agent.response_observed_unix_ms,
-                    },
-                    now_unix_ms,
-                );
-                let provider_meta = resolve_provider_metadata(catalog, Some(&agent.provider_id));
-                let urgent = agent.pending_requests.saturating_add(unseen_attention);
-                let recency = agent.last_observed_unix_ms.unwrap_or(0);
+        let mut unseen_attention = 0_u32;
+        let mut latest_alert: Option<(u64, &str)> = None;
+        for att in self.attention.values() {
+            if !att.acknowledged
+                && att.key.host_id == key.host_id
+                && att.key.epoch == key.epoch
+                && att.key.terminal_id == key.terminal_id
+            {
+                unseen_attention = unseen_attention.saturating_add(1);
+                let candidate = (att.created_unix_ms, att.key.attention_id.as_str());
+                if latest_alert.is_none_or(|current| candidate > current) {
+                    latest_alert = Some(candidate);
+                }
+            }
+        }
 
-                let program_resume = agent
-                    .program_resume
-                    .clone()
-                    .or_else(|| {
-                        self.terminals
-                            .get(&(agent.key.host_id, agent.key.epoch, agent.pane_id))
-                            .and_then(|term| term.program_resume.clone())
-                    })
-                    .or_else(|| {
-                        self.saved_sessions
-                            .get(agent.key.host_id, agent.pane_id)
-                            .and_then(|rec| rec.summary(catalog))
-                    });
-                let normalized = NormalizedAgent {
-                    key: agent.key,
-                    terminal_id: agent.terminal_id,
-                    workspace_id: agent.workspace_id,
-                    tab_id: agent.tab_id,
-                    pane_id: agent.pane_id,
-                    provider_id: provider_meta.provider_id,
-                    provider_display_name: provider_meta.display_name,
-                    icon_hint: provider_meta.icon_hint,
-                    accent_color: provider_meta.accent_color,
-                    availability,
-                    badge: agent.badge,
-                    pending_requests: agent.pending_requests,
-                    unverified_requests: agent.unverified_requests,
-                    unseen_attention,
-                    latest_unseen_attention_id: latest_alert.map(|(_, id)| id.to_owned()),
-                    terminal_available: agent.terminal_available,
-                    session_title: agent
-                        .session_title
-                        .as_deref()
-                        .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
-                    last_observed_unix_ms: agent.last_observed_unix_ms,
-                    response_observed_unix_ms: agent.response_observed_unix_ms,
-                    program_resume,
-                    pinned: pin_index.is_some(),
-                    priority_score,
-                };
-                (pin_index, priority_score, urgent, recency, normalized)
+        let pin_index = self.pinned.iter().position(|p| *p == key);
+        let pending_since = latest_alert.map(|(ts, _)| ts);
+        let priority_score = score_run_priority(
+            &ScoreRunInput {
+                online,
+                available: availability == NormalizedAvailability::Available,
+                pending_requests,
+                pending_since_unix_ms: pending_since,
+                new_result_unix_ms: response_observed_unix_ms,
+            },
+            now_unix_ms,
+        );
+        let provider_meta = resolve_provider_metadata(catalog, Some(raw_provider_id));
+        let urgent = pending_requests.saturating_add(unseen_attention);
+        let recency = last_observed_unix_ms.unwrap_or(0);
+
+        let program_resume = program_resume
+            .or_else(|| {
+                self.terminals
+                    .get(&(key.host_id, key.epoch, pane_id))
+                    .and_then(|term| term.program_resume.clone())
             })
-            .collect();
+            .or_else(|| {
+                self.saved_sessions
+                    .get(key.host_id, pane_id)
+                    .and_then(|rec| rec.summary(catalog))
+            });
+        let normalized = NormalizedAgent {
+            key,
+            terminal_id: key.terminal_id,
+            workspace_id,
+            tab_id,
+            pane_id,
+            provider_id: provider_meta.provider_id,
+            provider_display_name: provider_meta.display_name,
+            icon_hint: provider_meta.icon_hint,
+            accent_color: provider_meta.accent_color,
+            availability,
+            badge,
+            pending_requests,
+            unverified_requests: 0,
+            unseen_attention,
+            latest_unseen_attention_id: latest_alert.map(|(_, id)| id.to_owned()),
+            terminal_available,
+            session_title: session_title
+                .as_deref()
+                .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
+            last_observed_unix_ms,
+            response_observed_unix_ms,
+            program_resume,
+            pinned: pin_index.is_some(),
+            priority_score,
+        };
+        (pin_index, priority_score, urgent, recency, normalized)
+    }
+
+    pub fn snapshot(&self, catalog: &ProviderCatalog, now_unix_ms: u64) -> AgentSnapshot {
+        let mut live_ids = BTreeSet::new();
+        let mut agents: Vec<(Option<usize>, f64, u32, u64, NormalizedAgent)> = Vec::new();
+
+        for term in self.terminals.values() {
+            let Some(tid) = self.terminal_qualifies_as_agent(term) else {
+                continue;
+            };
+            let key = AgentKey {
+                host_id: term.key.host_id,
+                epoch: term.key.epoch,
+                terminal_id: tid,
+            };
+            live_ids.insert((term.key.host_id, term.key.epoch, tid));
+            let provider_id = self.terminal_provider_id(term, tid);
+            let (badge, pending_requests) = derive_badge(term);
+            agents.push(self.build_normalized_agent(NormalizedAgentInput {
+                catalog,
+                now_unix_ms,
+                key,
+                location: (term.workspace_id, term.tab_id, term.key.pane_id),
+                raw_provider_id: &provider_id,
+                badge,
+                pending_requests,
+                terminal_available: true,
+                session_title: live_terminal_title(term),
+                last_observed_unix_ms: term.program_observed_unix_ms,
+                response_observed_unix_ms: term.response_observed_unix_ms,
+                program_resume: term.program_resume.clone(),
+            }));
+        }
+
+        for (k, ended) in &self.ended_agents {
+            if live_ids.contains(k) {
+                continue;
+            }
+            agents.push(self.build_normalized_agent(NormalizedAgentInput {
+                catalog,
+                now_unix_ms,
+                key: ended.key,
+                location: (ended.workspace_id, ended.tab_id, ended.pane_id),
+                raw_provider_id: &ended.provider_id,
+                badge: AgentBadge::Ended,
+                pending_requests: 0,
+                terminal_available: false,
+                session_title: ended.session_title.clone(),
+                last_observed_unix_ms: ended.last_observed_unix_ms,
+                response_observed_unix_ms: ended.response_observed_unix_ms,
+                program_resume: ended.program_resume.clone(),
+            }));
+        }
 
         agents.sort_by(|a, b| match (a.0, b.0) {
             (Some(ai), Some(bi)) => ai.cmp(&bi),
@@ -668,7 +917,7 @@ impl AgentStateEngine {
                 b.1.total_cmp(&a.1)
                     .then_with(|| b.2.cmp(&a.2))
                     .then_with(|| b.3.cmp(&a.3))
-                    .then_with(|| a.4.key.agent_run_id.cmp(&b.4.key.agent_run_id))
+                    .then_with(|| a.4.key.terminal_id.cmp(&b.4.key.terminal_id))
             }
         });
 
@@ -677,7 +926,12 @@ impl AgentStateEngine {
             .values()
             .filter(|att| !att.acknowledged)
             .map(|att| {
-                let provider_meta = resolve_provider_metadata(catalog, Some(&att.provider_id));
+                let fallback_app = att.app_id.as_deref().or_else(|| {
+                    self.live_providers
+                        .get(&(att.key.host_id, att.key.epoch, att.key.terminal_id))
+                        .map(String::as_str)
+                });
+                let provider_meta = resolve_provider_metadata(catalog, fallback_app);
                 NormalizedAttention {
                     key: att.key.clone(),
                     reason: att.reason,
@@ -720,6 +974,21 @@ impl AgentStateEngine {
     }
 }
 
+fn derive_badge(term: &TerminalInfo) -> (AgentBadge, u32) {
+    match term.program_status.as_ref().map(|status| status.phase) {
+        Some(ProgramPhase::Blocked) => (AgentBadge::NeedsInput, 1),
+        Some(ProgramPhase::Working) => (AgentBadge::Working, 0),
+        Some(ProgramPhase::Error) => (AgentBadge::Error, 0),
+        Some(ProgramPhase::Done | ProgramPhase::Idle | ProgramPhase::Unspecified) | None => {
+            if term.response_pending {
+                (AgentBadge::ResponseObserved, 0)
+            } else {
+                (AgentBadge::Ready, 0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,13 +996,15 @@ mod tests {
 
     #[test]
     fn pin_rejects_nonexistent_and_enforces_cap_and_snapshot_budget() {
+        use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
+
         let mut engine = AgentStateEngine::default();
         let host_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let missing = AgentKey {
             host_id,
             epoch,
-            agent_run_id: Uuid::new_v4(),
+            terminal_id: Uuid::new_v4(),
         };
         assert!(!engine.pin(missing));
 
@@ -746,28 +1017,41 @@ mod tests {
         })];
         let mut keys = Vec::new();
         for i in 0..300 {
-            let run_id = Uuid::new_v4();
+            let tid = Uuid::new_v4();
             let key = AgentKey {
                 host_id,
                 epoch,
-                agent_run_id: run_id,
+                terminal_id: tid,
             };
             keys.push(key);
-            events.push(HubEvent::AgentUpserted(AgentInfo {
-                key,
-                terminal_id: Uuid::new_v4(),
+            events.push(HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id,
+                    epoch,
+                    pane_id: Uuid::new_v4(),
+                },
+                terminal_id: Some(tid),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
-                pane_id: Uuid::new_v4(),
-                provider_id: "claude".into(),
-                badge: AgentBadge::Working,
-                pending_requests: 0,
-                unverified_requests: 0,
-                terminal_available: true,
-                session_title: Some(format!("session-{i}-{}", "x".repeat(512))),
-                last_observed_unix_ms: Some(1000 + i as u64),
-                response_observed_unix_ms: None,
+                pane_title: Some(format!("session-{i}-{}", "x".repeat(512))),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Working,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: "claude".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
                 program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(1000 + i as u64),
+                response_observed_unix_ms: None,
+                response_pending: false,
             }));
         }
         engine.apply_hub_events(&events);
@@ -826,6 +1110,8 @@ mod tests {
 
     #[test]
     fn state_engine_enriches_custom_providers_pins_and_deduplicates_claims() {
+        use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
+
         let dir = tempfile::tempdir().unwrap();
         let entry = ProviderCatalogEntry {
             id: ProviderId::parse("aider").unwrap(),
@@ -848,20 +1134,22 @@ mod tests {
         let mut engine = AgentStateEngine::default();
         let host = Uuid::new_v4();
         let epoch = Uuid::new_v4();
+        let pane_a = Uuid::new_v4();
+        let pane_b = Uuid::new_v4();
         let key_a = AgentKey {
             host_id: host,
             epoch,
-            agent_run_id: Uuid::new_v4(),
+            terminal_id: Uuid::new_v4(),
         };
         let key_b = AgentKey {
             host_id: host,
             epoch,
-            agent_run_id: Uuid::new_v4(),
+            terminal_id: Uuid::new_v4(),
         };
         let att_key = AttentionKey {
             host_id: host,
             epoch,
-            agent_run_id: key_a.agent_run_id,
+            terminal_id: key_a.terminal_id,
             attention_id: "att-1".to_owned(),
         };
 
@@ -873,43 +1161,69 @@ mod tests {
                 sequence: 1,
                 connection: HostConnection::Ready,
             }),
-            HubEvent::AgentUpserted(AgentInfo {
-                key: key_a,
-                terminal_id: Uuid::new_v4(),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: pane_a,
+                },
+                terminal_id: Some(key_a.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
-                pane_id: Uuid::new_v4(),
-                provider_id: "aider".into(),
-                badge: AgentBadge::NeedsInput,
-                pending_requests: 1,
-                unverified_requests: 0,
-                terminal_available: true,
-                session_title: Some("Aider session".into()),
-                last_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
-                response_observed_unix_ms: None,
+                pane_title: Some("Aider session".into()),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Blocked,
+                    wait_kind: ProgramWaitKind::Permission,
+                    progress: None,
+                    app: "aider".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
                 program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
+                response_observed_unix_ms: None,
+                response_pending: false,
             }),
-            HubEvent::AgentUpserted(AgentInfo {
-                key: key_b,
-                terminal_id: Uuid::new_v4(),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: pane_b,
+                },
+                terminal_id: Some(key_b.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
-                pane_id: Uuid::new_v4(),
-                provider_id: "claude".into(),
-                badge: AgentBadge::Working,
-                pending_requests: 0,
-                unverified_requests: 0,
-                terminal_available: true,
-                session_title: Some("Claude session".into()),
-                last_observed_unix_ms: Some(NOW),
-                response_observed_unix_ms: None,
+                pane_title: Some("Claude session".into()),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Working,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: "claude".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
                 program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW),
+                response_observed_unix_ms: None,
+                response_pending: false,
             }),
             HubEvent::AttentionAdded(AttentionInfo {
                 key: att_key.clone(),
                 reason: AttentionReason::Input,
                 created_unix_ms: NOW - 5 * MINUTE_MS,
-                provider_id: "aider".into(),
+                app_id: Some("aider".into()),
                 session_title: Some("Aider session".into()),
                 acknowledged: false,
             }),
@@ -932,7 +1246,7 @@ mod tests {
         let nkey = NotificationKey {
             host_id: host,
             epoch,
-            agent_run_id: key_a.agent_run_id,
+            terminal_id: key_a.terminal_id,
             attention_id: "att-1".to_owned(),
         };
         assert_eq!(
@@ -941,14 +1255,23 @@ mod tests {
         );
         assert!(engine.claim_notifications(vec![nkey]).is_empty());
 
-        // AgentRemoved cleans up agent and pin.
+        // TerminalRemoved moves agent to historical Ended retention.
         assert!(engine.apply_hub_events(&[
             HubEvent::AttentionRemoved { key: att_key },
-            HubEvent::AgentRemoved { key: key_b },
+            HubEvent::TerminalRemoved {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: pane_b,
+                },
+            },
         ]));
         let snap = engine.snapshot(&catalog, NOW);
-        assert_eq!(snap.agents.len(), 1);
-        assert_eq!(snap.agents[0].key, key_a);
+        assert_eq!(snap.agents.len(), 2);
+        let ended_b = snap.agents.iter().find(|a| a.key == key_b).unwrap();
+        assert_eq!(ended_b.badge, AgentBadge::Ended);
+        assert!(!ended_b.terminal_available);
+        assert_eq!(ended_b.availability, NormalizedAvailability::Historical);
         assert!(snap.attention.is_empty());
     }
 
@@ -985,6 +1308,9 @@ mod tests {
                 reported_directory: None,
                 execution_context: Vec::new(),
                 user_vars: Vec::new(),
+                program_observed_unix_ms: None,
+                response_observed_unix_ms: None,
+                response_pending: false,
             }),
             HubEvent::TerminalUpserted(TerminalInfo {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -1008,6 +1334,9 @@ mod tests {
                 reported_directory: None,
                 execution_context: Vec::new(),
                 user_vars: Vec::new(),
+                program_observed_unix_ms: None,
+                response_observed_unix_ms: None,
+                response_pending: false,
             }),
         ]));
 
@@ -1085,6 +1414,9 @@ mod tests {
                 }),
                 execution_context: Vec::new(),
                 user_vars,
+                program_observed_unix_ms: None,
+                response_observed_unix_ms: None,
+                response_pending: false,
             };
 
         assert!(engine.apply_hub_events_with_catalog(

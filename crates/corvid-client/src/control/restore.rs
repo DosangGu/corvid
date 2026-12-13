@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, Attach, PaneRestoreResult, PaneRestoreStatus, RestoreWorkspace,
+    Attach, PaneRestoreResult, PaneRestoreStatus, RestoreWorkspace, SessionRestoreMode,
     ViewSelection, WorkspaceRestored,
 };
 use corvid_protocol::{ATTACH_RECOVERY_CAPABILITY, Frame, ProtocolFault, Session, decode_envelope};
@@ -55,7 +55,7 @@ impl AttachRecovery {
                     .clone()
                     .unwrap_or_else(|| view.workspace_id.clone()),
                 pane_id: attach.pane_id.clone(),
-                mode: AgentRestoreMode::Inspect as i32,
+                mode: SessionRestoreMode::Inspect as i32,
             },
             &reply,
         )?;
@@ -98,7 +98,7 @@ impl InteractiveConnection {
         &mut self,
         mut request: RestoreWorkspace,
     ) -> Result<WorkspaceRestored> {
-        let wait = request.mode != AgentRestoreMode::Inspect as i32;
+        let wait = request.mode != SessionRestoreMode::Inspect as i32;
         timeout(Duration::from_secs(45), async {
             loop {
                 let id = self.send(Body::RestoreWorkspace(request.clone())).await?;
@@ -126,7 +126,7 @@ impl InteractiveConnection {
                     return Ok(result);
                 }
                 // Polling must never launch again if a completed terminal subsequently exits.
-                request.mode = AgentRestoreMode::Inspect as i32;
+                request.mode = SessionRestoreMode::Inspect as i32;
                 crate::transport::time::wait_until(
                     std::time::Instant::now() + Duration::from_millis(100),
                 )

@@ -541,7 +541,8 @@ mod title_tests {
     use uuid::Uuid;
 
     use super::{Destination, Registry, View, new_launch, resolve_switch};
-    use crate::agents::Agents;
+    use crate::programs::attention::TerminalAttentionTracker;
+    use crate::programs::resume::ProgramResumeTracker;
     use crate::sync::metadata::MetadataUpdates;
     use crate::sync::projection;
     use crate::sync::publication::Publication;
@@ -554,7 +555,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -568,8 +569,7 @@ mod title_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,
@@ -624,7 +624,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -638,8 +638,7 @@ mod title_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,
@@ -687,7 +686,7 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            agents: Agents::default(),
+            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
@@ -701,8 +700,7 @@ mod title_tests {
             slots: HashMap::new(),
             retired: Vec::new(),
             restores: HashMap::new(),
-            program_resumes: crate::agents::program_resume::ProgramResumeTracker::default(),
-            epoch: Uuid::new_v4(),
+            program_resumes: ProgramResumeTracker::default(),
         };
         let old = View {
             location: initial,

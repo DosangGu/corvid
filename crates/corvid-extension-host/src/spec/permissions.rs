@@ -13,8 +13,6 @@ pub enum PluginPermission {
     ReadTerminals,
     #[serde(rename = "read.user_vars")]
     ReadUserVars,
-    #[serde(rename = "read.agents")]
-    ReadAgents,
     #[serde(rename = "read.attention")]
     ReadAttention,
     #[serde(rename = "action.focus")]
@@ -60,7 +58,6 @@ impl PluginPermission {
             Self::ReadHosts => "read.hosts",
             Self::ReadTerminals => "read.terminals",
             Self::ReadUserVars => "read.user_vars",
-            Self::ReadAgents => "read.agents",
             Self::ReadAttention => "read.attention",
             Self::ActionFocus => "action.focus",
             Self::ActionAckAttention => "action.ack_attention",
@@ -86,7 +83,6 @@ impl PluginPermission {
             "read.hosts" => Some(Self::ReadHosts),
             "read.terminals" => Some(Self::ReadTerminals),
             "read.user_vars" => Some(Self::ReadUserVars),
-            "read.agents" => Some(Self::ReadAgents),
             "read.attention" => Some(Self::ReadAttention),
             "action.focus" => Some(Self::ActionFocus),
             "action.ack_attention" => Some(Self::ActionAckAttention),

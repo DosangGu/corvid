@@ -46,7 +46,6 @@ pub const LAUNCH_AGENT_ACTION: &str = "launch_agent";
 
 pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadHosts,
-    PluginPermission::ReadAgents,
     PluginPermission::ReadAttention,
     PluginPermission::ReadTerminals,
     PluginPermission::ReadUserVars,
@@ -77,12 +76,7 @@ pub fn run_with_client(
     let mut initial = None;
     for attempt in 0..3 {
         match client.subscribe_hub_events(
-            &[
-                HubTopic::Hosts,
-                HubTopic::Agents,
-                HubTopic::Attention,
-                HubTopic::Terminals,
-            ],
+            &[HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
             true,
         ) {
             Ok(events) => {

@@ -7,11 +7,11 @@ use compio::time::timeout;
 use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AgentRestoreMode, CallService, FocusDesktopTarget, HubAcknowledgeAttention, ListHubAgents,
-    ListHubAttention, ListHubHosts, ListHubTerminals, PluginHttpHeader, PluginHttpRequest,
-    PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
-    PresentPluginLauncher, PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem,
-    RequestSessionRestore, ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse,
+    CallService, FocusDesktopTarget, HubAcknowledgeAttention, ListHubAttention, ListHubHosts,
+    ListHubTerminals, PluginHttpHeader, PluginHttpRequest, PluginLauncherItem, PluginRetired,
+    PluginStorageDelete, PluginStorageGet, PluginStorageSet, PresentPluginLauncher,
+    PublishServiceEvent, RegisterPlugin, RegisterService, RemoveToolbarItem, RequestSessionRestore,
+    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SessionRestoreMode,
     SubscribeHubEvents, SubscribeService, UpsertToolbarItem,
     WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
@@ -27,8 +27,8 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    AgentInfo, AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader,
-    HttpRequest, HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
+    AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
+    HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
     RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
     TerminalInfo, ToolbarItem, WorkspaceDirEntry, WorkspaceGitQueryRequest,
     WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
@@ -287,7 +287,7 @@ impl HostClient {
         Body::FocusDesktopTarget(FocusDesktopTarget {
             host_id: target.host_id.to_string(),
             remote_epoch: target.remote_epoch.to_string(),
-            agent_run_id: target.agent_run_id.map(|u| u.to_string()),
+            terminal_id: target.terminal_id.map(|u| u.to_string()),
             pane_id: target.pane_id.map(|u| u.to_string()),
         })
     }
@@ -548,9 +548,9 @@ impl HostClient {
             workspace_id: request.workspace_id,
             pane_id: request.pane_id,
             mode: match request.mode {
-                RestoreSessionMode::Inspect => AgentRestoreMode::Inspect as i32,
-                RestoreSessionMode::Resume => AgentRestoreMode::Resume as i32,
-                RestoreSessionMode::Retry => AgentRestoreMode::Retry as i32,
+                RestoreSessionMode::Inspect => SessionRestoreMode::Inspect as i32,
+                RestoreSessionMode::Resume => SessionRestoreMode::Resume as i32,
+                RestoreSessionMode::Retry => SessionRestoreMode::Retry as i32,
             },
         })
     }
@@ -796,28 +796,6 @@ impl HostClient {
             .await
     }
 
-    pub fn list_agents(&self, host_id: Option<Uuid>) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_rpc_sync(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-    }
-
-    pub async fn list_agents_async(
-        &self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<AgentInfo>, SdkError> {
-        self.call_rpc_async(
-            Body::ListHubAgents(ListHubAgents {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_agents,
-        )
-        .await
-    }
-
     pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
         self.call_rpc_sync(
             Body::ListHubAttention(ListHubAttention {
@@ -1059,19 +1037,6 @@ pub(crate) fn decode_hub_hosts(body: Body) -> Result<Vec<HostInfo>, SdkError> {
             .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(SdkError::from_anyhow),
         other => Err(unexpected_reply("HubHostList", other)),
-    }
-}
-
-pub(crate) fn decode_hub_agents(body: Body) -> Result<Vec<AgentInfo>, SdkError> {
-    match body {
-        Body::HubAgentList(list) => list
-            .agents
-            .iter()
-            .map(corvid_hub::wire::agent_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubAgentList", other)),
     }
 }
 

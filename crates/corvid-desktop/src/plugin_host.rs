@@ -9,7 +9,7 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle,
     PluginSupervisor, ReconcileMode, reconcile_registry_update, run_reconcile_loop,
 };
-use corvid_hub::{HubActionHandler, HubAgentKey, HubAttentionKey, HubHandle, HubServer};
+use corvid_hub::{HubActionHandler, HubAttentionKey, HubHandle, HubServer, HubTerminalTarget};
 use gpui::{App, WindowId};
 use uuid::Uuid;
 
@@ -205,7 +205,7 @@ impl DesktopWindows {
                         }
                     }
                     let inflight_guard = InflightGuard(std::sync::Arc::clone(&inflight));
-                    let run = key.agent_run_id;
+                    let terminal = key.terminal_id;
                     let scope = ControllerScope {
                         controller_id: Uuid::new_v4().to_string(),
                         host_id: key.host_id.to_string(),
@@ -219,7 +219,10 @@ impl DesktopWindows {
                                 endpoint.controller(
                                     &scope,
                                     Uuid::new_v4().to_string(),
-                                    ControllerRequest::Acknowledge { run, attention },
+                                    ControllerRequest::Acknowledge {
+                                        terminal,
+                                        attention,
+                                    },
                                 ),
                             )
                             .await;
@@ -417,11 +420,11 @@ impl DesktopWindows {
             ExtensionHostEvent::FocusRequested {
                 host_id,
                 remote_epoch,
-                agent_run_id: Some(run_id),
+                terminal_id: Some(terminal_id),
                 peer_pid,
                 ..
             } => {
-                self.route_plugin_focus(host_id, remote_epoch, run_id, peer_pid, cx);
+                self.route_plugin_focus(host_id, remote_epoch, terminal_id, peer_pid, cx);
             }
             ExtensionHostEvent::LauncherPresented(launcher) => {
                 let target_id = self.0.last_action_window.get();
@@ -442,8 +445,8 @@ impl DesktopWindows {
                 }
             }
             ExtensionHostEvent::SessionRestoreRequested(req) => {
-                let mode = corvid_protocol::wire::AgentRestoreMode::try_from(req.mode)
-                    .unwrap_or(corvid_protocol::wire::AgentRestoreMode::Resume);
+                let mode = corvid_protocol::wire::SessionRestoreMode::try_from(req.mode)
+                    .unwrap_or(corvid_protocol::wire::SessionRestoreMode::Resume);
                 let handles: Vec<_> = self
                     .0
                     .entries
@@ -484,9 +487,12 @@ struct DesktopHubActions {
 }
 
 impl HubActionHandler for DesktopHubActions {
-    fn focus_agent(&self, key: HubAgentKey) -> std::result::Result<(), (String, String)> {
+    fn focus_terminal(
+        &self,
+        target: HubTerminalTarget,
+    ) -> std::result::Result<(), (String, String)> {
         self.focus_tx
-            .try_send((key.host_id, key.epoch, key.agent_run_id))
+            .try_send((target.host_id, target.epoch, target.terminal_id))
             .map_err(|_| ("Busy".to_owned(), "Desktop focus queue is full".to_owned()))
     }
 
@@ -652,40 +658,42 @@ mod tests {
     fn converts_desktop_inventory_into_hub_snapshot() {
         let host_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
-        let run_id = Uuid::new_v4();
         let terminal_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let tab_id = Uuid::new_v4();
         let pane_id = Uuid::new_v4();
+        let attention_id = Uuid::new_v4();
 
         let entities = vec![
             corvid_protocol::wire::SnapshotEntity {
                 body: Some(corvid_protocol::wire::snapshot_entity::Body::Terminal(
                     corvid_protocol::wire::TerminalState {
                         terminal_id: terminal_id.to_string(),
+                        location: Some(corvid_protocol::wire::ViewSelection {
+                            workspace_id: workspace_id.to_string(),
+                            tab_id: tab_id.to_string(),
+                            pane_id: pane_id.to_string(),
+                        }),
+                        program_status: Some(corvid_protocol::wire::ProgramStatus {
+                            phase: corvid_protocol::wire::ProgramPhase::Blocked as i32,
+                            app: "aider".into(),
+                            osc_7501: true,
+                            ..Default::default()
+                        }),
+                        program_observed_unix_ms: Some(1_000),
                         ..Default::default()
                     },
                 )),
             },
             corvid_protocol::wire::SnapshotEntity {
-                body: Some(corvid_protocol::wire::snapshot_entity::Body::Agent(
-                    Box::new(corvid_protocol::wire::AgentState {
-                        summary: Some(corvid_protocol::wire::AgentInfo {
-                            agent_run_id: run_id.to_string(),
-                            terminal_id: terminal_id.to_string(),
-                            provider_id: Some("aider".into()),
-                            badge: corvid_protocol::wire::AgentBadge::NeedsInput as i32,
-                            pending_requests: 1,
-                            terminal_available: true,
-                            location: Some(corvid_protocol::wire::ViewSelection {
-                                workspace_id: workspace_id.to_string(),
-                                tab_id: tab_id.to_string(),
-                                pane_id: pane_id.to_string(),
-                            }),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
+                body: Some(corvid_protocol::wire::snapshot_entity::Body::Attention(
+                    corvid_protocol::wire::AttentionState {
+                        terminal_id: terminal_id.to_string(),
+                        attention_id: attention_id.to_string(),
+                        reason: corvid_protocol::wire::AttentionReason::Input as i32,
+                        created_unix_ms: 1_000,
+                        acknowledged_unix_ms: None,
+                    },
                 )),
             },
         ];
@@ -693,9 +701,19 @@ mod tests {
         let snapshot =
             corvid_hub::extract_host_snapshot_from_entities(host_id, epoch, 0, &entities).unwrap();
         assert_eq!(snapshot.epoch, epoch);
-        assert_eq!(snapshot.agents.len(), 1);
-        let record = snapshot.agents.values().next().unwrap();
-        assert_eq!(record.provider_id.as_deref(), Some("aider"));
-        assert_eq!(record.pending_requests, 1);
+        assert_eq!(snapshot.terminals.len(), 1);
+        let terminal = snapshot.terminals.values().next().unwrap();
+        assert_eq!(
+            terminal
+                .program_status
+                .as_ref()
+                .map(|status| status.app.as_str()),
+            Some("aider")
+        );
+        assert_eq!(terminal.program_observed_unix_ms, Some(1_000));
+        assert_eq!(snapshot.attention.len(), 1);
+        let attention = snapshot.attention.values().next().unwrap();
+        assert_eq!(attention.app_id.as_deref(), Some("aider"));
+        assert!(!attention.acknowledged);
     }
 }

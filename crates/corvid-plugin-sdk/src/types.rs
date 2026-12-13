@@ -25,34 +25,6 @@ impl From<corvid_hub::HostConnectionState> for HostConnection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentBadge {
-    Unknown,
-    Ended,
-    NeedsInput,
-    Working,
-    Ready,
-    ResponseObserved,
-    Interrupted,
-    Error,
-}
-
-impl AgentBadge {
-    pub(crate) fn from_wire_i32(value: i32) -> Self {
-        match value {
-            2 => Self::Ended,
-            3 => Self::NeedsInput,
-            4 => Self::Working,
-            5 => Self::Ready,
-            6 => Self::ResponseObserved,
-            7 => Self::Interrupted,
-            8 => Self::Error,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum AttentionReason {
     Unknown,
     Input,
@@ -75,7 +47,6 @@ impl AttentionReason {
 #[serde(rename_all = "snake_case")]
 pub enum HubTopic {
     Hosts,
-    Agents,
     Attention,
     Terminals,
 }
@@ -84,7 +55,6 @@ impl From<HubTopic> for corvid_protocol::wire::HubTopic {
     fn from(topic: HubTopic) -> Self {
         match topic {
             HubTopic::Hosts => Self::Hosts,
-            HubTopic::Agents => Self::Agents,
             HubTopic::Attention => Self::Attention,
             HubTopic::Terminals => Self::Terminals,
         }
@@ -268,6 +238,33 @@ impl From<TerminalKey> for corvid_hub::HubTerminalKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalTarget {
+    pub host_id: Uuid,
+    pub epoch: Uuid,
+    pub terminal_id: Uuid,
+}
+
+impl From<corvid_hub::HubTerminalTarget> for TerminalTarget {
+    fn from(value: corvid_hub::HubTerminalTarget) -> Self {
+        Self {
+            host_id: value.host_id,
+            epoch: value.epoch,
+            terminal_id: value.terminal_id,
+        }
+    }
+}
+
+impl From<TerminalTarget> for corvid_hub::HubTerminalTarget {
+    fn from(value: TerminalTarget) -> Self {
+        Self {
+            host_id: value.host_id,
+            epoch: value.epoch,
+            terminal_id: value.terminal_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalInfo {
     pub key: TerminalKey,
@@ -288,6 +285,12 @@ pub struct TerminalInfo {
     pub execution_context: Vec<ExecutionContextEntrySummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_vars: Vec<UserVarSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_observed_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_observed_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub response_pending: bool,
 }
 
 impl From<corvid_hub::HubTerminalRecord> for TerminalInfo {
@@ -307,6 +310,9 @@ impl From<corvid_hub::HubTerminalRecord> for TerminalInfo {
                 .map(|ctx| ctx.entries.into_iter().map(Into::into).collect())
                 .unwrap_or_default(),
             user_vars: value.user_vars.into_iter().map(Into::into).collect(),
+            program_observed_unix_ms: value.program_observed_unix_ms,
+            response_observed_unix_ms: value.response_observed_unix_ms,
+            response_pending: value.response_pending,
         }
     }
 }
@@ -332,84 +338,11 @@ impl From<corvid_hub::HostRecord> for HostInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AgentKey {
-    pub host_id: Uuid,
-    pub epoch: Uuid,
-    pub agent_run_id: Uuid,
-}
-
-impl From<corvid_hub::HubAgentKey> for AgentKey {
-    fn from(value: corvid_hub::HubAgentKey) -> Self {
-        Self {
-            host_id: value.host_id,
-            epoch: value.epoch,
-            agent_run_id: value.agent_run_id,
-        }
-    }
-}
-
-impl From<AgentKey> for corvid_hub::HubAgentKey {
-    fn from(value: AgentKey) -> Self {
-        Self {
-            host_id: value.host_id,
-            epoch: value.epoch,
-            agent_run_id: value.agent_run_id,
-        }
-    }
-}
-
-fn normalize_provider_id(provider_id: Option<String>) -> String {
-    provider_id
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| "terminal".to_owned())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentInfo {
-    pub key: AgentKey,
-    pub terminal_id: Uuid,
-    pub workspace_id: Uuid,
-    pub tab_id: Uuid,
-    pub pane_id: Uuid,
-    pub provider_id: String,
-    pub badge: AgentBadge,
-    pub pending_requests: u32,
-    pub unverified_requests: u32,
-    pub terminal_available: bool,
-    pub session_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub program_resume: Option<ProgramResumeSummary>,
-    pub last_observed_unix_ms: Option<u64>,
-    pub response_observed_unix_ms: Option<u64>,
-}
-
-impl From<corvid_hub::HubAgentRecord> for AgentInfo {
-    fn from(value: corvid_hub::HubAgentRecord) -> Self {
-        Self {
-            key: value.key.into(),
-            terminal_id: value.terminal_id,
-            workspace_id: value.workspace_id,
-            tab_id: value.tab_id,
-            pane_id: value.pane_id,
-            provider_id: normalize_provider_id(value.provider_id),
-            badge: AgentBadge::from_wire_i32(value.badge),
-            pending_requests: value.pending_requests,
-            unverified_requests: value.unverified_requests,
-            terminal_available: value.terminal_available,
-            session_title: value.session_title,
-            program_resume: value.program_resume.map(Into::into),
-            last_observed_unix_ms: value.last_observed_unix_ms,
-            response_observed_unix_ms: value.response_observed_unix_ms,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AttentionKey {
     pub host_id: Uuid,
     pub epoch: Uuid,
-    pub agent_run_id: Uuid,
+    pub terminal_id: Uuid,
     pub attention_id: String,
 }
 
@@ -418,7 +351,7 @@ impl From<corvid_hub::HubAttentionKey> for AttentionKey {
         Self {
             host_id: value.host_id,
             epoch: value.epoch,
-            agent_run_id: value.agent_run_id,
+            terminal_id: value.terminal_id,
             attention_id: value.attention_id,
         }
     }
@@ -429,7 +362,7 @@ impl From<AttentionKey> for corvid_hub::HubAttentionKey {
         Self {
             host_id: value.host_id,
             epoch: value.epoch,
-            agent_run_id: value.agent_run_id,
+            terminal_id: value.terminal_id,
             attention_id: value.attention_id,
         }
     }
@@ -440,7 +373,8 @@ pub struct AttentionInfo {
     pub key: AttentionKey,
     pub reason: AttentionReason,
     pub created_unix_ms: u64,
-    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     pub session_title: Option<String>,
     pub acknowledged: bool,
 }
@@ -451,7 +385,7 @@ impl From<corvid_hub::HubAttentionRecord> for AttentionInfo {
             key: value.key.into(),
             reason: AttentionReason::from_wire_i32(value.reason),
             created_unix_ms: value.created_unix_ms,
-            provider_id: normalize_provider_id(value.provider_id),
+            app_id: value.app_id,
             session_title: value.session_title,
             acknowledged: value.acknowledged,
         }
@@ -460,10 +394,9 @@ impl From<corvid_hub::HubAttentionRecord> for AttentionInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum HubEvent {
     HostStateChanged(HostInfo),
-    AgentUpserted(AgentInfo),
-    AgentRemoved { key: AgentKey },
     AttentionAdded(AttentionInfo),
     AttentionRemoved { key: AttentionKey },
     TerminalUpserted(TerminalInfo),
@@ -474,8 +407,6 @@ impl From<corvid_hub::HubEvent> for HubEvent {
     fn from(value: corvid_hub::HubEvent) -> Self {
         match value {
             corvid_hub::HubEvent::HostStateChanged(host) => Self::HostStateChanged(host.into()),
-            corvid_hub::HubEvent::AgentUpserted(agent) => Self::AgentUpserted(agent.into()),
-            corvid_hub::HubEvent::AgentRemoved(key) => Self::AgentRemoved { key: key.into() },
             corvid_hub::HubEvent::AttentionAdded(att) => Self::AttentionAdded(att.into()),
             corvid_hub::HubEvent::AttentionRemoved(key) => {
                 Self::AttentionRemoved { key: key.into() }
@@ -499,7 +430,7 @@ pub struct ToolbarItem {
 pub struct FocusTarget {
     pub host_id: Uuid,
     pub remote_epoch: Uuid,
-    pub agent_run_id: Option<Uuid>,
+    pub terminal_id: Option<Uuid>,
     pub pane_id: Option<Uuid>,
 }
 

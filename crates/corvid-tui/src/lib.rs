@@ -212,17 +212,17 @@ pub fn run() -> ExitCode {
             inspect,
             retry,
         }) => execute(move || async move {
-            use corvid_protocol::wire::{AgentRestoreMode, PaneRestoreStatus, RestoreWorkspace};
+            use corvid_protocol::wire::{PaneRestoreStatus, RestoreWorkspace, SessionRestoreMode};
             let runtime = runtime_path(daemon_runtime)?;
             daemon_bootstrap::ensure_cli(&runtime).await?;
             let endpoint = corvid_client::ControlEndpoint::Local(runtime);
             let mut connection = endpoint.interactive(Vec::new()).await?;
             let mode = if inspect {
-                AgentRestoreMode::Inspect
+                SessionRestoreMode::Inspect
             } else if retry {
-                AgentRestoreMode::Retry
+                SessionRestoreMode::Retry
             } else {
-                AgentRestoreMode::Resume
+                SessionRestoreMode::Resume
             };
             let result = connection
                 .restore_workspace(RestoreWorkspace {

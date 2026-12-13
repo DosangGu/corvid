@@ -5,7 +5,7 @@ use corvid_protocol::ProtocolFault;
 pub struct FocusRunKey {
     pub host_id: String,
     pub remote_epoch: String,
-    pub agent_run_id: String,
+    pub terminal_id: String,
 }
 
 /// Internal Desktop focus request routed from ExtensionHost / Hub to a workspace pane.
