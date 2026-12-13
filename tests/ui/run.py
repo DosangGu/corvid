@@ -96,10 +96,10 @@ def binaries(stack, system, build, assets, root):
         payload = extracted
         deck = extracted / "plugins/agent-deck"
     else:
-        from macos.test_dmg_windows import attach_dmg, run
+        from macos.test_dmg_windows import attach_dmg, detach_dmg
         dmg = unique_asset(assets, "corvid-desktop-*-aarch64-apple-darwin.dmg")
         attach_dmg(dmg, extracted)
-        stack.callback(run, "hdiutil", "detach", extracted)
+        stack.callback(detach_dmg, extracted)
         app = extracted / "Corvid.app/Contents"
         payload = app / "MacOS"
         deck = app / "Helpers/Corvid Agent Deck.app/Contents/MacOS"

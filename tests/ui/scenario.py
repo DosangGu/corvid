@@ -1,9 +1,113 @@
 """Desktop and Deck scenarios driven through native window and keyboard events."""
+from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager
 import os
 import signal
 import subprocess
 import time
+
+
+def _descendant_targets(root_pid):
+    self_pid = os.getpid()
+    self_pgid = os.getpgrp()
+    try:
+        output = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid="],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pids = {root_pid} - {0, self_pid}
+        pgids = {root_pid} - {0, self_pgid}
+        return pids, pgids
+
+    if output.returncode != 0:
+        pids = {root_pid} - {0, self_pid}
+        pgids = {root_pid} - {0, self_pgid}
+        return pids, pgids
+
+    children_by_ppid = defaultdict(list)
+    pgid_by_pid = {}
+    for line in output.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        children_by_ppid[ppid].append(pid)
+        pgid_by_pid[pid] = pgid
+
+    pids = set()
+    pgids = {root_pid}
+    queue = deque([root_pid])
+    while queue:
+        current = queue.popleft()
+        if current in pids:
+            continue
+        pids.add(current)
+        if (pgid := pgid_by_pid.get(current)) is not None:
+            pgids.add(pgid)
+        queue.extend(children_by_ppid.get(current, ()))
+
+    pids.discard(0)
+    pids.discard(self_pid)
+    pgids.discard(0)
+    pgids.discard(self_pgid)
+    return pids, pgids
+
+
+def _signal_targets(pids, pgids, sig):
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _targets_alive(pids, pgids):
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    return False
+
+
+def terminate_process_tree(root_pid, *, process=None, timeout=10.0):
+    if os.name == "nt":
+        return
+    pids, pgids = _descendant_targets(root_pid)
+    _signal_targets(pids, pgids, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    if process is not None and process.poll() is None:
+        try:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _signal_targets(pids, pgids, signal.SIGKILL)
+            process.kill()
+            process.wait(timeout=10)
+    while _targets_alive(pids, pgids) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _targets_alive(pids, pgids):
+        _signal_targets(pids, pgids, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 5.0
+        while _targets_alive(pids, pgids) and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
 
 
 def wait_for(description, probe, process, timeout=25):
@@ -26,28 +130,18 @@ def running(command, env, root, log, *, children=False):
     try:
         yield process
     finally:
-        if process.poll() is None:
+        if children and os.name != "nt":
+            terminate_process_tree(process.pid, process=process, timeout=10.0)
+        elif process.poll() is None:
             if children and os.name == "nt":
                 subprocess.run(["taskkill.exe", "/t", "/f", "/pid", str(process.pid)],
                                capture_output=True, timeout=10)
             if process.poll() is None:
-                if children and os.name != "nt":
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    process.terminate()
+                process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                if children and os.name != "nt":
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    process.kill()
+                process.kill()
                 process.wait(timeout=10)
 
 
@@ -143,6 +237,8 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                     verify_paste(ui, app, window, root, cli=cli, env=env)
                 elif case == "deck-focus":
                     deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
+                    if os.name != "nt":
+                        processes.callback(terminate_process_tree, deck_pid)
                     verify_focus(ui, app, window, deck_pid, root,
                                  cli=cli, env=env, names=names)
                     with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
@@ -151,6 +247,8 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                 elif case == "deck-window":
                     shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
                     window = open_deck_from_desktop(ui, app, window)
+                    if os.name != "nt":
+                        processes.callback(terminate_process_tree, int(window[0]))
                     if os.name == "nt":
                         assert ui.agent_deck_shortcuts() == shortcuts
             except Exception:
