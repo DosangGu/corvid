@@ -792,7 +792,9 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             old_terminal = wait_for_terminal()
             command(window, "New workspace")
             time.sleep(0.8)
-            subprocess.run(["xdotool", "type", "--clearmodifiers", "--", "project"], check=True, timeout=10)
+            key(window, "shift+Tab")
+            time.sleep(0.2)
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--", "/project"], check=True, timeout=10)
             time.sleep(0.5)
             key(window, "Tab")
             # The directory lookup must finish before submitting the draft.

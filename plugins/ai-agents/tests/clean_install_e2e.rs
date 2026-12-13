@@ -652,8 +652,9 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
 
     // Boot 2: fresh ExtensionServer + corvid-ai-agents reading the same storage_dir.
     {
+        let ext_dir_2 = dir.path().join("ext-2");
         let (ext_server, ext_handle, ext_events) = ExtensionServer::new_with_storage_dir(
-            &ext_dir,
+            &ext_dir_2,
             &storage_dir,
             registry.clone(),
             Uuid::new_v4(),
@@ -674,7 +675,7 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         supervisor.set_extension_handle(ext_handle.clone());
         assert!(
             supervisor
-                .spawn_background_services(&registry, &ext_dir)
+                .spawn_background_services(&registry, &ext_dir_2)
                 .is_empty()
         );
 
@@ -691,7 +692,7 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
 
         ext_handle.set_require_auth_token(false);
         let (consumer, _events) = HostClient::connect(
-            &ext_dir,
+            &ext_dir_2,
             "community.sessions-consumer",
             "0.1.0",
             &[PluginPermission::ServiceConsume],
