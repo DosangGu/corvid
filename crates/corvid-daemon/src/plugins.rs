@@ -1019,7 +1019,6 @@ mod tests {
                                         id: "tool".into(),
                                         label: "Custom Tool".into(),
                                         detail: Some("custom-tool --flag".into()),
-                                        provider_id: String::new(),
                                         argv: vec!["custom-tool".into(), "--flag".into()],
                                     }],
                                 }),

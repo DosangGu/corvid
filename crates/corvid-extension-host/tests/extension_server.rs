@@ -189,7 +189,7 @@ async fn extension_server_grants_permissions_updates_toolbar_and_dispatches_acti
 
     // Server -> plugin InvokePluginAction.
     handle
-        .invoke_action("corvid.agent-deck", "open_surface".into())
+        .invoke_or_queue_action("corvid.agent-deck", "open_surface".into())
         .unwrap();
     let pushed = reader.next_envelope().await.unwrap().unwrap();
     assert!(matches!(
@@ -776,7 +776,6 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
                     id: "claude".into(),
                     label: "Claude Code".into(),
                     detail: Some("claude".into()),
-                    provider_id: "claude".into(),
                     argv: vec!["claude".into()],
                 }],
             }),
@@ -791,7 +790,7 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
         events.recv().await.unwrap(),
         ExtensionHostEvent::LauncherPresented(l)
             if l.items.len() == 1
-                && l.items[0].provider_id == "claude"
+                && l.items[0].id == "claude"
                 && l.items[0].argv == vec!["claude".to_owned()]
     ));
 
@@ -808,7 +807,6 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
                     id: "shell".into(),
                     label: "Shell".into(),
                     detail: Some("bash -c id".into()),
-                    provider_id: String::new(),
                     argv: vec!["bash".into(), "-c".into(), "id".into()],
                 }],
             }),
@@ -820,7 +818,7 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
         Some(Body::Error(_))
     ));
 
-    // Invalid provider_id must be rejected.
+    // Empty argv must be rejected.
     writer
         .envelope(&session.envelope(
             Some("launch-bad".into()),
@@ -833,7 +831,6 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
                     id: "bad".into(),
                     label: "Bad".into(),
                     detail: None,
-                    provider_id: "Bad/Id".into(),
                     argv: Vec::new(),
                 }],
             }),
@@ -1761,7 +1758,6 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
                         program: "claude".into(),
                         cwd: Some("/work/repo".into()),
                         reported_unix_secs: 1_700_000_000,
-                        provider_id: Some("claude".into()),
                         arg_count: 2,
                         osc_7577: true,
                     }),

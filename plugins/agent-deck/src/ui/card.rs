@@ -402,7 +402,7 @@ impl RunDetails {
         let resolved_provider = deck
             .session
             .ai_agents
-            .provider_display_name(run.provider_id.as_deref(), run.provider);
+            .provider_display_name(run.provider_id.as_deref());
         Some(
             deck.colors
                 .describe(run, false, resolved_provider.as_deref())

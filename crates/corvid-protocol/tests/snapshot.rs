@@ -6,10 +6,10 @@ use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentInfo, AgentLifecycle, AgentProcessState,
-    AgentProvider, AgentState, ClientKeymap, ClientState, Envelope, EvidenceConfidence,
-    EvidenceSource, EvidenceState, HistoricalRun, LayoutNodeState, PaneWriterView, SnapshotBegin,
-    SnapshotChunk, SnapshotDelta, SnapshotEnd, SnapshotEntity, TabState, TerminalState,
-    TuiInputMode, ViewSelection, Viewport, WatchReady, WorkspaceState,
+    AgentState, ClientKeymap, ClientState, Envelope, EvidenceConfidence, EvidenceSource,
+    EvidenceState, HistoricalRun, LayoutNodeState, PaneWriterView, SnapshotBegin, SnapshotChunk,
+    SnapshotDelta, SnapshotEnd, SnapshotEntity, TabState, TerminalState, TuiInputMode,
+    ViewSelection, Viewport, WatchReady, WorkspaceState,
 };
 use corvid_protocol::{PeerRole, Session, accept_hello, decode_envelope, hello};
 use prost::Message;
@@ -96,7 +96,6 @@ fn live_agent() -> AgentState {
             agent_run_id: "run".into(),
             terminal_id: "terminal".into(),
             location: Some(location()),
-            provider: AgentProvider::Claude as i32,
             process: AgentProcessState::Running as i32,
             badge: AgentBadge::Ready as i32,
             collection: AgentCollection::Healthy as i32,
@@ -166,7 +165,6 @@ fn historical_run() -> HistoricalRun {
         agent_run_id: "old-run".into(),
         terminal_id: "old-terminal".into(),
         last_location: Some(location()),
-        provider: AgentProvider::Claude as i32,
         last_lifecycle: AgentLifecycle::Live as i32,
         last_process: AgentProcessState::Running as i32,
         last_activity: AgentActivity::Working as i32,
@@ -414,7 +412,6 @@ fn validates_extensible_provider_id_on_terminal_agent_and_rejects_invalid_ids() 
 
     let mut valid = live_agent();
     let valid_summary = valid.summary.as_mut().unwrap();
-    valid_summary.provider = AgentProvider::Terminal as i32;
     valid_summary.provider_id = Some("aider".into());
     assert!(
         cache
@@ -433,7 +430,6 @@ fn validates_extensible_provider_id_on_terminal_agent_and_rejects_invalid_ids() 
 
     let mut invalid = live_agent();
     let invalid_summary = invalid.summary.as_mut().unwrap();
-    invalid_summary.provider = AgentProvider::Terminal as i32;
     invalid_summary.provider_id = Some("Bad/Provider".into());
     let fault = cache
         .apply(event(

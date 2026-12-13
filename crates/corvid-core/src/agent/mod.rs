@@ -10,42 +10,15 @@ struct Correlation {
     response_for_prompt: bool,
 }
 
-/// Extensible provider identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderId(String);
-
-impl ProviderId {
-    pub const TERMINAL: &'static str = "terminal";
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        let normalized = raw.trim().to_ascii_lowercase();
-        Self::is_valid(&normalized).then_some(Self(normalized))
-    }
-
-    pub fn is_valid(raw: &str) -> bool {
-        !raw.is_empty()
-            && raw.len() <= 64
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for ProviderId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
+/// Normalizes and validates an application identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
+pub fn normalize_app_id(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    (!normalized.is_empty()
+        && normalized.len() <= 64
+        && normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+    .then_some(normalized)
 }
 
 /// Validates a provider session identifier for safe storage and shell-free CLI resume.
@@ -164,8 +137,8 @@ pub enum Badge {
 pub struct RunIdentity {
     pub id: Uuid,
     pub terminal_id: Uuid,
-    #[serde(default)]
-    pub provider_id: Option<ProviderId>,
+    #[serde(default, alias = "provider_id")]
+    pub app_id: Option<String>,
     pub provider_session: Option<String>,
 }
 
@@ -349,22 +322,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_id_parse_and_validation() {
+    fn normalize_app_id_validation() {
         assert_eq!(
-            ProviderId::parse("  Aider-CLI_2 ")
-                .as_ref()
-                .map(ProviderId::as_str),
+            normalize_app_id("  Aider-CLI_2 ").as_deref(),
             Some("aider-cli_2")
         );
-        assert!(ProviderId::is_valid("aider-cli_2"));
-        assert!(!ProviderId::is_valid("Aider"));
-        assert!(!ProviderId::is_valid(""));
-        assert!(!ProviderId::is_valid("a\nb"));
-        assert!(!ProviderId::is_valid("a.b"));
-        assert!(!ProviderId::is_valid(&"a".repeat(65)));
-        assert!(ProviderId::is_valid(&"a".repeat(64)));
-        assert!(ProviderId::parse("").is_none());
-        assert!(ProviderId::parse("bad/id").is_none());
-        assert!(ProviderId::parse(&"x".repeat(65)).is_none());
+        assert!(normalize_app_id("aider-cli_2").is_some());
+        assert!(normalize_app_id("").is_none());
+        assert!(normalize_app_id("a\nb").is_none());
+        assert!(normalize_app_id("a.b").is_none());
+        assert!(normalize_app_id("bad/id").is_none());
+        assert!(normalize_app_id(&"a".repeat(64)).is_some());
+        assert!(normalize_app_id(&"x".repeat(65)).is_none());
     }
 }

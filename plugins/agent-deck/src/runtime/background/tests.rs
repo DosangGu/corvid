@@ -233,7 +233,7 @@ async fn notification_clicks_route_through_extension_host_and_record_disconnecte
     );
 
     // Retire the plugin session so the next activation records the disconnected error.
-    ext_handle.retire_plugin("corvid.agent-deck", None)?;
+    ext_handle.retire_plugin("corvid.agent-deck")?;
     timeout(COMMAND_TIMEOUT, async {
         while !signal.quitting() {
             sleep(Duration::from_millis(10)).await;

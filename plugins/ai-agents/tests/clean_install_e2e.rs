@@ -149,7 +149,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
                     pane_id: Uuid::new_v4(),
-                    provider: 1,
                     provider_id: Some("claude".to_owned()),
                     badge: 3,
                     pending_requests: 1,
@@ -178,7 +177,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     },
                     reason: 1,
                     created_unix_ms: 1_000_000,
-                    provider: 1,
                     provider_id: Some("claude".to_owned()),
                     session_title: Some("Claude Code".to_owned()),
                     acknowledged: false,
@@ -198,7 +196,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                         program: "claude".to_owned(),
                         cwd: Some("/work/repo".to_owned()),
                         reported_unix_secs: 1_700_000_000,
-                        provider_id: Some("claude".to_owned()),
                         arg_count: 2,
                         osc_7577: true,
                     }),
@@ -289,7 +286,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     // 2. Verify Ctrl+] a (launch_agent) emits LauncherPresented with builtin providers.
     ext_handle
-        .invoke_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
+        .invoke_or_queue_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
         .unwrap();
     let launcher = loop {
         assert!(
@@ -301,11 +298,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         }
     };
     assert_eq!(launcher.leader_key.as_deref(), Some("a"));
-    let ids: Vec<&str> = launcher
-        .items
-        .iter()
-        .map(|item| item.provider_id.as_str())
-        .collect();
+    let ids: Vec<&str> = launcher.items.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, vec!["claude", "codex", "antigravity"]);
     let argvs: Vec<&[String]> = launcher
         .items
@@ -344,7 +337,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
                     pane_id: Uuid::new_v4(),
-                    provider: 2,
                     provider_id: Some("codex".to_owned()),
                     badge: 4,
                     pending_requests: 0,
@@ -381,8 +373,8 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
 
     // Clean shutdown.
     let _ = hub_handle;
-    let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-    supervisor.stop_plugin("corvid.ai-agents");
+    let _ = ext_handle.retire_plugin("corvid.ai-agents");
+    supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
     drop(supervisor);
     drop(consumer);
     drop(ext_stop_tx);
@@ -619,8 +611,8 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                 .any(|s| s.pane_id == pane_user_var && s.session_id == "ses_e2e_codex")
         );
 
-        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-        supervisor.stop_plugin("corvid.ai-agents");
+        let _ = ext_handle.retire_plugin("corvid.ai-agents");
+        supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
         drop(supervisor);
         drop(consumer);
         drop(ext_stop_tx);
@@ -736,8 +728,8 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].pane_id, pane_user_var);
 
-        let _ = ext_handle.retire_plugin("corvid.ai-agents", None);
-        supervisor.stop_plugin("corvid.ai-agents");
+        let _ = ext_handle.retire_plugin("corvid.ai-agents");
+        supervisor.stop_plugin_graceful("corvid.ai-agents", std::time::Duration::from_millis(200));
         drop(supervisor);
         drop(consumer);
         drop(ext_stop_tx);

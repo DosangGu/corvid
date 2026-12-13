@@ -292,20 +292,6 @@ impl ExtensionRegistry {
             .collect()
     }
 
-    pub fn provider_for_service(&self, service_id: &str) -> Option<&str> {
-        self.plugins
-            .iter()
-            .find(|plugin| {
-                self.is_enabled(&plugin.manifest.id)
-                    && plugin
-                        .manifest
-                        .permissions
-                        .contains(&PluginPermission::ServiceProvide)
-                    && plugin.manifest.provides.contains(service_id)
-            })
-            .map(|plugin| plugin.manifest.id.as_str())
-    }
-
     pub fn can_provide_service(&self, plugin_id: &str, service_id: &str) -> bool {
         self.has_permission(plugin_id, PluginPermission::ServiceProvide)
             && self
@@ -322,20 +308,6 @@ impl ExtensionRegistry {
                 .iter()
                 .find(|plugin| plugin.manifest.id == plugin_id)
                 .is_some_and(|plugin| plugin.manifest.requires.contains(service_id))
-    }
-
-    pub fn enabled_dependents_of(&self, target_plugin_id: &str) -> Vec<(String, Vec<String>)> {
-        crate::installer::enabled_dependents_from(
-            self.plugins.iter().map(|p| {
-                (
-                    p.manifest.id.as_str(),
-                    self.is_enabled(&p.manifest.id),
-                    &p.manifest.provides,
-                    &p.manifest.requires,
-                )
-            }),
-            target_plugin_id,
-        )
     }
 
     pub fn startup_order_for_scope(&self, scope: Option<PluginScope>) -> DependencyPlan {
@@ -880,7 +852,15 @@ mod tests {
             id == "corvid.f-cycle-2" && r.contains("cyclic service dependency")
         }));
         assert_eq!(
-            reg.enabled_dependents_of("corvid.b-provider"),
+            crate::installer::enabled_dependents_from(
+                reg.plugins().iter().map(|p| (
+                    p.manifest.id.as_str(),
+                    reg.is_enabled(&p.manifest.id),
+                    &p.manifest.provides,
+                    &p.manifest.requires,
+                )),
+                "corvid.b-provider",
+            ),
             vec![(
                 "corvid.a-consumer".to_owned(),
                 vec!["ai.agents.v1".to_owned()]

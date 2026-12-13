@@ -778,14 +778,12 @@ mod tests {
                 label: "Claude Code".into(),
                 detail: Some("claude".into()),
                 argv: vec!["claude".into()],
-                provider_id: "claude".into(),
             },
             PluginLauncherItemState {
                 id: "aider".into(),
                 label: "Aider".into(),
                 detail: Some("aider --yes".into()),
                 argv: vec!["aider".into(), "--yes".into()],
-                provider_id: String::new(),
             },
         ];
 

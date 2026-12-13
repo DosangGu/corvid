@@ -15,8 +15,8 @@ use crate::manifest::{
 use crate::permissions::PluginPermission;
 
 pub use crate::env::{
-    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR,
-    ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
+    ENV_EXTENSION_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR, ENV_PLUGIN_ID,
+    ENV_PLUGIN_VERSION,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +56,6 @@ pub(super) fn build_sandbox_policy(
     plugin_data_dir: PathBuf,
     env: Vec<(String, String)>,
 ) -> SandboxPolicy {
-    let extra_rw_dirs = Vec::new();
     let mut extra_ro_dirs =
         config_subdir_extra_ro_dirs(&plugin.manifest.sandbox.read_config_subdirs);
     if let Some(app_bundle) = macos_app_bundle_dir(executable)
@@ -88,7 +87,6 @@ pub(super) fn build_sandbox_policy(
         runtime_dir: extension_runtime_dir.to_path_buf(),
         plugin_data_dir,
         extra_ro_dirs,
-        extra_rw_dirs,
         env,
     }
 }

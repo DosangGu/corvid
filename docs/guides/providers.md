@@ -36,9 +36,9 @@ ESC ] 7501 ; state=<state>[:kind=<wait_kind>][:app=<name>] BEL
   Observed** (`AttentionReason::Response`).
 - `state=error` → **Error** (`AttentionReason::Error`).
 - `state=idle` → **Idle** (`AgentProcessState::WaitingForInput`).
-- `app=<name>` → Maps known agent names (`claude`, `codex`, `antigravity`/`agy`)
-  to their provider identity, and any other name to `AgentProvider::Terminal`
-  with the reported app name shown in Agent Deck / Desktop.
+- `app=<name>` → Preserves normalized agent/program identifiers (e.g., `claude`,
+  `codex`, `antigravity`/`agy`, or custom provider names) as `provider_id`,
+  shown with resolved provider metadata in Agent Deck / Desktop.
 
 ### 2. Progress Fallback: `OSC 9;4`
 

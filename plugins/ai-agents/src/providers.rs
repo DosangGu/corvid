@@ -1,9 +1,47 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use corvid_core::agent::{ProviderId, valid_session_id};
+use corvid_core::agent::valid_session_id;
 use corvid_plugin_sdk::LauncherItem;
 use serde::{Deserialize, Serialize};
+
+/// Extensible provider identifier (`[a-z0-9_-]`, 1..=64 ASCII bytes).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderId(String);
+
+impl ProviderId {
+    pub const TERMINAL: &'static str = "terminal";
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        Self::is_valid(&normalized).then_some(Self(normalized))
+    }
+
+    pub fn is_valid(raw: &str) -> bool {
+        !raw.is_empty()
+            && raw.len() <= 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ProviderId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 
 const MAX_MANIFEST_FILES: usize = 32;
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
@@ -168,7 +206,6 @@ impl ProviderCatalog {
                     label: entry.display_name.clone(),
                     detail,
                     argv,
-                    provider_id: entry.id.as_str().to_owned(),
                 })
             })
             .collect()

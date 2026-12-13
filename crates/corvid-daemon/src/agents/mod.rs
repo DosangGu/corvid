@@ -4,7 +4,6 @@ pub(crate) mod program_resume;
 
 use std::collections::BTreeSet;
 
-use corvid_core::agent::ProviderId;
 use corvid_core::layout::Location;
 use corvid_protocol::wire::{AgentList, ProgramStatus, TerminalNotification};
 use uuid::Uuid;
@@ -18,10 +17,6 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
-    pub(crate) fn provider_id_for_terminal(&self, terminal_id: Uuid) -> Option<ProviderId> {
-        self.osc.provider_id_for_terminal(terminal_id)
-    }
-
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
         self.osc.pending_input_panes().collect()
     }

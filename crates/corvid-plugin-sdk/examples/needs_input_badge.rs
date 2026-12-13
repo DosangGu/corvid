@@ -1,26 +1,31 @@
 use std::collections::HashMap;
 
 use corvid_plugin_sdk::{
-    AgentBadge, HostClient, HubClient, HubEvent, HubTopic, PluginPermission, ToolbarItem,
+    AgentBadge, HostClient, HostEvent, HubEvent, HubTopic, PluginPermission, ToolbarItem,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (host, _events) =
+    let (host, events) =
         HostClient::connect_from_env(&[PluginPermission::ReadAgents, PluginPermission::UiToolbar])?;
-    let hub = HubClient::connect_default("example.needs-input-badge")?;
-    let mut sub = hub.subscribe(&[HubTopic::Agents], true)?;
+    let initial = host.subscribe_hub_events(&[HubTopic::Agents], true)?;
 
     let mut badges: HashMap<corvid_plugin_sdk::AgentKey, AgentBadge> = HashMap::new();
-    for event in sub.initial_events() {
+    for event in &initial {
         apply_event(&mut badges, event);
     }
     publish_count(&host, &badges)?;
 
-    while let Some(batch) = sub.next_batch()? {
-        for event in &batch {
-            apply_event(&mut badges, event);
+    while let Some(host_event) = events.next() {
+        match host_event {
+            HostEvent::HubEvents(batch) => {
+                for event in &batch {
+                    apply_event(&mut badges, event);
+                }
+                publish_count(&host, &badges)?;
+            }
+            HostEvent::Retire => break,
+            _ => {}
         }
-        publish_count(&host, &badges)?;
     }
     Ok(())
 }

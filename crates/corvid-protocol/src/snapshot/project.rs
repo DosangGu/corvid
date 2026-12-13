@@ -47,7 +47,6 @@ pub struct ProjectedAttention {
     pub reason: i32,
     pub created_unix_ms: u64,
     pub acknowledged_unix_ms: Option<u64>,
-    pub provider: i32,
     pub provider_id: Option<String>,
     pub session_title: Option<String>,
 }
@@ -324,7 +323,6 @@ pub fn project_entities<'a>(
                 reason: alert.reason,
                 created_unix_ms: alert.created_unix_ms,
                 acknowledged_unix_ms: alert.acknowledged_unix_ms,
-                provider: agent.summary.provider,
                 provider_id: agent.summary.provider_id.clone(),
                 session_title: agent.session_title.clone(),
             });
@@ -538,7 +536,6 @@ mod tests {
                                     program: "claude".into(),
                                     cwd: Some("/tmp/repo".into()),
                                     reported_unix_secs: 1_795_543_200,
-                                    provider_id: Some("claude".into()),
                                     arg_count: 3,
                                     osc_7577: true,
                                 }),
@@ -566,7 +563,6 @@ mod tests {
                         program: "pi".into(),
                         cwd: Some("/tmp/pi".into()),
                         reported_unix_secs: 1_795_543_210,
-                        provider_id: None,
                         arg_count: 2,
                         osc_7577: true,
                     }),

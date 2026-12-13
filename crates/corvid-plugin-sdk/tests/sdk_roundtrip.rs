@@ -47,7 +47,6 @@ fn sample_agent(host_id: Uuid, epoch: Uuid, run_id: Uuid) -> HubAgentRecord {
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
         pane_id: Uuid::new_v4(),
-        provider: 4,
         provider_id: Some("aider".to_owned()),
         badge: 3, // NEEDS_INPUT
         pending_requests: 1,
@@ -97,7 +96,6 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
         key: att_key.clone(),
         reason: 1,
         created_unix_ms: 2000,
-        provider: 4,
         provider_id: Some("aider".into()),
         session_title: Some("Aider".into()),
         acknowledged: false,
@@ -120,7 +118,6 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
             program: "claude".into(),
             cwd: Some("/work/repo".into()),
             reported_unix_secs: 1_700_000_000,
-            provider_id: Some("claude".into()),
             arg_count: 2,
             osc_7577: true,
         }),
@@ -343,7 +340,7 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     });
 
     handle
-        .invoke_action("community.full", "open_prs".into())
+        .invoke_or_queue_action("community.full", "open_prs".into())
         .unwrap();
     assert_eq!(
         full_events.next(),
@@ -373,13 +370,8 @@ fn host_client_enforces_permissions_and_handles_bidirectional_events() {
     }
     assert!(saw_upsert && saw_focus && saw_remove);
 
-    handle.retire_plugin("community.full", None).unwrap();
-    assert_eq!(
-        full_events.next(),
-        Some(HostEvent::Retire {
-            controller_id: None
-        })
-    );
+    handle.retire_plugin("community.full").unwrap();
+    assert_eq!(full_events.next(), Some(HostEvent::Retire));
 
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();

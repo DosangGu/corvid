@@ -9,8 +9,8 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AgentActivity, AgentBadge, AgentCollection, AgentEndReason, AgentInfo, AgentLifecycle,
-    AgentProcessState, AgentProvider, AttentionReason, HelloResult, LayoutRecovery,
-    PersistenceState, TuiInputMode,
+    AgentProcessState, AttentionReason, HelloResult, LayoutRecovery, PersistenceState,
+    TuiInputMode,
 };
 use uuid::Uuid;
 
@@ -210,7 +210,7 @@ fn print_history(cache: &SynchronizedSnapshot) -> Result<()> {
         "daemon does not expose historical runs"
     );
     for run in cache.snapshot().history() {
-        let provider = AgentProvider::try_from(run.provider)?;
+        let provider = run.provider_id.as_deref().unwrap_or("terminal");
         let lifecycle = AgentLifecycle::try_from(run.last_lifecycle)?;
         let process = AgentProcessState::try_from(run.last_process)?;
         let activity = AgentActivity::try_from(run.last_activity)?;
@@ -219,7 +219,7 @@ fn print_history(cache: &SynchronizedSnapshot) -> Result<()> {
             .as_ref()
             .context("historical evidence is missing")?;
         println!(
-            "{} epoch={} run={} terminal={} provider={provider:?} state=Historical last_lifecycle={lifecycle:?} last_process={process:?} last_activity={activity:?} observed_unix_ms={}",
+            "{} epoch={} run={} terminal={} provider={provider} state=Historical last_lifecycle={lifecycle:?} last_process={process:?} last_activity={activity:?} observed_unix_ms={}",
             cache.session().host_id,
             run.server_epoch,
             run.agent_run_id,
@@ -244,7 +244,7 @@ fn print_history(cache: &SynchronizedSnapshot) -> Result<()> {
 /// routine daemon logging; `session=<provider_session_id>` is included on stdout
 /// for local diagnostics and qualification parsers.
 fn print_agent(agent: AgentInfo) {
-    let provider = AgentProvider::try_from(agent.provider).unwrap_or(AgentProvider::Unspecified);
+    let provider = agent.provider_id.as_deref().unwrap_or("terminal");
     let process =
         AgentProcessState::try_from(agent.process).unwrap_or(AgentProcessState::Unspecified);
     let badge = AgentBadge::try_from(agent.badge).unwrap_or(AgentBadge::Unspecified);
@@ -252,7 +252,7 @@ fn print_agent(agent: AgentInfo) {
         AgentCollection::try_from(agent.collection).unwrap_or(AgentCollection::Unspecified);
     let end = AgentEndReason::try_from(agent.end_reason).unwrap_or(AgentEndReason::Unspecified);
     print!(
-        "{} terminal={} provider={provider:?} process={process:?} badge={badge:?} collection={collection:?} end={end:?} pending={} response={}",
+        "{} terminal={} provider={provider} process={process:?} badge={badge:?} collection={collection:?} end={end:?} pending={} response={}",
         agent.agent_run_id,
         agent.terminal_id,
         agent.pending_requests,

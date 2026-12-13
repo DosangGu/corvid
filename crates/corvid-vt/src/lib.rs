@@ -286,14 +286,6 @@ impl TerminalScreen {
         self.sync_effective_kitty_policy(ctx.as_ref())
     }
 
-    pub fn set_kitty_graphics_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.set_kitty_graphics_policy(if enabled {
-            KittyGraphicsPolicy::remote()
-        } else {
-            KittyGraphicsPolicy::disabled()
-        })
-    }
-
     pub fn set_kitty_graphics_policy(&mut self, policy: KittyGraphicsPolicy) -> Result<()> {
         self.base_kitty_graphics_policy = policy;
         let ctx = self.sgr.execution_context();
@@ -362,18 +354,6 @@ impl TerminalScreen {
 
     pub fn kitty_keyboard_flags(&self) -> u32 {
         self.engine.kitty_keyboard_flags()
-    }
-
-    pub fn backarrow_key_mode(&self) -> bool {
-        self.engine.backarrow_key_mode()
-    }
-
-    pub fn alt_esc_prefix(&self) -> bool {
-        self.engine.alt_esc_prefix()
-    }
-
-    pub fn ignore_keypad_with_numlock(&self) -> bool {
-        self.engine.ignore_keypad_with_numlock()
     }
 
     pub fn focus_events(&self) -> bool {

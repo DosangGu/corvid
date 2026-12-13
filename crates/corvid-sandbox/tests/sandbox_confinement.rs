@@ -162,7 +162,6 @@ fn sandbox_enforces_env_scrub_and_confinement() {
         runtime_dir,
         plugin_data_dir: data_dir.clone(),
         extra_ro_dirs: vec![ro_dir],
-        extra_rw_dirs: Vec::new(),
         env,
     };
 

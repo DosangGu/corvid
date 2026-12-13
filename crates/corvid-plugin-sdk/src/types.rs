@@ -170,8 +170,6 @@ pub struct ProgramResumeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub reported_unix_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
     pub arg_count: u32,
     pub osc_7577: bool,
 }
@@ -182,7 +180,6 @@ impl From<corvid_protocol::wire::ProgramResumeInfo> for ProgramResumeSummary {
             program: value.program,
             cwd: value.cwd,
             reported_unix_secs: value.reported_unix_secs,
-            provider_id: value.provider_id,
             arg_count: value.arg_count,
             osc_7577: value.osc_7577,
         }
@@ -362,16 +359,10 @@ impl From<AgentKey> for corvid_hub::HubAgentKey {
     }
 }
 
-fn normalize_provider_id(provider_id: Option<String>, provider: i32) -> String {
-    if let Some(id) = provider_id.filter(|id| !id.is_empty()) {
-        return id;
-    }
-    match provider {
-        1 => "claude".to_owned(),
-        2 => "codex".to_owned(),
-        3 => "antigravity".to_owned(),
-        _ => "terminal".to_owned(),
-    }
+fn normalize_provider_id(provider_id: Option<String>) -> String {
+    provider_id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "terminal".to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +392,7 @@ impl From<corvid_hub::HubAgentRecord> for AgentInfo {
             workspace_id: value.workspace_id,
             tab_id: value.tab_id,
             pane_id: value.pane_id,
-            provider_id: normalize_provider_id(value.provider_id, value.provider),
+            provider_id: normalize_provider_id(value.provider_id),
             badge: AgentBadge::from_wire_i32(value.badge),
             pending_requests: value.pending_requests,
             unverified_requests: value.unverified_requests,
@@ -460,7 +451,7 @@ impl From<corvid_hub::HubAttentionRecord> for AttentionInfo {
             key: value.key.into(),
             reason: AttentionReason::from_wire_i32(value.reason),
             created_unix_ms: value.created_unix_ms,
-            provider_id: normalize_provider_id(value.provider_id, value.provider),
+            provider_id: normalize_provider_id(value.provider_id),
             session_title: value.session_title,
             acknowledged: value.acknowledged,
         }
@@ -536,8 +527,6 @@ pub struct LauncherItem {
     pub detail: Option<String>,
     #[serde(default)]
     pub argv: Vec<String>,
-    #[serde(default)]
-    pub provider_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,14 +645,7 @@ pub enum HostEvent {
     ActionInvoked {
         action_id: String,
     },
-    OpenSurface {
-        host_id: Option<Uuid>,
-        controller_id: Option<Uuid>,
-        register_desktop: bool,
-    },
-    Retire {
-        controller_id: Option<Uuid>,
-    },
+    Retire,
     ServiceCall(ServiceCall),
     ServiceEvent(ServiceEvent),
     ServiceProviderChanged {

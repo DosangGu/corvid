@@ -242,12 +242,9 @@ fn notice(
         run: id(&run.agent_run_id)?,
         attention: id(&item.attention_id)?,
     };
-    let provider = crate::deck_core::provider::known_display_name_with_id(
-        item.provider_id.as_deref(),
-        item.provider,
-    )
-    .and_then(sanitize_text)
-    .unwrap_or_else(|| "Agent".to_owned());
+    let provider = crate::deck_core::provider::known_display_name(item.provider_id.as_deref())
+        .and_then(sanitize_text)
+        .unwrap_or_else(|| "Agent".to_owned());
     let raw_title = match item.reason {
         AttentionReason::Input => format!("Check the {provider} terminal"),
         AttentionReason::Response => format!("{provider} has a new response"),
@@ -338,7 +335,6 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_protocol::wire::AgentProvider;
 
     fn snapshot() -> (Uuid, DeckAttention) {
         let host = Uuid::new_v4();
@@ -364,7 +360,7 @@ mod tests {
             attention_id: Uuid::new_v4().to_string(),
             created_unix_ms: time,
             reason: AttentionReason::Response,
-            provider: AgentProvider::Claude as i32,
+            provider_id: Some("claude".into()),
             ..Default::default()
         }
     }
@@ -403,7 +399,7 @@ mod tests {
     fn formats_antigravity_notifications() {
         let (host, mut snapshot) = snapshot();
         let mut notice = alert(host, &snapshot, 1000);
-        notice.provider = AgentProvider::Antigravity as i32;
+        notice.provider_id = Some("antigravity".into());
         snapshot.attention.push(notice);
         let mut ledger = Ledger::default();
         ledger
@@ -411,7 +407,7 @@ mod tests {
             .unwrap();
 
         let mut next = alert(host, &snapshot, 2000);
-        next.provider = AgentProvider::Antigravity as i32;
+        next.provider_id = Some("antigravity".into());
         snapshot.attention.push(next);
         let notices = ledger
             .observe_with_host(host, None, &snapshot, 2000)
@@ -549,7 +545,6 @@ mod tests {
     fn resolves_custom_provider_id_and_isolates_invalid_item_in_batch() {
         let (host, mut attention) = snapshot();
         let mut custom = alert(host, &attention, 1000);
-        custom.provider = AgentProvider::Terminal as i32;
         custom.provider_id = Some("aider".into());
 
         let mut malformed = alert(host, &attention, 1001);

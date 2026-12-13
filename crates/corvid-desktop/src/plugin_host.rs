@@ -673,7 +673,6 @@ mod tests {
                         summary: Some(corvid_protocol::wire::AgentInfo {
                             agent_run_id: run_id.to_string(),
                             terminal_id: terminal_id.to_string(),
-                            provider: corvid_protocol::wire::AgentProvider::Terminal as i32,
                             provider_id: Some("aider".into()),
                             badge: corvid_protocol::wire::AgentBadge::NeedsInput as i32,
                             pending_requests: 1,

@@ -367,9 +367,9 @@ storage schema.
 
 ### 8.1 Extensible providers and `corvid-hub` Event Bus
 
-- **Optional provider identifiers**: `AgentInfo` and `HistoricalRun` carry additive optional `provider_id` fields alongside `AgentProvider` wire compatibility.
+- **Provider identifiers**: `AgentInfo` and `HistoricalRun` carry `provider_id` fields (`AgentProvider` removed/reserved).
 - **Hub Event Bus & safe actions (`SocketRole::Hub`, `PeerRole::Hub`, `hub.events.v1`, `hub.actions.v1`)**: `hub.sock` serves `Envelope.body` tags `200..=210` (`SubscribeHubEvents`, `HubEventBatch`, `ListHubHosts`, `ListHubAgents`, `ListHubAttention`, `HubFocusAgent`, `HubAcknowledgeAttention`, `HubActionResult`) plus `Ping`. `PeerRole::Hub` strictly rejects PTY input (`InputChunk`, `Paste*`), terminal `Attach`, and daemon control commands.
-- **Extension Host & plugin surfaces (`PeerRole::Extension`, `extension_host.v1`, `desktop_focus_target.v1`)**: `Envelope.body` tags `240..=249` (`RegisterPlugin`, `PluginRegistered`, `OpenPluginSurface`, `PluginSurfaceOpened`, `RetirePlugin`, `PluginRetired`, `UpsertToolbarItem`, `RemoveToolbarItem`, `InvokePluginAction`, `FocusDesktopTarget`) coordinate out-of-process plugins loaded from `plugin.json` manifests via `corvid-extension-host`. `PeerRole::Extension` strictly allows only ExtensionHost RPCs and `Ping`.
+- **Extension Host & actions (`PeerRole::Extension`, `extension_host.v1`, `desktop_focus_target.v1`)**: `Envelope.body` tags `240..=249` (`RegisterPlugin`, `PluginRegistered`, `RetirePlugin`, `PluginRetired`, `UpsertToolbarItem`, `RemoveToolbarItem`, `InvokePluginAction`, `FocusDesktopTarget`; tags `242..=243` reserved) coordinate out-of-process plugins loaded from `plugin.json` manifests via `corvid-extension-host`. `PeerRole::Extension` strictly allows only ExtensionHost RPCs and `Ping`.
 
 ## 9. Snapshot and watch consistency
 

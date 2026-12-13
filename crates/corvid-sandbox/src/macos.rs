@@ -111,9 +111,6 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     for p in &policy.extra_ro_dirs {
         ro_paths.push(canonical_or_orig(p));
     }
-    for p in &policy.extra_rw_dirs {
-        ro_paths.push(canonical_or_orig(p));
-    }
     for p in ro_paths {
         let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(&p));
     }
@@ -123,10 +120,7 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         &runtime_dir,
         &policy.plugin_data_dir,
         &plugin_data_dir,
-    ]
-    .into_iter()
-    .chain(policy.extra_rw_dirs.iter())
-    {
+    ] {
         for p in [base.clone(), canonical_or_orig(base)] {
             for anc in p.ancestors().skip(1) {
                 if !anc.as_os_str().is_empty() && ancestor_seen.insert(anc.to_path_buf()) {
@@ -150,27 +144,15 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     if let Some(ref temp) = ui_temp_dir {
         let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(temp));
     }
-    for p in &policy.extra_rw_dirs {
-        let p = canonical_or_orig(p);
-        let _ = writeln!(sbpl, "  (subpath \"{}\")", escape_sbpl_string(&p));
-    }
     sbpl.push_str(")\n");
 
-    // Allow local Unix domain socket IPC only to ExtensionHost runtime & explicit RW dirs, deny all IP networking.
+    // Allow local Unix domain socket IPC only to ExtensionHost runtime, deny all IP networking.
     sbpl.push_str("(allow network-outbound\n");
     let _ = writeln!(
         sbpl,
         "  (remote unix-socket (subpath \"{}\"))",
         escape_sbpl_string(&runtime_dir)
     );
-    for p in &policy.extra_rw_dirs {
-        let p = canonical_or_orig(p);
-        let _ = writeln!(
-            sbpl,
-            "  (remote unix-socket (subpath \"{}\"))",
-            escape_sbpl_string(&p)
-        );
-    }
     sbpl.push_str(
         ")\n\
          (deny network-outbound (remote ip))\n\
@@ -263,7 +245,6 @@ mod tests {
             runtime_dir: PathBuf::from("/tmp/runtime"),
             plugin_data_dir: PathBuf::from("/tmp/plugin-data"),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: Vec::new(),
         };
 
@@ -289,7 +270,6 @@ mod tests {
             runtime_dir: PathBuf::from("/tmp/r/ext"),
             plugin_data_dir: PathBuf::from("/tmp/r/plugin-data/corvid.agent-deck"),
             extra_ro_dirs: Vec::new(),
-            extra_rw_dirs: Vec::new(),
             env: Vec::new(),
         };
 

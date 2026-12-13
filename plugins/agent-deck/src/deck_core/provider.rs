@@ -1,5 +1,3 @@
-use corvid_protocol::wire::AgentProvider;
-
 use crate::deck_core::model::DeckRun;
 
 /// Display label for a projected run, preferring an explicit resolved override.
@@ -7,7 +5,7 @@ pub fn run_display_name<'a>(run: &'a DeckRun, resolved_name: Option<&'a str>) ->
     if let Some(name) = resolved_name.map(str::trim).filter(|name| !name.is_empty()) {
         return name;
     }
-    if let Some(name) = known_display_name_with_id(run.provider_id.as_deref(), run.provider) {
+    if let Some(name) = known_display_name(run.provider_id.as_deref()) {
         return name;
     }
     if let Some(app) = run
@@ -29,25 +27,22 @@ pub fn run_display_name<'a>(run: &'a DeckRun, resolved_name: Option<&'a str>) ->
     "Agent"
 }
 
-/// Returns the canonical display name for a known provider wire value.
-pub fn known_display_name(raw: i32) -> Option<&'static str> {
-    match AgentProvider::try_from(raw).ok()? {
-        AgentProvider::Claude => Some("Claude"),
-        AgentProvider::Codex => Some("Codex"),
-        AgentProvider::Antigravity => Some("Antigravity"),
-        AgentProvider::Terminal | AgentProvider::Unspecified => None,
-    }
-}
-
-/// Returns the canonical display name for a known provider wire value, or a
+/// Returns the canonical display name for a known built-in provider ID or a
 /// non-generic extensible `provider_id` (excluding `"terminal"`).
-pub fn known_display_name_with_id(provider_id: Option<&str>, raw: i32) -> Option<&str> {
-    if let Some(name) = known_display_name(raw) {
-        return Some(name);
+pub fn known_display_name(provider_id: Option<&str>) -> Option<&str> {
+    let trimmed = provider_id.map(str::trim).filter(|id| !id.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("terminal") {
+        return None;
     }
-    provider_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && *id != "terminal")
+    if trimmed.eq_ignore_ascii_case("claude") {
+        Some("Claude")
+    } else if trimmed.eq_ignore_ascii_case("codex") {
+        Some("Codex")
+    } else if trimmed.eq_ignore_ascii_case("antigravity") {
+        Some("Antigravity")
+    } else {
+        Some(trimmed)
+    }
 }
 
 #[cfg(test)]
@@ -55,48 +50,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_all_agent_providers_and_unknown_wire_values() {
-        assert_eq!(
-            known_display_name(AgentProvider::Claude as i32),
-            Some("Claude")
-        );
-        assert_eq!(
-            known_display_name(AgentProvider::Codex as i32),
-            Some("Codex")
-        );
-        assert_eq!(
-            known_display_name(AgentProvider::Antigravity as i32),
-            Some("Antigravity")
-        );
-        assert_eq!(known_display_name(AgentProvider::Unspecified as i32), None);
-        assert_eq!(known_display_name(AgentProvider::Terminal as i32), None);
-        assert_eq!(known_display_name(99), None);
-    }
-
-    #[test]
-    fn resolves_extensible_provider_id_when_wire_enum_is_terminal() {
-        assert_eq!(
-            known_display_name_with_id(Some("aider"), AgentProvider::Terminal as i32),
-            Some("aider")
-        );
-        assert_eq!(
-            known_display_name_with_id(Some("terminal"), AgentProvider::Terminal as i32),
-            None
-        );
-        assert_eq!(
-            known_display_name_with_id(None, AgentProvider::Terminal as i32),
-            None
-        );
+    fn maps_all_agent_providers_and_unknown_ids() {
+        assert_eq!(known_display_name(Some("claude")), Some("Claude"));
+        assert_eq!(known_display_name(Some("codex")), Some("Codex"));
+        assert_eq!(known_display_name(Some("antigravity")), Some("Antigravity"));
+        assert_eq!(known_display_name(Some("aider")), Some("aider"));
+        assert_eq!(known_display_name(Some("terminal")), None);
+        assert_eq!(known_display_name(Some("  ")), None);
+        assert_eq!(known_display_name(None), None);
     }
 
     #[test]
     fn run_display_name_follows_precedence_and_ignores_blank_overrides() {
         use corvid_protocol::wire::ProgramStatus;
 
-        let mut run = DeckRun {
-            provider: AgentProvider::Terminal as i32,
-            ..Default::default()
-        };
+        let mut run = DeckRun::default();
         assert_eq!(run_display_name(&run, None), "Agent");
         assert_eq!(run_display_name(&run, Some("   ")), "Agent");
 
@@ -112,7 +80,7 @@ mod tests {
         run.provider_id = Some("aider".into());
         assert_eq!(run_display_name(&run, None), "aider");
 
-        run.provider = AgentProvider::Claude as i32;
+        run.provider_id = Some("claude".into());
         assert_eq!(run_display_name(&run, None), "Claude");
         assert_eq!(
             run_display_name(&run, Some("  Custom Claude  ")),

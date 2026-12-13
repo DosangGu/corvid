@@ -3,15 +3,13 @@ pub mod providers;
 pub mod sessions;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use corvid_core::agent::ProviderId;
 use corvid_plugin_sdk::{
-    HostClient, HostEvent, HostEventReceiver, HubClient, HubTopic, LauncherPresentation,
-    PluginPermission, RestoreSessionMode, RestoreSessionRequest, ServiceCall,
+    HostClient, HostEvent, HostEventReceiver, HubTopic, LauncherPresentation, PluginPermission,
+    ServiceCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +19,7 @@ use crate::intelligence::{
     resolve_provider_metadata, score_run_priority,
 };
 use crate::providers::ProviderCatalog;
+pub use crate::providers::ProviderId;
 
 #[derive(Deserialize)]
 struct ResolveResumeSpecRequest {
@@ -40,15 +39,6 @@ struct PaneTargetRequest {
     pane_id: uuid::Uuid,
 }
 
-#[derive(Deserialize)]
-struct RestoreSessionRpcRequest {
-    workspace_id: String,
-    #[serde(default)]
-    pane_id: Option<String>,
-    #[serde(default)]
-    mode: Option<RestoreSessionMode>,
-}
-
 pub const AI_AGENTS_PLUGIN_ID: &str = "corvid.ai-agents";
 pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
 pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
@@ -63,7 +53,6 @@ pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::StoragePrivate,
     PluginPermission::ServiceProvide,
     PluginPermission::ActionLaunchPane,
-    PluginPermission::ActionRestoreSession,
     PluginPermission::UiCommands,
 ];
 
@@ -71,15 +60,6 @@ pub fn run_with_client(
     client: HostClient,
     events: HostEventReceiver,
     providers_dir: Option<PathBuf>,
-) -> Result<()> {
-    run_with_client_and_hub(client, events, providers_dir, None)
-}
-
-pub fn run_with_client_and_hub(
-    client: HostClient,
-    events: HostEventReceiver,
-    providers_dir: Option<PathBuf>,
-    hub_runtime_dir: Option<PathBuf>,
 ) -> Result<()> {
     let engine = Arc::new(Mutex::new(AgentStateEngine::default()));
     match client.storage_get(sessions::SAVED_SESSIONS_STORAGE_KEY) {
@@ -92,185 +72,37 @@ pub fn run_with_client_and_hub(
             eprintln!("corvid-ai-agents: failed to load persisted saved sessions: {err}");
         }
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut _hub_thread = None;
 
-    if let Some(hub_dir) = hub_runtime_dir {
-        let mut initial_sub = HubClient::connect(&hub_dir, "corvid.ai-agents")
-            .and_then(|hub| {
-                hub.subscribe(
-                    &[
-                        HubTopic::Hosts,
-                        HubTopic::Agents,
-                        HubTopic::Attention,
-                        HubTopic::Terminals,
-                    ],
-                    true,
-                )
-            })
-            .ok();
-        if let Some(sub) = initial_sub.as_ref() {
-            let catalog = load_catalog(providers_dir.as_deref());
-            let dirty = {
-                let mut guard = engine.lock().expect("agent state engine lock");
-                guard.apply_hub_events_with_catalog(
-                    sub.initial_events(),
-                    &catalog,
-                    now_unix_ms() / 1000,
-                );
-                guard.take_saved_sessions_if_dirty()
-            };
-            persist_saved_sessions_if_dirty(&client, dirty);
-        }
-        client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
-        let engine_bg = Arc::clone(&engine);
-        let client_bg = client.clone();
-        let providers_bg = providers_dir.clone();
-        let stop_bg = Arc::clone(&stop);
-        _hub_thread = Some(
-            std::thread::Builder::new()
-                .name("corvid-ai-agents-hub".into())
-                .spawn(move || {
-                    let mut backoff = Duration::from_millis(250);
-                    'reconnect: while !stop_bg.load(Ordering::Acquire) {
-                        let sub_result = if let Some(sub) = initial_sub.take() {
-                            Ok((sub, false))
-                        } else {
-                            HubClient::connect(&hub_dir, "corvid.ai-agents").and_then(|hub| {
-                                hub.subscribe(
-                                    &[
-                                        HubTopic::Hosts,
-                                        HubTopic::Agents,
-                                        HubTopic::Attention,
-                                        HubTopic::Terminals,
-                                    ],
-                                    true,
-                                )
-                                .map(|sub| (sub, true))
-                            })
-                        };
-                        if let Ok((mut sub, reconnected)) = sub_result {
-                            backoff = Duration::from_millis(250);
-                            if reconnected {
-                                let (initial_snapshot, dirty) = {
-                                    let catalog = load_catalog(providers_bg.as_deref());
-                                    let mut guard =
-                                        engine_bg.lock().expect("agent state engine lock");
-                                    guard.reset();
-                                    guard.apply_hub_events_with_catalog(
-                                        sub.initial_events(),
-                                        &catalog,
-                                        now_unix_ms() / 1000,
-                                    );
-                                    let dirty = guard.take_saved_sessions_if_dirty();
-                                    (guard.snapshot(&catalog, now_unix_ms()), dirty)
-                                };
-                                persist_saved_sessions_if_dirty(&client_bg, dirty);
-                                match client_bg.publish_service_event_json(
-                                    AI_AGENTS_SERVICE_ID,
-                                    TOPIC_AGENTS_UPDATED,
-                                    &initial_snapshot,
-                                ) {
-                                    Ok(()) => {}
-                                    Err(
-                                        corvid_plugin_sdk::SdkError::Closed
-                                        | corvid_plugin_sdk::SdkError::Connection(_),
-                                    ) => {
-                                        break 'reconnect;
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "corvid-ai-agents: transient error publishing initial snapshot: {err}"
-                                        );
-                                    }
-                                }
-                            }
-                            while !stop_bg.load(Ordering::Acquire) {
-                                let Ok(Some(batch)) = sub.next_batch() else {
-                                    break;
-                                };
-                                if stop_bg.load(Ordering::Acquire) {
-                                    break 'reconnect;
-                                }
-                                let (snapshot, dirty) = {
-                                    let catalog = load_catalog(providers_bg.as_deref());
-                                    let mut guard =
-                                        engine_bg.lock().expect("agent state engine lock");
-                                    let changed = guard.apply_hub_events_with_catalog(
-                                        &batch,
-                                        &catalog,
-                                        now_unix_ms() / 1000,
-                                    );
-                                    let dirty = guard.take_saved_sessions_if_dirty();
-                                    let snapshot =
-                                        changed.then(|| guard.snapshot(&catalog, now_unix_ms()));
-                                    (snapshot, dirty)
-                                };
-                                persist_saved_sessions_if_dirty(&client_bg, dirty);
-                                if let Some(snapshot) = snapshot {
-                                    match client_bg.publish_service_event_json(
-                                        AI_AGENTS_SERVICE_ID,
-                                        TOPIC_AGENTS_UPDATED,
-                                        &snapshot,
-                                    ) {
-                                        Ok(()) => {}
-                                        Err(
-                                            corvid_plugin_sdk::SdkError::Closed
-                                            | corvid_plugin_sdk::SdkError::Connection(_),
-                                        ) => {
-                                            break 'reconnect;
-                                        }
-                                        Err(err) => {
-                                            eprintln!(
-                                                "corvid-ai-agents: transient error publishing snapshot: {err}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let mut slept = Duration::ZERO;
-                        while slept < backoff && !stop_bg.load(Ordering::Acquire) {
-                            let step = Duration::from_millis(100).min(backoff - slept);
-                            std::thread::sleep(step);
-                            slept += step;
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(10));
-                    }
-                })?,
-        );
-    } else {
-        client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
-        let mut initial = None;
-        for attempt in 0..3 {
-            match client.subscribe_hub_events(
-                &[
-                    HubTopic::Hosts,
-                    HubTopic::Agents,
-                    HubTopic::Attention,
-                    HubTopic::Terminals,
-                ],
-                true,
-            ) {
-                Ok(events) => {
-                    initial = Some(events);
-                    break;
-                }
-                Err(_) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(_) => break,
+    client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
+    let mut initial = None;
+    for attempt in 0..3 {
+        match client.subscribe_hub_events(
+            &[
+                HubTopic::Hosts,
+                HubTopic::Agents,
+                HubTopic::Attention,
+                HubTopic::Terminals,
+            ],
+            true,
+        ) {
+            Ok(events) => {
+                initial = Some(events);
+                break;
             }
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
         }
-        if let Some(initial) = initial {
-            let catalog = load_catalog(providers_dir.as_deref());
-            let dirty = {
-                let mut guard = engine.lock().expect("agent state engine lock");
-                guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms() / 1000);
-                guard.take_saved_sessions_if_dirty()
-            };
-            persist_saved_sessions_if_dirty(&client, dirty);
-        }
+    }
+    if let Some(initial) = initial {
+        let catalog = load_catalog(providers_dir.as_deref());
+        let dirty = {
+            let mut guard = engine.lock().expect("agent state engine lock");
+            guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms() / 1000);
+            guard.take_saved_sessions_if_dirty()
+        };
+        persist_saved_sessions_if_dirty(&client, dirty);
     }
 
     while let Some(event) = events.next() {
@@ -309,14 +141,11 @@ pub fn run_with_client_and_hub(
                     );
                 }
             }
-            HostEvent::Retire { .. } => break,
-            HostEvent::OpenSurface { .. }
-            | HostEvent::ServiceEvent(_)
-            | HostEvent::ServiceProviderChanged { .. } => {}
+            HostEvent::Retire => break,
+            HostEvent::ServiceEvent(_) | HostEvent::ServiceProviderChanged { .. } => {}
         }
     }
 
-    stop.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -363,11 +192,7 @@ fn handle_service_call(
                     Ok(req) => respond_json(
                         client,
                         &call.call_id,
-                        &resolve_provider_metadata(
-                            catalog,
-                            req.provider_id.as_deref(),
-                            req.wire_provider,
-                        ),
+                        &resolve_provider_metadata(catalog, req.provider_id.as_deref()),
                     ),
                     Err(err) => {
                         client.respond_service_error(
@@ -590,48 +415,6 @@ fn handle_service_call(
                     }
                 }
             }
-            "restore_session" => {
-                if call.caller_plugin_id != AI_AGENTS_PLUGIN_ID {
-                    client.respond_service_error(
-                        &call.call_id,
-                        "PermissionDenied",
-                        "restore_session cannot be delegated over service bus; callers must request action.restore_session directly",
-                    )?;
-                    return Ok(());
-                }
-                match serde_json::from_slice::<RestoreSessionRpcRequest>(&call.payload_json) {
-                    Ok(req) => {
-                        let sdk_req = RestoreSessionRequest {
-                            workspace_id: req.workspace_id,
-                            pane_id: req.pane_id,
-                            mode: req.mode.unwrap_or(RestoreSessionMode::Resume),
-                        };
-                        match client.request_session_restore(sdk_req) {
-                            Ok(()) => respond_json(
-                                client,
-                                &call.call_id,
-                                &serde_json::json!({ "ok": true }),
-                            ),
-                            Err(err) => {
-                                client.respond_service_error(
-                                    &call.call_id,
-                                    "RestoreFailed",
-                                    &err.to_string(),
-                                )?;
-                                Ok(())
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        client.respond_service_error(
-                            &call.call_id,
-                            "InvalidArgument",
-                            &format!("invalid request payload: {err}"),
-                        )?;
-                        Ok(())
-                    }
-                }
-            }
             other => {
                 client.respond_service_error(
                     &call.call_id,
@@ -738,7 +521,7 @@ mod tests {
 
         // Trigger launch_agent action and verify LauncherPresented contains builtin + custom provider.
         handle
-            .invoke_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
+            .invoke_or_queue_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
             .unwrap();
         let launcher = loop {
             if let ExtensionHostEvent::LauncherPresented(launcher) =
@@ -749,11 +532,7 @@ mod tests {
         };
         assert_eq!(launcher.title, "Launch agent");
         assert_eq!(launcher.leader_key.as_deref(), Some("a"));
-        let ids: Vec<&str> = launcher
-            .items
-            .iter()
-            .map(|item| item.provider_id.as_str())
-            .collect();
+        let ids: Vec<&str> = launcher.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, vec!["claude", "codex", "antigravity", "aider"]);
         let argvs: Vec<&[String]> = launcher
             .items
@@ -829,20 +608,7 @@ mod tests {
                 .is_err()
         );
 
-        let restore_ws = uuid::Uuid::new_v4().to_string();
-        let restore_err = consumer
-            .call_service_json::<serde_json::Value, serde_json::Value>(
-                AI_SESSIONS_SERVICE_ID,
-                "restore_session",
-                &serde_json::json!({ "workspace_id": restore_ws }),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            restore_err,
-            corvid_plugin_sdk::SdkError::Protocol { ref code, .. } if code == "PermissionDenied"
-        ));
-
-        handle.retire_plugin("corvid.ai-agents", None).unwrap();
+        handle.retire_plugin("corvid.ai-agents").unwrap();
         plugin_thread.join().unwrap();
         drop(consumer);
         drop(stop_tx);

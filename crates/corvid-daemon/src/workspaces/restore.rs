@@ -526,7 +526,6 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
-    use corvid_core::agent::ProviderId;
     use corvid_core::layout::Layout;
     use corvid_protocol::wire::UserVar;
 
@@ -560,7 +559,6 @@ mod tests {
             cwd_required: true,
             owner_uid: None,
             reported_unix_secs: 1_795_543_200,
-            provider_id: Some(ProviderId::parse("claude").unwrap()),
         };
         let (launch, cwd_required) = prepare_program_resume_launch(&valid).unwrap();
         assert!(cwd_required);
@@ -798,7 +796,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             metadata.observe_program_resume(
@@ -809,7 +806,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             metadata.observe_program_resume(
@@ -820,7 +816,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(my_uid.wrapping_add(1)),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
@@ -1299,7 +1294,6 @@ mod tests {
                     cwd_required: true,
                     owner_uid: Some(nix::unistd::geteuid().as_raw()),
                     reported_unix_secs: 1_795_543_200,
-                    provider_id: None,
                 }),
             );
             assert!(timeout(Duration::from_secs(5), view.wait_saved()).await?);
@@ -1439,7 +1433,6 @@ mod tests {
                 cwd_required: true,
                 owner_uid: Some(nix::unistd::geteuid().as_raw()),
                 reported_unix_secs: 1_795_543_200,
-                provider_id: None,
             }),
         );
 

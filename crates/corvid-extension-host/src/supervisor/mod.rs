@@ -21,8 +21,8 @@ pub use fingerprint::{
     executable_fingerprint, store_fingerprint,
 };
 pub use policy::{
-    ENV_EXTENSION_RUNTIME_DIR, ENV_HUB_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR,
-    ENV_PLUGIN_ID, ENV_PLUGIN_VERSION,
+    ENV_EXTENSION_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR, ENV_PLUGIN_ID,
+    ENV_PLUGIN_VERSION,
 };
 pub use reconcile::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, ReconcileMode,
@@ -301,10 +301,6 @@ impl PluginSupervisor {
         errors
     }
 
-    pub fn stop_plugin(&mut self, plugin_id: &str) {
-        self.stop_plugin_graceful(plugin_id, Duration::ZERO);
-    }
-
     pub fn stop_plugin_graceful(&mut self, plugin_id: &str, grace: Duration) {
         if let Some(mut child) = self.children.remove(plugin_id) {
             terminate_children(vec![&mut child], grace);
@@ -353,19 +349,6 @@ impl PluginSupervisor {
             .collect()
     }
 
-    pub fn reconcile(
-        &mut self,
-        registry: &ExtensionRegistry,
-        extension_runtime_dir: &Path,
-    ) -> Vec<(String, anyhow::Error)> {
-        self.reconcile_with_grace(
-            registry,
-            extension_runtime_dir,
-            &HashSet::new(),
-            Duration::ZERO,
-        )
-    }
-
     pub fn reconcile_with_grace(
         &mut self,
         registry: &ExtensionRegistry,
@@ -387,10 +370,6 @@ impl PluginSupervisor {
 
     pub fn sandbox_statuses(&self) -> HashMap<String, SandboxStatus> {
         self.sandbox_statuses.clone()
-    }
-
-    pub fn sandbox_status(&self, plugin_id: &str) -> Option<&SandboxStatus> {
-        self.sandbox_statuses.get(plugin_id)
     }
 
     pub fn is_running(&mut self, plugin_id: &str) -> bool {
@@ -602,7 +581,12 @@ mod tests {
             std::slice::from_ref(&plugins_dir),
         ));
         let mut supervisor = PluginSupervisor::default();
-        let errs = supervisor.reconcile(&reg, &dir.path().join("ext"));
+        let errs = supervisor.reconcile_with_grace(
+            &reg,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        );
         assert!(errs.is_empty());
         assert_eq!(
             supervisor.spawn_history,
