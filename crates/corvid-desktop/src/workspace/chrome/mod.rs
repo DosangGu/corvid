@@ -146,9 +146,21 @@ impl Render for WorkspaceView {
                 |root, toast| root.child(toast),
             )
             .when(
-                self.switcher_open || self.leader || self.navigation.is_some(),
+                self.switcher_open
+                    || self.leader
+                    || matches!(
+                        self.navigation,
+                        Some(
+                            navigation::Overlay::Tabs { .. }
+                                | navigation::Overlay::Panes(_)
+                                | navigation::Overlay::PluginLauncher { .. }
+                        )
+                    ),
                 |root| root.child(self.overlay_backdrop(cx)),
             )
+            .when_some(self.command_palette_panel(window, cx), |root, palette| {
+                root.child(palette)
+            })
             .when(self.menu_open, |root| root.child(self.action_menu(cx)))
             .when(self.naming.is_some(), |root| {
                 root.child(self.naming_panel(cx))

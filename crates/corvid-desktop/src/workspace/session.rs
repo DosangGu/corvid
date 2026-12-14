@@ -656,6 +656,9 @@ impl WorkspaceView {
                 .clear_window_hub_host(window.window_handle().window_id());
         }
         self.sync_creation(&ui, window, cx);
+        if !ui.connected || ui.closed_view {
+            self.pending_rename_tab = None;
+        }
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             if let Some(session) = &self.session {
                 session.drop_all_images(Some(window), cx);
@@ -764,6 +767,18 @@ impl WorkspaceView {
             && let Some(terminal) = &self.terminal
         {
             terminal.update(cx, |view, cx| view.notify_pending_pane_pointer(cx));
+        }
+        if ui.connected
+            && !ui.changing
+            && ui.inventory_ready
+            && let Some((workspace_id, tab_id)) = self.pending_rename_tab.clone()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|s| s.workspace_id == workspace_id && s.tab_id == tab_id)
+        {
+            self.pending_rename_tab = None;
+            self.open_naming(window, cx);
         }
         cx.notify();
     }

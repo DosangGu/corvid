@@ -1,6 +1,22 @@
 use corvid_core::shortcuts::dubeolsik_key;
 use gpui::{App, Keystroke, Window};
 
+#[cfg(target_os = "macos")]
+pub const COMMAND_PALETTE_SHORTCUT: &str = "Cmd+Shift+P";
+#[cfg(not(target_os = "macos"))]
+pub const COMMAND_PALETTE_SHORTCUT: &str = "Ctrl+Shift+P";
+
+/// Return true when the keystroke triggers the Desktop command palette.
+pub fn is_command_palette_shortcut(stroke: &Keystroke) -> bool {
+    let mods = stroke.modifiers;
+    let primary_shift = if cfg!(target_os = "macos") {
+        mods.platform && mods.shift && !mods.control && !mods.alt && !mods.function
+    } else {
+        mods.control && mods.shift && !mods.platform && !mods.alt && !mods.function
+    };
+    primary_shift && key(stroke).eq_ignore_ascii_case("p")
+}
+
 /// Use GPUI's key identity for shortcuts, with a fallback for layouts that report jamo.
 pub fn key(stroke: &Keystroke) -> &str {
     dubeolsik_key(&stroke.key).unwrap_or(&stroke.key)
@@ -55,4 +71,42 @@ fn notify_ime_composition(window: &Window, cx: &App, index: u32) {
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_palette_shortcut_matches_primary_shift_p_and_korean_layout() {
+        let primary_shift = if cfg!(target_os = "macos") {
+            "cmd-shift-p"
+        } else {
+            "ctrl-shift-p"
+        };
+        let korean_shift = if cfg!(target_os = "macos") {
+            "cmd-shift-ㅖ"
+        } else {
+            "ctrl-shift-ㅖ"
+        };
+        assert!(is_command_palette_shortcut(
+            &Keystroke::parse(primary_shift).unwrap()
+        ));
+        assert!(is_command_palette_shortcut(
+            &Keystroke::parse(korean_shift).unwrap()
+        ));
+        for non_match in [
+            "ctrl-p",
+            "cmd-p",
+            "ctrl-shift-c",
+            "ctrl-alt-shift-p",
+            "cmd-alt-shift-p",
+            "p",
+        ] {
+            assert!(
+                !is_command_palette_shortcut(&Keystroke::parse(non_match).unwrap()),
+                "{non_match} should not trigger command palette"
+            );
+        }
+    }
 }

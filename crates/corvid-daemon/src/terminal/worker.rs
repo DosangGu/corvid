@@ -748,8 +748,9 @@ impl Worker {
                         .request(move |registry| registry.record_terminal_input(id));
                 }
                 match command {
-                    Some(KeyCommand::BeginRename) => {
+                    Some(KeyCommand::BeginRename(target_tab)) => {
                         let display = display.unwrap_or_else(|| self.scope.metadata.display());
+                        let tab_id = target_tab.unwrap_or(lease.location.tab);
                         let (label, manual) = display
                             .layout
                             .workspaces
@@ -760,7 +761,7 @@ impl Worker {
                                     .tabs
                                     .iter()
                                     .enumerate()
-                                    .find(|(_, tab)| tab.id == lease.location.tab)
+                                    .find(|(_, tab)| tab.id == tab_id)
                                     .map(|(index, tab)| {
                                         (
                                             tab.display_name(index, &display.titles),
@@ -769,12 +770,18 @@ impl Worker {
                                     })
                             })
                             .unwrap_or_else(|| (String::new(), None));
-                        lease.naming = Some(super::ui::rename::NameEditor::new(&label, manual));
+                        lease.naming = Some(super::ui::rename::NameEditor::for_tab(
+                            tab_id, &label, manual,
+                        ));
                     }
-                    Some(KeyCommand::RenameTab(name)) => {
+                    Some(KeyCommand::RenameTab { tab, name }) => {
                         if lease
                             .events
-                            .try_send(Event::RenameTab(lease.route, name))
+                            .try_send(Event::RenameTab {
+                                route: lease.route,
+                                tab,
+                                name,
+                            })
                             .is_err()
                         {
                             self.revoke();
@@ -825,6 +832,25 @@ impl Worker {
                                 });
                             }
                             Ok(_) => lease.set_notice("Plugin launcher returned no items."),
+                            Err(message) => lease.set_notice(message),
+                        }
+                        lease.navigation_dirty = true;
+                    }
+                    Some(KeyCommand::InvokePlugin {
+                        plugin_id,
+                        action_id,
+                        title,
+                    }) => {
+                        match self.scope.invoke_plugin_command(&plugin_id, &action_id) {
+                            Ok(Some(launcher)) if !launcher.items.is_empty() => {
+                                lease.overlay = Some(Overlay::Launcher {
+                                    title: launcher.title,
+                                    index: 0,
+                                    items: launcher.items,
+                                });
+                            }
+                            Ok(Some(_)) => lease.set_notice("Plugin launcher returned no items."),
+                            Ok(None) => lease.set_notice(format!("Ran {title}")),
                             Err(message) => lease.set_notice(message),
                         }
                         lease.navigation_dirty = true;

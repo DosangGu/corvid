@@ -44,8 +44,11 @@ pub(crate) enum TabCommand {
 }
 
 pub(in crate::terminal) enum KeyCommand {
-    BeginRename,
-    RenameTab(String),
+    BeginRename(Option<Uuid>),
+    RenameTab {
+        tab: Option<Uuid>,
+        name: String,
+    },
     Detach,
     Tab(TabCommand),
     RequestRestartPane,
@@ -54,6 +57,11 @@ pub(in crate::terminal) enum KeyCommand {
     InvokeLeaderPlugin {
         plugin_id: String,
         action_id: String,
+    },
+    InvokePlugin {
+        plugin_id: String,
+        action_id: String,
+        title: String,
     },
     PreviousCommand,
     CopyLastOutput,
@@ -82,11 +90,6 @@ impl Keymap {
                         Cmd::Workspaces => Some(KeyCommand::Browse(Kind::Workspaces)),
                         Cmd::Tabs if self.tabs => Some(KeyCommand::Browse(Kind::Tabs)),
                         Cmd::Panes if self.panes => Some(KeyCommand::Browse(Kind::Panes)),
-                        Cmd::PreviousTab if self.tabs => {
-                            Some(KeyCommand::Tab(TabCommand::Previous))
-                        }
-                        Cmd::NextTab if self.tabs => Some(KeyCommand::Tab(TabCommand::Next)),
-                        Cmd::RenameTab if self.naming => Some(KeyCommand::BeginRename),
                         Cmd::Detach => Some(KeyCommand::Detach),
                         _ => None,
                     };
@@ -104,7 +107,7 @@ impl Keymap {
             }
         }
         match bytes {
-            b"." if self.naming => Some(KeyCommand::BeginRename),
+            b"." if self.naming && !self.workspace_ui => Some(KeyCommand::BeginRename(None)),
             b"d" => Some(KeyCommand::Detach),
             b"n" if self.tabs => Some(KeyCommand::Tab(TabCommand::Next)),
             b"p" if self.tabs => Some(KeyCommand::Tab(TabCommand::Previous)),

@@ -3,6 +3,9 @@ use crate::workspace::*;
 use corvid_core::layout::Axis;
 use corvid_core::navigation::{Direction, Rect, WorkspaceCommand};
 use corvid_core::shortcuts::dubeolsik_key;
+use corvid_extension_host::{ActionOrigin, PluginPermission, PluginScope};
+
+const MAX_RECENT_COMMANDS: usize = 32;
 
 impl WorkspaceView {
     pub(in crate::workspace) fn leader_entries(&self) -> Vec<LeaderEntry> {
@@ -28,17 +31,6 @@ impl WorkspaceView {
                     }
                 }
             }
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.ui().inventory_ready)
-            {
-                items.push(LeaderEntry::Core(WorkspaceCommand::RenameTab));
-            }
-            items.extend([
-                LeaderEntry::Core(WorkspaceCommand::PreviousTab),
-                LeaderEntry::Core(WorkspaceCommand::NextTab),
-            ]);
         }
         items.push(LeaderEntry::Core(WorkspaceCommand::Commands));
         if self.terminal.is_some()
@@ -68,24 +60,40 @@ impl WorkspaceView {
         } else if self.terminal.is_none() {
             items.push(OpenTerminal);
         }
-        if self.terminal.is_some() {
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.ui().connected && !s.ui().direct_mode)
+        let can_launch_pane = self.terminal.is_some()
+            && self.session.as_ref().is_some_and(|s| {
+                s.ui().connected && !s.ui().direct_mode && s.ui().create_view_launch_supported
+            });
+        for entry in self.extensions.command_entries() {
+            let local_supported = self
+                .extensions
+                .plugins()
+                .iter()
+                .find(|plugin| plugin.manifest.id == entry.plugin_id)
+                .is_some_and(|plugin| plugin.manifest.supports_scope(PluginScope::Local));
+            if !local_supported
+                || self
+                    .extensions
+                    .authorize_action(&entry.plugin_id, ActionOrigin::Command)
+                    .is_err()
             {
-                items.extend(
-                    self.extensions
-                        .command_entries()
-                        .iter()
-                        .map(|entry| Plugin {
-                            plugin_id: entry.plugin_id.clone(),
-                            action_id: entry.action_id.clone(),
-                            title: entry.title.clone(),
-                            leader_key: entry.leader_key.clone(),
-                        }),
-                );
+                continue;
             }
+            let needs_launch_pane = self
+                .extensions
+                .has_permission(&entry.plugin_id, PluginPermission::ActionLaunchPane);
+            if needs_launch_pane && !can_launch_pane {
+                continue;
+            }
+            items.push(Plugin {
+                plugin_id: entry.plugin_id.clone(),
+                plugin_name: entry.plugin_name.clone(),
+                action_id: entry.action_id.clone(),
+                title: entry.title.clone(),
+                leader_key: entry.leader_key.clone(),
+            });
+        }
+        if self.terminal.is_some() {
             items.extend([
                 History(false),
                 History(true),
@@ -102,23 +110,21 @@ impl WorkspaceView {
             }
         }
         if self.navigation_target().is_some() {
-            items.extend(
-                WorkspaceCommand::ALL
-                    .into_iter()
-                    .filter(|action| {
-                        matches!(
-                            action,
-                            WorkspaceCommand::Tabs
-                                | WorkspaceCommand::Panes
-                                | WorkspaceCommand::PreviousTab
-                                | WorkspaceCommand::NextTab
-                                | WorkspaceCommand::RenameTab
-                        )
-                    })
-                    .map(Workspace),
-            );
+            items.extend([
+                Workspace(WorkspaceCommand::Tabs),
+                Workspace(WorkspaceCommand::Panes),
+                PreviousTab,
+                NextTab,
+            ]);
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.ui().inventory_ready)
+            {
+                items.push(RenameTab);
+            }
         }
-        matching(items, query, |item| item.label())
+        rank_commands(items, query, &self.recent_commands)
     }
 
     pub(in crate::workspace) fn run_selected_command(
@@ -143,6 +149,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         use Command::*;
+        if !matches!(command, Workspace(WorkspaceCommand::Commands)) {
+            let id = command.palette_id();
+            self.recent_commands.retain(|existing| existing != &id);
+            self.recent_commands.insert(0, id);
+            self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+        }
         self.dismiss_overlay(window, cx);
         match command {
             Workspace(WorkspaceCommand::Workspaces) => self.show_switcher(window, cx),
@@ -164,8 +176,9 @@ impl WorkspaceView {
                     self.show_navigation(Overlay::Panes(selected), window, cx);
                 }
             }
-            Workspace(WorkspaceCommand::PreviousTab) => self.cycle_tab(true, window, cx),
-            Workspace(WorkspaceCommand::NextTab) => self.cycle_tab(false, window, cx),
+            PreviousTab => self.cycle_tab(true, window, cx),
+            NextTab => self.cycle_tab(false, window, cx),
+            RenameTab => self.open_naming(window, cx),
             PreviousPrompt => {
                 if let Some(terminal) = &self.terminal {
                     terminal.update(cx, |view, cx| view.jump_previous_command(cx));
@@ -176,7 +189,6 @@ impl WorkspaceView {
                     terminal.update(cx, |view, cx| view.copy_command_output(cx));
                 }
             }
-            Workspace(WorkspaceCommand::RenameTab) => self.open_naming(window, cx),
             Workspace(WorkspaceCommand::Commands) => self.open_commands_overlay(window, cx),
             Workspace(WorkspaceCommand::Detach) => {
                 self.lifetime.stop_active();
@@ -225,16 +237,83 @@ impl WorkspaceView {
     }
 }
 
-fn matching<T>(
-    items: impl IntoIterator<Item = T>,
-    query: &str,
-    label: impl Fn(&T) -> &str,
-) -> Vec<T> {
-    let query = query.to_lowercase();
-    items
+fn rank_commands(items: Vec<Command>, query: &str, recent: &[String]) -> Vec<Command> {
+    let query = query.trim();
+    let mut ranked: Vec<(i32, usize, usize, Command)> = items
         .into_iter()
-        .filter(|item| label(item).to_lowercase().contains(&query))
-        .collect()
+        .enumerate()
+        .filter_map(|(order, command)| {
+            let score = command_fuzzy_score(query, command.category(), command.label())?;
+            let recency = recent
+                .iter()
+                .position(|id| id == &command.palette_id())
+                .unwrap_or(usize::MAX);
+            Some((score, recency, order, command))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    ranked.into_iter().map(|(_, _, _, cmd)| cmd).collect()
+}
+
+fn command_fuzzy_score(query: &str, category: &str, label: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let query_lower = query.to_lowercase();
+    let full = format!("{category}: {label}");
+    let label_score = fuzzy_subsequence_score(&query_lower, label).map(|score| score + 100);
+    let full_score = fuzzy_subsequence_score(&query_lower, &full);
+    match (label_score, full_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn fuzzy_subsequence_score(query_lower: &str, target: &str) -> Option<i32> {
+    let target_lower = target.to_lowercase();
+    if target_lower.starts_with(query_lower) {
+        return Some(1000 - (target_lower.len() as i32 - query_lower.len() as i32).min(200));
+    }
+    if let Some(pos) = target_lower.find(query_lower) {
+        let boundary = pos == 0
+            || target_lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric());
+        return Some(if boundary { 700 } else { 500 } - (pos as i32).min(150));
+    }
+    let query_chars: Vec<char> = query_lower
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if query_chars.is_empty() {
+        return Some(0);
+    }
+    let mut qi = 0;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+    let mut prev_alnum = false;
+    for (idx, ch) in target_lower.chars().enumerate() {
+        let is_alnum = ch.is_alphanumeric();
+        if qi < query_chars.len() && ch == query_chars[qi] {
+            if prev_match == Some(idx.saturating_sub(1)) {
+                score += 25;
+            } else if !prev_alnum {
+                score += 20;
+            }
+            if let Some(prev) = prev_match {
+                score -= ((idx - prev - 1) as i32 * 2).min(20);
+            } else {
+                score -= (idx as i32).min(30);
+            }
+            score += 10;
+            prev_match = Some(idx);
+            qi += 1;
+        }
+        prev_alnum = is_alnum;
+    }
+    (qi == query_chars.len()).then_some(score)
 }
 
 pub(in crate::workspace) fn leader_entry_from_text(
@@ -429,10 +508,7 @@ mod tests {
             ("ㅅ", WorkspaceCommand::Tabs),
             ("ㅔ", WorkspaceCommand::Panes),
             ("ㅇ", WorkspaceCommand::Detach),
-            (".", WorkspaceCommand::RenameTab),
             ("?", WorkspaceCommand::Commands),
-            ("[", WorkspaceCommand::PreviousTab),
-            ("]", WorkspaceCommand::NextTab),
         ] {
             assert!(matches!(
                 leader_entry_from_text(text, &with_ai_agents),
@@ -443,7 +519,7 @@ mod tests {
             leader_entry_from_text("ㅁ", &with_ai_agents),
             Some(LeaderEntry::Plugin { plugin_id, .. }) if plugin_id == "corvid.ai-agents"
         ));
-        for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", ""] {
+        for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", "", ".", "[", "]"] {
             assert!(leader_entry_from_text(text, &with_ai_agents).is_none());
         }
     }
@@ -510,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn command_shortcut_formats_workspace_commands_only() {
+    fn command_shortcut_formats_workspace_and_tab_commands() {
         assert_eq!(
             Command::Workspace(WorkspaceCommand::Tabs).shortcut(),
             Some("Ctrl+] t".into())
@@ -519,7 +595,42 @@ mod tests {
             Command::Workspace(WorkspaceCommand::Workspaces).shortcut(),
             Some("Ctrl+] w".into())
         );
+        assert_eq!(Command::RenameTab.shortcut(), Some("Ctrl+] t r".into()));
         assert_eq!(Command::NewWorkspace.shortcut(), None);
         assert_eq!(Command::Zoom.shortcut(), None);
+    }
+
+    #[test]
+    fn fuzzy_ranking_matches_category_subsequences_and_prioritizes_mru() {
+        let items = vec![
+            Command::NewWorkspace,
+            Command::RenameTab,
+            Command::Plugin {
+                plugin_id: "corvid.agent-deck".into(),
+                plugin_name: "Agent Deck".into(),
+                action_id: "open_surface".into(),
+                title: "Agents".into(),
+                leader_key: None,
+            },
+            Command::Settings,
+        ];
+
+        // Empty query puts MRU commands first.
+        let recent = vec![
+            Command::Settings.palette_id(),
+            "plugin:corvid.agent-deck:open_surface".to_owned(),
+        ];
+        let empty = rank_commands(items.clone(), "", &recent);
+        assert_eq!(empty[0].label(), "Settings");
+        assert_eq!(empty[1].label(), "Agents");
+
+        // Subsequence and category+title matching.
+        let deck = rank_commands(items.clone(), "adag", &[]);
+        assert_eq!(deck.len(), 1);
+        assert_eq!(deck[0].label(), "Agents");
+
+        let tab_rename = rank_commands(items, "rtab", &[]);
+        assert_eq!(tab_rename.len(), 1);
+        assert_eq!(tab_rename[0].label(), "Rename tab");
     }
 }

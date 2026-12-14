@@ -210,6 +210,16 @@ fn workspaces_local_hostname() -> Option<&'static str> {
 
 impl Workspaces {
     pub(crate) async fn rename_tab(&self, active: &Active, name: String) -> Reply<()> {
+        let tab = active.view().location.tab;
+        self.rename_tab_at(active, tab, name).await
+    }
+
+    pub(crate) async fn rename_tab_at(
+        &self,
+        active: &Active,
+        tab_id: Uuid,
+        name: String,
+    ) -> Reply<()> {
         let active = active.view();
         self.registry
             .request(move |registry| {
@@ -223,8 +233,23 @@ impl Workspaces {
                     return Err(target_gone());
                 }
                 let mut layout = registry.metadata.layout();
+                if tab_id != active.location.tab {
+                    let panes = layout.panes(active.location.workspace, tab_id);
+                    if panes.is_empty() {
+                        return Err(target_gone());
+                    }
+                    for pane_location in panes {
+                        registry.check_pane_available(active.route.client_id, pane_location)?;
+                    }
+                }
                 Arc::make_mut(&mut layout)
-                    .rename_tab(active.location, (!name.is_empty()).then_some(name))
+                    .rename_tab(
+                        corvid_core::layout::Location {
+                            tab: tab_id,
+                            ..active.location
+                        },
+                        (!name.is_empty()).then_some(name),
+                    )
                     .map_err(|_| ProtocolFault::new("InvalidMessage", "invalid view name"))?;
                 registry.publish_layout(layout, Vec::new());
                 Ok(())

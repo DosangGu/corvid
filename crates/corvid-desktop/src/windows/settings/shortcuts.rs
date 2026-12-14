@@ -2,13 +2,18 @@ use gpui::{Div, ParentElement, Styled, div, rgb};
 
 use super::settings_page;
 use crate::config::appearance::{TERMINAL_SHORTCUTS, ThemePalette, ui_px};
+use crate::config::shortcuts::COMMAND_PALETTE_SHORTCUT;
 
 pub(super) fn shortcuts(theme: ThemePalette) -> Div {
     use corvid_core::navigation::WorkspaceCommand;
-    let keys = WorkspaceCommand::ALL
-        .into_iter()
-        .map(|command| (format!("Ctrl+] → {}", command.key()), command.label()))
+    let keys = std::iter::once((COMMAND_PALETTE_SHORTCUT.into(), "Open command palette"))
+        .chain(
+            WorkspaceCommand::ALL
+                .into_iter()
+                .map(|command| (format!("Ctrl+] → {}", command.key()), command.label())),
+        )
         .chain([
+            ("Ctrl+] → t → r".into(), "Rename tab"),
             ("Ctrl+] → Arrow".into(), "Focus a neighboring pane"),
             ("Ctrl+Shift+C / Ctrl+Shift+V".into(), "Copy / paste"),
             (

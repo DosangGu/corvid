@@ -6,13 +6,14 @@ use super::super::*;
 use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 use corvid_core::navigation::WorkspaceCommand;
 use corvid_extension_host::{PluginLauncherItemState, PluginLauncherState, PluginPermission};
-use gpui::Subscription;
+use gpui::{ScrollHandle, Subscription};
 
 pub(in crate::workspace) enum Overlay {
     Commands {
         input: Entity<TextInput>,
         query: String,
         index: usize,
+        scroll: ScrollHandle,
         _sub: Subscription,
     },
     PluginLauncher {
@@ -45,6 +46,9 @@ impl Overlay {
 #[derive(Clone)]
 pub(in crate::workspace) enum Command {
     Workspace(WorkspaceCommand),
+    PreviousTab,
+    NextTab,
+    RenameTab,
     NewWorkspace,
     NewWindow,
     CloseWindow,
@@ -53,6 +57,7 @@ pub(in crate::workspace) enum Command {
     Plugins,
     Plugin {
         plugin_id: String,
+        plugin_name: String,
         action_id: String,
         title: String,
         leader_key: Option<String>,
@@ -77,9 +82,34 @@ pub(in crate::workspace) enum LeaderEntry {
 }
 
 impl Command {
+    pub(in crate::workspace) fn category(&self) -> &str {
+        match self {
+            Self::Workspace(WorkspaceCommand::Workspaces | WorkspaceCommand::Detach)
+            | Self::NewWorkspace
+            | Self::Reconnect
+            | Self::OpenTerminal => "Workspace",
+            Self::Workspace(WorkspaceCommand::Tabs)
+            | Self::PreviousTab
+            | Self::NextTab
+            | Self::RenameTab => "Tab",
+            Self::Workspace(WorkspaceCommand::Panes) | Self::Zoom => "Pane",
+            Self::Workspace(WorkspaceCommand::Commands)
+            | Self::NewWindow
+            | Self::CloseWindow
+            | Self::Quit
+            | Self::Settings
+            | Self::Plugins => "App",
+            Self::Plugin { plugin_name, .. } => plugin_name.as_str(),
+            Self::History(_) | Self::PreviousPrompt | Self::CopyLastOutput => "Terminal",
+        }
+    }
+
     pub(in crate::workspace) fn label(&self) -> &str {
         match self {
             Self::Workspace(action) => action.label(),
+            Self::PreviousTab => "Previous tab",
+            Self::NextTab => "Next tab",
+            Self::RenameTab => "Rename tab",
             Self::NewWorkspace => "New workspace",
             Self::NewWindow => "New window",
             Self::CloseWindow => "Close window",
@@ -97,9 +127,37 @@ impl Command {
         }
     }
 
+    pub(in crate::workspace) fn palette_id(&self) -> String {
+        match self {
+            Self::Workspace(action) => format!("core:{}", action.key()),
+            Self::PreviousTab => "core:previous-tab".into(),
+            Self::NextTab => "core:next-tab".into(),
+            Self::RenameTab => "core:rename-tab".into(),
+            Self::NewWorkspace => "core:new-workspace".into(),
+            Self::NewWindow => "core:new-window".into(),
+            Self::CloseWindow => "core:close-window".into(),
+            Self::Quit => "core:quit".into(),
+            Self::Settings => "core:settings".into(),
+            Self::Plugins => "core:plugins".into(),
+            Self::Plugin {
+                plugin_id,
+                action_id,
+                ..
+            } => format!("plugin:{plugin_id}:{action_id}"),
+            Self::Reconnect => "core:reconnect".into(),
+            Self::OpenTerminal => "core:open-terminal".into(),
+            Self::History(false) => "core:history-browse".into(),
+            Self::History(true) => "core:history-search".into(),
+            Self::PreviousPrompt => "core:previous-prompt".into(),
+            Self::CopyLastOutput => "core:copy-last-output".into(),
+            Self::Zoom => "core:zoom".into(),
+        }
+    }
+
     pub(in crate::workspace) fn shortcut(&self) -> Option<String> {
         match self {
             Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
+            Self::RenameTab => Some("Ctrl+] t r".into()),
             Self::Plugin {
                 leader_key: Some(key),
                 ..
@@ -161,6 +219,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_overlays(cx);
         let input = cx.new(|cx| {
             let input = TextInput::new(
                 TextInputOptions {
@@ -181,9 +240,16 @@ impl WorkspaceView {
             |view, input, event, window, cx| match event {
                 TextInputEvent::Changed { .. } => {
                     let next_query = input.read(cx).text().to_owned();
-                    if let Some(Overlay::Commands { query, index, .. }) = &mut view.navigation {
+                    if let Some(Overlay::Commands {
+                        query,
+                        index,
+                        scroll,
+                        ..
+                    }) = &mut view.navigation
+                    {
                         *query = next_query;
                         *index = 0;
+                        scroll.scroll_to_top_of_item(0);
                         cx.notify();
                     }
                 }
@@ -195,9 +261,29 @@ impl WorkspaceView {
             input,
             query: String::new(),
             index: 0,
+            scroll: ScrollHandle::new(),
             _sub: sub,
         });
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn rename_tab_from_overlay(
+        &mut self,
+        workspace_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((selected, _)) = self.navigation_target() else {
+            self.dismiss_overlay(window, cx);
+            return;
+        };
+        if selected.workspace_id == workspace_id && selected.tab_id == tab_id {
+            self.open_naming(window, cx);
+        } else {
+            self.focus_tab(workspace_id, tab_id, window, cx);
+            self.pending_rename_tab = Some((workspace_id.to_owned(), tab_id.to_owned()));
+        }
     }
 
     pub(crate) fn open_plugin_launcher(

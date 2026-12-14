@@ -832,7 +832,7 @@ impl super::super::lease::Lease {
                 String::new()
             };
             if picker_changed && let Some(overlay) = picker {
-                let plugin_commands = scope.leader_commands();
+                let plugin_commands = scope.plugin_commands();
                 ansi.push_str(&overlay.paint(
                     &display.layout,
                     self.location,
@@ -877,7 +877,7 @@ impl super::super::lease::Lease {
             ansi.push_str(&editor.paint(self.viewport.outer));
             editor.dirty = false;
         } else if let Some(overlay) = &self.overlay {
-            let plugin_commands = scope.leader_commands();
+            let plugin_commands = scope.plugin_commands();
             ansi.push_str(&overlay.paint(
                 &display.layout,
                 self.location,

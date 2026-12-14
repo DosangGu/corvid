@@ -162,7 +162,7 @@ def main():
             else:
                 raise AssertionError("Direct new tab did not start")
 
-            key(window, "ctrl+bracketright", "bracketleft")
+            key(window, "ctrl+bracketright", "t", "h", "Return")
             time.sleep(0.2)
             subprocess.run(["xdotool", "mousemove", "--window", window, str(w // 4), str(h // 2), "click", "1"],
                            check=True, timeout=5)

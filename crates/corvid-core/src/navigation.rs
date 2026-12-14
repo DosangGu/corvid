@@ -28,12 +28,31 @@ const LEADER_HINTS: &[KeyHint] = &[
     KeyHint::new("Esc", "Cancel"),
 ];
 
+const TAB_HINTS_CLOSE_REORDER_RENAME: &[KeyHint] = &[
+    KeyHint::new("[/]", "Move"),
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("r", "Rename"),
+    KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Exit"),
+];
+
 const TAB_HINTS_CLOSE_REORDER: &[KeyHint] = &[
     KeyHint::new("[/]", "Move"),
     KeyHint::new("←/→ h/l", "Preview"),
     KeyHint::new("Enter", "Focus"),
     KeyHint::new("n", "New"),
     KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Exit"),
+];
+
+const TAB_HINTS_REORDER_RENAME: &[KeyHint] = &[
+    KeyHint::new("[/]", "Move"),
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("r", "Rename"),
     KeyHint::new("Esc", "Exit"),
 ];
 
@@ -45,11 +64,28 @@ const TAB_HINTS_REORDER: &[KeyHint] = &[
     KeyHint::new("Esc", "Exit"),
 ];
 
+const TAB_HINTS_CLOSE_RENAME: &[KeyHint] = &[
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("r", "Rename"),
+    KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
 const TAB_HINTS_CLOSE: &[KeyHint] = &[
     KeyHint::new("←/→ h/l", "Preview"),
     KeyHint::new("Enter", "Focus"),
     KeyHint::new("n", "New"),
     KeyHint::new("x", "Close"),
+    KeyHint::new("Esc", "Cancel"),
+];
+
+const TAB_HINTS_RENAME: &[KeyHint] = &[
+    KeyHint::new("←/→ h/l", "Preview"),
+    KeyHint::new("Enter", "Focus"),
+    KeyHint::new("n", "New"),
+    KeyHint::new("r", "Rename"),
     KeyHint::new("Esc", "Cancel"),
 ];
 
@@ -95,12 +131,20 @@ pub const fn leader_summary_hints() -> &'static [KeyHint] {
     LEADER_HINTS
 }
 
-pub const fn tab_mode_hints(can_close: bool, can_reorder: bool) -> &'static [KeyHint] {
-    match (can_close, can_reorder) {
-        (true, true) => TAB_HINTS_CLOSE_REORDER,
-        (false, true) => TAB_HINTS_REORDER,
-        (true, false) => TAB_HINTS_CLOSE,
-        (false, false) => TAB_HINTS_BASIC,
+pub const fn tab_mode_hints(
+    can_close: bool,
+    can_reorder: bool,
+    can_rename: bool,
+) -> &'static [KeyHint] {
+    match (can_close, can_reorder, can_rename) {
+        (true, true, true) => TAB_HINTS_CLOSE_REORDER_RENAME,
+        (true, true, false) => TAB_HINTS_CLOSE_REORDER,
+        (false, true, true) => TAB_HINTS_REORDER_RENAME,
+        (false, true, false) => TAB_HINTS_REORDER,
+        (true, false, true) => TAB_HINTS_CLOSE_RENAME,
+        (true, false, false) => TAB_HINTS_CLOSE,
+        (false, false, true) => TAB_HINTS_RENAME,
+        (false, false, false) => TAB_HINTS_BASIC,
     }
 }
 
@@ -128,14 +172,30 @@ pub fn format_hints(hints: &[KeyHint]) -> String {
         .join(" · ")
 }
 
-pub const fn tab_mode_hint(can_close: bool, can_reorder: bool) -> &'static str {
-    match (can_close, can_reorder) {
-        (true, true) => {
+pub const fn tab_mode_hint(can_close: bool, can_reorder: bool, can_rename: bool) -> &'static str {
+    match (can_close, can_reorder, can_rename) {
+        (true, true, true) => {
+            "Tabs · [/] Move · ←/→ h/l Preview · Enter Focus · n New · r Rename · x Close · Esc Exit"
+        }
+        (true, true, false) => {
             "Tabs · [/] Move · ←/→ h/l Preview · Enter Focus · n New · x Close · Esc Exit"
         }
-        (false, true) => "Tabs · [/] Move · ←/→ h/l Preview · Enter Focus · n New · Esc Exit",
-        (true, false) => "Tabs · ←/→ h/l Preview · Enter Focus · n New · x Close · Esc Cancel",
-        (false, false) => "Tabs · ←/→ h/l Preview · Enter Focus · n New · Esc Cancel",
+        (false, true, true) => {
+            "Tabs · [/] Move · ←/→ h/l Preview · Enter Focus · n New · r Rename · Esc Exit"
+        }
+        (false, true, false) => {
+            "Tabs · [/] Move · ←/→ h/l Preview · Enter Focus · n New · Esc Exit"
+        }
+        (true, false, true) => {
+            "Tabs · ←/→ h/l Preview · Enter Focus · n New · r Rename · x Close · Esc Cancel"
+        }
+        (true, false, false) => {
+            "Tabs · ←/→ h/l Preview · Enter Focus · n New · x Close · Esc Cancel"
+        }
+        (false, false, true) => {
+            "Tabs · ←/→ h/l Preview · Enter Focus · n New · r Rename · Esc Cancel"
+        }
+        (false, false, false) => "Tabs · ←/→ h/l Preview · Enter Focus · n New · Esc Cancel",
     }
 }
 
@@ -160,21 +220,15 @@ pub enum WorkspaceCommand {
     Workspaces,
     Tabs,
     Panes,
-    PreviousTab,
-    NextTab,
-    RenameTab,
     Commands,
     Detach,
 }
 
 impl WorkspaceCommand {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 5] = [
         Self::Workspaces,
         Self::Tabs,
         Self::Panes,
-        Self::PreviousTab,
-        Self::NextTab,
-        Self::RenameTab,
         Self::Commands,
         Self::Detach,
     ];
@@ -184,9 +238,6 @@ impl WorkspaceCommand {
             Self::Workspaces => 'w',
             Self::Tabs => 't',
             Self::Panes => 'p',
-            Self::PreviousTab => '[',
-            Self::NextTab => ']',
-            Self::RenameTab => '.',
             Self::Commands => '?',
             Self::Detach => 'd',
         }
@@ -197,9 +248,6 @@ impl WorkspaceCommand {
             Self::Workspaces => "Switch workspace",
             Self::Tabs => "Tabs",
             Self::Panes => "Panes",
-            Self::PreviousTab => "Previous tab",
-            Self::NextTab => "Next tab",
-            Self::RenameTab => "Rename tab",
             Self::Commands => "Search commands",
             Self::Detach => "Detach (keep terminals running)",
         }
@@ -317,19 +365,27 @@ mod tests {
             "w Workspaces · t Tabs · p Panes · ? Search · Esc Cancel"
         );
         assert_eq!(
-            format_hints(tab_mode_hints(true, true)),
+            format_hints(tab_mode_hints(true, true, true)),
+            "[/] Move · ←/→ h/l Preview · Enter Focus · n New · r Rename · x Close · Esc Exit"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(true, true, false)),
             "[/] Move · ←/→ h/l Preview · Enter Focus · n New · x Close · Esc Exit"
         );
         assert_eq!(
-            format_hints(tab_mode_hints(false, true)),
+            format_hints(tab_mode_hints(false, true, false)),
             "[/] Move · ←/→ h/l Preview · Enter Focus · n New · Esc Exit"
         );
         assert_eq!(
-            format_hints(tab_mode_hints(true, false)),
+            format_hints(tab_mode_hints(true, false, true)),
+            "←/→ h/l Preview · Enter Focus · n New · r Rename · x Close · Esc Cancel"
+        );
+        assert_eq!(
+            format_hints(tab_mode_hints(true, false, false)),
             "←/→ h/l Preview · Enter Focus · n New · x Close · Esc Cancel"
         );
         assert_eq!(
-            format_hints(tab_mode_hints(false, false)),
+            format_hints(tab_mode_hints(false, false, false)),
             "←/→ h/l Preview · Enter Focus · n New · Esc Cancel"
         );
         assert_eq!(
