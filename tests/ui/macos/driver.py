@@ -50,6 +50,14 @@ class Desktop:
         if window:
             return str(pid), window.decode("ascii")
 
+    def windows(self, pid):
+        output = subprocess.check_output([self.helper, "windows", str(pid)], text=True, timeout=5)
+        return [(str(pid), num) for num in output.splitlines() if num]
+
+    def window_titles(self, pid):
+        output = subprocess.check_output([self.helper, "window-titles", str(pid)], text=True, timeout=5)
+        return [line for line in output.splitlines() if line]
+
     def deck_window(self):
         output = subprocess.check_output([self.helper, "deck-window"], text=True, timeout=5).strip()
         if output:
@@ -70,6 +78,23 @@ class Desktop:
     def click(self, window, x, y):
         subprocess.run([self.helper, "click", *window, str(x), str(y)], check=True, timeout=5)
 
+    def drag(self, window, x1, y1, x2, y2):
+        subprocess.run([self.helper, "drag", *window, str(x1), str(y1), str(x2), str(y2)],
+                       check=True, timeout=10)
+
+    def reopen(self, pid):
+        subprocess.run([self.helper, "reopen", str(pid)], check=True, timeout=5)
+
+    def ax_button(self, pid, label):
+        output = subprocess.check_output([self.helper, "ax-button", str(pid), label],
+                                         text=True, timeout=5).strip()
+        if output:
+            return tuple(map(int, output.split()))
+
+    def scroll(self, window, x, y, delta_y, count=1):
+        subprocess.run([self.helper, "scroll", *window, str(x), str(y), str(delta_y), str(count)],
+                       check=True, timeout=10)
+
     def window_size(self, window):
         dimensions = subprocess.check_output([self.helper, "size", *window], text=True, timeout=5)
         return tuple(map(int, dimensions.split()))
@@ -81,6 +106,13 @@ class Desktop:
         keys = ("clear", "paste", "return") if clear else ("paste", "return")
         subprocess.run([self.helper, "submit", window[0], *keys], input=text.encode("utf-8"),
                        check=True, timeout=10)
+
+    def paste_text(self, window, text):
+        subprocess.run([self.helper, "submit", window[0], "paste"], input=text.encode("utf-8"),
+                       check=True, timeout=10)
+
+    def clipboard(self):
+        return subprocess.check_output(["pbpaste"], timeout=5)
 
     def run_command(self, window, query):
         subprocess.run([self.helper, "submit", window[0], "leader", "question", "paste", "return"],

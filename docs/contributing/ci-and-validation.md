@@ -25,7 +25,7 @@ runs **Checks / Basics**.
 | **Checks / Desktop** (`feature/**` PRs) | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
 | **Checks / Agent Deck** (`feature/**` PRs) | Linux Agent Deck, Deck core, and AI Agents tests. |
 | **Checks / Plugin Platform** (`feature/**` PRs) | Linux Clippy and tests for Hub, extension host, plugin SDK, and sandbox crates. |
-| **Checks / UI** (`main`, `release/**` non-doc PRs) | Desktop and Agent Deck UI smoke tests on all five release targets. Also supports manual runs by platform and case. |
+| **Checks / UI** (`main`, `release/**` non-doc PRs) | Desktop and Agent Deck smoke, `desktop-lifecycle`, and `desktop-direct` tests across release targets (ARM64 Windows runs `desktop-window` smoke). Also supports manual runs by platform and case. |
 | **Checks / Packaging** (`main`, `feature/**`, `release/**` PRs) | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit (`cargo-deny`) when `Cargo.toml`, `Cargo.lock`, or `deny.toml` changes (also runs daily on `main`). |
 | **Checks / WSL 2** (`main`, `feature/**`, `release/**` PRs) | Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test when WSL or endpoint code changes. |

@@ -469,7 +469,10 @@ impl DesktopWindows {
     #[cfg(target_os = "macos")]
     pub fn close_active(&self, cx: &mut App) {
         if let Some(active) = cx.active_window() {
-            let _ = active.update(cx, |_, window, cx| self.close_window(window, cx));
+            let windows = self.clone();
+            cx.defer(move |cx| {
+                let _ = active.update(cx, |_, window, cx| windows.close_window(window, cx));
+            });
         }
     }
 

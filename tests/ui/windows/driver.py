@@ -1,5 +1,5 @@
 """Win32 window discovery, foreground keyboard input, and clipboard."""
-from ctypes import POINTER, Structure, Union, WinDLL, WINFUNCTYPE, WinError, byref, create_unicode_buffer, memmove, sizeof
+from ctypes import POINTER, Structure, Union, WinDLL, WINFUNCTYPE, WinError, byref, create_unicode_buffer, c_wchar_p, memmove, sizeof, wstring_at
 from ctypes import c_size_t
 from ctypes import wintypes as W
 from pathlib import Path
@@ -30,9 +30,17 @@ class Input(Structure):
     _fields_ = [("kind", W.DWORD), ("event", InputEvent)]
 
 
+class RECT(Structure):
+    _fields_ = [("left", W.LONG), ("top", W.LONG), ("right", W.LONG), ("bottom", W.LONG)]
+
+
 user.EnumWindows.argtypes = [window_callback, W.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [W.HWND, W.LPDWORD]
 user.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, W.INT]
+user.GetWindowRect.argtypes = [W.HWND, POINTER(RECT)]
+user.SetCursorPos.argtypes = [W.INT, W.INT]
+user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+user.PostMessageW.restype = W.BOOL
 user.IsWindowVisible.argtypes = [W.HWND]
 user.SetForegroundWindow.argtypes = [W.HWND]
 user.GetForegroundWindow.restype = W.HWND
@@ -50,11 +58,15 @@ user.DestroyWindow.argtypes = [W.HWND]
 user.OpenClipboard.argtypes = [W.HWND]
 user.SetClipboardData.argtypes = [W.UINT, W.HANDLE]
 user.SetClipboardData.restype = W.HANDLE
+user.GetClipboardData.argtypes = [W.UINT]
+user.GetClipboardData.restype = W.HANDLE
 kernel.GlobalAlloc.argtypes = [W.UINT, c_size_t]
 kernel.GlobalAlloc.restype = W.HANDLE
 kernel.GlobalLock.argtypes = [W.HANDLE]
 kernel.GlobalLock.restype = W.LPVOID
 kernel.GlobalUnlock.argtypes = [W.HANDLE]
+kernel.GlobalSize.argtypes = [W.HANDLE]
+kernel.GlobalSize.restype = c_size_t
 kernel.GlobalFree.argtypes = [W.HANDLE]
 kernel.GlobalFree.restype = W.HANDLE
 shell.SHGetFolderPathW.argtypes = [W.HWND, W.INT, W.HANDLE, W.DWORD, W.LPWSTR]
@@ -62,14 +74,30 @@ shell.SHGetFolderPathW.restype = W.LONG
 
 CONTROL = 0x11
 SHIFT = 0x10
+ALT = 0x12
 KEYS = {
     "leader": (CONTROL, 0xDD),
     "t": (ord("T"),),
     "n": (ord("N"),),
     "h": (ord("H"),),
+    "p": (ord("P"),),
+    "r": (ord("R"),),
+    "d": (ord("D"),),
+    "x": (ord("X"),),
+    "j": (ord("J"),),
+    "k": (ord("K"),),
+    "l": (ord("L"),),
+    "lbracket": (0xDB,),
+    "rbracket": (0xDD,),
+    "home": (0x24,),
+    "delete": (0x2E,),
+    "tab": (0x09,),
+    "shift-tab": (SHIFT, 0x09),
     "question": (SHIFT, 0xBF),
     "paste_input": (CONTROL, ord("V")),
     "paste": (CONTROL, SHIFT, ord("V")),
+    "copy": (CONTROL, SHIFT, ord("C")),
+    "alt-f4": (ALT, 0x73),
     "return": (0x0D,),
     "clear": (0x1B,),
     "escape": (0x1B,),
@@ -154,6 +182,9 @@ def clipboard_text(text):
 
 class Desktop:
     def window(self, pid):
+        return next(iter(self.windows(pid)), None)
+
+    def windows(self, pid):
         windows = []
 
         @window_callback
@@ -166,7 +197,54 @@ class Desktop:
 
         if not user.EnumWindows(find, 0):
             raise WinError()
-        return next(iter(windows), None)
+        return windows
+
+    def window_titles(self, pid):
+        titles = []
+        for handle in self.windows(pid):
+            buffer = create_unicode_buffer(256)
+            user.GetWindowTextW(handle, buffer, len(buffer))
+            if buffer.value:
+                titles.append(buffer.value)
+        return titles
+
+    def window_size(self, window):
+        rect = RECT()
+        if not user.GetWindowRect(window, byref(rect)):
+            raise WinError()
+        return rect.right - rect.left, rect.bottom - rect.top
+
+    def click(self, window, x, y):
+        focus(window)
+        rect = RECT()
+        if not user.GetWindowRect(window, byref(rect)):
+            raise WinError()
+        user.SetCursorPos(rect.left + int(x), rect.top + int(y))
+        time.sleep(0.03)
+        events = (Input * 2)(
+            Input(0, InputEvent(mouse=MouseInput(0, 0, 0, 0x0002))),
+            Input(0, InputEvent(mouse=MouseInput(0, 0, 0, 0x0004))),
+        )
+        if user.SendInput(2, events, sizeof(Input)) != 2:
+            raise WinError()
+
+    def close_window(self, window):
+        if not user.PostMessageW(window, 0x0010, 0, 0):
+            raise WinError()
+
+    def scroll(self, window, x, y, delta_clicks, count=1):
+        focus(window)
+        rect = RECT()
+        if not user.GetWindowRect(window, byref(rect)):
+            raise WinError()
+        user.SetCursorPos(rect.left + int(x), rect.top + int(y))
+        time.sleep(0.03)
+        wheel_delta = (int(delta_clicks) * 120) & 0xFFFFFFFF
+        for _ in range(count):
+            event = Input(0, InputEvent(mouse=MouseInput(0, 0, wheel_delta, 0x0800)))
+            if user.SendInput(1, byref(event), sizeof(Input)) != 1:
+                raise WinError()
+            time.sleep(0.03)
 
     def deck_window(self):
         windows = []
@@ -196,6 +274,31 @@ class Desktop:
         clipboard(text)
         keys = ("clear", "paste", "return") if clear else ("paste", "return")
         self.keys(window, *keys)
+
+    def paste_text(self, window, text):
+        clipboard(text)
+        self.keys(window, "paste_input")
+
+    def clipboard_text(self):
+        cf_unicode_text = 13
+        deadline = time.monotonic() + 3
+        while not user.OpenClipboard(None):
+            if time.monotonic() >= deadline:
+                raise WinError()
+            time.sleep(0.05)
+        try:
+            handle = user.GetClipboardData(cf_unicode_text)
+            if not handle:
+                return ""
+            address = kernel.GlobalLock(handle)
+            if not address:
+                return ""
+            try:
+                return wstring_at(address)
+            finally:
+                kernel.GlobalUnlock(handle)
+        finally:
+            user.CloseClipboard()
 
     def run_command(self, window, query):
         clipboard(query)

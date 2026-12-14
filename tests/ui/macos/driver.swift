@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreServices
 import Foundation
 
 func fail(_ message: String) -> Never {
@@ -75,8 +76,106 @@ if command == "window" {
     exit(0)
 }
 
+if command == "windows" {
+    for window in visibleWindows() where window[kCGWindowOwnerPID as String] as? Int == pid {
+        let layer = window[kCGWindowLayer as String] as? Int
+        if layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue {
+            print(window[kCGWindowNumber as String] as! Int)
+        }
+    }
+    exit(0)
+}
+
 guard CGPreflightPostEventAccess() else {
     fail("macOS denied synthetic input. Enable Accessibility for the test launcher.")
+}
+
+if command == "window-titles" {
+    let app = AXUIElementCreateApplication(pid_t(pid))
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement] else {
+        exit(0)
+    }
+    for window in windows {
+        var titleValue: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
+        let title = status == .success ? (titleValue as? String ?? "-") : "-"
+        print(title.isEmpty ? "-" : title)
+    }
+    exit(0)
+}
+
+if command == "reopen" {
+    var targetPid = pid_t(pid)
+    var target = AEDesc()
+    var event = AppleEvent()
+    let descStatus = AECreateDesc(DescType(typeKernelProcessID), &targetPid, MemoryLayout<pid_t>.size, &target)
+    guard descStatus == noErr else { fail("AECreateDesc failed: \(descStatus)") }
+    defer { AEDisposeDesc(&target) }
+    let eventStatus = AECreateAppleEvent(
+        AEEventClass(kCoreEventClass),
+        AEEventID(kAEReopenApplication),
+        &target,
+        AEReturnID(kAutoGenerateReturnID),
+        AETransactionID(kAnyTransactionID),
+        &event
+    )
+    guard eventStatus == noErr else { fail("AECreateAppleEvent failed: \(eventStatus)") }
+    defer { AEDisposeDesc(&event) }
+    let sendStatus = AESendMessage(&event, nil, AESendMode(kAENoReply), Int(kAEDefaultTimeout))
+    guard sendStatus == noErr else { fail("AESendMessage(reopen) failed: \(sendStatus)") }
+    exit(0)
+}
+
+if command == "ax-button" {
+    let label = arguments[3]
+    guard let winInfo = visibleWindows().first(where: {
+        ($0[kCGWindowOwnerPID as String] as? Int) == pid
+            && (($0[kCGWindowLayer as String] as? Int) == 0)
+    }), let bounds = winInfo[kCGWindowBounds as String] as? [String: Any],
+       let winRect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        exit(0)
+    }
+    let app = AXUIElementCreateApplication(pid_t(pid))
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement] else {
+        exit(0)
+    }
+    var queue = windows
+    var idx = 0
+    while idx < queue.count && idx < 600 {
+        let el = queue[idx]
+        idx += 1
+        var titleVal: CFTypeRef?
+        var descVal: CFTypeRef?
+        var valueVal: CFTypeRef?
+        let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleVal) == .success ? titleVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = (AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &descVal) == .success ? descVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let val = (AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valueVal) == .success ? valueVal as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title == label || desc == label || val == label {
+            var posVal: CFTypeRef?
+            var sizeVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success {
+                var pos = CGPoint.zero
+                var size = CGSize.zero
+                if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+                   AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+                   size.width > 0 && size.height > 0 {
+                    print("\(Int(pos.x + size.width / 2 - winRect.minX)) \(Int(pos.y + size.height / 2 - winRect.minY))")
+                    exit(0)
+                }
+            }
+        }
+        var childrenVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+           let children = childrenVal as? [AXUIElement] {
+            queue.append(contentsOf: children)
+        }
+    }
+    exit(0)
 }
 
 if command == "click-status" {
@@ -114,13 +213,21 @@ if command == "click" || command == "size" {
     }
     let point = CGPoint(x: rect.minX + Double(arguments[4])!, y: rect.minY + Double(arguments[5])!)
     guard rect.contains(point) else { fail("Click falls outside fixture window \(number)") }
-    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                          mouseCursorPosition: point, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    for (index, type) in [CGEventType.leftMouseDown, .leftMouseUp].enumerated() {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                   mouseCursorPosition: point, mouseButton: .left) else {
             fail("Could not create macOS mouse event")
         }
         event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.post(tap: .cghidEventTap)
+        if index == 0 {
+            Thread.sleep(forTimeInterval: 0.04)
+        }
     }
     exit(0)
 }
@@ -141,6 +248,8 @@ guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
     fail("Fixture application is no longer available")
 }
 if command != "keys-focused" && !app.isActive {
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid_t(pid)),
+                                 kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     app.activate(options: [])
     let deadline = Date().addingTimeInterval(2)
     while !app.isActive && Date() < deadline {
@@ -149,6 +258,80 @@ if command != "keys-focused" && !app.isActive {
 }
 
 guard app.isActive else { fail("Fixture window lacks macOS keyboard focus") }
+
+if command == "scroll" {
+    let number = Int(arguments[3])!
+    guard let window = visibleWindows().first(where: {
+        $0[kCGWindowOwnerPID as String] as? Int == pid
+            && $0[kCGWindowNumber as String] as? Int == number
+    }), let bounds = window[kCGWindowBounds as String] as? [String: Any],
+       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        fail("Fixture window \(number) is no longer visible")
+    }
+    let point = CGPoint(x: rect.minX + Double(arguments[4])!, y: rect.minY + Double(arguments[5])!)
+    guard rect.contains(point) else { fail("Scroll falls outside fixture window \(number)") }
+    let deltaY = Int32(arguments[6])!
+    let count = Int(arguments[7])!
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                          mouseCursorPosition: point, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    for _ in 0..<count {
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                  wheel1: deltaY, wheel2: 0, wheel3: 0) else {
+            fail("Could not create macOS scroll event")
+        }
+        event.location = point
+        event.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    exit(0)
+}
+
+if command == "drag" {
+    let number = Int(arguments[3])!
+    guard let window = visibleWindows().first(where: {
+        $0[kCGWindowOwnerPID as String] as? Int == pid
+            && $0[kCGWindowNumber as String] as? Int == number
+    }), let bounds = window[kCGWindowBounds as String] as? [String: Any],
+       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        fail("Fixture window \(number) is no longer visible")
+    }
+    let p1 = CGPoint(x: rect.minX + Double(arguments[4])!, y: rect.minY + Double(arguments[5])!)
+    let p2 = CGPoint(x: rect.minX + Double(arguments[6])!, y: rect.minY + Double(arguments[7])!)
+    guard rect.contains(p1), rect.contains(p2) else { fail("Drag falls outside fixture window \(number)") }
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                          mouseCursorPosition: p1, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.04)
+    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                             mouseCursorPosition: p1, mouseButton: .left) else {
+        fail("Could not create macOS mouseDown event")
+    }
+    down.setIntegerValueField(.mouseEventClickState, value: 1)
+    down.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: 0.06)
+    let steps = 12
+    for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
+        if let dragEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged,
+                                   mouseCursorPosition: pt, mouseButton: .left) {
+            dragEvent.post(tap: .cghidEventTap)
+        }
+        Thread.sleep(forTimeInterval: 0.015)
+    }
+    Thread.sleep(forTimeInterval: 0.06)
+    guard let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                           mouseCursorPosition: p2, mouseButton: .left) else {
+        fail("Could not create macOS mouseUp event")
+    }
+    up.setIntegerValueField(.mouseEventClickState, value: 1)
+    up.post(tap: .cghidEventTap)
+    exit(0)
+}
 
 if command == "submit" {
     let data = FileHandle.standardInput.readDataToEndOfFile()
@@ -162,9 +345,20 @@ if command == "submit" {
 
 let keys: [String: (CGKeyCode, CGEventFlags)] = [
     "leader": (30, .maskControl), "t": (17, []), "n": (45, []), "h": (4, []),
-    "question": (44, .maskShift),
-    "paste": (9, .maskCommand), "return": (36, []),
+    "p": (35, []), "r": (15, []), "d": (2, []), "x": (7, []),
+    "j": (38, []), "k": (40, []), "l": (37, []),
+    "left": (123, []), "right": (124, []), "down": (125, []), "up": (126, []),
+    "lbracket": (33, []), "rbracket": (30, []),
+    "home": (115, []), "end": (119, []), "delete": (117, []),
+    "tab": (48, []), "shift-tab": (48, .maskShift),
+    "question": (44, .maskShift), "bang": (18, .maskShift),
+    "paste": (9, .maskCommand), "copy": (8, .maskCommand),
+    "close-window": (13, .maskCommand), "quit": (12, .maskCommand),
+    "new-window": (45, [.maskCommand, .maskShift]),
+    "return": (36, []), "shift-return": (36, .maskShift),
     "clear": (32, .maskControl), "escape": (53, []),
+    "ctrl-home": (115, .maskControl), "shift-delete": (117, .maskShift),
+    "ctrl-shift-x": (7, [.maskControl, .maskShift]), "ctrl-v": (9, .maskControl),
     "0": (29, []), "1": (18, []), "2": (19, []), "3": (20, []),
     "4": (21, []), "5": (23, []), "6": (22, []), "7": (26, []),
     "8": (28, []), "9": (25, []),
