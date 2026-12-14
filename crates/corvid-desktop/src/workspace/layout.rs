@@ -90,7 +90,7 @@ impl WorkspaceView {
                 };
                 let show_terminal = self.show_terminal_view(ui);
                 let preview_only = target.tab_id != selected.tab_id;
-                let active = show_terminal && target == *selected;
+                let active = show_terminal && self.selected.as_ref() == Some(&target);
                 let live = inventory.live(&target);
                 let title = corvid_core::layout::clean_title(&tab.nodes[index].title);
                 let title = if title.is_empty() {

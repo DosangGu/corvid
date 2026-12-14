@@ -45,7 +45,7 @@ use inventory_watch::InventoryWatch;
 const INPUT_CHUNK: usize = 8192;
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_TAB_REORDERS: usize = 32;
-const VIEW_CHANGE_RENDER_WAIT: Duration = Duration::from_millis(80);
+const VIEW_CHANGE_RENDER_WAIT: Duration = Duration::from_millis(50);
 
 pub(super) struct DaemonDriver {
     destination: Destination,
@@ -1024,6 +1024,8 @@ impl Client<'_> {
                     self.pending = None;
                 }
                 if route != self.route {
+                    let switched_pane =
+                        selection != self.selected || route.terminal_id != self.route.terminal_id;
                     let grid = Grid::read(view.viewport.context("view update has no viewport")?)?;
                     if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
                         self.cell_size_supported = false;
@@ -1038,10 +1040,17 @@ impl Client<'_> {
                             .deferred_view_publish
                             .take()
                             .is_some_and(|deferred| deferred.finish_deck_focus);
-                    self.deferred_view_publish = Some(DeferredViewPublish {
-                        deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
-                        finish_deck_focus,
-                    });
+                    if switched_pane {
+                        self.deferred_view_publish = Some(DeferredViewPublish {
+                            deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
+                            finish_deck_focus,
+                        });
+                    } else {
+                        self.publish_view();
+                        if finish_deck_focus {
+                            self.finish_deck_focus(true);
+                        }
+                    }
                 } else if pending {
                     if let Some(deferred) = &mut self.deferred_view_publish {
                         deferred.finish_deck_focus = true;

@@ -492,14 +492,10 @@ impl Session {
 
     pub fn terminal_colors(&self, pane: &str) -> Option<corvid_protocol::wire::TerminalColors> {
         let snapshot = self.shared.snapshot();
-        if !in_pane(&snapshot.ui, pane) {
-            return None;
+        if in_pane(&snapshot.ui, pane) && snapshot.active_screen_ready {
+            return snapshot.meta.terminal_colors.clone();
         }
-        if snapshot.active_screen_ready {
-            snapshot.meta.terminal_colors.clone()
-        } else {
-            snapshot.pane_colors.get(pane).cloned()
-        }
+        snapshot.pane_colors.get(pane).cloned()
     }
 
     pub fn update_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {

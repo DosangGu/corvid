@@ -1021,7 +1021,8 @@ fn cached_pane_colors_and_images_survive_switch_before_fresh_frame() {
     assert!(!session.active_screen_ready("pane-a"));
     assert_eq!(session.terminal_colors("pane-a"), Some(colors_a));
     assert_eq!(session.resolved_image_placements("pane-a").len(), 1);
-    assert_eq!(session.terminal_colors("pane-b"), None);
+    assert_eq!(session.terminal_colors("pane-b"), Some(colors_b));
+    assert_eq!(session.terminal_colors("pane-unknown"), None);
 }
 
 #[test]

@@ -722,7 +722,7 @@ impl WorkspaceView {
             self.restore_picker_shown = true;
             self.show_switcher(window, cx);
         }
-        if !self.sync_selected_terminal(&ui, true, window, cx)
+        if !self.sync_selected_terminal(&ui, window, cx)
             && ui.connected
             && !ui.changing
             && let Some(terminal) = &self.terminal
@@ -747,7 +747,6 @@ impl WorkspaceView {
     pub(super) fn sync_selected_terminal(
         &mut self,
         ui: &Ui,
-        focus_now: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -798,9 +797,7 @@ impl WorkspaceView {
             && self.navigation.is_none()
             && self.creation.is_none()
         {
-            if focus_now {
-                self.focus_terminal(window, cx);
-            }
+            self.focus_terminal(window, cx);
             cx.defer_in(window, |view, window, cx| {
                 if !view.switcher_open
                     && !view.menu_open

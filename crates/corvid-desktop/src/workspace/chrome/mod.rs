@@ -19,9 +19,6 @@ impl Render for WorkspaceView {
         }
         let ui = self.session.as_ref().map(Session::ui);
         self.clear_stale_pending_preview(ui.as_ref());
-        if let Some(ui) = ui.as_ref() {
-            self.sync_selected_terminal(ui, false, window, cx);
-        }
         let selected = ui.as_ref().and_then(|ui| ui.selected.as_ref());
         let highlighted = selected.and_then(|selected| {
             self.navigation
