@@ -334,7 +334,9 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.synced_ui = None;
             self.terminal = None;
+            self.pending_preview_tab = None;
         }
         self.on_direct_disconnected(&direct);
         cx.notify();
@@ -357,6 +359,8 @@ impl WorkspaceView {
         self.clear_error();
         self.terminal = None;
         self.selected = None;
+        self.synced_ui = None;
+        self.pending_preview_tab = None;
         self.tab_bar = tab_bar::TabBar::default();
         self.zoom_pane = false;
         if self.destination.as_ref() != Some(&live.destination) {
@@ -490,6 +494,8 @@ impl WorkspaceView {
         self.toast = None;
         self.terminal = None;
         self.selected = None;
+        self.synced_ui = None;
+        self.pending_preview_tab = None;
         self.tab_bar = tab_bar::TabBar::default();
         if self.destination.as_ref() != Some(&destination) {
             self.preferred_tabs.clear();
@@ -622,8 +628,11 @@ impl WorkspaceView {
 
     pub(super) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
+            self.synced_ui = None;
+            self.pending_preview_tab = None;
             return;
         };
+        self.clear_stale_pending_preview(Some(&ui), ui.changing);
         self.sync_session_toast(&ui, cx);
         if ui.connected
             && ui.inventory_ready
@@ -677,6 +686,7 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.synced_ui = None;
             self.terminal = None;
             self.prune_direct_sessions(window, cx);
         }
@@ -705,12 +715,12 @@ impl WorkspaceView {
             && let Some(destination) = &self.destination
             && !destination.is_direct()
         {
-            if let (Some(host_id), Some(endpoint)) = (ui.host_id, ui.endpoint) {
+            if let (Some(host_id), Some(endpoint)) = (&ui.host_id, &ui.endpoint) {
                 self.known_sessions
                     .entry(destination.clone())
                     .or_insert_with(|| KnownSessions {
-                        host_id,
-                        endpoint,
+                        host_id: host_id.clone(),
+                        endpoint: endpoint.clone(),
                         inventory: None,
                         live: false,
                         watch: None,
@@ -729,52 +739,8 @@ impl WorkspaceView {
             self.restore_picker_shown = true;
             self.show_switcher(window, cx);
         }
-        if ui.connected
-            && let Some(selected) = ui.selected
-            && self.selected.as_ref() != Some(&selected)
-        {
-            self.preferred_tabs
-                .insert(selected.workspace_id.clone(), selected.tab_id.clone());
-            self.preferred_panes
-                .insert(selected.tab_id.clone(), selected.pane_id.clone());
-            let pane = selected.pane_id.clone();
-            self.naming = None;
-            let session = self.session.clone().expect("connected session");
-            let pending = self
-                .pending_pane_pointer
-                .take()
-                .and_then(|(target, pending)| {
-                    (target == selected && !pending.is_expired()).then_some(pending)
-                });
-            self.clear_error();
-            self.selected = Some(selected);
-            let workspace = cx.weak_entity();
-            self.terminal = Some(cx.new(|cx| {
-                let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
-                view.set_pending_pane_pointer(pending);
-                view.set_leader_active(self.leader, cx);
-                view.set_leader_handler(Rc::new(move |text, window, cx| {
-                    let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
-                }));
-                view
-            }));
-            if !self.switcher_open
-                && !self.menu_open
-                && self.navigation.is_none()
-                && self.creation.is_none()
-            {
-                self.focus_terminal(window, cx);
-                cx.defer_in(window, |view, window, cx| {
-                    if !view.switcher_open
-                        && !view.menu_open
-                        && view.navigation.is_none()
-                        && view.creation.is_none()
-                    {
-                        view.focus_terminal(window, cx);
-                    }
-                });
-            }
-        } else if ui.connected
+        if !self.sync_selected_terminal(&ui, window, cx)
+            && ui.connected
             && !ui.changing
             && let Some(terminal) = &self.terminal
         {
@@ -792,6 +758,74 @@ impl WorkspaceView {
             self.pending_rename_tab = None;
             self.open_naming(window, cx);
         }
+        self.synced_ui = Some(ui);
         cx.notify();
+    }
+
+    pub(super) fn sync_selected_terminal(
+        &mut self,
+        ui: &Ui,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !ui.connected {
+            return false;
+        }
+        let Some(selected) = ui.selected.as_ref() else {
+            return false;
+        };
+        if self.selected.as_ref() == Some(selected) {
+            return false;
+        }
+        self.preferred_tabs
+            .insert(selected.workspace_id.clone(), selected.tab_id.clone());
+        self.preferred_panes
+            .insert(selected.tab_id.clone(), selected.pane_id.clone());
+        let pane = selected.pane_id.clone();
+        self.naming = None;
+        let session = self.session.clone().expect("connected session");
+        let pending = self
+            .pending_pane_pointer
+            .take()
+            .and_then(|(target, pending)| {
+                (target == *selected && !pending.is_expired()).then_some(pending)
+            });
+        self.clear_error();
+        self.selected = Some(selected.clone());
+        let leader = self.leader;
+        if let Some(terminal) = &self.terminal {
+            terminal.update(cx, |view, cx| {
+                view.switch_pane(pane, pending, leader);
+                cx.notify();
+            });
+        } else {
+            let workspace = cx.weak_entity();
+            self.terminal = Some(cx.new(|cx| {
+                let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
+                view.set_pending_pane_pointer(pending);
+                view.set_leader_active(leader, cx);
+                view.set_leader_handler(Rc::new(move |text, window, cx| {
+                    let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
+                }));
+                view
+            }));
+        }
+        if !self.switcher_open
+            && !self.menu_open
+            && self.navigation.is_none()
+            && self.creation.is_none()
+        {
+            self.focus_terminal(window, cx);
+            cx.defer_in(window, |view, window, cx| {
+                if !view.switcher_open
+                    && !view.menu_open
+                    && view.navigation.is_none()
+                    && view.creation.is_none()
+                {
+                    view.focus_terminal(window, cx);
+                }
+            });
+        }
+        true
     }
 }

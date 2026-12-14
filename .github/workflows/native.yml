@@ -287,6 +287,9 @@ jobs:
           CORVID_PANE_CLOSE_PREVIEW_DIR: target
           CORVID_SCROLL_PREVIEW_DIR: target
         run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case desktop-lifecycle
+      - name: Linux Desktop Direct mode
+        timeout-minutes: 5
+        run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case desktop-direct
       - name: Attach Desktop and TUI to the same standalone daemon
         timeout-minutes: 5
         run: xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/ui/linux/test_desktop.py --build target/${{ matrix.desktop }}/release --standalone-daemon
@@ -445,6 +448,28 @@ jobs:
       - name: Workspace lints
         if: inputs.qualify
         run: cargo clippy --locked --release --target ${{ matrix.desktop }} --workspace --all-targets -- -D warnings
+      - name: Stage Windows UI binaries
+        if: inputs.qualify && matrix.desktop == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path target/windows-ui-binaries | Out-Null
+          $binaries = @(
+            'corvid.exe',
+            'corvidd.exe',
+            'corvid-desktop.exe',
+            'corvid-agent-deck.exe',
+            'corvid-ai-agents.exe'
+          )
+          foreach ($binary in $binaries) {
+            Copy-Item -LiteralPath "target/${{ matrix.desktop }}/release/$binary" -Destination target/windows-ui-binaries
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify && matrix.desktop == 'x86_64-pc-windows-msvc'
+        with:
+          name: windows-ui-binaries-${{ matrix.desktop }}
+          path: target/windows-ui-binaries/
+          retention-days: 1
+          if-no-files-found: error
       - name: Stage binaries for Desktop integration
         if: inputs.package
         shell: pwsh
@@ -478,6 +503,33 @@ jobs:
           sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.desktop }}/release
+
+  windows-desktop-ui:
+    name: Windows Desktop UI (windows-latest)
+    if: inputs.qualify
+    needs: windows-desktop
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-ui-binaries-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release
+      - name: Windows Desktop UI interactions
+        timeout-minutes: 10
+        run: python tests/ui/run.py --build target/x86_64-pc-windows-msvc/release --case desktop-lifecycle
+      - name: Windows Desktop Direct mode
+        timeout-minutes: 5
+        run: python tests/ui/run.py --build target/x86_64-pc-windows-msvc/release --case desktop-direct
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: native-ui-failure-x86_64-pc-windows-msvc
+          path: target/ui-tests/
+          if-no-files-found: ignore
 
   macos-runtime:
     name: macOS Runtime (${{ matrix.runner }})
@@ -584,6 +636,19 @@ jobs:
       - name: Relaunch a pinned macOS Desktop through the installed bundle
         if: inputs.qualify
         run: python3 tests/ui/macos/test_dock_update.py --relaunch-binary target/${{ matrix.desktop }}/release/corvid-desktop
+      - name: Stage macOS UI binaries
+        if: inputs.qualify
+        shell: bash
+        run: |
+          mkdir -p target/macos-ui-binaries
+          cp target/${{ matrix.desktop }}/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck,corvid-ai-agents} target/macos-ui-binaries/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify
+        with:
+          name: macos-ui-binaries-${{ matrix.desktop }}
+          path: target/macos-ui-binaries/
+          retention-days: 1
+          if-no-files-found: error
       - name: Stage binaries for Desktop integration
         if: inputs.package
         shell: bash
@@ -608,3 +673,33 @@ jobs:
           sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           save-target: ${{ github.ref == 'refs/heads/main' }}
           profile-dirs: target/release target/${{ matrix.desktop }}/release
+
+  macos-desktop-ui:
+    name: macOS Desktop UI (macos-latest)
+    if: inputs.qualify
+    needs: macos-desktop
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-ui-binaries-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - name: Make downloaded UI binaries executable
+        shell: bash
+        run: chmod +x target/aarch64-apple-darwin/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck,corvid-ai-agents}
+      - name: macOS Desktop UI interactions
+        timeout-minutes: 10
+        run: python3 tests/ui/run.py --build target/aarch64-apple-darwin/release --case desktop-lifecycle
+      - name: macOS Desktop Direct mode
+        timeout-minutes: 5
+        run: python3 tests/ui/run.py --build target/aarch64-apple-darwin/release --case desktop-direct
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: native-ui-failure-aarch64-apple-darwin
+          path: target/ui-tests/
+          if-no-files-found: ignore
