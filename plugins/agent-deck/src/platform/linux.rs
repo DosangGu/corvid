@@ -1,11 +1,6 @@
-use std::time::Duration;
-
-use async_process::Command;
 use corvid_agent_deck_ui::deck_core::native::{
     Availability, Capabilities, NativeError, NativeServices, Status,
 };
-use corvid_agent_deck_ui::deck_core::notifications::Notice;
-use corvid_async::time::timeout;
 
 use super::Callbacks;
 
@@ -15,8 +10,7 @@ pub(crate) struct Linux {
 
 pub(crate) fn start(callbacks: Callbacks) -> anyhow::Result<Linux> {
     callbacks.capabilities.send_replace(Capabilities {
-        notifications: Availability::Ready,
-        ..Default::default()
+        status_icon: Availability::Unsupported,
     });
     Ok(Linux {
         _capabilities: callbacks.capabilities,
@@ -26,33 +20,5 @@ pub(crate) fn start(callbacks: Callbacks) -> anyhow::Result<Linux> {
 impl NativeServices for Linux {
     fn update_status(&mut self, _: Status) -> Result<(), NativeError> {
         Err(NativeError::Unsupported)
-    }
-
-    async fn notify(&mut self, notice: Notice, sound: bool) -> Result<(), NativeError> {
-        if sound {
-            return Err(NativeError::Unsupported);
-        }
-        let mut command = Command::new("notify-send");
-        command
-            .args([
-                "--app-name=Corvid Agent Deck",
-                "--icon=corvid",
-                "--",
-                &notice.title,
-                &notice.body,
-            ])
-            .kill_on_drop(true);
-        let status = timeout(Duration::from_secs(3), command.status())
-            .await
-            .map_err(|_| NativeError::TimedOut)?
-            .map_err(|error| {
-                NativeError::Rejected(format!("Could not run notify-send: {error}"))
-            })?;
-        if !status.success() {
-            return Err(NativeError::Rejected(
-                "Linux notification service is unavailable".into(),
-            ));
-        }
-        Ok(())
     }
 }

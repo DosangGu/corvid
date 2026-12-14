@@ -11,8 +11,8 @@ use corvid_agent_deck_ui::deck_core::layout::{BAR_HEIGHT, GAP, KEY_HEIGHT, KEY_W
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
 use corvid_ai_agents::intelligence::{AgentBadge, AgentKey};
 use corvid_ai_agents::intelligence::{
-    AgentSnapshot, ClaimNotificationsResponse, NormalizedAgent, NormalizedAvailability,
-    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
+    AgentSnapshot, NormalizedAgent, NormalizedAvailability, ResolveProviderRequest,
+    ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::time::{sleep, timeout};
 use corvid_extension_host::{
@@ -166,12 +166,6 @@ impl MockExtensionHarness {
                                 resumable: false,
                             };
                             let bytes = serde_json::to_vec(&reply).expect("serialize provider");
-                            let _ = worker_client.respond_service_call(&call.call_id, &bytes);
-                        }
-                        "claim_notifications" => {
-                            let bytes =
-                                serde_json::to_vec(&ClaimNotificationsResponse { claimed: vec![] })
-                                    .expect("serialize claim");
                             let _ = worker_client.respond_service_call(&call.call_id, &bytes);
                         }
                         other => {

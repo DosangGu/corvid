@@ -1,7 +1,8 @@
 use crate::app::Session;
 use crate::app::signal::Presentation;
-use corvid_agent_deck_ui::deck_core::model::{DeckRunKey, DeckSlot, Display, RunKey, Snapshot};
-use corvid_agent_deck_ui::deck_core::notifications::{Notice, now_ms};
+use corvid_agent_deck_ui::deck_core::model::{
+    DeckRunKey, DeckSlot, Display, RunKey, Snapshot, now_ms,
+};
 use corvid_agent_deck_ui::deck_core::provider::run_display_name as provider;
 use corvid_agent_deck_ui::deck_core::status::{
     StatusColor, card_title, connection_text, observation_age, placement_label,
@@ -41,8 +42,6 @@ pub(crate) struct DeckView {
     section: Section,
     page: u32,
     actions: Actions,
-    notifications_seen: u64,
-    selected_notice: Option<Notice>,
     catalog_view: crate::runtime::catalog::View,
     deck_order: Vec<RunKey>,
     queue_waiting: usize,
@@ -56,7 +55,6 @@ enum Section {
     #[default]
     Slots,
     Overflow,
-    Notifications,
     Hosts,
 }
 
@@ -109,8 +107,6 @@ impl DeckView {
             section: Section::Slots,
             page: 0,
             actions: Actions::default(),
-            notifications_seen: 0,
-            selected_notice: None,
             catalog_view: Default::default(),
             deck_order: Vec::new(),
             queue_waiting: 0,
@@ -156,13 +152,6 @@ impl DeckView {
             });
         self.view = next;
         self.refresh_deck_order();
-        let background = self.session.background.view.borrow().clone();
-        if background.notifications_open != self.notifications_seen {
-            self.notifications_seen = background.notifications_open;
-            self.selected_notice = background.selected;
-            self.section = Section::Notifications;
-            self.window.expanded = true;
-        }
         self.actions.expire();
         if self.page >= self.queue_pages() {
             self.set_page(self.queue_pages() - 1);
@@ -185,13 +174,6 @@ impl DeckView {
                 .hosts
                 .get(&snapshot.host)
                 .is_some_and(|host| host.accepts(snapshot))
-    }
-
-    fn notification_target(&self, key: &DeckRunKey) -> Option<&Arc<Snapshot>> {
-        let host = Uuid::parse_str(&key.host_id).ok()?;
-        let snapshot = self.catalog_view.hosts.get(&host)?.pages.first()?;
-        snapshot.desktop_run_target(key)?;
-        self.ready(snapshot).then_some(snapshot)
     }
 
     fn focus_run(&mut self, snapshot: Arc<Snapshot>, key: DeckRunKey, require_card: bool) {
@@ -219,10 +201,6 @@ impl DeckView {
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.background.view.borrow().notifications_open != self.notifications_seen {
-            self.held.cancel();
-            self.menu = None;
-        }
         if !self.held.active() && self.menu.is_none() {
             self.refresh_view();
         }
