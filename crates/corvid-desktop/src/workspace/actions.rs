@@ -327,6 +327,24 @@ impl WorkspaceView {
             self.naming_key(event, window, cx);
             return;
         }
+        if shortcuts::is_command_palette_shortcut(&event.keystroke) {
+            cx.stop_propagation();
+            if !event.is_held {
+                if matches!(self.navigation, Some(navigation::Overlay::Commands { .. })) {
+                    self.dismiss_overlay(window, cx);
+                } else {
+                    if self
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.read(cx).has_marked_text())
+                    {
+                        shortcuts::complete_ime_composition(window, cx);
+                    }
+                    self.show_commands(window, cx);
+                }
+            }
+            return;
+        }
         if self.switcher_open {
             self.switcher_key(event, window, cx);
             return;

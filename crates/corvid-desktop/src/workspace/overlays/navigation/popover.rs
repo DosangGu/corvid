@@ -3,7 +3,7 @@ use crate::workspace::*;
 use corvid_core::navigation::{KeyHint, launcher_hints, pane_mode_hints, tab_mode_hints};
 use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::TabStep;
-use gpui::{AnyElement, ElementId, MouseButton};
+use gpui::{AnyElement, ElementId, MouseButton, ScrollHandle};
 
 const LEADER_FOOTER_HINTS: &[KeyHint] = &[
     KeyHint::new("←↓↑→", "Focus pane"),
@@ -49,14 +49,41 @@ impl WorkspaceView {
                 window,
                 cx,
             )),
-            Some(Overlay::Commands {
-                input,
-                query,
-                index,
-                ..
-            }) => Some(self.commands_popover(input, query, *index, window, cx)),
-            None => None,
+            Some(Overlay::Commands { .. }) | None => None,
         }
+    }
+
+    pub(in crate::workspace) fn command_palette_panel(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let Some(Overlay::Commands {
+            input,
+            query,
+            index,
+            scroll,
+            ..
+        }) = &self.navigation
+        else {
+            return None;
+        };
+        if self.leader {
+            return None;
+        }
+        let panel = self.command_palette_modal(input, query, *index, scroll, window, cx);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(ui_px(48.))
+                .px(ui_px(12.))
+                .child(self.overlay_backdrop(cx))
+                .child(panel),
+        )
     }
 
     fn leader_popover(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -125,6 +152,7 @@ impl WorkspaceView {
         let ui = self.session.as_ref().map(Session::ui);
         let can_close = ui.as_ref().is_some_and(Ui::can_close);
         let can_reorder = ui.as_ref().is_some_and(Ui::can_reorder_tabs);
+        let can_rename = ui.as_ref().is_some_and(|ui| ui.inventory_ready);
         let tab_count = workspace.tabs.len();
 
         let new_button = action_chip("tabs-new", "+ New (n)", true, theme)
@@ -192,6 +220,18 @@ impl WorkspaceView {
                         });
                     actions = actions.child(left_chip).child(right_chip);
                 }
+                if can_rename {
+                    let ws_rename = workspace_id.to_owned();
+                    let tab_rename = tab.tab_id.clone();
+                    actions = actions.child(
+                        action_chip(("tab-rename", row), "Rename", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.rename_tab_from_overlay(&ws_rename, &tab_rename, window, cx);
+                            }),
+                        ),
+                    );
+                }
                 if can_close {
                     let ws_close = workspace_id.to_owned();
                     let tab_close = tab.tab_id.clone();
@@ -230,7 +270,7 @@ impl WorkspaceView {
             Some(new_button.into_any_element()),
             None,
             rows,
-            tab_mode_hints(can_close, can_reorder),
+            tab_mode_hints(can_close, can_reorder, can_rename),
             theme,
         ))
     }
@@ -471,27 +511,41 @@ impl WorkspaceView {
         )
     }
 
-    fn commands_popover(
+    fn command_palette_modal(
         &self,
         input: &Entity<crate::ui::text_input::TextInput>,
         query: &str,
         index: usize,
+        scroll: &ScrollHandle,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = cx.global::<Appearance>().palette();
         let items = self.commands(query);
-        let start = index.saturating_sub(5).min(items.len().saturating_sub(10));
         let mut rows: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
-            .skip(start)
-            .take(10)
             .map(|(row, command)| {
                 let shortcut = command.shortcut();
+                let category = command.category().to_owned();
                 let label = command.label().to_owned();
                 popover_row(("command-row", row), row == index, theme)
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(ui_px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ui_px(12.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("{category}:")),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(label)),
+                    )
                     .when_some(shortcut, |row, shortcut| {
                         row.child(key_badge(shortcut, theme))
                     })
@@ -505,7 +559,7 @@ impl WorkspaceView {
             rows.push(
                 div()
                     .px(ui_px(8.))
-                    .py(ui_px(6.))
+                    .py(ui_px(10.))
                     .text_size(ui_px(12.))
                     .text_color(rgb(theme.muted))
                     .child("No matching commands")
@@ -515,17 +569,53 @@ impl WorkspaceView {
 
         let search_box = div().flex_none().child(input.clone());
 
-        popover_shell(
-            "command-popover-commands",
-            window,
-            "Commands",
-            "Ctrl+] ?",
-            None,
-            Some(search_box.into_any_element()),
-            rows,
-            COMMANDS_FOOTER_HINTS,
-            theme,
-        )
+        div()
+            .id("command-popover-commands")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .w(ui_px(520.))
+            .max_w(window.viewport_size().width - ui_px(24.).to_pixels(window.rem_size()))
+            .max_h(window.viewport_size().height - ui_px(64.).to_pixels(window.rem_size()))
+            .p(ui_px(10.))
+            .gap(ui_px(8.))
+            .rounded_md()
+            .bg(rgb(theme.panel))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .text_color(rgb(theme.text))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(ui_px(8.))
+                    .px(ui_px(4.))
+                    .child(
+                        div()
+                            .text_size(ui_px(13.))
+                            .text_color(rgb(theme.text))
+                            .child("Command Palette"),
+                    )
+                    .child(key_badge(shortcuts::COMMAND_PALETTE_SHORTCUT, theme)),
+            )
+            .child(search_box)
+            .child(
+                div()
+                    .id("command-palette-rows")
+                    .flex()
+                    .flex_col()
+                    .flex_shrink(1.)
+                    .min_h_0()
+                    .max_h(ui_px(360.))
+                    .gap(ui_px(2.))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .children(rows),
+            )
+            .child(popover_footer(COMMANDS_FOOTER_HINTS, theme))
     }
 }
 

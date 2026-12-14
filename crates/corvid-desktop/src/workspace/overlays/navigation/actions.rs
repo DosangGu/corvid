@@ -52,8 +52,9 @@ impl WorkspaceView {
                 }
                 "up" if no_cmd_mods => {
                     cx.stop_propagation();
-                    if let Some(Overlay::Commands { index, .. }) = &mut self.navigation {
+                    if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
                         *index = index.saturating_sub(1);
+                        scroll.scroll_to_item(*index);
                     }
                     cx.notify();
                 }
@@ -64,8 +65,9 @@ impl WorkspaceView {
                     } else {
                         0
                     };
-                    if let Some(Overlay::Commands { index, .. }) = &mut self.navigation {
+                    if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
                         *index = (*index + 1).min(len.saturating_sub(1));
+                        scroll.scroll_to_item(*index);
                     }
                     cx.notify();
                 }
@@ -527,6 +529,14 @@ impl WorkspaceView {
             }
             "n" => {
                 self.new_tab_from_overlay(window, cx);
+                return;
+            }
+            "r" if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.ui().inventory_ready) =>
+            {
+                self.rename_tab_from_overlay(&workspace_id, &tab_id, window, cx);
                 return;
             }
             "x" if index.is_some() => {

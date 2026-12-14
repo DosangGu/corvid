@@ -242,7 +242,7 @@ impl Lease {
                 let route = self.route;
                 let workspace = self.location.workspace;
                 let mut result = Ok(());
-                let plugin_commands = scope.leader_commands();
+                let plugin_commands = scope.plugin_commands();
                 let (next, command) = overlay.key(
                     &bytes,
                     layout,
@@ -345,8 +345,9 @@ impl Lease {
                     None
                 }
                 super::ui::rename::Edit::Save(name) => {
+                    let tab = editor.tab;
                     self.naming = None;
-                    Some(KeyCommand::RenameTab(name))
+                    Some(KeyCommand::RenameTab { tab, name })
                 }
             });
         }

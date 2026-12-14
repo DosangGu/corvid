@@ -523,12 +523,20 @@ impl TuiConnection<'_> {
 
     async fn event(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::RenameTab(route, name) if route == self.active.route => {
-                if let Err(fault) = self.workspaces.rename_tab(&self.active, name).await {
+            Event::RenameTab { route, tab, name } if route == self.active.route => {
+                let result = match tab {
+                    Some(tab_id) => {
+                        self.workspaces
+                            .rename_tab_at(&self.active, tab_id, name)
+                            .await
+                    }
+                    None => self.workspaces.rename_tab(&self.active, name).await,
+                };
+                if let Err(fault) = result {
                     self.fault(None, fault).await?;
                 }
             }
-            Event::RenameTab(_, _) => {}
+            Event::RenameTab { .. } => {}
             Event::ClipboardWrite {
                 route,
                 text,

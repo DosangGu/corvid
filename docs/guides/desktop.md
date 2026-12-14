@@ -233,15 +233,17 @@ Window size, position, and monitor restoration remain deferred to #49.
 
 ![Desktop's New window and Quit menu](../images/desktop-window-menu.png)
 
-Press `Ctrl+]` to start a Desktop command. Use `w` for workspaces, `t` for tabs,
-or `p` for panes. Press `?` after the leader and search
-for **New workspace**, **Settings**, **Agents**, or window actions. Click a tab
+Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) or `⋯ → Commands…` to open the
+searchable Command Palette for workspace, tab, pane, terminal, and plugin
+commands, or press `Ctrl+]` to start a leader command (`w` for workspaces, `t`
+for tabs, `p` for panes, or `?` for the Command Palette). Click a tab
 to return to the pane you last used in it, or click inside a pane to focus it.
 
 The keyboard modes match the TUI. Press `Ctrl+]` then `t` to highlight a tab in
 the tab bar. Browse with the arrow keys or `h`/`l` to preview each tab's live
 terminal contents. Enter focuses the highlighted tab and enables input. Esc
-restores the original tab and input focus. Press `n` to open a tab or `x` to
+restores the original tab and input focus. Press `n` to open a tab, `r` to rename
+the highlighted tab, or `x` to
 close the highlighted tab and its terminals. Press
 `Ctrl+]` then `p` and use the arrow keys or `h`/`j`/`k`/`l` to browse the pane
 layout. Press Enter to focus, `r` or `d` to split, or `x` to close the
@@ -264,7 +266,7 @@ open a confirmation. Closing the last pane also closes its tab. Use
 Each pane follows its terminal's OSC 0/2 title in real time and uses `Pane N`
 until the terminal supplies a title. An automatic tab follows its only pane's
 title, or uses `Tab N` for a split tab, where N is the tab's workspace position.
-`Ctrl+]` then `.` and **⋯ → Rename tab…** set the current tab's name. That name
+`Ctrl+]` then `t` then `r`, the Command Palette (**Rename tab**), and **⋯ → Rename tab…** set a tab's name. That name
 survives splits and restarts. Save an empty name or choose **Use automatic title**
 to restore the tab's automatic name. Renaming requires a daemon advertising
 `view_titles.v1`.
@@ -336,7 +338,7 @@ Ctrl-] then uppercase D in the TUI. This detaches other interactive clients
 currently viewing that session. Shells, agents, and clients viewing other
 workspaces continue running.
 
-Open **Agents** via **⋯ → Plugins…**, **Ctrl+] Commands**, or **Settings → Agents → Open Agents**
+Open **Agents** via `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), **⋯ → Plugins…**, **Ctrl+] Commands**, or **Settings → Agents → Open Agents**
 to see the daemon's observed Codex and Claude Code activity, including
 **Working**, **Input needed**, and **Response observed**.
 Activity lists, notification preferences, and card management stay in

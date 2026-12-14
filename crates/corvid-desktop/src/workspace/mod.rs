@@ -111,6 +111,8 @@ pub struct WorkspaceView {
     menu_open: bool,
     menu_create: bool,
     menu_index: usize,
+    recent_commands: Vec<String>,
+    pending_rename_tab: Option<(String, String)>,
 }
 
 struct KnownSessions {
@@ -193,6 +195,8 @@ impl WorkspaceView {
             menu_open: false,
             menu_create: false,
             menu_index: 0,
+            recent_commands: Vec::new(),
+            pending_rename_tab: None,
         };
         cx.on_release(|view, cx| {
             if let Some(session) = &view.session {

@@ -75,6 +75,19 @@ impl LaunchScope {
         self.plugins.leader_commands()
     }
 
+    pub(super) fn plugin_commands(&self) -> Vec<crate::plugins::PluginCommand> {
+        self.plugins.commands()
+    }
+
+    pub(super) fn invoke_plugin_command(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> std::result::Result<Option<corvid_extension_host::PluginLauncherState>, String> {
+        self.plugins
+            .invoke_command(plugin_id, action_id, std::time::Duration::from_millis(3500))
+    }
+
     pub(super) fn invoke_launcher(
         &self,
         plugin_id: &str,

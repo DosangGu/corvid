@@ -264,6 +264,11 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             subprocess.run(["xdotool", "type", "--clearmodifiers", query], check=True, timeout=10)
             key(window, "Return")
 
+        def command_palette(window, query):
+            key(window, "ctrl+shift+p")
+            subprocess.run(["xdotool", "type", "--clearmodifiers", query], check=True, timeout=10)
+            key(window, "Return")
+
         def new_tab(window):
             key(window, "ctrl+bracketright", "t", "n")
 
@@ -433,7 +438,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             new_tab(window)
             wait_for_terminal(previous=first_terminal)
             paste_unicode(tab_isolation=True)
-            key(window, "ctrl+bracketright", "bracketleft")
+            key(window, "ctrl+bracketright", "t", "h", "Return")
             wait_for_terminal(expected=first_terminal)
             marker = root / "isolated"
             write_marker(window, marker, f'printf %s "$kept" > {shlex.quote(str(marker))}')
@@ -717,7 +722,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             key(window, "ctrl+bracketright", "p", "x")
             wait_for_layout(tabs=2, panes=2)
             wait_for_terminal(expected=second_terminal)
-        key(window, "ctrl+bracketright", "bracketleft")
+        key(window, "ctrl+bracketright", "t", "h", "Return")
         wait_for_terminal(expected=first_terminal)
         selected_marker = root / "selected-tab"
         write_marker(window, selected_marker, f"printf %s \"$kept\" > {shlex.quote(str(selected_marker))}")
@@ -740,7 +745,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         if screenshot := os.environ.get("CORVID_DESKTOP_SCREENSHOT"):
             # Capture the empty window's menu, never a user's terminal content.
             subprocess.run(["scrot", "--overwrite", "--focused", screenshot], check=True, timeout=10)
-        key(window, "Return")  # New window is the first menu entry.
+        key(window, "Down", "Return")  # Commands… is first; New window is second.
         extra = wait_for_icon("Corvid Desktop", excluded=(first_window, window))
         manifest = root / "state/corvid/companion/desktop-view/windows.json"
 
@@ -754,7 +759,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         wait_for_saved_windows(3)
         key(extra, "alt+F4")
         wait_for_saved_windows(2)
-        command(window, "Quit Corvid Desktop")
+        command_palette(window, "Quit Corvid Desktop")
         assert desktop.wait(timeout=15) == 0, "Desktop failed while quitting"
         assert previous.poll() is None, "Quitting one Desktop process closed another"
         assert wait_for_writer() == retired

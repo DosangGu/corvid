@@ -9,6 +9,7 @@ use crate::platform::macos::window_drag_region;
 
 #[derive(Clone)]
 pub(in crate::workspace) enum MenuAction {
+    Commands,
     RestoreAgents,
     Plugin {
         plugin_id: String,
@@ -98,6 +99,11 @@ impl WorkspaceView {
             };
         }
         let mut items = vec![
+            (
+                MenuAction::Commands,
+                "Commands…".into(),
+                shortcuts::COMMAND_PALETTE_SHORTCUT.into(),
+            ),
             (MenuAction::NewWindow, "New window".into(), "".into()),
             (
                 MenuAction::Zoom,
@@ -125,7 +131,7 @@ impl WorkspaceView {
                 items.push((
                     MenuAction::Rename,
                     "Rename tab…".into(),
-                    "Ctrl+] → .".into(),
+                    "Ctrl+] → t → r".into(),
                 ));
             }
             if !ui.direct_mode && ui.daemon_upgrade_available.is_some() {
@@ -226,6 +232,7 @@ impl WorkspaceView {
             })
         });
         match action {
+            MenuAction::Commands => self.show_commands(window, cx),
             MenuAction::RestoreAgents => {
                 if let Some(selected) = ui.as_ref().and_then(|ui| ui.selected.clone()) {
                     self.restore_agents(selected, false, None, window, cx);

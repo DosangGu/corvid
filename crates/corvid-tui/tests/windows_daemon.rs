@@ -177,7 +177,7 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     tui.send(b"[Console]::Title='AUTO_ONE'\r")?;
     wait_for_title(&runtime, "AUTO_ONE", "AUTO_ONE").await?;
 
-    tui.send(b"\x1d.")?;
+    tui.send(b"\x1dtr")?;
     tui.wait_for("Rename tab")?;
     tui.send(b"\x15")?;
     tui.send("이름 🐦".as_bytes())?;
@@ -192,7 +192,7 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     tui.wait_for("│")?;
     tui.send(b"[Console]::Title='SPLIT_AUTO'\r")?;
     wait_for_title(&runtime, "이름 🐦", "SPLIT_AUTO").await?;
-    tui.send(b"\x1d.")?;
+    tui.send(b"\x1dtr")?;
     tui.wait_for("Rename tab")?;
     tui.send(b"\x15\x1b[200~Manual\r\nTab\x1b[201~")?;
     tui.wait_for("> ManualTab")?;
@@ -201,7 +201,7 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     wait_for_title(&runtime, "ManualTab", "SPLIT_AUTO").await?;
     wait_for_title(&runtime, "ManualTab", "AUTO_TWO").await?;
 
-    tui.send(b"\x1d.")?;
+    tui.send(b"\x1dtr")?;
     tui.wait_for("Rename tab")?;
     tui.send(b"\x15\r")?;
     tui.wait_without("Rename tab")?;
@@ -498,7 +498,7 @@ async fn verify_windows_shell_handoff(desktop: bool) -> Result<()> {
     first.wait_for("BEFORE_")?;
     first.send(b"[Console]::Title='RETAINED_TITLE'\r")?;
     wait_for_title(&runtime, "RETAINED_TITLE", "RETAINED_TITLE").await?;
-    first.send(b"\x1d.")?;
+    first.send(b"\x1dtr")?;
     first.wait_for("Rename tab")?;
     first.send(b"\x15Retained tab\r")?;
     first.wait_without("Rename tab")?;

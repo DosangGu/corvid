@@ -34,6 +34,7 @@ pub struct SettingsEntryState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandEntryState {
     pub plugin_id: String,
+    pub plugin_name: String,
     pub command_id: String,
     pub title: String,
     pub action_id: String,
@@ -139,6 +140,7 @@ impl ExtensionRegistry {
                     .cloned();
                 command_entries.push(CommandEntryState {
                     plugin_id: manifest.id.clone(),
+                    plugin_name: manifest.name.clone(),
                     command_id: cmd.id.clone(),
                     title: cmd.title.clone(),
                     action_id: cmd.action.clone().unwrap_or_else(|| cmd.id.clone()),

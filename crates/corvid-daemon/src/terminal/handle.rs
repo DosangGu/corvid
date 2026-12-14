@@ -75,7 +75,11 @@ pub(crate) enum Action {
 }
 
 pub(crate) enum Event {
-    RenameTab(InputRoute, String),
+    RenameTab {
+        route: InputRoute,
+        tab: Option<Uuid>,
+        name: String,
+    },
     ClipboardWrite {
         route: InputRoute,
         text: String,

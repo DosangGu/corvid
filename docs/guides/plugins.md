@@ -1,6 +1,6 @@
 # Corvid Plugins & `corvid-plugin-sdk`
 
-Corvid supports out-of-process plugins that extend Desktop with Settings entries, command palette actions, and independent surface windows while keeping `corvidd` as the sole authority over PTYs, terminal state, and input leases.
+Corvid supports out-of-process plugins that extend Desktop and the daemon TUI with Settings entries, command palette actions, and independent surface windows while keeping `corvidd` as the sole authority over PTYs, terminal state, and input leases.
 
 ## Security Boundary
 

@@ -1,8 +1,10 @@
 use corvid_core::Viewport;
 use corvid_core::rename::{RenameOutcome, RenameState};
+use uuid::Uuid;
 
 pub(in crate::terminal) struct NameEditor {
     state: RenameState,
+    pub(in crate::terminal) tab: Option<Uuid>,
     pub(in crate::terminal) dirty: bool,
 }
 
@@ -13,9 +15,23 @@ pub(in crate::terminal) enum Edit {
 }
 
 impl NameEditor {
+    #[cfg(test)]
     pub(in crate::terminal) fn new(display_label: &str, manual_name: Option<&str>) -> Self {
         Self {
             state: RenameState::new(display_label, manual_name),
+            tab: None,
+            dirty: true,
+        }
+    }
+
+    pub(in crate::terminal) fn for_tab(
+        tab: Uuid,
+        display_label: &str,
+        manual_name: Option<&str>,
+    ) -> Self {
+        Self {
+            state: RenameState::new(display_label, manual_name),
+            tab: Some(tab),
             dirty: true,
         }
     }

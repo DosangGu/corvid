@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::keys::{KeyCommand, Keymap, TabCommand, shortcut_keys};
 use super::title_motion::{TitleMotion, TitleTarget, window};
-use crate::plugins::LeaderCommand;
+use crate::plugins::PluginCommand;
 
 #[derive(Clone, Copy)]
 pub(in crate::terminal) enum Kind {
@@ -49,7 +49,10 @@ pub(in crate::terminal) enum ListKind {
 enum Choice {
     Workspace(Uuid),
     Command(u8),
-    PluginLeader(char),
+    PreviousTab,
+    NextTab,
+    RenameTab,
+    Plugin(usize),
     PreviousCommand,
     CopyLastOutput,
     EndWorkspace,
@@ -94,7 +97,7 @@ impl Overlay {
         layout: &Layout,
         location: Location,
         keymap: Keymap,
-        plugin_commands: &[LeaderCommand],
+        plugin_commands: &[PluginCommand],
         reorder: impl FnMut(Uuid, TabPlacement) -> Option<Arc<Layout>>,
     ) -> (Option<Self>, Option<KeyCommand>) {
         if matches!(bytes, b"\x1b" | b"\x03") {
@@ -137,16 +140,32 @@ impl Overlay {
                                     return unfocused(KeyCommand::Tab(TabCommand::Workspace(id)));
                                 }
                                 Choice::Command(key) => {
+                                    return (None, keymap.command(&[key]));
+                                }
+                                Choice::PreviousTab => {
+                                    return (None, Some(KeyCommand::Tab(TabCommand::Previous)));
+                                }
+                                Choice::NextTab => {
+                                    return (None, Some(KeyCommand::Tab(TabCommand::Next)));
+                                }
+                                Choice::RenameTab => {
                                     return (
                                         None,
-                                        keymap.command_with_plugins(&[key], plugin_commands),
+                                        Some(KeyCommand::BeginRename(Some(location.tab))),
                                     );
                                 }
-                                Choice::PluginLeader(key) => {
-                                    return (
-                                        None,
-                                        keymap.command_with_plugins(&[key as u8], plugin_commands),
-                                    );
+                                Choice::Plugin(idx) => {
+                                    if let Some(plugin) = plugin_commands.get(idx) {
+                                        return (
+                                            None,
+                                            Some(KeyCommand::InvokePlugin {
+                                                plugin_id: plugin.plugin_id.clone(),
+                                                action_id: plugin.action_id.clone(),
+                                                title: plugin.title.clone(),
+                                            }),
+                                        );
+                                    }
+                                    return (None, None);
                                 }
                                 Choice::PreviousCommand => {
                                     return (None, Some(KeyCommand::PreviousCommand));
@@ -244,7 +263,7 @@ impl Overlay {
         layout: &Layout,
         location: Location,
         keymap: Keymap,
-        plugin_commands: &[LeaderCommand],
+        plugin_commands: &[PluginCommand],
         outer: Viewport,
         motion: &TitleMotion,
     ) -> String {
@@ -282,7 +301,7 @@ impl Overlay {
                     },
                 ));
             }
-            Self::Tabs(_) => lines.push(tab_mode_hint(keymap.close, true).into()),
+            Self::Tabs(_) => lines.push(tab_mode_hint(keymap.close, true, keymap.naming).into()),
             Self::Panes(pane) => {
                 let label = layout
                     .panes(location.workspace, location.tab)
@@ -470,6 +489,7 @@ fn tab_keys(
                 updated = Some(layout);
             }
             b'n' => return (None, Some(KeyCommand::Tab(TabCommand::Create))),
+            b'r' if keymap.naming => return (None, Some(KeyCommand::BeginRename(Some(tab)))),
             b'x' if keymap.close => {
                 return (
                     None,
@@ -514,7 +534,7 @@ fn choices(
     query: &str,
     layout: &Layout,
     keymap: Keymap,
-    plugin_commands: &[LeaderCommand],
+    plugin_commands: &[PluginCommand],
 ) -> Vec<(String, Choice)> {
     let mut items = match kind {
         ListKind::Workspaces => layout
@@ -535,12 +555,26 @@ fn choices(
                     })
                 })
                 .collect();
-            if keymap.workspace_ui && keymap.tabs {
-                for cmd in plugin_commands {
-                    commands.push((
-                        format!("{}  {}", cmd.leader_key, cmd.title),
-                        Choice::PluginLeader(cmd.leader_key),
-                    ));
+            if keymap.tabs {
+                commands.extend([
+                    ("Previous tab".into(), Choice::PreviousTab),
+                    ("Next tab".into(), Choice::NextTab),
+                ]);
+            }
+            if keymap.naming {
+                commands.push(("Rename tab".into(), Choice::RenameTab));
+            }
+            if keymap.workspace_ui {
+                for (index, cmd) in plugin_commands.iter().enumerate() {
+                    if cmd.can_launch && !keymap.tabs {
+                        continue;
+                    }
+                    let label = if let Some(key) = cmd.leader_key {
+                        format!("{key}  {}: {}", cmd.plugin_name, cmd.title)
+                    } else {
+                        format!("{}: {}", cmd.plugin_name, cmd.title)
+                    };
+                    commands.push((label, Choice::Plugin(index)));
                 }
             }
             if keymap.panes {
@@ -736,35 +770,87 @@ mod tests {
     #[test]
     fn keymap_dispatches_plugin_leader_for_ascii_and_dubeolsik_with_core_precedence() {
         let keymap = workspace_keymap();
-        let plugin_commands = vec![
-            LeaderCommand {
+        let plugin_commands = vec![crate::plugins::LeaderCommand {
+            plugin_id: "corvid.ai-agents".into(),
+            action_id: "launch_agent".into(),
+            title: "Launch agent".into(),
+            leader_key: 'a',
+        }];
+        let conflicting = vec![
+            crate::plugins::LeaderCommand {
                 plugin_id: "corvid.ai-agents".into(),
                 action_id: "launch_agent".into(),
                 title: "Launch agent".into(),
                 leader_key: 'a',
             },
-            LeaderCommand {
+            crate::plugins::LeaderCommand {
                 plugin_id: "corvid.conflict".into(),
                 action_id: "conflict".into(),
                 title: "Should not override core d".into(),
                 leader_key: 'd',
             },
         ];
+        let _ = &plugin_commands;
         assert!(matches!(
-            keymap.command_with_plugins(b"a", &plugin_commands),
+            keymap.command_with_plugins(b"a", &conflicting),
             Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, ref action_id })
                 if plugin_id == "corvid.ai-agents" && action_id == "launch_agent"
         ));
         assert!(matches!(
-            keymap.command_with_plugins("ㅁ".as_bytes(), &plugin_commands),
+            keymap.command_with_plugins("ㅁ".as_bytes(), &conflicting),
             Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, .. })
                 if plugin_id == "corvid.ai-agents"
         ));
         assert!(matches!(
-            keymap.command_with_plugins(b"d", &plugin_commands),
+            keymap.command_with_plugins(b"d", &conflicting),
             Some(KeyCommand::Detach)
         ));
         assert!(keymap.command_with_plugins(b"a", &[]).is_none());
+        // Removed tab-level leader shortcuts no longer dispatch directly in workspace_ui mode.
+        assert!(keymap.command_with_plugins(b".", &[]).is_none());
+        assert!(keymap.command_with_plugins(b"[", &[]).is_none());
+        assert!(keymap.command_with_plugins(b"]", &[]).is_none());
+    }
+
+    #[test]
+    fn tab_mode_and_command_palette_support_rename_and_general_plugin_commands() {
+        let (layout, location) = test_layout();
+        let keymap = Keymap {
+            naming: true,
+            ..workspace_keymap()
+        };
+        let reorder = |_, _| None;
+
+        let (next, cmd) =
+            Overlay::Tabs(location.tab).key(b"r", &layout, location, keymap, &[], reorder);
+        assert!(next.is_none());
+        assert!(matches!(
+            cmd,
+            Some(KeyCommand::BeginRename(Some(tab))) if tab == location.tab
+        ));
+
+        let plugins = vec![PluginCommand {
+            plugin_id: "community.helper".into(),
+            plugin_name: "Helper".into(),
+            action_id: "refresh".into(),
+            title: "Refresh status".into(),
+            leader_key: None,
+            can_launch: false,
+        }];
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, cmd) = palette.key(b"Refresh", &layout, location, keymap, &plugins, reorder);
+        assert!(cmd.is_none());
+        let (next, cmd) = palette
+            .unwrap()
+            .key(b"\r", &layout, location, keymap, &plugins, reorder);
+        assert!(next.is_none());
+        assert!(matches!(
+            cmd,
+            Some(KeyCommand::InvokePlugin { ref plugin_id, ref action_id, ref title })
+                if plugin_id == "community.helper"
+                    && action_id == "refresh"
+                    && title == "Refresh status"
+        ));
     }
 
     #[test]
