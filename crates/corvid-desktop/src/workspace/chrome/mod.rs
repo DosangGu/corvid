@@ -6,6 +6,9 @@ pub(super) mod toast;
 #[cfg(windows)]
 pub(super) mod window_controls;
 
+#[cfg(test)]
+pub(in crate::workspace) use banners::test_ui;
+
 use super::*;
 
 impl Render for WorkspaceView {
@@ -17,8 +20,9 @@ impl Render for WorkspaceView {
         for live in self.direct_sessions.values() {
             live.session.drop_evicted_images(window);
         }
-        let ui = self.session.as_ref().map(Session::ui);
-        self.clear_stale_pending_preview(ui.as_ref());
+        let ui = self.synced_ui.clone();
+        let transition_in_flight = self.transition_in_flight();
+        self.clear_stale_pending_preview(ui.as_ref(), transition_in_flight);
         let selected = ui.as_ref().and_then(|ui| ui.selected.as_ref());
         let highlighted = selected.and_then(|selected| {
             self.navigation
@@ -29,7 +33,7 @@ impl Render for WorkspaceView {
             .zip(highlighted)
             .and_then(|(selected, tab)| (selected.tab_id != tab).then_some(tab));
         let pending_preview = ui.as_ref().zip(selected).and_then(|(ui, selected)| {
-            self.pending_preview_tab_for(&selected.workspace_id, ui)
+            self.pending_preview_tab_for(&selected.workspace_id, ui, transition_in_flight)
                 .map(str::to_owned)
         });
         let render_preview_tab = daemon_preview_tab.or(pending_preview.as_deref());
@@ -123,7 +127,13 @@ impl Render for WorkspaceView {
             .flex_col()
             .size_full()
             .bg(rgb(theme.background))
-            .child(self.toolbar(ui.as_ref(), workspace, window, cx))
+            .child(self.toolbar(
+                ui.as_ref(),
+                workspace,
+                pending_preview.as_deref(),
+                window,
+                cx,
+            ))
             .when_some(
                 ui.as_ref().and_then(|ui| self.restore_errors(ui, cx)),
                 |root, errors| root.child(errors),

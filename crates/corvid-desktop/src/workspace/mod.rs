@@ -90,6 +90,7 @@ pub struct WorkspaceView {
     lookup_errors: HashMap<Destination, &'static str>,
     terminal: Option<Entity<TerminalView>>,
     selected: Option<ViewSelection>,
+    synced_ui: Option<Ui>,
     pending_pane_pointer: Option<(ViewSelection, PendingPanePointer)>,
     tab_bar: tab_bar::TabBar,
     preferred_tabs: HashMap<String, String>,
@@ -175,6 +176,7 @@ impl WorkspaceView {
             lookup_errors: HashMap::new(),
             terminal: None,
             selected: None,
+            synced_ui: None,
             pending_pane_pointer: None,
             tab_bar: tab_bar::TabBar::default(),
             preferred_tabs: HashMap::new(),
@@ -331,31 +333,47 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn clear_stale_pending_preview(&mut self, ui: Option<&Ui>) {
+    pub(super) fn transition_in_flight(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.is_changing() || session.ui().selected != self.selected)
+    }
+
+    pub(super) fn clear_stale_pending_preview(
+        &mut self,
+        ui: Option<&Ui>,
+        transition_in_flight: bool,
+    ) {
         let keep = self.pending_preview_tab.as_ref().is_some_and(|(ws, tab)| {
-            ui.is_some_and(|ui| {
-                ui.connected
-                    && ui.changing
-                    && ui
-                        .selected
-                        .as_ref()
-                        .is_some_and(|sel| sel.workspace_id == *ws && sel.tab_id != *tab)
-            })
+            ui.is_some_and(|ui| pending_preview_tab_active(ws, tab, ui, transition_in_flight))
         });
         if !keep {
             self.pending_preview_tab = None;
         }
     }
 
-    pub(super) fn pending_preview_tab_for(&self, workspace_id: &str, ui: &Ui) -> Option<&str> {
+    pub(super) fn pending_preview_tab_for(
+        &self,
+        workspace_id: &str,
+        ui: &Ui,
+        transition_in_flight: bool,
+    ) -> Option<&str> {
         let (ws, tab) = self.pending_preview_tab.as_ref()?;
-        (ws == workspace_id
-            && ui.connected
-            && ui.changing
-            && ui
-                .selected
-                .as_ref()
-                .is_some_and(|sel| sel.workspace_id == *ws && sel.tab_id != *tab))
-        .then_some(tab.as_str())
+        (ws == workspace_id && pending_preview_tab_active(ws, tab, ui, transition_in_flight))
+            .then_some(tab.as_str())
     }
+}
+
+pub(super) fn pending_preview_tab_active(
+    ws: &str,
+    tab: &str,
+    ui: &Ui,
+    transition_in_flight: bool,
+) -> bool {
+    ui.connected
+        && (ui.changing || transition_in_flight)
+        && ui
+            .selected
+            .as_ref()
+            .is_some_and(|sel| sel.workspace_id == ws && sel.tab_id != tab)
 }

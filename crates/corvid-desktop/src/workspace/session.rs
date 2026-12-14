@@ -334,6 +334,7 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.synced_ui = None;
             self.terminal = None;
             self.pending_preview_tab = None;
         }
@@ -358,6 +359,7 @@ impl WorkspaceView {
         self.clear_error();
         self.terminal = None;
         self.selected = None;
+        self.synced_ui = None;
         self.pending_preview_tab = None;
         self.tab_bar = tab_bar::TabBar::default();
         self.zoom_pane = false;
@@ -492,6 +494,7 @@ impl WorkspaceView {
         self.toast = None;
         self.terminal = None;
         self.selected = None;
+        self.synced_ui = None;
         self.pending_preview_tab = None;
         self.tab_bar = tab_bar::TabBar::default();
         if self.destination.as_ref() != Some(&destination) {
@@ -625,10 +628,11 @@ impl WorkspaceView {
 
     pub(super) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
+            self.synced_ui = None;
             self.pending_preview_tab = None;
             return;
         };
-        self.clear_stale_pending_preview(Some(&ui));
+        self.clear_stale_pending_preview(Some(&ui), ui.changing);
         self.sync_session_toast(&ui, cx);
         if ui.connected
             && ui.inventory_ready
@@ -670,6 +674,7 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.synced_ui = None;
             self.terminal = None;
             self.prune_direct_sessions(window, cx);
         }
@@ -741,6 +746,7 @@ impl WorkspaceView {
             self.pending_rename_tab = None;
             self.open_naming(window, cx);
         }
+        self.synced_ui = Some(ui);
         cx.notify();
     }
 

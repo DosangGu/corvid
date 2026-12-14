@@ -346,6 +346,7 @@ impl WorkspaceView {
         &self,
         ui: Option<&Ui>,
         workspace: Option<&WorkspaceState>,
+        pending_preview: Option<&str>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -391,14 +392,13 @@ impl WorkspaceView {
                     )
                 })
         };
-        let tabs = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .when_some(ui.zip(workspace), |bar, (ui, workspace)| {
-                bar.child(self.tabs(workspace, ui, window, cx))
-            });
+        let tabs =
+            div().flex().flex_1().min_w_0().items_center().when_some(
+                ui.zip(workspace),
+                |bar, (ui, workspace)| {
+                    bar.child(self.tabs(workspace, ui, pending_preview, window, cx))
+                },
+            );
         #[cfg(any(windows, target_os = "macos"))]
         let tabs = tabs
             .h_full()
@@ -500,6 +500,7 @@ impl WorkspaceView {
         &self,
         workspace: &WorkspaceState,
         ui: &Ui,
+        pending_preview: Option<&str>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -508,7 +509,7 @@ impl WorkspaceView {
             .navigation
             .as_ref()
             .and_then(|mode| mode.highlighted_tab(&workspace.workspace_id))
-            .or_else(|| self.pending_preview_tab_for(&workspace.workspace_id, ui));
+            .or(pending_preview);
         let inventory = ui.inventory.as_ref();
         let reorder_view = self.session.as_ref().and_then(Session::tab_reorder_view);
         let theme = cx.global::<Appearance>().palette();
