@@ -144,6 +144,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         cx.on_app_quit(move |_| desktop_windows::wait_for_shutdown(quitting.start_shutdown()))
             .detach();
         app_windows.watch_installed_version(cx);
+        app_windows.start_notifications(cx);
         app_windows.restore(destination, ready_directory, options.restore_window, cx);
         if let Err(error) = app_windows.start_plugin_services(cx) {
             eprintln!("Could not start plugin services: {error:#}");

@@ -63,6 +63,8 @@ pub(crate) struct Inner {
     pub(super) ready_to_quit: Cell<bool>,
     pub(super) closing: RefCell<Vec<watch::Receiver<()>>>,
     pub(crate) plugins: RefCell<Option<PluginServices>>,
+    notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
+    window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
     pub(super) last_action_window: Cell<Option<WindowId>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
     plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
@@ -83,6 +85,8 @@ impl DesktopWindows {
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
+            notifications: RefCell::new(None),
+            window_terminal_runs: RefCell::new(HashMap::new()),
             last_action_window: Cell::new(None),
             update: RefCell::new(None),
             plugins_window: RefCell::new(None),
@@ -130,7 +134,7 @@ impl DesktopWindows {
     pub(crate) fn open_settings(
         &self,
         page: crate::windows::settings::SettingsPage,
-        origin: WorkspaceOrigin,
+        origin: Option<WorkspaceOrigin>,
         cx: &mut App,
     ) -> Result<()> {
         if let Some(handle) = *self.0.settings_window.borrow()
@@ -433,6 +437,7 @@ impl DesktopWindows {
             return true;
         };
         self.clear_window_hub_host(entry.handle.window_id());
+        self.clear_window_terminal_run(entry.handle.window_id());
         let storage = self.0.storage.clone();
         let state = entry.state.take();
         let closing = entry.lifetime.start_shutdown(move || {
@@ -512,8 +517,194 @@ impl DesktopWindows {
         }
     }
 
+    pub fn start_notifications(&self, cx: &mut App) {
+        if self.0.notifications.borrow().is_some() {
+            return;
+        }
+        let (service, events) =
+            crate::platform::notifications::NotificationService::start(&self.0.state_dir);
+        *self.0.notifications.borrow_mut() = Some(service);
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = events.recv().await {
+                cx.update(|cx| windows.handle_notification_event(event, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn handle_notification_event(
+        &self,
+        event: crate::platform::notifications::NotificationEvent,
+        cx: &mut App,
+    ) {
+        use crate::platform::notifications::{ActivationTarget, NotificationEvent};
+
+        match event {
+            NotificationEvent::Activated(ActivationTarget::Terminal {
+                host_id,
+                remote_epoch,
+                terminal_id,
+            }) => {
+                cx.activate(true);
+                self.route_plugin_focus(host_id, remote_epoch, terminal_id, None, cx);
+            }
+            NotificationEvent::Activated(ActivationTarget::Window { window_id }) => {
+                cx.activate(true);
+                self.activate_window_by_id(window_id, cx);
+            }
+            NotificationEvent::Activated(ActivationTarget::OpenSettings) => {
+                cx.activate(true);
+                let origin = self.fallback_workspace_origin();
+                if let Err(error) = self.open_settings(
+                    crate::windows::settings::SettingsPage::Notifications,
+                    origin,
+                    cx,
+                ) {
+                    eprintln!("Could not open Desktop notification settings: {error:#}");
+                }
+            }
+            NotificationEvent::Closed(_) => {}
+            NotificationEvent::CapabilitiesChanged(_) => {
+                if let Some(handle) = *self.0.settings_window.borrow() {
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn window_entry_id(&self, window_id: WindowId) -> Option<Uuid> {
+        self.0
+            .entries
+            .borrow()
+            .iter()
+            .find(|(_, entry)| entry.handle.window_id() == window_id)
+            .map(|(id, _)| *id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_terminal_osc_notification(
+        &self,
+        scope_id: &str,
+        osc_id: Option<&str>,
+        title: &str,
+        body: &str,
+        target: crate::platform::notifications::ActivationTarget,
+        window_active: bool,
+    ) {
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.send_terminal_osc(
+                scope_id,
+                osc_id,
+                title,
+                body,
+                target,
+                window_active,
+                crate::platform::notifications::now_ms(),
+                std::time::Instant::now(),
+            );
+        }
+    }
+
+    pub(crate) fn dismiss_terminal_osc_notification(&self, scope_id: &str, osc_id: &str) {
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.dismiss_terminal_osc(scope_id, osc_id);
+        }
+    }
+
+    pub(crate) fn clear_window_terminal_run(&self, window_id: WindowId) {
+        self.0.window_terminal_runs.borrow_mut().remove(&window_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_attention_inventory(
+        &self,
+        window_id: WindowId,
+        window_active: bool,
+        current_terminal: Option<(Uuid, Uuid, Uuid)>,
+        host_id: Uuid,
+        epoch: Uuid,
+        host_label: &str,
+        inventory: &crate::terminal::session::Inventory,
+        cx: &App,
+    ) {
+        {
+            let mut runs = self.0.window_terminal_runs.borrow_mut();
+            if let Some(run) = current_terminal {
+                runs.insert(window_id, run);
+            } else {
+                runs.remove(&window_id);
+            }
+        }
+        let active_terminal = if window_active {
+            current_terminal
+        } else {
+            cx.active_window().and_then(|active_window| {
+                self.0
+                    .window_terminal_runs
+                    .borrow()
+                    .get(&active_window.window_id())
+                    .copied()
+            })
+        };
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.observe_inventory(
+                host_id,
+                epoch,
+                host_label,
+                inventory,
+                active_terminal,
+                crate::platform::notifications::now_ms(),
+                std::time::Instant::now(),
+            );
+        }
+    }
+
+    pub(crate) fn notification_capabilities(
+        &self,
+    ) -> crate::platform::notifications::NotificationCapabilities {
+        self.0
+            .notifications
+            .borrow()
+            .as_ref()
+            .map_or_else(Default::default, |service| service.capabilities())
+    }
+
+    pub(crate) fn notification_settings(
+        &self,
+    ) -> crate::platform::notifications::NotificationSettings {
+        self.0
+            .notifications
+            .borrow()
+            .as_ref()
+            .map_or_else(Default::default, |service| service.settings().clone())
+    }
+
+    pub(crate) fn update_notification_settings(
+        &self,
+        settings: crate::platform::notifications::NotificationSettings,
+    ) -> Result<()> {
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.update_settings(settings)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_test_notification(
+        &self,
+    ) -> std::result::Result<(), crate::platform::notifications::NotificationError> {
+        let mut guard = self.0.notifications.borrow_mut();
+        let service = guard
+            .as_mut()
+            .ok_or(crate::platform::notifications::NotificationError::Unavailable)?;
+        service.send_test()
+    }
+
     pub fn start_shutdown(&self) -> Vec<watch::Receiver<()>> {
         self.0.quitting.set(true);
+        if let Some(mut notifications) = self.0.notifications.borrow_mut().take() {
+            notifications.shutdown();
+        }
         let mut pending = Vec::new();
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();

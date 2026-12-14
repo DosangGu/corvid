@@ -14,6 +14,7 @@ mod about;
 #[path = "appearance.rs"]
 mod appearance_page;
 mod connections;
+mod notifications;
 mod shortcuts;
 mod terminal;
 
@@ -22,6 +23,7 @@ pub(crate) enum SettingsPage {
     Connections,
     Appearance,
     Terminal,
+    Notifications,
     Shortcuts,
     About,
 }
@@ -34,7 +36,8 @@ pub(crate) struct SettingsView {
     _origin_sub: Option<Subscription>,
     pub(super) windows: DesktopWindows,
     pub(super) update: Entity<DesktopUpdate>,
-    pub(super) origin: WorkspaceOrigin,
+    pub(super) origin: Option<WorkspaceOrigin>,
+    pub(super) notification_feedback: Option<String>,
 }
 
 impl SettingsView {
@@ -42,7 +45,7 @@ impl SettingsView {
         page: SettingsPage,
         windows: DesktopWindows,
         update: Entity<DesktopUpdate>,
-        origin: WorkspaceOrigin,
+        origin: Option<WorkspaceOrigin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -81,7 +84,9 @@ impl SettingsView {
                 TextInputEvent::Cleared | TextInputEvent::Focus => {}
             },
         );
-        if let Some(ws) = origin.view.upgrade() {
+        if let Some(origin_ref) = origin.as_ref()
+            && let Some(ws) = origin_ref.view.upgrade()
+        {
             ws.update(cx, |ws, cx| {
                 ws.refresh_hosts(cx);
                 #[cfg(windows)]
@@ -91,7 +96,7 @@ impl SettingsView {
                 alias_input.update(cx, |input, cx| input.set_text(initial, cx));
             }
         }
-        let _origin_sub = origin.view.upgrade().map(|ws| {
+        let _origin_sub = origin.as_ref().and_then(|o| o.view.upgrade()).map(|ws| {
             cx.observe(&ws, |view, _, cx| {
                 if matches!(
                     view.page,
@@ -111,12 +116,15 @@ impl SettingsView {
             windows,
             update,
             origin,
+            notification_feedback: None,
         }
     }
 
     pub(super) fn live_origin(&self) -> Option<WorkspaceOrigin> {
-        if self.origin.view.upgrade().is_some() {
-            Some(self.origin.clone())
+        if let Some(origin) = self.origin.as_ref()
+            && origin.view.upgrade().is_some()
+        {
+            Some(origin.clone())
         } else {
             self.windows.fallback_workspace_origin()
         }
@@ -125,11 +133,13 @@ impl SettingsView {
     pub(crate) fn set_target(
         &mut self,
         page: SettingsPage,
-        origin: WorkspaceOrigin,
+        origin: Option<WorkspaceOrigin>,
         cx: &mut Context<Self>,
     ) {
         self.page = page;
-        if let Some(ws) = origin.view.upgrade() {
+        if let Some(origin_ref) = origin.as_ref()
+            && let Some(ws) = origin_ref.view.upgrade()
+        {
             ws.update(cx, |ws, cx| {
                 ws.refresh_hosts(cx);
                 #[cfg(windows)]
@@ -139,7 +149,7 @@ impl SettingsView {
             self.alias_input
                 .update(cx, |input, cx| input.set_text(initial, cx));
         }
-        self._origin_sub = origin.view.upgrade().map(|ws| {
+        self._origin_sub = origin.as_ref().and_then(|o| o.view.upgrade()).map(|ws| {
             cx.observe(&ws, |view, _, cx| {
                 if matches!(
                     view.page,
@@ -194,6 +204,7 @@ impl Render for SettingsView {
             (SettingsPage::Connections, "Connections"),
             (SettingsPage::Appearance, "Appearance"),
             (SettingsPage::Terminal, "Terminal"),
+            (SettingsPage::Notifications, "Notifications"),
             (SettingsPage::Shortcuts, "Shortcuts"),
             (SettingsPage::About, "About"),
         ];
@@ -256,6 +267,7 @@ impl Render for SettingsView {
                         SettingsPage::Connections => self.connections_section(cx),
                         SettingsPage::Appearance => self.appearance_settings(cx),
                         SettingsPage::Terminal => self.terminal_settings(cx),
+                        SettingsPage::Notifications => self.notification_settings(cx),
                         SettingsPage::Shortcuts => shortcuts::shortcuts(theme),
                         SettingsPage::About => self.about_settings(theme),
                     }),

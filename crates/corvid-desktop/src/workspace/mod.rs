@@ -295,7 +295,7 @@ impl WorkspaceView {
         };
         let owner = cx.entity().downgrade();
         cx.defer(move |cx| {
-            if let Err(error) = windows.open_settings(page, origin, cx) {
+            if let Err(error) = windows.open_settings(page, Some(origin), cx) {
                 let _ = owner.update(cx, |view, cx| {
                     view.set_error(format!("Could not open settings window: {error}"), cx);
                 });
@@ -327,5 +327,16 @@ impl WorkspaceView {
             let focus = terminal.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
         }
+    }
+
+    pub(crate) fn active_terminal_run(&self) -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
+        let ui = self.session.as_ref()?.ui();
+        if !ui.connected || ui.direct_mode {
+            return None;
+        }
+        let host_id = uuid::Uuid::parse_str(ui.host_id.as_deref()?).ok()?;
+        let epoch = uuid::Uuid::parse_str(ui.epoch.as_deref()?).ok()?;
+        let terminal_id = uuid::Uuid::parse_str(ui.terminal_id.as_deref()?).ok()?;
+        Some((host_id, epoch, terminal_id))
     }
 }

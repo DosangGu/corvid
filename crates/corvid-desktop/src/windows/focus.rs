@@ -83,6 +83,21 @@ impl DesktopWindows {
             request.result.finish();
         }
     }
+
+    pub(crate) fn activate_window_by_id(&self, window_id: Uuid, cx: &mut App) {
+        let handle = self
+            .0
+            .entries
+            .borrow()
+            .get(&window_id)
+            .map(|entry| entry.handle);
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |view, window, cx| {
+                window.activate_window();
+                view.focus_terminal(window, cx);
+            });
+        }
+    }
 }
 
 fn build_plugin_focus_request(
