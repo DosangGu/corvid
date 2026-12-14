@@ -302,12 +302,11 @@ const READY_TITLE: &str = "READY";
 fn title_program() -> LaunchCommand {
     #[cfg(windows)]
     let args = [
-        "cmd.exe",
-        "/d",
-        "/q",
-        "/v:on",
-        "/c",
-        r#"title READY & for /l %i in (1,0,2) do (set "t=" & set /p "t=" & if defined t (title !t!) else (exit /b 0))"#,
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-Command",
+        "[Console]::Title = 'READY'; while ($null -ne ($title = [Console]::ReadLine())) { [Console]::Title = $title }",
     ];
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let args = [
