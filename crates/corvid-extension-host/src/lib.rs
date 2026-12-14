@@ -49,6 +49,7 @@ pub use registry::{discovery, state};
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionHostMediator, ExtensionServer,
     ExtensionServerHandle, ExtensionServerStream, PluginLauncherItemState, PluginLauncherState,
+    PluginNotificationDismissRequest, PluginNotificationFocus, PluginNotificationRequest,
     SessionRestoreRequest, UnavailableMediator, connect_extension,
 };
 #[cfg(feature = "plugin-runtime")]

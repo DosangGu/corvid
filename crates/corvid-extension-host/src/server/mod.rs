@@ -1,10 +1,11 @@
 pub mod http_proxy;
 pub mod storage;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use compio::runtime::spawn;
@@ -67,6 +68,31 @@ pub struct SessionRestoreRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginNotificationFocus {
+    pub host_id: Uuid,
+    pub remote_epoch: Uuid,
+    pub terminal_id: Option<Uuid>,
+    pub pane_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginNotificationRequest {
+    pub plugin_id: String,
+    pub notification_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub sound: bool,
+    pub focus_target: Option<PluginNotificationFocus>,
+    pub action_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginNotificationDismissRequest {
+    pub plugin_id: String,
+    pub notification_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -85,6 +111,8 @@ pub enum ExtensionHostEvent {
     },
     LauncherPresented(PluginLauncherState),
     SessionRestoreRequested(SessionRestoreRequest),
+    NotificationRequested(PluginNotificationRequest),
+    NotificationDismissRequested(PluginNotificationDismissRequest),
 }
 
 pub(super) enum OutboundCommand {
@@ -192,6 +220,7 @@ pub(super) struct ServerInner {
     pub(super) inflight_bg_rpcs_by_plugin: HashMap<String, usize>,
     pub(super) peers: HashMap<String, PeerEntry>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
+    pub(super) notification_rates: HashMap<String, VecDeque<Instant>>,
     service_providers: HashMap<String, (String, Uuid)>,
     service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
     pub(super) pending_service_calls: HashMap<String, PendingServiceCall>,
@@ -274,6 +303,7 @@ impl ExtensionServer {
                 inflight_bg_rpcs_by_plugin: HashMap::new(),
                 peers: HashMap::new(),
                 pending_actions: HashMap::new(),
+                notification_rates: HashMap::new(),
                 service_providers: HashMap::new(),
                 service_subscriptions: HashMap::new(),
                 pending_service_calls: HashMap::new(),

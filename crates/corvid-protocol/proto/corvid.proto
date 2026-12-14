@@ -132,6 +132,8 @@ message Envelope {
 
     ScmPrQueryRequest scm_pr_query_request = 273;
     ScmPrQueryResponse scm_pr_query_response = 274;
+    SendPluginNotification send_plugin_notification = 275;
+    DismissPluginNotification dismiss_plugin_notification = 276;
   }
 }
 
@@ -1327,4 +1329,19 @@ message ScmPrQueryResponse {
   bytes stderr = 2;
   int32 exit_code = 3;
   bool truncated = 4;
+}
+
+message SendPluginNotification {
+  string plugin_id = 1;
+  optional string notification_id = 2;
+  string title = 3;
+  string body = 4;
+  bool sound = 5;
+  optional FocusDesktopTarget focus_target = 6;
+  optional string action_id = 7;
+}
+
+message DismissPluginNotification {
+  string plugin_id = 1;
+  string notification_id = 2;
 }

@@ -11,10 +11,11 @@ pub use hub::{HubClient, HubSubscription};
 pub use types::{
     AttentionInfo, AttentionKey, AttentionReason, ExecutionContextEntrySummary, FocusTarget,
     HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
-    LauncherItem, LauncherPresentation, PluginManifest, PluginPermission, PluginTrust,
-    ProgramPhase, ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind,
-    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
-    ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey, TerminalTarget,
-    UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    LauncherItem, LauncherPresentation, PluginManifest, PluginNotification,
+    PluginNotificationAction, PluginPermission, PluginTrust, ProgramPhase, ProgramResumeSummary,
+    ProgramStatusSummary, ProgramWaitKind, ReportedDirectorySummary, RestoreSessionMode,
+    RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
+    TerminalInfo, TerminalKey, TerminalTarget, UserVarSummary, WorkspaceDirEntry,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirResponse,
+    WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };

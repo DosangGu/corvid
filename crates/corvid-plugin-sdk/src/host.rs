@@ -7,12 +7,13 @@ use compio::time::timeout;
 use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    CallService, FocusDesktopTarget, HubAcknowledgeAttention, ListHubAttention, ListHubHosts,
-    ListHubTerminals, PluginHttpHeader, PluginHttpRequest, PluginLauncherItem, PluginRetired,
-    PluginStorageDelete, PluginStorageGet, PluginStorageSet, PresentPluginLauncher,
-    PublishServiceEvent, RegisterPlugin, RegisterService, RequestSessionRestore,
-    ScmPrQueryRequest as WireScmPrQueryRequest, ServiceResponse, SessionRestoreMode,
-    SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    CallService, DismissPluginNotification, FocusDesktopTarget, HubAcknowledgeAttention,
+    ListHubAttention, ListHubHosts, ListHubTerminals, PluginHttpHeader, PluginHttpRequest,
+    PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
+    PresentPluginLauncher, PublishServiceEvent, RegisterPlugin, RegisterService,
+    RequestSessionRestore, ScmPrQueryRequest as WireScmPrQueryRequest, SendPluginNotification,
+    ServiceResponse, SessionRestoreMode, SubscribeHubEvents, SubscribeService,
+    WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
@@ -27,10 +28,11 @@ use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
     AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
-    HttpResponse, HubEvent, HubTopic, LauncherPresentation, RestoreSessionMode,
-    RestoreSessionRequest, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent,
-    TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    HttpResponse, HubEvent, HubTopic, LauncherPresentation, PluginNotification,
+    PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
+    ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, WorkspaceDirEntry,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirResponse,
+    WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -526,6 +528,56 @@ impl HostClient {
         request: RestoreSessionRequest,
     ) -> Result<(), SdkError> {
         self.call_rpc_async(self.session_restore_body(request), decode_unit)
+            .await
+    }
+
+    fn notify_body(&self, notification: PluginNotification) -> Body {
+        let (focus_target, action_id) = match notification.action {
+            Some(PluginNotificationAction::FocusTerminal(target)) => (
+                Some(FocusDesktopTarget {
+                    host_id: target.host_id.to_string(),
+                    remote_epoch: target.remote_epoch.to_string(),
+                    terminal_id: target.terminal_id.map(|u| u.to_string()),
+                    pane_id: target.pane_id.map(|u| u.to_string()),
+                }),
+                None,
+            ),
+            Some(PluginNotificationAction::InvokeAction { action_id }) => (None, Some(action_id)),
+            None => (None, None),
+        };
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: self.plugin_id.clone(),
+            notification_id: notification.id,
+            title: notification.title,
+            body: notification.body,
+            sound: notification.sound,
+            focus_target,
+            action_id,
+        })
+    }
+
+    pub fn notify(&self, notification: PluginNotification) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.notify_body(notification), decode_unit)
+    }
+
+    pub async fn notify_async(&self, notification: PluginNotification) -> Result<(), SdkError> {
+        self.call_rpc_async(self.notify_body(notification), decode_unit)
+            .await
+    }
+
+    fn dismiss_notification_body(&self, notification_id: &str) -> Body {
+        Body::DismissPluginNotification(DismissPluginNotification {
+            plugin_id: self.plugin_id.clone(),
+            notification_id: notification_id.to_owned(),
+        })
+    }
+
+    pub fn dismiss_notification(&self, notification_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.dismiss_notification_body(notification_id), decode_unit)
+    }
+
+    pub async fn dismiss_notification_async(&self, notification_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_async(self.dismiss_notification_body(notification_id), decode_unit)
             .await
     }
 

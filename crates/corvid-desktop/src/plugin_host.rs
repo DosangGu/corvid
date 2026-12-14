@@ -322,6 +322,39 @@ impl DesktopWindows {
         Ok(())
     }
 
+    pub(crate) fn invoke_plugin_action_by_id(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Result<()> {
+        if let Some(origin) = self.fallback_workspace_origin() {
+            self.0
+                .last_action_window
+                .set(Some(origin.window.window_id()));
+        }
+        let registry = self.current_extensions();
+        let plugin = registry
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id && registry.is_enabled(plugin_id))
+            .cloned();
+        let mut guard = self.0.plugins.borrow_mut();
+        let services = guard
+            .as_mut()
+            .context("Desktop plugin services are unavailable")?;
+        let delivered = services
+            .extension_handle
+            .invoke_or_queue_action(plugin_id, action_id.to_owned())?;
+        if !delivered && let Some(plugin) = plugin.as_ref() {
+            services
+                .supervisor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .spawn_plugin(plugin, &services.extension_runtime_dir)?;
+        }
+        Ok(())
+    }
+
     pub fn reload_plugins_async(&self, cx: &mut App) -> gpui::Task<Result<ExtensionRegistry>> {
         let services = self.0.plugins.borrow().as_ref().map(|services| {
             (
@@ -426,6 +459,42 @@ impl DesktopWindows {
                         break;
                     }
                 }
+            }
+            ExtensionHostEvent::NotificationRequested(req) => {
+                use crate::platform::notifications::ActivationTarget;
+
+                let target = if let Some(focus) = req.focus_target
+                    && let Some(terminal_id) = focus.terminal_id
+                {
+                    ActivationTarget::Terminal {
+                        host_id: focus.host_id,
+                        remote_epoch: focus.remote_epoch,
+                        terminal_id,
+                    }
+                } else if let Some(action_id) = req.action_id {
+                    ActivationTarget::PluginAction {
+                        plugin_id: req.plugin_id.clone(),
+                        action_id,
+                    }
+                } else if let Some(window_id) = self
+                    .fallback_workspace_origin()
+                    .and_then(|origin| self.window_entry_id(origin.window.window_id()))
+                {
+                    ActivationTarget::Window { window_id }
+                } else {
+                    ActivationTarget::OpenSettings
+                };
+                self.send_plugin_notification(
+                    &req.plugin_id,
+                    req.notification_id.as_deref(),
+                    &req.title,
+                    &req.body,
+                    req.sound,
+                    target,
+                );
+            }
+            ExtensionHostEvent::NotificationDismissRequested(req) => {
+                self.dismiss_plugin_notification(&req.plugin_id, &req.notification_id);
             }
             ExtensionHostEvent::FocusRequested { .. }
             | ExtensionHostEvent::PluginConnected { .. }

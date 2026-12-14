@@ -87,6 +87,10 @@ pub(crate) enum ActivationTarget {
     Window {
         window_id: Uuid,
     },
+    PluginAction {
+        plugin_id: String,
+        action_id: String,
+    },
     OpenSettings,
 }
 
@@ -230,6 +234,7 @@ impl BackendCallbacks {
 pub(crate) struct NotificationSettings {
     pub(crate) enabled: bool,
     pub(crate) terminal_osc: bool,
+    pub(crate) plugins: bool,
     pub(crate) input: bool,
     pub(crate) responses: bool,
     pub(crate) failures: bool,
@@ -242,6 +247,7 @@ impl Default for NotificationSettings {
         Self {
             enabled: true,
             terminal_osc: true,
+            plugins: true,
             input: true,
             responses: true,
             failures: true,
@@ -438,6 +444,52 @@ impl NotificationService {
         let _ = self
             .backend
             .dismiss(&NotificationId(format!("osc:{scope_id}:{osc_id}")));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_plugin_notification(
+        &mut self,
+        plugin_id: &str,
+        notification_id: Option<&str>,
+        title: &str,
+        body: &str,
+        request_sound: bool,
+        target: ActivationTarget,
+        now_ms: u64,
+    ) {
+        let caps = self.backend.capabilities();
+        if !self.settings.enabled
+            || !self.settings.plugins
+            || self.settings.is_paused(now_ms)
+            || !caps.delivery.ready()
+        {
+            return;
+        }
+        let Some((title, body)) = normalize_notification(title, body) else {
+            return;
+        };
+        let id = match notification_id.filter(|id| !id.is_empty()) {
+            Some(id) => NotificationId(format!("plugin:{plugin_id}:{id}")),
+            None => NotificationId(format!("plugin:{plugin_id}:{}", Uuid::new_v4().simple())),
+        };
+        let sound = request_sound && self.settings.sound && caps.sound.ready();
+        let _ = self.backend.send(NotificationRequest {
+            id,
+            title,
+            body,
+            sound,
+            group: "desktop-plugin",
+            target,
+        });
+    }
+
+    pub(crate) fn dismiss_plugin_notification(&mut self, plugin_id: &str, notification_id: &str) {
+        if notification_id.is_empty() {
+            return;
+        }
+        let _ = self.backend.dismiss(&NotificationId(format!(
+            "plugin:{plugin_id}:{notification_id}"
+        )));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -992,6 +1044,7 @@ mod tests {
         let custom = NotificationSettings {
             enabled: true,
             terminal_osc: false,
+            plugins: false,
             input: true,
             responses: false,
             failures: true,
@@ -1206,5 +1259,58 @@ mod tests {
         assert!(!NotificationError::QueueFull.to_string().is_empty());
         assert!(!NotificationError::Disconnected.to_string().is_empty());
         assert_eq!(NotificationError::Rejected("bad".into()).to_string(), "bad");
+    }
+
+    #[test]
+    fn plugin_notifications_scope_ids_respect_toggle_and_dismiss() {
+        let (backend, _rx) = MockBackend::new(ready_caps());
+        let state = backend.state.clone();
+        let mut service = NotificationService::with_backend(
+            Box::new(backend),
+            NotificationSettings::default(),
+            None,
+        );
+
+        service.send_plugin_notification(
+            "community.builds",
+            Some("job-42"),
+            "Build finished",
+            "All targets green",
+            true,
+            ActivationTarget::PluginAction {
+                plugin_id: "community.builds".into(),
+                action_id: "open-log".into(),
+            },
+            1000,
+        );
+        {
+            let sent = &state.lock().unwrap().sent;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].id.0, "plugin:community.builds:job-42");
+            assert_eq!(sent[0].group, "desktop-plugin");
+            assert!(!sent[0].sound);
+        }
+
+        service.dismiss_plugin_notification("community.builds", "job-42");
+        assert_eq!(
+            state.lock().unwrap().dismissed,
+            vec![NotificationId("plugin:community.builds:job-42".into())]
+        );
+
+        let disabled = NotificationSettings {
+            plugins: false,
+            ..Default::default()
+        };
+        service.update_settings(disabled).unwrap();
+        service.send_plugin_notification(
+            "community.builds",
+            Some("job-43"),
+            "Build finished",
+            "Suppressed",
+            false,
+            ActivationTarget::OpenSettings,
+            1000,
+        );
+        assert_eq!(state.lock().unwrap().sent.len(), 1);
     }
 }

@@ -553,6 +553,17 @@ impl DesktopWindows {
                 cx.activate(true);
                 self.activate_window_by_id(window_id, cx);
             }
+            NotificationEvent::Activated(ActivationTarget::PluginAction {
+                plugin_id,
+                action_id,
+            }) => {
+                cx.activate(true);
+                if let Err(error) = self.invoke_plugin_action_by_id(&plugin_id, &action_id) {
+                    eprintln!(
+                        "Could not invoke plugin action '{action_id}' for '{plugin_id}': {error:#}"
+                    );
+                }
+            }
             NotificationEvent::Activated(ActivationTarget::OpenSettings) => {
                 cx.activate(true);
                 let origin = self.fallback_workspace_origin();
@@ -609,6 +620,35 @@ impl DesktopWindows {
     pub(crate) fn dismiss_terminal_osc_notification(&self, scope_id: &str, osc_id: &str) {
         if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
             service.dismiss_terminal_osc(scope_id, osc_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_plugin_notification(
+        &self,
+        plugin_id: &str,
+        notification_id: Option<&str>,
+        title: &str,
+        body: &str,
+        sound: bool,
+        target: crate::platform::notifications::ActivationTarget,
+    ) {
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.send_plugin_notification(
+                plugin_id,
+                notification_id,
+                title,
+                body,
+                sound,
+                target,
+                crate::platform::notifications::now_ms(),
+            );
+        }
+    }
+
+    pub(crate) fn dismiss_plugin_notification(&self, plugin_id: &str, notification_id: &str) {
+        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
+            service.dismiss_plugin_notification(plugin_id, notification_id);
         }
     }
 

@@ -31,6 +31,12 @@ impl SettingsView {
                         NotificationToggle::TerminalOsc,
                     ),
                     (
+                        "notify-plugins",
+                        "Plugin notifications",
+                        settings.plugins,
+                        NotificationToggle::Plugins,
+                    ),
+                    (
                         "notify-input",
                         "Questions and approvals",
                         settings.input,
@@ -70,6 +76,7 @@ impl SettingsView {
 enum NotificationToggle {
     Enabled,
     TerminalOsc,
+    Plugins,
     Input,
     Responses,
     Failures,
@@ -158,6 +165,7 @@ fn toggle_button(
         match toggle {
             NotificationToggle::Enabled => next.enabled = !next.enabled,
             NotificationToggle::TerminalOsc => next.terminal_osc = !next.terminal_osc,
+            NotificationToggle::Plugins => next.plugins = !next.plugins,
             NotificationToggle::Input => next.input = !next.input,
             NotificationToggle::Responses => next.responses = !next.responses,
             NotificationToggle::Failures => next.failures = !next.failures,
