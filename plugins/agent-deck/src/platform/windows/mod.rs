@@ -1,7 +1,3 @@
-mod toast;
-pub use toast::identify;
-
-use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -9,8 +5,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use corvid_async::oneshot;
-use corvid_async::time::timeout;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::*;
@@ -18,23 +12,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::Callbacks;
 use corvid_agent_deck_ui::deck_core::native::{
-    Availability, Capabilities, Event, NativeError, NativeServices, Status,
+    Availability, Capabilities, NativeError, NativeServices, Status,
 };
-use corvid_agent_deck_ui::deck_core::notifications::Notice;
 
 const TRAY: u32 = WM_APP + 1;
 const COMMAND: u32 = WM_APP + 2;
 const KEY_SELECTED: u32 = NIN_SELECT | NINF_KEY;
+const DESKTOP_APP_ID: &str = "Corvid.Desktop";
 
-type Reply = oneshot::Sender<Result<(), NativeError>>;
-
-enum Command {
-    Notify(Notice, bool, Reply),
+pub fn identify() -> Result<()> {
+    let identity = wide(DESKTOP_APP_ID);
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(identity.as_ptr()) };
+    ensure!(hr >= 0, "setting Agent Deck application identity: {hr:#x}");
+    Ok(())
 }
 
 #[derive(Default)]
 struct Pending {
-    commands: VecDeque<Command>,
     status: Option<Status>,
 }
 
@@ -48,9 +42,6 @@ pub(crate) struct Windows {
 pub(crate) fn start(callbacks: Callbacks) -> Result<Windows> {
     callbacks.capabilities.send_replace(Capabilities {
         status_icon: Availability::Starting,
-        notifications: Availability::Starting,
-        activation: Availability::Starting,
-        sound: Availability::Starting,
     });
     let pending = Arc::new(Mutex::new(Pending::default()));
     let worker_pending = pending.clone();
@@ -83,31 +74,14 @@ pub(crate) fn start(callbacks: Callbacks) -> Result<Windows> {
 
 impl Windows {
     fn post(&self, pending: &Pending) -> Result<(), NativeError> {
-        // A posted message covers the pending batch. Hold the lock until the
+        // A posted message covers the pending update. Hold the lock until the
         // update is installed, so a failed wake never leaves a queued command.
-        if pending.commands.is_empty()
-            && pending.status.is_none()
+        if pending.status.is_none()
             && unsafe { PostMessageW(self.window as HWND, COMMAND, 0, 0) } == 0
         {
             return Err(NativeError::Disconnected);
         }
         Ok(())
-    }
-
-    async fn request(&self, command: impl FnOnce(Reply) -> Command) -> Result<(), NativeError> {
-        let (reply, result) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().map_err(|_| NativeError::Disconnected)?;
-            if pending.commands.len() >= 32 {
-                return Err(NativeError::QueueFull);
-            }
-            self.post(&pending)?;
-            pending.commands.push_back(command(reply));
-        }
-        timeout(Duration::from_secs(3), result)
-            .await
-            .map_err(|_| NativeError::TimedOut)?
-            .map_err(|_| NativeError::Disconnected)?
     }
 }
 
@@ -118,16 +92,6 @@ impl NativeServices for Windows {
         self.post(&pending)?;
         pending.status = Some(status);
         Ok(())
-    }
-
-    async fn notify(&mut self, notice: Notice, sound: bool) -> Result<(), NativeError> {
-        let capabilities = *self.callbacks.capabilities.borrow();
-        capabilities.notifications.check()?;
-        if sound {
-            capabilities.sound.check()?;
-        }
-        self.request(|reply| Command::Notify(notice, sound, reply))
-            .await
     }
 }
 
@@ -150,7 +114,6 @@ struct State {
     callbacks: Callbacks,
     tray: NOTIFYICONDATAW,
     restart: u32,
-    toast: Option<toast::Sink>,
 }
 
 fn run(
@@ -158,16 +121,6 @@ fn run(
     callbacks: Callbacks,
     ready: &SyncSender<Result<usize, String>>,
 ) -> Result<()> {
-    let apartment = toast::Apartment::new()?;
-    let toast = match toast::Sink::new(callbacks.clone()) {
-        Ok(sink) => Some(sink),
-        Err(error) => {
-            callbacks.issue(NativeError::Rejected(format!(
-                "Windows notifications unavailable: {error}"
-            )));
-            None
-        }
-    };
     let class = wide("CorvidAgentDeckTray");
     let module = unsafe { GetModuleHandleW(null()) };
     let wc = WNDCLASSW {
@@ -192,7 +145,6 @@ fn run(
             ..Default::default()
         },
         restart: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
-        toast,
     });
     let window = unsafe {
         CreateWindowExW(
@@ -220,16 +172,8 @@ fn run(
         }
         anyhow::bail!("cannot add Agent Deck to the system tray");
     }
-    let toast_state = if state.toast.is_some() {
-        Availability::Ready
-    } else {
-        Availability::Unavailable
-    };
     state.callbacks.capabilities.send_replace(Capabilities {
         status_icon: Availability::Ready,
-        notifications: toast_state,
-        activation: toast_state,
-        sound: toast_state,
     });
     if ready.send(Ok(window as usize)).is_err() {
         unsafe {
@@ -261,7 +205,6 @@ fn run(
         *pending = Pending::default();
     }
     drop(state);
-    drop(apartment);
     ensure!(outcome == 0, "Windows tray message loop failed");
     Ok(())
 }
@@ -277,6 +220,7 @@ impl State {
         }
         true
     }
+
     fn commands(&mut self) {
         let Ok(mut pending) = self.pending.lock() else {
             self.callbacks.issue(NativeError::Disconnected);
@@ -286,9 +230,6 @@ impl State {
         drop(pending);
         if let Some(status) = batch.status {
             self.update_status(status);
-        }
-        for command in batch.commands {
-            self.apply(command);
         }
     }
 
@@ -306,21 +247,6 @@ impl State {
             ));
         }
     }
-
-    fn apply(&mut self, command: Command) {
-        let (reply, result) = match command {
-            Command::Notify(notice, sound, reply) if !reply.is_closed() => {
-                let result = self
-                    .toast
-                    .as_mut()
-                    .context("Windows notifications are unavailable")
-                    .and_then(|sink| sink.show(notice, sound));
-                (reply, result)
-            }
-            _ => return,
-        };
-        let _ = reply.send(result.map_err(|error| NativeError::Rejected(error.to_string())));
-    }
 }
 
 fn menu(window: HWND) {
@@ -329,12 +255,7 @@ fn menu(window: HWND) {
         if menu.is_null() {
             return;
         }
-        for (id, caption) in [
-            (1, "Open Corvid Agent Deck"),
-            (2, "Notifications and settings"),
-            (3, "Pause / resume notifications"),
-            (4, "Quit Corvid Agent Deck"),
-        ] {
+        for (id, caption) in [(1, "Open Corvid Agent Deck"), (4, "Quit Corvid Agent Deck")] {
             AppendMenuW(menu, MF_STRING, id, wide(caption).as_ptr());
         }
         let mut point = POINT::default();
@@ -349,12 +270,6 @@ fn menu(window: HWND) {
 fn menu_action(selected: u32, callbacks: &Callbacks) {
     match selected {
         1 => callbacks.signal.reopen_from_tray(),
-        2 => {
-            let _ = callbacks.event(Event::OpenNotifications);
-        }
-        3 => {
-            let _ = callbacks.event(Event::TogglePause);
-        }
         4 => callbacks.signal.quit(),
         _ => {}
     }
@@ -439,6 +354,7 @@ fn icon_resource(id: u16) -> *const u16 {
     // Win32 MAKEINTRESOURCE encodes a resource ID, not a dereferenceable pointer.
     id as usize as *const u16
 }
+
 fn set_text<const N: usize>(buffer: &mut [u16; N], value: &str) {
     buffer.fill(0);
     for (target, value) in buffer[..N - 1].iter_mut().zip(value.encode_utf16()) {
@@ -451,21 +367,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quit_bypasses_a_full_or_disconnected_background_queue() {
-        let (events, receiver) = corvid_async::mpsc::channel(1);
+    fn quit_sets_signal_directly() {
         let mut callbacks = Callbacks {
-            events,
             issues: corvid_async::watch::channel(None).0,
             capabilities: corvid_async::watch::channel(Default::default()).0,
             signal: crate::app::signal::UiSignal::default(),
         };
-        callbacks.event(Event::OpenNotifications).unwrap();
         menu_action(4, &callbacks);
         assert!(callbacks.signal.quitting());
 
         callbacks.signal = Default::default();
-        drop(receiver);
-        menu_action(4, &callbacks);
-        assert!(callbacks.signal.quitting());
+        menu_action(1, &callbacks);
+        assert_eq!(
+            callbacks.signal.take_presentation(),
+            Some(crate::app::signal::Presentation::Open)
+        );
     }
 }

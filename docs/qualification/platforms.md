@@ -104,7 +104,7 @@ under a Windows mount can fail the runtime's parent-directory permission checks.
 
 Automated coverage includes retained completed responses, FIFO compaction, persisted
 pane ownership, stale slot captures, off-page attention and bounds, request metadata,
-notification deduplication and snooze, cross-host rejection, Desktop reconnection,
+cross-host rejection, Desktop reconnection,
 and activation without replacing an existing registration. The Linux routing fixture
 exercises real process exit with the shell still open, relaunch in the same pane,
 and explicit pane closure.
@@ -120,26 +120,9 @@ the Win32 icon and menu messages. It measures the native window bounds and
 styles before and after reopening the mini, moved and resized expanded, and
 pinned views.
 
-Windows tests invoke the WinRT activation delegate to verify that it preserves
-each toast's notice and that summary clicks open settings for both a visible
-and tray-hidden Deck. The background routing test delivers clicks for two
-hosts in reverse order and checks exact routing, stale-epoch rejection, and
-persisted failure when Desktop is disconnected.
-
-Native popup/click behavior, Explorer restart, startup after login, and installed
-package behavior require interactive OS qualification. They must not be inferred
-from unit tests. To qualify pane focus on Windows and macOS, generate individual
-notices from two agents, hide Deck, minimize Desktop, and activate the notices
-from the OS while another app is active. Check that Desktop restores the correct
-window and that a typed marker reaches only the selected pane. With Desktop
-closed, click another retained notice and check the entry in Agent Deck history
-after opening it manually. The explicit native test
-`native_notification_reaches_windows_history` verifies delivery through WinRT into
-Windows notification-center history and removes its temporary notification and
-shortcut. It passed on the development Windows host; visual popup/click behavior
-remains unverified because the UI tool could not access its cursor or capture its
-monitor. Windows notification architecture follows the
-[desktop toast sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/DesktopToasts).
+Native popup/click behavior, notification permission prompts, and installed
+package behavior require interactive OS qualification and are now owned by
+Corvid Desktop (**Settings → Notifications**). To qualify pane focus from OS notifications on macOS (`Corvid.app`), Windows, and Linux desktops, trigger notices for two agents while Desktop's window is inactive and click each OS notification to confirm Desktop focuses the matching terminal pane.
 
 Desktop provides [terminal selection, scrollback, and search](../guides/desktop.md#desktop-terminal-selection-and-history).
 Windows observes [native agent processes](../guides/desktop.md#windows-quick-start)

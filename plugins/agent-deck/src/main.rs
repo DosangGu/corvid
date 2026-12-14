@@ -64,13 +64,7 @@ fn main() -> Result<()> {
         ai_agents_client::AiAgentsBridge::connect_sdk(ext_dir, signal.clone());
     let preferences = shell::Window::load(&data_dir, options.background)?;
     let (updates, update_rx) = corvid_async::mpsc::channel(16);
-    let background = background::Background::start(
-        data_dir.clone(),
-        update_rx,
-        signal.clone(),
-        ai_agents.clone(),
-        platform::start,
-    )?;
+    let background = background::Background::start(update_rx, signal.clone(), platform::start)?;
     let catalog = catalog::Catalog::start(ai_agents.clone(), snapshots, signal.clone(), updates)?;
     app::run(
         app::Session {

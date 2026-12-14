@@ -7,10 +7,10 @@ For Apple Silicon paths, native behavior, building, and distribution, see
 
 Corvid Agent Deck is Corvid Desktop's built-in **Agents** surface. It ships and
 updates with Desktop and extends the former Agent Board. Agent status, cards,
-notifications, and navigation live in this separate app; **⋯ → Plugins…**,
-**Ctrl+] Commands**, and **Settings → Agents** provide access and explain notification preferences.
+tray/menu-bar status icons, and navigation live in this separate app; **⋯ → Plugins…**,
+**Ctrl+] Commands**, and **Settings → Agents** provide access, while native OS notifications and delivery preferences live in Desktop (**Settings → Notifications**).
 
-The executable and its UI, launch, background, notification, and OS integration
+The executable and its UI, launch, background monitoring, and OS status-icon integration
 code remain in [`plugins/agent-deck`](../../plugins/agent-deck/) for source and package
 compatibility. This is an internal module boundary, not a user-installable plugin
 or a public plugin API. Desktop and the Windows CLI delegate to that package.
@@ -50,32 +50,28 @@ UI preferences live under `CORVID_PLUGIN_DATA_DIR` (`plugin-data/corvid.agent-de
 
 | Windows action | Result |
 | --- | --- |
-| Close the Deck window | Hide it; tray and notifications continue. |
+| Close the Deck window | Hide it; tray status monitoring continues. |
 | Click the tray icon | Reopen the existing Deck with its previous view, size, position, and pin state. |
 | Pin the Deck window | Lock its current position and keep it above other windows, including after focusing a terminal. |
 | Unpin the Deck window | Restore dragging and ordinary window stacking. The window stays open. |
-| Open tray menu | Reopen the previous Deck view, open notifications/settings, pause/resume, or quit. |
-| Click an agent notification | Bring the main Agent Deck grid forward. |
-| Click a batch or test notification | Open Notifications and settings. |
-| Choose Quit | Exit the hosted Agent Deck plugin process and clear its Windows notification-center entries until Desktop reopens Agents. |
+| Open tray menu | Reopen the previous Deck view or quit Corvid Agent Deck. |
+| Choose Quit | Exit the hosted Agent Deck plugin process until Desktop reopens Agents. |
 
 If native tray setup fails, the window stays available and closing it exits.
-Windows reuses Corvid Desktop's `Corvid.Desktop` AppUserModelID for native WinRT
-toasts, executable icons, and Shell tray integration without creating separate
-Agent Deck Start Menu or login-startup `.lnk` shortcuts. Explorer restart
-reinstalls the tray icon. Notification activation is handled while Agent Deck is
-running; activation after process exit is not supported.
+Windows reuses Corvid Desktop's `Corvid.Desktop` AppUserModelID for executable
+icons and Shell tray integration without creating separate Agent Deck Start Menu
+or login-startup `.lnk` shortcuts. Explorer restart reinstalls the tray icon.
 
-Linux currently sends notifications through `notify-send` when available. It has
-no tray, login-startup backend, notification click callbacks, or Deck sound
-control. Its window remains visible, and closing it exits.
+Linux has no tray or login-startup backend; its window remains visible, and
+closing it exits. Native OS notifications on Linux, Windows, and macOS are
+delivered by Corvid Desktop (**Settings → Notifications**).
 
 On macOS, click the menu bar icon to open the Deck below it. Click it again,
-click outside the panel, or press Escape to dismiss it. Right-click the icon for
-notification settings, pause/resume, and quit. The panel can switch between the
-mini grid and expanded views, and monitoring continues while it is dismissed.
+click outside the panel, or press Escape to dismiss it. Right-click the icon to
+open Agent Deck or quit. The panel can switch between the mini grid and expanded
+views, and status-icon monitoring continues while it is dismissed.
 See the [macOS guide](../guides/desktop.md#macos) for installation and
-notification permissions.
+Desktop notification permissions.
 
 ## Deck layouts
 
@@ -138,12 +134,11 @@ focusing a terminal leaves those windows open. On Windows, closing hides the
 window when the tray is available. On Linux it exits Agent Deck. Incoming agent
 notifications do not open the Deck or take focus.
 
-**Expand Deck** expands the same window for the queue, run history, hosts,
-terminal selection, and notification preferences. **Mini deck** returns to the compact
-view. On Windows and macOS, clicking an individual agent notification selects
-that agent's pane in Desktop, restores the target window
-if minimized, and requests foreground activation. Batch and test notifications
-open Notifications and settings. Window
+**Expand Deck** expands the same window for the queue, run history, and hosts
+views; **Mini deck** returns to the compact view. Native OS notifications are
+managed in Corvid Desktop (**Settings → Notifications**), where clicking an
+notification selects that agent's pane in Desktop and restores the target
+window if minimized. Window
 visibility and size do not affect daemon-owned work. The mini deck applies
 the slot priority rules to agents from all recognized hosts and fills the
 selected grid. Each agent's host appears on its key when multiple hosts are
@@ -200,8 +195,7 @@ and macOS live terminals and their observed program status are also available fr
 
 ![Two live fixture sessions after the first responded and the second submitted a prompt](../images/agent-deck/live-prompt-status.png)
 
-**Queue**, **Run history**, **Hosts**, and **Notifications** retain their separate
-views; notification preferences are under **Notifications**.
+**Queue**, **Run history**, and **Hosts** retain their separate views in the expanded deck.
 
 ![Mini Agent Deck with provider logos and synthetic states](../images/agent-deck/logo-cards.png)
 
@@ -290,72 +284,20 @@ revision; compaction cannot turn a click on B into a click on C. Completed or st
 runs cannot focus a replacement terminal. Questions and approvals remain in the
 existing terminal; Deck never supplies an answer or steals a writer lease.
 
-## Notifications
+## OS Notifications
 
-The companion capability `presentation_attention.v1` exposes a bounded feed,
-independent of visible slots and queue pages. It includes the newest 512 unseen
-attention records, exact host/epoch/run/event identities, reason, provider, request
-kind/status, source snapshot sequence, and an explicit omitted count. An older
-companion reports notification support unavailable while the slot UI can still run.
-
-Questions/approvals, observed responses, and failures are enabled by default.
-Unverified input says to check the terminal. An observed response does not claim
-whole-task completion. Settings control categories, sound (off by default), global
-enablement, and a one-hour pause. The Deck shows sound and login startup controls
-when the corresponding native services are ready. **Send test notification**
-asks the OS to submit an alert. The OS controls whether and how it is displayed.
-Notification text includes provider and short host/run IDs; it excludes terminal
-contents, prompts, commands, and credentials.
-
-Each Deck discovers verified host scopes every second and subscribes to their
-local companion feeds, including hosts connected after the window opened. The
-first synchronized snapshot imports existing work and unread attention; an agent
-does not need to restart after SSH attachment. Host failures are tracked separately
-so a healthy local feed cannot hide a failed SSH feed. Normal operation has no
-`Daemon ready` banner; the UI shows connection progress or a problem when needed.
-
-The background monitor owns the notification policy and waits for the adapter's
-submission result. Notification clicks are separate events carrying the captured
-notice. The native adapter reports icon, notification, activation, sound, and
-login startup availability independently. If a status icon cannot initialize,
-a background launch opens the Deck so it remains accessible. Native callbacks
-use a bounded queue for settings and click events. Opening and quitting use
-the application signal so a full callback queue cannot prevent either action.
-Windows owns its tray window and WinRT objects on the native worker. macOS
-owns the status item and notification delegate on the AppKit main thread.
-
-The private `agent-deck/notifications.json` stores that Deck's settings, 128 history
-entries, and up to 4,096 observed-event identities. The first snapshot can notify:
-pending questions/approvals remain actionable regardless of age, while responses,
-failures, and unverified input must be within five minutes of the local clock
-(including small remote clock skew). Older events still enter history. Reconnect
-and restart deduplicate saved events. Snoozed/disabled events are recorded without
-a later popup burst. Deck processes sharing a companion root also use the private
-`agent-deck-delivery/attempted.json` under a short exclusive lock to deduplicate
-up to 4,096 OS delivery attempts across windows. The claim is saved before OS
-delivery; a crash or OS delivery failure can lose a popup. More than three fresh
-events in one poll become one summary. A feed overflow is reported. This bounded
-snapshot feed does not claim lossless event delivery or exactly-once OS display.
-
-Dismissal and notification activation leave remote attention and input requests
-pending. A notification targets the host, daemon epoch, and agent run captured
-at delivery. Desktop resolves the run's current pane and checks the writer
-before selecting it. If navigation fails or the OS rejects foreground activation,
-Agent Deck records the result in the corresponding history entry without opening
-its window. History offers an explicit navigation button with a current Desktop
-registration and matching host/epoch.
-Unavailable or ended targets remain in history without opening a new terminal.
+Native OS notifications, sound, 1-hour pause/resume, and click-to-focus routing live in Corvid Desktop under **Settings → Notifications** rather than in Agent Deck; see [Native OS notifications](../guides/desktop.md#native-os-notifications). Agent Deck's background monitor (`src/runtime/background/mod.rs`) tracks host online state and unseen agent attention solely to update the Windows tray / macOS menu-bar status icon badge (`Capabilities::status_icon`).
 
 ## Assets and source map
 
 - [`src/standalone/desktop.rs`](../../plugins/agent-deck/src/standalone/desktop.rs): Desktop launch and focus adapter.
 - [`src/standalone/connection.rs`](../../plugins/agent-deck/src/standalone/connection.rs), `src/runtime/parent.rs`: private activation/registration protocol.
-- [`src/runtime/background/mod.rs`](../../plugins/agent-deck/src/runtime/background/mod.rs): independent observation and notification lifetime.
+- [`src/runtime/background/mod.rs`](../../plugins/agent-deck/src/runtime/background/mod.rs): background unseen-attention tracking for tray/menu-bar status icon updates.
 - [Shell](../../plugins/agent-deck/src/shell/mod.rs) and [UI](../../plugins/agent-deck/src/ui/mod.rs): native window or panel handling, GPUI content, and view controls.
-- [Agent Deck core](../../plugins/agent-deck/src/deck_core/mod.rs): grid choices, notification policy, gesture capture, action tracking, and the native service contract.
-- [`src/platform/mod.rs`](../../plugins/agent-deck/src/platform/mod.rs): OS adapter selection, bounded callback delivery, and capability updates.
+- [Agent Deck core](../../plugins/agent-deck/src/deck_core/mod.rs): grid choices, gesture capture, action tracking, and the native status-icon contract.
+- [`src/platform/mod.rs`](../../plugins/agent-deck/src/platform/mod.rs): OS adapter selection and status-icon capability updates.
 - [`src/app/signal.rs`](../../plugins/agent-deck/src/app/signal.rs): coalesced worker updates and latched open/quit requests.
-- [`src/platform`](../../plugins/agent-deck/src/platform/): Windows tray, shortcuts, toast delivery; Linux fallback in `platform/mod.rs`.
+- [`src/platform`](../../plugins/agent-deck/src/platform/): Windows tray and app identity (`identify`), macOS `NSStatusBar` item, and Linux `Unsupported` stub.
 - [`assets`](../../plugins/agent-deck/assets/): tray SVG, PNG, and multi-size ICO assets. The shared application icon lives in [`assets/icons`](../../assets/icons/); `cargo run -p corvid-agent-deck-ui --example render-icons` regenerates all raster assets.
 
 The icon extends the existing Corvid bird silhouette. App and tray icons have a

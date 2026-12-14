@@ -1209,7 +1209,6 @@ version = "0.18.1"
 dependencies = [
  "anyhow",
  "async-channel",
- "async-process",
  "cc",
  "clap",
  "compio",

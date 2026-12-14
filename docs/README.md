@@ -5,8 +5,8 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 ## User & Operator Guides
 
 - [Daemon Guide](guides/daemon.md) — Local Linux/Windows daemon usage, session restoration, systemd setup, and SSH notifications
-- [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, and terminal preferences
-- [Corvid Agent Deck](guides/agent-deck.md) — Built-in Agents window, layouts, slot queue, tray/menu-bar items, and notifications
+- [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, native OS notifications, and terminal preferences
+- [Corvid Agent Deck](guides/agent-deck.md) — Built-in Agents window, layouts, slot queue, and tray/menu-bar status icons
 - [Corvid Plugins & SDK](guides/plugins.md) — Out-of-process `plugin.json` manifests, `corvid-plugin-sdk` (sync + runtime-agnostic async), and `corvid hub --json` CLI bridge
 - [Terminal OSC Agent Integration](guides/providers.md) — Native terminal OSC observation (`OSC 7501`, `OSC 9;4`, notifications)
 - [Release Distribution, Installation, and Updates](guides/release-and-install.md) — Installers, Cargo install, macOS DMG, Windows Setup, updates, and publishing

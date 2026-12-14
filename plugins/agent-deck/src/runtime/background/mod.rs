@@ -1,75 +1,51 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::app::signal::UiSignal;
 use anyhow::{Context, Result};
-use corvid_ai_agents::intelligence::NotificationKey;
 use corvid_async::time::sleep;
 use corvid_async::{mpsc, oneshot, watch};
-use corvid_plugin_sdk::FocusTarget;
 use uuid::Uuid;
 
 use crate::platform::Callbacks;
-use crate::runtime::ai_agents_client::AiAgentsBridge;
 use corvid_agent_deck_ui::deck_core::model::{ConnectionState, DeckAttention};
-use corvid_agent_deck_ui::deck_core::native::{
-    Availability, Capabilities, Event, NativeError, NativeServices, Status,
-};
-use corvid_agent_deck_ui::deck_core::notifications::{Ledger, Notice, Settings, now_ms};
+use corvid_agent_deck_ui::deck_core::native::{Capabilities, NativeServices, Status};
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::unix::RuntimeDir as StateDirectory;
-#[cfg(windows)]
-use corvid_protocol::windows::StateDirectory;
-
 #[derive(Clone, Default)]
 pub struct View {
-    pub settings: Settings,
-    pub history: Vec<Notice>,
-    pub selected: Option<Notice>,
     pub status: String,
     pub capabilities: Capabilities,
-    pub notifications_open: u64,
 }
 
 pub struct Background {
     pub view: watch::Receiver<View>,
-    settings: watch::Sender<Settings>,
-    test: mpsc::Sender<()>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Background {
     pub fn start<N: NativeServices>(
-        data_dir: PathBuf,
         updates: mpsc::Receiver<Update>,
         ctx: UiSignal,
-        ai_agents: AiAgentsBridge,
         native: impl FnOnce(Callbacks) -> Result<N> + Send + 'static,
     ) -> Result<Self> {
         let (views, view) = watch::channel(View::default());
-        let (settings, changed) = watch::channel(Settings::default());
-        let (test, tests) = mpsc::channel(1);
         let (stop, stopped) = oneshot::channel();
         let (started, ready) = std::sync::mpsc::sync_channel(1);
         let worker = corvid_async::task::worker("corvid-agent-deck-background", move |runtime| {
             runtime.block_on(async move {
                 let channels = Channels {
                     views: views.clone(),
-                    settings: changed,
-                    tests,
                     updates,
                     ctx: ctx.clone(),
                     started: started.clone(),
                     stopped,
                 };
-                if let Err(error) = run(data_dir, channels, ai_agents, native).await {
+                if let Err(error) = run(channels, native).await {
                     let _ = started.try_send(Err(error.to_string()));
                     views.send_modify(|view| {
                         view.status = error.to_string();
@@ -90,19 +66,9 @@ impl Background {
         }
         Ok(Self {
             view,
-            settings,
-            test,
             stop: Some(stop),
             worker: Some(worker),
         })
-    }
-
-    pub fn configure(&self, settings: Settings) {
-        self.settings.send_replace(settings);
-    }
-
-    pub fn test_notification(&self) {
-        let _ = self.test.try_send(());
     }
 }
 
@@ -119,8 +85,6 @@ impl Drop for Background {
 
 struct Channels {
     views: watch::Sender<View>,
-    settings: watch::Receiver<Settings>,
-    tests: mpsc::Receiver<()>,
     updates: mpsc::Receiver<Update>,
     ctx: UiSignal,
     started: std::sync::mpsc::SyncSender<Result<(), String>>,
@@ -128,33 +92,19 @@ struct Channels {
 }
 
 async fn run<N: NativeServices>(
-    data_dir: PathBuf,
     channels: Channels,
-    ai_agents: AiAgentsBridge,
     start_native: impl FnOnce(Callbacks) -> Result<N>,
 ) -> Result<()> {
     let Channels {
         views,
-        mut settings,
-        mut tests,
         updates: mut snapshot_rx,
         ctx,
         started,
         mut stopped,
     } = channels;
-    let storage = StateDirectory::create_all(&data_dir.join("agent-deck"))?;
-    let _lock = storage.lock_storage()?;
-    let ledger: Ledger = storage
-        .read_private_file("notifications.json", 1024 * 1024)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    ledger.validate()?;
-    let (events, mut event_rx) = mpsc::channel(32);
     let (issues, mut issue_rx) = watch::channel(None);
     let (capabilities, mut capability_rx) = watch::channel(Capabilities::default());
     let callbacks = Callbacks {
-        events,
         issues,
         capabilities,
         signal: ctx.clone(),
@@ -168,20 +118,11 @@ async fn run<N: NativeServices>(
         capabilities = capabilities.stopped();
     }
     views.send_replace(View {
-        settings: ledger.settings.clone(),
-        history: ledger.history.iter().rev().cloned().collect(),
         status: issue.clone(),
         capabilities,
-        ..Default::default()
     });
-    let test_host = Uuid::new_v4();
     let mut monitor = Monitor {
-        storage,
-        claimed_fallback: BTreeSet::new(),
-        ai_agents,
         hosts: BTreeMap::new(),
-        host_labels: BTreeMap::new(),
-        ledger,
         native,
         capabilities,
         last_status: None,
@@ -192,15 +133,12 @@ async fn run<N: NativeServices>(
     let _ = started.send(Ok(()));
     let mut capabilities_open = true;
     let mut issues_open = true;
-    let mut events_open = true;
     let mut snapshots_open = true;
     let startup_deadline = sleep(Duration::from_secs(5));
     corvid_async::pin!(startup_deadline);
     loop {
         let startup_pending = monitor.capabilities != monitor.capabilities.startup_timed_out();
-        let notifications_ready = monitor.capabilities.notifications != Availability::Starting;
         corvid_async::select! {
-            // Finish any settings transaction before shutting down the adapter.
             _ = &mut stopped => return Ok(()),
             _ = &mut startup_deadline if startup_pending => {
                 // A backend that never completes initialization cannot leave
@@ -208,21 +146,11 @@ async fn run<N: NativeServices>(
                 monitor.set_capabilities(monitor.capabilities.startup_timed_out());
                 monitor.error("Native service initialization timed out".into());
             }
-            result = snapshot_rx.recv() if notifications_ready && snapshots_open => {
+            result = snapshot_rx.recv() if snapshots_open => {
                 match result {
-                    Some(update) => monitor.snapshot(update).await?,
+                    Some(update) => monitor.snapshot(update),
                     None => snapshots_open = false,
                 }
-            }
-            result = settings.changed() => {
-                result?;
-                let next = settings.borrow_and_update().clone();
-                monitor.configure(next);
-            }
-            test = tests.recv() => {
-                test.context("notification test channel closed")?;
-                let activation = monitor.capabilities.activation.ready();
-                monitor.notify(test_notice(test_host, activation)).await;
             }
             result = capability_rx.changed() if capabilities_open => {
                 capabilities_open = result.is_ok();
@@ -241,23 +169,12 @@ async fn run<N: NativeServices>(
                     monitor.error(issue.to_string());
                 }
             }
-            event = event_rx.recv() if events_open => {
-                match event {
-                    Some(event) => monitor.event(event).await,
-                    None => events_open = false,
-                }
-            }
         }
     }
 }
 
 struct Monitor<N> {
-    storage: StateDirectory,
-    claimed_fallback: BTreeSet<NotificationKey>,
-    ai_agents: AiAgentsBridge,
     hosts: BTreeMap<Uuid, HostStatus>,
-    host_labels: BTreeMap<Uuid, String>,
-    ledger: Ledger,
     native: Option<N>,
     capabilities: Capabilities,
     last_status: Option<Status>,
@@ -279,13 +196,12 @@ pub(crate) enum Update {
 }
 
 impl<N: NativeServices> Monitor<N> {
-    async fn snapshot(&mut self, update: Update) -> Result<()> {
+    fn snapshot(&mut self, update: Update) {
         let (host, result) = match update {
             Update::Hosts(hosts) => {
                 self.hosts.retain(|id, _| hosts.contains_key(id));
-                self.host_labels = hosts;
                 self.publish();
-                return Ok(());
+                return;
             }
             Update::Snapshot(host, result) => (host, result),
         };
@@ -300,91 +216,12 @@ impl<N: NativeServices> Monitor<N> {
                     },
                 );
                 self.publish();
-                return Ok(());
+                return;
             }
         };
-        let host_label = self
-            .host_labels
-            .get(&host)
-            .map(String::as_str)
-            .filter(|label| self.host_labels.len() > 1 || *label != "Local");
-        let observation = match self
-            .ledger
-            .observe_with_host(host, host_label, &snapshot, now_ms())
-        {
-            Ok(observation) => observation,
-            Err(error) => {
-                self.hosts.insert(
-                    host,
-                    HostStatus {
-                        issue: error.to_string(),
-                        ..Default::default()
-                    },
-                );
-                self.publish();
-                return Ok(());
-            }
-        };
-        let notices = if self.capabilities.notifications.ready() {
-            let claimed = if !observation.notices.is_empty() {
-                let keys: Vec<_> = observation
-                    .notices
-                    .iter()
-                    .map(|notice| NotificationKey {
-                        host_id: notice.key.host,
-                        epoch: notice.key.epoch,
-                        terminal_id: notice.key.run,
-                        attention_id: notice.key.attention.to_string(),
-                    })
-                    .collect();
-                match self.ai_agents.claim_notifications(keys) {
-                    Some(Ok(claimed_keys)) => {
-                        let set: BTreeSet<_> = claimed_keys.into_iter().collect();
-                        Some(
-                            observation
-                                .notices
-                                .iter()
-                                .filter(|notice| {
-                                    set.contains(&NotificationKey {
-                                        host_id: notice.key.host,
-                                        epoch: notice.key.epoch,
-                                        terminal_id: notice.key.run,
-                                        attention_id: notice.key.attention.to_string(),
-                                    })
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        )
-                    }
-                    Some(Err(err)) => {
-                        eprintln!(
-                            "corvid-agent-deck: ai.agents.v1 claim_notifications failed: {err:#}"
-                        );
-                        None
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            match claimed {
-                Some(notices) => notices,
-                None => claim_in_memory(&mut self.claimed_fallback, observation.notices),
-            }
-        } else {
-            Vec::new()
-        };
-        if observation.changed {
-            save(&self.storage, &self.ledger)?;
-        }
         let connected =
             snapshot.connection == ConnectionState::Ready && snapshot.control_generation.is_some();
-        let issue = if snapshot.omitted_count > 0 {
-            format!(
-                "{} older notifications exceed the bounded feed.",
-                snapshot.omitted_count
-            )
-        } else if !connected {
+        let issue = if !connected {
             "Waiting for host synchronization".into()
         } else {
             String::new()
@@ -398,10 +235,6 @@ impl<N: NativeServices> Monitor<N> {
             },
         );
         self.publish();
-        for notice in batch(notices) {
-            self.notify(notice).await;
-        }
-        Ok(())
     }
 
     fn publish(&mut self) {
@@ -419,7 +252,6 @@ impl<N: NativeServices> Monitor<N> {
             }
         }
         self.views.send_modify(|view| {
-            view.history = self.ledger.history.iter().rev().cloned().collect();
             view.status = issues.join("; ");
         });
         self.update_status();
@@ -461,147 +293,10 @@ impl<N: NativeServices> Monitor<N> {
         self.ctx.notify();
     }
 
-    async fn notify(&mut self, notice: Notice) {
-        let result = match (self.capabilities.notifications.check(), &mut self.native) {
-            (Ok(()), Some(native)) => {
-                let sound = self.capabilities.sound.ready() && self.ledger.settings.sound;
-                native.notify(notice, sound).await
-            }
-            (Err(error), _) => Err(error),
-            _ => Err(NativeError::Unavailable),
-        };
-        if let Err(error) = result {
-            self.error(error.to_string());
-        }
-    }
-
-    fn configure(&mut self, mut next: Settings) {
-        if next.sound != self.ledger.settings.sound && !self.capabilities.sound.ready() {
-            next.sound = self.ledger.settings.sound;
-        }
-
-        let previous = std::mem::replace(&mut self.ledger.settings, next);
-        if let Err(error) = save(&self.storage, &self.ledger) {
-            self.ledger.settings = previous;
-            self.error(format!("Could not save notification settings: {error}"));
-        }
-        self.views
-            .send_modify(|view| view.settings = self.ledger.settings.clone());
-        self.ctx.notify();
-    }
-
     fn error(&mut self, issue: String) {
         self.issue = issue;
         self.views
             .send_modify(|view| view.status = self.issue.clone());
         self.ctx.notify();
     }
-
-    async fn event(&mut self, event: Event) {
-        match event {
-            Event::OpenNotifications => self.open_notice(None),
-            Event::Activate(notice) if notice.summary => self.open_notice(Some(notice)),
-            Event::Activate(notice) => {
-                let ai = self.ai_agents.clone();
-                #[cfg(target_os = "macos")]
-                if let Some(pid) = ai.host_pid() {
-                    crate::platform::yield_activation(pid).await;
-                }
-                #[cfg(windows)]
-                if let Some(pid) = ai.host_pid() {
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
-                    }
-                }
-                let target = FocusTarget {
-                    host_id: notice.key.host,
-                    remote_epoch: notice.key.epoch,
-                    terminal_id: Some(notice.key.run),
-                    pane_id: None,
-                };
-                let outcome = corvid_async::task::spawn_blocking(move || ai.focus_target(target))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
-                let error = outcome.err().map(|error| error.to_string());
-                if self.ledger.record_focus(notice, error) {
-                    if let Err(error) = save(&self.storage, &self.ledger) {
-                        self.error(format!("Could not save notification focus result: {error}"));
-                    }
-                    self.publish();
-                }
-            }
-            Event::TogglePause => {
-                let mut settings = self.ledger.settings.clone();
-                let now = now_ms();
-                settings.paused_until_ms = if settings.paused_until_ms > now {
-                    0
-                } else {
-                    now.saturating_add(60 * 60 * 1000)
-                };
-                self.configure(settings);
-            }
-        }
-    }
-
-    fn open_notice(&self, notice: Option<Notice>) {
-        self.views.send_modify(|view| {
-            view.notifications_open += 1;
-            view.selected = notice;
-        });
-        self.ctx.open();
-    }
-}
-
-fn batch(mut notices: Vec<Notice>) -> Vec<Notice> {
-    if notices.len() <= 3 {
-        return notices;
-    }
-    let count = notices.len();
-    let mut summary = notices.pop().unwrap();
-    summary.title = format!("{count} new agent notifications");
-    summary.body = "Open Corvid Agent Deck to review them.".into();
-    summary.summary = true;
-    vec![summary]
-}
-
-fn test_notice(host: Uuid, activation: bool) -> Notice {
-    Notice {
-        summary: true,
-        key: corvid_agent_deck_ui::deck_core::notifications::Key {
-            host,
-            epoch: Uuid::new_v4(),
-            run: Uuid::new_v4(),
-            attention: Uuid::new_v4(),
-        },
-        title: "Corvid Agent Deck test notification".into(),
-        body: if activation {
-            "Notifications are working. Click to open notification settings."
-        } else {
-            "Notifications are working."
-        }
-        .into(),
-        created_ms: now_ms(),
-        focus_error: None,
-    }
-}
-
-fn save(storage: &StateDirectory, ledger: &Ledger) -> Result<()> {
-    storage.replace_private_file("notifications.json", &serde_json::to_vec(ledger)?)
-}
-
-fn claim_in_memory(seen: &mut BTreeSet<NotificationKey>, notices: Vec<Notice>) -> Vec<Notice> {
-    if seen.len() > 4096 {
-        seen.clear();
-    }
-    notices
-        .into_iter()
-        .filter(|notice| {
-            seen.insert(NotificationKey {
-                host_id: notice.key.host,
-                epoch: notice.key.epoch,
-                terminal_id: notice.key.run,
-                attention_id: notice.key.attention.to_string(),
-            })
-        })
-        .collect()
 }

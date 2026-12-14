@@ -1,7 +1,4 @@
 use std::fmt;
-use std::future::Future;
-
-use crate::deck_core::notifications::Notice;
 
 /// Availability of one service in this instance. Ready means requests can be
 /// attempted; OS policy can still reject an individual request.
@@ -31,32 +28,24 @@ impl Availability {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub status_icon: Availability,
-    pub notifications: Availability,
-    pub activation: Availability,
-    pub sound: Availability,
 }
 
 impl Capabilities {
     pub fn stopped(self) -> Self {
-        self.map(|state| match state {
-            Availability::Unsupported => state,
-            _ => Availability::Unavailable,
-        })
+        Self {
+            status_icon: match self.status_icon {
+                Availability::Unsupported => Availability::Unsupported,
+                _ => Availability::Unavailable,
+            },
+        }
     }
 
     pub fn startup_timed_out(self) -> Self {
-        self.map(|state| match state {
-            Availability::Starting => Availability::Unavailable,
-            _ => state,
-        })
-    }
-
-    fn map(self, map: impl Fn(Availability) -> Availability) -> Self {
         Self {
-            status_icon: map(self.status_icon),
-            notifications: map(self.notifications),
-            activation: map(self.activation),
-            sound: map(self.sound),
+            status_icon: match self.status_icon {
+                Availability::Starting => Availability::Unavailable,
+                other => other,
+            },
         }
     }
 
@@ -72,9 +61,7 @@ impl Capabilities {
 pub enum NativeError {
     Unsupported,
     Unavailable,
-    QueueFull,
     Disconnected,
-    TimedOut,
     Rejected(String),
 }
 
@@ -83,22 +70,13 @@ impl fmt::Display for NativeError {
         match self {
             Self::Unsupported => f.write_str("Native service is not supported"),
             Self::Unavailable => f.write_str("Native service is unavailable"),
-            Self::QueueFull => f.write_str("Native service queue is full"),
             Self::Disconnected => f.write_str("Native service disconnected"),
-            Self::TimedOut => f.write_str("Native service result timed out"),
             Self::Rejected(reason) => f.write_str(reason),
         }
     }
 }
 
 impl std::error::Error for NativeError {}
-
-#[derive(Debug)]
-pub enum Event {
-    OpenNotifications,
-    Activate(Notice),
-    TogglePause,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -111,12 +89,4 @@ pub struct Status {
 pub trait NativeServices {
     /// Accept a status update for the icon. Pending status can be replaced.
     fn update_status(&mut self, status: Status) -> Result<(), NativeError>;
-
-    /// Complete after the OS accepts or rejects the request. Acceptance doesn't
-    /// imply a banner was shown. Activation is a separate event.
-    fn notify(
-        &mut self,
-        notice: Notice,
-        sound: bool,
-    ) -> impl Future<Output = Result<(), NativeError>>;
 }

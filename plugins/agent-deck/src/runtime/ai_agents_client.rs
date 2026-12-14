@@ -6,8 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
 use corvid_ai_agents::intelligence::{
-    AgentKey, AgentSnapshot, ClaimNotificationsRequest, ClaimNotificationsResponse,
-    NotificationKey, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
+    AgentKey, AgentSnapshot, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
     TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::watch;
@@ -176,27 +175,6 @@ impl AiAgentsBridge {
                 .remove(&key);
         }
         None
-    }
-
-    pub(crate) fn claim_notifications(
-        &self,
-        keys: Vec<NotificationKey>,
-    ) -> Option<Result<Vec<NotificationKey>>> {
-        let client = self
-            .state
-            .lock()
-            .expect("ai_agents bridge lock")
-            .client
-            .clone()?;
-        let result = client
-            .call_service_json::<_, ClaimNotificationsResponse>(
-                AI_AGENTS_SERVICE_ID,
-                "claim_notifications",
-                &ClaimNotificationsRequest { keys },
-            )
-            .map(|resp| resp.claimed)
-            .map_err(anyhow::Error::from);
-        Some(result)
     }
 }
 
@@ -495,19 +473,6 @@ impl AiAgentsSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn claim_notifications(
-        &self,
-        keys: Vec<NotificationKey>,
-    ) -> Result<Vec<NotificationKey>> {
-        let resp: ClaimNotificationsResponse = self.client.call_service_json(
-            AI_AGENTS_SERVICE_ID,
-            "claim_notifications",
-            &ClaimNotificationsRequest { keys },
-        )?;
-        Ok(resp.claimed)
-    }
-
-    #[cfg(test)]
     pub(crate) fn resolve_provider(
         &self,
         provider_id: Option<String>,
@@ -766,19 +731,6 @@ mod tests {
             );
         }
 
-        // Claiming notifications deduplicates across calls.
-        let nkey = NotificationKey {
-            host_id: host_a,
-            epoch: epoch_a,
-            terminal_id: term_a,
-            attention_id: "att-1".to_owned(),
-        };
-        assert_eq!(
-            session.claim_notifications(vec![nkey.clone()]).unwrap(),
-            vec![nkey.clone()]
-        );
-        assert!(session.claim_notifications(vec![nkey]).unwrap().is_empty());
-
         // Provider resolution RPC works for builtin and custom providers.
         let meta = session.resolve_provider(Some("aider".into())).unwrap();
         assert_eq!(meta.display_name, "Aider");
@@ -823,7 +775,6 @@ mod tests {
         assert!(!disconnected.is_connected());
         assert!(disconnected.snapshot().is_none());
         assert!(disconnected.provider_display_name(Some("aider")).is_none());
-        assert!(disconnected.claim_notifications(Vec::new()).is_none());
 
         let dir = tempfile::tempdir().unwrap();
         let hub_dir = dir.path().join("hub");
@@ -922,27 +873,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(resolved.as_deref(), Some("Aider"));
-
-        let nkey = NotificationKey {
-            host_id: Uuid::new_v4(),
-            epoch: Uuid::new_v4(),
-            terminal_id: Uuid::new_v4(),
-            attention_id: "att-bridge".to_owned(),
-        };
-        assert_eq!(
-            bridge
-                .claim_notifications(vec![nkey.clone()])
-                .unwrap()
-                .unwrap(),
-            vec![nkey.clone()]
-        );
-        assert!(
-            bridge
-                .claim_notifications(vec![nkey])
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
 
         ext_handle.retire_plugin("corvid.ai-agents").unwrap();
         ai_thread.join().unwrap();

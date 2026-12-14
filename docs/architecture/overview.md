@@ -357,8 +357,7 @@ applies saved slot order, pins, and suppression to those runs. Deck accepts a
 complete set of pages only when their connection generation, daemon epoch,
 snapshot sequence, and layout revision agree. The grid and queue share this
 per-host view. Hosts that are disconnected or synchronizing contribute no cards.
-Deck also polls a separate feed of unread attention. Notification attempts are
-deduplicated across Deck windows sharing the same root.
+Deck also polls a separate feed of unread attention to keep card badges and tray/menu-bar status icons up to date. OS notifications for terminal OSC events, daemon attention, and plugins are unified in Corvid Desktop (`NotificationService`), which routes clicks directly to the target pane or plugin action.
 
 The companion owns host connections, caches, resynchronization, terminal bindings,
 and persistent slot layouts. The Deck submits slot actions through the companion
@@ -382,8 +381,7 @@ See [companion and desktop setup](../guides/desktop.md).
 Agents is a built-in Desktop feature, implemented by Corvid Agent Deck in a
 separate window and process. It ships and updates with Desktop. **Plugins…**,
 **Settings → Agents**, and **Ctrl+] Commands** provide access to the Agents window.
-Agent activity, notification preferences, and card management belong in the
-separate window. Its module/package boundary does not define a public plugin API.
+Agent activity and card management live in the separate Agents window, while native OS notification preferences and delivery live in Desktop (**Settings → Notifications**). Its module/package boundary does not define a public plugin API.
 
 Corvid Agent Deck runs independently and sends focus requests over a private
 controller-scoped Desktop endpoint. Desktop routes by host, daemon epoch and run
@@ -399,14 +397,15 @@ park_terminal.v1. Resuming acquires a fresh writer route. The cache is bounded
 per window, and the daemon reserves interactive connection capacity for new
 clients. Desktop reconnects when a parked transport has closed.
 
-The Windows Agents process owns its tray, native notifications, history, startup setting,
-and app identity. Its default view is a compact floating deck. Always-on-top mode
+The Windows Agents process owns its system tray icon, startup setting,
+and app identity, while Corvid Desktop owns unified native OS notifications. Its default view is a compact floating deck. Always-on-top mode
 keeps it visible; tray mode hides it when focus leaves, with management views
 available by expanding the window. Saved grid presets offer 6, 8, 12, or 15 visible
 keys in landscape or portrait orientation without changing authoritative slot
 assignments. It subscribes to the already-running companion service; closing either
 window does not end daemon-owned work. See [Agent Deck](../guides/agent-deck.md) for the
-implemented lifetime, Linux limitations, and notification validation boundary.
+implemented lifetime and platform notes, and [Corvid Desktop](../guides/desktop.md) for
+native notification support.
 
 ### 11.2 Deterministic slot policy
 

@@ -54,7 +54,7 @@ impl TryFrom<&DeckRunKey> for RunKey {
     }
 }
 
-/// String-encoded terminal run key projected into the Deck UI and notification ledger.
+/// String-encoded terminal run key projected into the Deck UI.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DeckRunKey {
     pub host_id: String,
@@ -159,7 +159,7 @@ pub struct DeckAttentionItem {
     pub session_title: Option<String>,
 }
 
-/// Per-host attention batch delivered to the background notification worker.
+/// Per-host attention batch delivered to the background monitor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeckAttention {
     pub controller_id: String,
