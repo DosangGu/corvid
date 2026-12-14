@@ -30,7 +30,10 @@ use super::model::{
     AttachTarget, DeckActivation, Destination, Grid, HistoryReply, validate_history,
 };
 use super::parked::ParkedConnections;
-use super::state::{Action, CreateLaunch, HistoryRead, Shared, ViewChange, publish_attached_view};
+use super::state::{
+    Action, CreateLaunch, HistoryRead, Shared, ViewChange, apply_active_screen_state,
+    publish_attached_view,
+};
 use crate::connection::daemon_prompt::Prompts;
 use crate::connection::{local_bootstrap, remote_bootstrap};
 use connect::{
@@ -42,6 +45,7 @@ use inventory_watch::InventoryWatch;
 const INPUT_CHUNK: usize = 8192;
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_TAB_REORDERS: usize = 32;
+const VIEW_CHANGE_RENDER_WAIT: Duration = Duration::from_millis(50);
 
 pub(super) struct DaemonDriver {
     destination: Destination,
@@ -183,6 +187,7 @@ struct Client<'a> {
     pending: Option<Pending>,
     pending_tab_reorders: VecDeque<(String, Instant)>,
     view_change: Option<ViewChange>,
+    deferred_view_publish: Option<DeferredViewPublish>,
     activation: mpsc::Sender<DeckActivation>,
     history: Option<HistoryRequest>,
     queued_history: Option<HistoryRead>,
@@ -201,6 +206,11 @@ struct Pending {
     id: String,
     deadline: Instant,
     kind: Operation,
+}
+
+struct DeferredViewPublish {
+    deadline: Instant,
+    finish_deck_focus: bool,
 }
 
 enum Operation {
@@ -277,6 +287,7 @@ pub(super) async fn run(
         pending: None,
         pending_tab_reorders: VecDeque::new(),
         view_change: None,
+        deferred_view_publish: None,
         activation: activation.clone(),
         history: None,
         queued_history: None,
@@ -291,8 +302,23 @@ pub(super) async fn run(
     let mut preview_tabs = shared.preview_tab.subscribe();
     let mut tick = corvid_async::time::interval(Duration::from_millis(100));
     let keep_connection = loop {
+        let deferred_deadline = client
+            .deferred_view_publish
+            .as_ref()
+            .map(|deferred| deferred.deadline);
+        let deferred_sleep = async {
+            if let Some(deadline) = deferred_deadline {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         corvid_async::select! {
             close = &mut *closing => break close.unwrap_or(false),
+            _ = deferred_sleep => {
+                client.flush_deferred_view_publish();
+            }
             frame = client.link.receive() => {
                 if let Some(message) = client.receive(frame?).await? {
                     return Ok(message);
@@ -368,7 +394,7 @@ pub(super) async fn run(
             }
             _ = &mut inventory.finished => bail!("workspace synchronization stopped"),
         }
-        if client.pending.is_none() {
+        if client.pending.is_none() && client.deferred_view_publish.is_none() {
             client.view_change = None;
         }
     };
@@ -456,6 +482,45 @@ impl Client<'_> {
         });
     }
 
+    fn flush_deferred_view_publish(&mut self) {
+        let Some(deferred) = self.deferred_view_publish.take() else {
+            return;
+        };
+        self.publish_view();
+        if deferred.finish_deck_focus {
+            self.finish_deck_focus(true);
+        }
+    }
+
+    fn publish_view_with_screen(
+        &mut self,
+        screen: Arc<corvid_protocol::ansi_screen::Screen>,
+        meta: corvid_protocol::TerminalFrameMeta,
+    ) {
+        self.record_view();
+        let selected = self.selected.clone();
+        let pane_id = selected.pane_id.clone();
+        let terminal_id = self.route.terminal_id.clone();
+        let changing = self.pending.is_some();
+        let release = (!changing).then(|| self.view_change.take()).flatten();
+        let revision = self.route.view_revision;
+        let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
+            .then_some((self.grid.cell_width_px, self.grid.cell_height_px));
+        let images = Arc::clone(&self.shared.images);
+        self.shared.publish_view_releasing(release, move |state| {
+            publish_attached_view(
+                state,
+                &images,
+                selected,
+                terminal_id,
+                changing,
+                revision,
+                cell_size,
+            );
+            apply_active_screen_state(state, &images, pane_id, screen, meta, cell_size);
+        });
+    }
+
     async fn set_preview_tab(&mut self, tab_id: Option<String>) -> Result<()> {
         let id = self
             .link
@@ -484,7 +549,8 @@ impl Client<'_> {
         }
         if let Some(pending) = &self.pending {
             ensure!(now < pending.deadline, "daemon view change timed out");
-        } else if self.matches_view(view_epoch, revision)
+        } else if self.deferred_view_publish.is_none()
+            && self.matches_view(view_epoch, revision)
             && !self.grid.matches_viewport(grid, self.cell_size_supported)
         {
             self.resize(grid).await?;
@@ -503,7 +569,10 @@ impl Client<'_> {
                 view_epoch,
                 reservation,
             } => {
-                if self.pending.is_some() || view_epoch != self.shared.snapshot().view_epoch {
+                if self.pending.is_some()
+                    || self.deferred_view_publish.is_some()
+                    || view_epoch != self.shared.snapshot().view_epoch
+                {
                     return Ok(());
                 }
                 self.view_change = Some(reservation);
@@ -624,7 +693,10 @@ impl Client<'_> {
             .any(|name| name == TERMINAL_HISTORY_CAPABILITY);
         let error = if !available {
             Some("This daemon does not support terminal history.")
-        } else if self.pending.is_some() || !self.matches_view(view_epoch, revision) {
+        } else if self.pending.is_some()
+            || self.deferred_view_publish.is_some()
+            || !self.matches_view(view_epoch, revision)
+        {
             Some("The terminal view changed. Open history again.")
         } else {
             None
@@ -889,12 +961,14 @@ impl Client<'_> {
         match body {
             Body::ClipboardWrite(clipboard) => {
                 if clipboard.route_token.as_ref() == Some(&self.route) && self.pending.is_none() {
+                    self.flush_deferred_view_publish();
                     self.shared.publish_clipboard(clipboard.text);
                 }
             }
             Body::TerminalNotification(notification) => {
                 if notification.route_token.as_ref() == Some(&self.route) && self.pending.is_none()
                 {
+                    self.flush_deferred_view_publish();
                     self.shared.publish_notification(notification);
                 }
             }
@@ -903,6 +977,7 @@ impl Client<'_> {
             }
             Body::TerminalDndRequest(request) => {
                 if self.pending.is_none() {
+                    self.flush_deferred_view_publish();
                     self.shared.publish_dnd_request(request);
                 }
             }
@@ -949,6 +1024,8 @@ impl Client<'_> {
                     self.pending = None;
                 }
                 if route != self.route {
+                    let switched_pane =
+                        selection != self.selected || route.terminal_id != self.route.terminal_id;
                     let grid = Grid::read(view.viewport.context("view update has no viewport")?)?;
                     if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
                         self.cell_size_supported = false;
@@ -958,13 +1035,30 @@ impl Client<'_> {
                     self.route = route;
                     self.selected = selection;
                     self.applied = None;
-                    self.publish_view();
+                    let finish_deck_focus = pending
+                        || self
+                            .deferred_view_publish
+                            .take()
+                            .is_some_and(|deferred| deferred.finish_deck_focus);
+                    if switched_pane {
+                        self.deferred_view_publish = Some(DeferredViewPublish {
+                            deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
+                            finish_deck_focus,
+                        });
+                    } else {
+                        self.publish_view();
+                        if finish_deck_focus {
+                            self.finish_deck_focus(true);
+                        }
+                    }
                 } else if pending {
-                    self.shared
-                        .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
-                }
-                if pending {
-                    self.finish_deck_focus(true);
+                    if let Some(deferred) = &mut self.deferred_view_publish {
+                        deferred.finish_deck_focus = true;
+                    } else {
+                        self.shared
+                            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+                        self.finish_deck_focus(true);
+                    }
                 }
             }
             Body::Pong(_) => {
@@ -988,6 +1082,9 @@ impl Client<'_> {
                 let message = fault.to_string();
                 if matched {
                     self.finish_deck_focus(false);
+                }
+                if self.deferred_view_publish.is_some() {
+                    self.flush_deferred_view_publish();
                 }
                 let release = matched.then(|| self.view_change.take()).flatten();
                 self.shared.update_ui_releasing(release, move |ui| {
@@ -1042,6 +1139,13 @@ impl Client<'_> {
                 );
                 let is_active = location == self.selected;
                 let pane_id = location.pane_id.clone();
+                if self
+                    .deferred_view_publish
+                    .take()
+                    .is_some_and(|deferred| deferred.finish_deck_focus)
+                {
+                    self.finish_deck_focus(false);
+                }
                 self.shared.evict_panes(std::slice::from_ref(&pane_id));
                 let terminal_id = reply.terminal_id;
                 if is_active {
@@ -1140,23 +1244,33 @@ impl Client<'_> {
         let kitty_keyboard_flags = header.kitty_keyboard_flags.unwrap_or(0);
         let focus_events = header.focus_events.unwrap_or(false);
         let sgr_pixels_mouse = header.sgr_pixels_mouse.unwrap_or(false);
-        self.shared.apply_ansi(
-            self.selected.pane_id.clone(),
-            &mut self.parser,
-            &frame.ansi,
-            corvid_protocol::TerminalFrameMeta {
-                wheel_encoding: header.wheel_encoding(),
-                mouse_tracking: header.mouse_tracking.map(|_| header.mouse_tracking()),
-                alternate_screen: header.alternate_screen,
-                terminal_colors: header.terminal_colors,
-                pointer_shape,
-                kitty_keyboard_flags,
-                focus_events,
-                sgr_pixels_mouse,
-                image_placements: header.image_placements,
-                dnd_accept_mimes: header.dnd_accept_mimes,
-            },
-        );
+        let meta = corvid_protocol::TerminalFrameMeta {
+            wheel_encoding: header.wheel_encoding(),
+            mouse_tracking: header.mouse_tracking.map(|_| header.mouse_tracking()),
+            alternate_screen: header.alternate_screen,
+            terminal_colors: header.terminal_colors,
+            pointer_shape,
+            kitty_keyboard_flags,
+            focus_events,
+            sgr_pixels_mouse,
+            image_placements: header.image_placements,
+            dnd_accept_mimes: header.dnd_accept_mimes,
+        };
+        if let Some(deferred) = self.deferred_view_publish.take() {
+            self.parser.process(&frame.ansi);
+            let screen = Arc::new(self.parser.screen().clone());
+            self.publish_view_with_screen(screen, meta);
+            if deferred.finish_deck_focus {
+                self.finish_deck_focus(true);
+            }
+        } else {
+            self.shared.apply_ansi(
+                self.selected.pane_id.clone(),
+                &mut self.parser,
+                &frame.ansi,
+                meta,
+            );
+        }
         self.applied = Some((header.render_generation, header.frame_id));
         self.link
             .send(Body::FrameApplied(FrameApplied {

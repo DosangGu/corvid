@@ -9,6 +9,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pending_pane_pointer = None;
+        self.pending_preview_tab = None;
         if let Some(session) = &self.session
             && session.ui().connected
         {

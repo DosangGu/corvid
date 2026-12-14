@@ -336,7 +336,7 @@ pub(super) fn outdated_locations_in_workspace(ui: &Ui, workspace_id: &str) -> Ve
 }
 
 #[cfg(test)]
-pub(super) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
+pub(in crate::workspace) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
     Ui {
         restore_supported: false,
         recovery_supported: false,

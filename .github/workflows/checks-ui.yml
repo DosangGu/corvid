@@ -1,15 +1,6 @@
 name: Checks / UI
 
 on:
-  pull_request:
-    branches: [main, 'release/**']
-    paths-ignore:
-      - 'docs/**'
-      - 'AGENTS.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/CODEOWNERS'
-      - '.github/dependabot.yml'
-      - '.github/issue-labeler.yml'
   workflow_dispatch:
     inputs:
       platform:

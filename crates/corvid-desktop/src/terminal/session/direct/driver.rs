@@ -384,6 +384,16 @@ impl DirectWorkspace {
                 )
             })
             .collect();
+        let pane_colors: HashMap<String, corvid_protocol::wire::TerminalColors> = self
+            .panes
+            .iter()
+            .filter_map(|(id, pane)| {
+                pane.screen
+                    .frame_meta()
+                    .terminal_colors
+                    .map(|colors| (id.clone(), colors))
+            })
+            .collect();
         let pane_order: VecDeque<String> = self.panes.keys().cloned().collect();
 
         shared.publish_view_releasing(release, move |state: &mut Snapshot| {
@@ -402,6 +412,7 @@ impl DirectWorkspace {
             state.pane_screens = Arc::new(pane_screens);
             state.pane_images = Arc::new(pane_images);
             state.pane_cell_sizes = Arc::new(pane_cell_sizes);
+            state.pane_colors = Arc::new(pane_colors);
             state.pane_order = pane_order;
             state.active_screen_ready = active_screen_ready;
             state.meta = meta;

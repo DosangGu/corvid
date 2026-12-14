@@ -419,7 +419,13 @@ impl WorkspaceView {
             .and_then(|tab| self.choose(workspace, tab, &inventory))
         {
             self.dismiss_overlay(window, cx);
-            self.open_pane(target, open, window, cx);
+            self.open_pane(target.clone(), open, window, cx);
+            if !open
+                && target.tab_id != selected.tab_id
+                && self.session.as_ref().is_some_and(Session::is_changing)
+            {
+                self.pending_preview_tab = Some((target.workspace_id, target.tab_id));
+            }
         }
     }
 
