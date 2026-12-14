@@ -64,6 +64,7 @@ pub(crate) struct Inner {
     pub(super) closing: RefCell<Vec<watch::Receiver<()>>>,
     pub(crate) plugins: RefCell<Option<PluginServices>>,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
+    window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
     pub(super) last_action_window: Cell<Option<WindowId>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
     plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
@@ -85,6 +86,7 @@ impl DesktopWindows {
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
             notifications: RefCell::new(None),
+            window_terminal_runs: RefCell::new(HashMap::new()),
             last_action_window: Cell::new(None),
             update: RefCell::new(None),
             plugins_window: RefCell::new(None),
@@ -435,6 +437,7 @@ impl DesktopWindows {
             return true;
         };
         self.clear_window_hub_host(entry.handle.window_id());
+        self.clear_window_terminal_run(entry.handle.window_id());
         let storage = self.0.storage.clone();
         let state = entry.state.take();
         let closing = entry.lifetime.start_shutdown(move || {
@@ -609,27 +612,41 @@ impl DesktopWindows {
         }
     }
 
+    pub(crate) fn clear_window_terminal_run(&self, window_id: WindowId) {
+        self.0.window_terminal_runs.borrow_mut().remove(&window_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_attention_inventory(
         &self,
+        window_id: WindowId,
+        window_active: bool,
+        current_terminal: Option<(Uuid, Uuid, Uuid)>,
         host_id: Uuid,
         epoch: Uuid,
         host_label: &str,
         inventory: &crate::terminal::session::Inventory,
         cx: &App,
     ) {
-        let active_terminal = cx.active_window().and_then(|active_window| {
-            let handle = self
-                .0
-                .entries
-                .borrow()
-                .values()
-                .find(|entry| entry.handle.window_id() == active_window.window_id())
-                .map(|entry| entry.handle)?;
-            handle
-                .read_with(cx, |view, _| view.active_terminal_run())
-                .ok()
-                .flatten()
-        });
+        {
+            let mut runs = self.0.window_terminal_runs.borrow_mut();
+            if let Some(run) = current_terminal {
+                runs.insert(window_id, run);
+            } else {
+                runs.remove(&window_id);
+            }
+        }
+        let active_terminal = if window_active {
+            current_terminal
+        } else {
+            cx.active_window().and_then(|active_window| {
+                self.0
+                    .window_terminal_runs
+                    .borrow()
+                    .get(&active_window.window_id())
+                    .copied()
+            })
+        };
         if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
             service.observe_inventory(
                 host_id,

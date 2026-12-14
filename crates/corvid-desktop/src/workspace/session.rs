@@ -651,11 +651,21 @@ impl WorkspaceView {
                 endpoint,
                 inventory,
             );
-            self.windows
-                .observe_attention_inventory(host_id, epoch, &label, inventory, cx);
+            let current_terminal = self.active_terminal_run();
+            self.windows.observe_attention_inventory(
+                window.window_handle().window_id(),
+                window.is_window_active(),
+                current_terminal,
+                host_id,
+                epoch,
+                &label,
+                inventory,
+                cx,
+            );
         } else if !ui.connected || ui.direct_mode {
-            self.windows
-                .clear_window_hub_host(window.window_handle().window_id());
+            let window_id = window.window_handle().window_id();
+            self.windows.clear_window_hub_host(window_id);
+            self.windows.clear_window_terminal_run(window_id);
         }
         self.sync_creation(&ui, window, cx);
         if !ui.connected || ui.closed_view {
