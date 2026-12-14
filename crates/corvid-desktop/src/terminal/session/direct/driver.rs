@@ -903,6 +903,33 @@ async fn run(
                             }
                             workspace.publish_active_screen(shared);
                         }
+                        Action::ResizePane {
+                            view_epoch,
+                            pane_id,
+                            grid,
+                        } => {
+                            if view_epoch == shared.snapshot().view_epoch
+                                && pane_id != workspace.selected.pane_id
+                                && let Some(pane) = workspace.panes.get_mut(&pane_id)
+                                && let Ok(()) = pane.resize(grid)
+                                && !pane
+                                    .screen
+                                    .is_render_held(std::time::Instant::now())
+                                && let Ok(snap) = pane.screen.snapshot()
+                            {
+                                let placements = pane.screen.image_placements().unwrap_or_default();
+                                cache_pane_images(shared, &pane_id, pane, &placements);
+                                let cell_size = (pane.grid.cell_width_px > 0
+                                    && pane.grid.cell_height_px > 0)
+                                    .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
+                                shared.publish_pane_preview_with_images(
+                                    pane_id,
+                                    Arc::new(snap.into_screen()),
+                                    placements,
+                                    cell_size,
+                                );
+                            }
+                        }
                         Action::Change { .. }
                         | Action::DisconnectOthers(_)
                         | Action::CommitNavigation

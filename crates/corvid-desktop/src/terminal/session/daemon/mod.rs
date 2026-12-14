@@ -686,6 +686,7 @@ impl Client<'_> {
                 )
                 .await?;
             }
+            Action::ResizePane { .. } => {}
         }
         Ok(())
     }

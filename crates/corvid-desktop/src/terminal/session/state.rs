@@ -9,7 +9,7 @@ use corvid_protocol::ansi_screen::{Decoder, Screen};
 use corvid_protocol::wire::{CloseView, ReorderTab, ViewSelection, WheelEncoding};
 
 use super::image_cache::TerminalImageCache;
-use super::model::{Destination, HistoryReply, Inventory, Ui, WheelTarget, in_pane};
+use super::model::{Destination, Grid, HistoryReply, Inventory, Ui, WheelTarget, in_pane};
 
 pub(super) const MAX_CACHED_PANE_SCREENS: usize = 32;
 
@@ -189,6 +189,7 @@ pub(super) struct Shared {
     pub(super) view_change: Arc<AtomicBool>,
     pub(super) pending_select_input: Arc<std::sync::Mutex<Option<PendingSelectInput>>>,
     pub(super) pending_pane_sync: Arc<std::sync::Mutex<Option<PendingPaneSync>>>,
+    pub(super) preview_resize_requests: std::sync::Mutex<HashMap<String, (u64, Grid)>>,
     pub(super) images: Arc<std::sync::Mutex<TerminalImageCache>>,
 }
 
@@ -274,6 +275,7 @@ impl Shared {
             view_change: Arc::new(AtomicBool::new(false)),
             pending_select_input: Arc::new(std::sync::Mutex::new(None)),
             pending_pane_sync,
+            preview_resize_requests: std::sync::Mutex::new(HashMap::new()),
             images: Arc::new(std::sync::Mutex::new(TerminalImageCache::default())),
         }
     }
@@ -451,6 +453,28 @@ impl Shared {
             && guard.as_ref().is_some_and(|sync| sync.to_pane == pane)
         {
             *guard = None;
+        }
+    }
+
+    pub(super) fn claim_preview_resize(&self, pane: &str, view_epoch: u64, grid: Grid) -> bool {
+        let Ok(mut requests) = self.preview_resize_requests.lock() else {
+            return false;
+        };
+        if requests.get(pane).copied() == Some((view_epoch, grid)) {
+            return false;
+        }
+        if requests.len() > MAX_CACHED_PANE_SCREENS * 2 {
+            requests.clear();
+        }
+        requests.insert(pane.to_owned(), (view_epoch, grid));
+        true
+    }
+
+    pub(super) fn unclaim_preview_resize(&self, pane: &str, view_epoch: u64, grid: Grid) {
+        if let Ok(mut requests) = self.preview_resize_requests.lock()
+            && requests.get(pane).copied() == Some((view_epoch, grid))
+        {
+            requests.remove(pane);
         }
     }
 
@@ -686,6 +710,11 @@ pub(super) enum Action {
         paste: bool,
     },
     UpdateTerminalColors(corvid_protocol::wire::TerminalColors),
+    ResizePane {
+        view_epoch: u64,
+        pane_id: String,
+        grid: Grid,
+    },
     Change {
         action: Box<Action>,
         view_epoch: u64,

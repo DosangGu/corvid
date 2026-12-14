@@ -471,6 +471,49 @@ impl Session {
         });
     }
 
+    /// Resizes an inactive direct preview pane in the background so switching to
+    /// it does not collide a `ResizePseudoConsole` with the first input after click.
+    pub fn resize_preview(&self, pane: &str, grid: Grid) {
+        let snapshot = self.shared.snapshot();
+        if !snapshot.ui.direct_mode
+            || !snapshot.ui.connected
+            || self.changing(&snapshot)
+            || in_pane(&snapshot.ui, pane)
+        {
+            return;
+        }
+        let same_size = snapshot.pane_screens.get(pane).is_some_and(|screen| {
+            let (rows, cols) = screen.size();
+            let same_cells = rows == grid.rows && cols == grid.cols;
+            let same_pixels = grid.cell_width_px == 0
+                || grid.cell_height_px == 0
+                || snapshot.pane_cell_sizes.get(pane).copied()
+                    == Some((grid.cell_width_px, grid.cell_height_px));
+            same_cells && same_pixels
+        });
+        if same_size {
+            return;
+        }
+        if !self
+            .shared
+            .claim_preview_resize(pane, snapshot.view_epoch, grid)
+        {
+            return;
+        }
+        if self
+            .actions
+            .try_send(Action::ResizePane {
+                view_epoch: snapshot.view_epoch,
+                pane_id: pane.to_owned(),
+                grid,
+            })
+            .is_err()
+        {
+            self.shared
+                .unclaim_preview_resize(pane, snapshot.view_epoch, grid);
+        }
+    }
+
     pub fn wheel_target(&self, pane: &str) -> Option<(u64, WheelTarget)> {
         let snapshot = self.shared.snapshot();
         if self.changing(&snapshot) {
