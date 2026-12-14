@@ -6,7 +6,7 @@ use corvid_agent_deck_ui::deck_core::model::{
     Link, MAX_SLOTS, PRESENTATION_PAGE_SIZE, RunAvailability, Snapshot,
 };
 use corvid_ai_agents::intelligence::{
-    AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
+    AgentBadge, AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
 };
 use corvid_plugin_sdk::{AttentionReason, HostConnection, HostInfo};
 use corvid_protocol::wire::AttentionReason as WireAttentionReason;
@@ -98,7 +98,11 @@ fn project_host(
 
     let host_agents: Vec<&corvid_ai_agents::intelligence::NormalizedAgent> = agents
         .iter()
-        .filter(|agent| agent.key.host_id == host.host_id)
+        .filter(|agent| {
+            agent.key.host_id == host.host_id
+                && agent.availability != NormalizedAvailability::Historical
+                && agent.badge != AgentBadge::Ended
+        })
         .collect();
     let overflow_count = host_agents.len().saturating_sub(MAX_SLOTS as usize) as u32;
 
@@ -218,6 +222,13 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
         last_response_unix_ms: agent.response_observed_unix_ms,
         last_observed_unix_ms: agent.last_observed_unix_ms,
         session_title: agent.session_title.clone(),
+        pending_since_unix_ms: agent.pending_since_unix_ms,
+        new_result_unix_ms: matches!(
+            agent.badge,
+            AgentBadge::ResponseObserved | AgentBadge::Error
+        )
+        .then_some(agent.response_observed_unix_ms)
+        .flatten(),
         ..Default::default()
     }
 }
@@ -234,7 +245,7 @@ fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_ai_agents::intelligence::{AgentBadge, NormalizedAgent};
+    use corvid_ai_agents::intelligence::NormalizedAgent;
 
     fn sample_agent(host_id: Uuid, epoch: Uuid, id: u128, pinned: bool) -> NormalizedAgent {
         NormalizedAgent {
@@ -268,6 +279,7 @@ mod tests {
             terminal_available: true,
             session_title: Some(format!("Session {id}")),
             last_observed_unix_ms: Some(100),
+            pending_since_unix_ms: Some(42),
             response_observed_unix_ms: None,
             program_resume: None,
             pinned,
@@ -357,5 +369,128 @@ mod tests {
             .unwrap();
         assert_eq!(ready_att.attention.len(), 1);
         assert_eq!(ready_att.attention[0].attention_id, att_id);
+    }
+
+    #[test]
+    fn to_deck_run_forwards_pending_since_and_scopes_new_result_by_badge() {
+        let host = Uuid::from_u128(1);
+        let epoch = Uuid::from_u128(2);
+
+        let mut waiting = sample_agent(host, epoch, 1, false);
+        waiting.pending_since_unix_ms = Some(1_234);
+        waiting.response_observed_unix_ms = Some(999);
+        let waiting_run = to_deck_run(&waiting);
+        assert_eq!(waiting_run.pending_since_unix_ms, Some(1_234));
+        assert_eq!(waiting_run.new_result_unix_ms, None);
+
+        for badge in [AgentBadge::ResponseObserved, AgentBadge::Error] {
+            let mut agent = sample_agent(host, epoch, 2, false);
+            agent.badge = badge;
+            agent.pending_requests = 0;
+            agent.pending_since_unix_ms = None;
+            agent.response_observed_unix_ms = Some(5_678);
+            let run = to_deck_run(&agent);
+            assert_eq!(run.new_result_unix_ms, Some(5_678));
+            assert_eq!(run.last_response_unix_ms, Some(5_678));
+        }
+
+        for badge in [AgentBadge::Working, AgentBadge::Ready, AgentBadge::Ended] {
+            let mut agent = sample_agent(host, epoch, 3, false);
+            agent.badge = badge;
+            agent.pending_requests = 0;
+            agent.pending_since_unix_ms = None;
+            agent.response_observed_unix_ms = Some(5_678);
+            let run = to_deck_run(&agent);
+            assert_eq!(run.new_result_unix_ms, None);
+            assert_eq!(run.last_response_unix_ms, Some(5_678));
+        }
+    }
+
+    #[test]
+    fn excludes_historical_and_ended_agents_from_slots_and_overflow() {
+        let host_mixed = Uuid::from_u128(1);
+        let host_ended_only = Uuid::from_u128(2);
+        let epoch = Uuid::from_u128(10);
+
+        let mut agents = Vec::new();
+        for i in 1..=(MAX_SLOTS as u128 + 2) {
+            let mut live = sample_agent(host_mixed, epoch, i, false);
+            live.badge = if i % 2 == 0 {
+                AgentBadge::Ready
+            } else {
+                AgentBadge::Working
+            };
+            live.pending_requests = 0;
+            live.pending_since_unix_ms = None;
+            agents.push(live);
+        }
+
+        let mut historical = sample_agent(host_mixed, epoch, 900, false);
+        historical.availability = NormalizedAvailability::Historical;
+        historical.badge = AgentBadge::Ended;
+        agents.push(historical);
+
+        let mut ended_but_available = sample_agent(host_mixed, epoch, 901, false);
+        ended_but_available.badge = AgentBadge::Ended;
+        agents.push(ended_but_available);
+
+        let mut host2_historical = sample_agent(host_ended_only, epoch, 902, false);
+        host2_historical.availability = NormalizedAvailability::Historical;
+        host2_historical.badge = AgentBadge::Ended;
+        agents.push(host2_historical);
+
+        let mut host2_ended = sample_agent(host_ended_only, epoch, 903, false);
+        host2_ended.badge = AgentBadge::Ended;
+        agents.push(host2_ended);
+
+        let snapshot = AgentSnapshot {
+            hosts: vec![
+                HostInfo {
+                    host_id: host_mixed,
+                    label: "Mixed".into(),
+                    epoch: Some(epoch),
+                    sequence: 1,
+                    connection: HostConnection::Ready,
+                },
+                HostInfo {
+                    host_id: host_ended_only,
+                    label: "EndedOnly".into(),
+                    epoch: Some(epoch),
+                    sequence: 1,
+                    connection: HostConnection::Ready,
+                },
+            ],
+            agents,
+            attention: Vec::new(),
+            generated_unix_ms: 1_000,
+        };
+
+        let projected =
+            project_agent_snapshot(&snapshot, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        let mixed = &projected.hosts[&host_mixed];
+        assert_eq!(mixed.pages.len(), 1);
+        assert_eq!(mixed.pages[0].data.slots.len(), MAX_SLOTS as usize);
+        assert_eq!(mixed.pages[0].data.overflow.len(), 2);
+        assert_eq!(mixed.pages[0].data.overflow_count, 2);
+        assert!(
+            mixed.pages[0]
+                .data
+                .slots
+                .iter()
+                .filter_map(|slot| slot.run.as_ref())
+                .chain(mixed.pages[0].data.overflow.iter())
+                .all(|run| {
+                    run.availability != RunAvailability::Historical
+                        && run.last_badge != AgentBadge::Ended
+                })
+        );
+
+        let ended_only = &projected.hosts[&host_ended_only];
+        assert_eq!(ended_only.pages.len(), 1);
+        assert_eq!(ended_only.pages[0].data.slots.len(), 1);
+        assert!(ended_only.pages[0].data.slots[0].run.is_none());
+        assert!(ended_only.pages[0].data.overflow.is_empty());
+        assert_eq!(ended_only.pages[0].data.overflow_count, 0);
     }
 }

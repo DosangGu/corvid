@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
-use corvid_ai_agents::intelligence::AgentBadge;
+use corvid_ai_agents::intelligence::{AgentBadge, ScoreRunInput, score_run_priority};
 use corvid_protocol::wire::{AttentionReason, ProgramStatus};
 use uuid::Uuid;
 
@@ -234,39 +234,30 @@ pub struct Priority {
 
 impl Priority {
     pub fn for_run(run: &DeckRun, online: bool, now: u64) -> Self {
-        if !online || run.availability != RunAvailability::Available {
-            return Self::default();
-        }
-        if run.pending_requests > 0 {
-            let Some(since) = run.pending_since_unix_ms else {
-                return Self {
-                    score: 60.,
-                    recent_request: None,
-                };
-            };
-            let age = now.saturating_sub(since);
-            let score = if age <= REQUEST_PEAK_MS {
-                60. + age as f64 / MINUTE_MS as f64
-            } else {
-                decay(90., age - REQUEST_PEAK_MS, 90)
-            };
-            return Self {
-                score,
-                recent_request: (age <= REQUEST_PEAK_MS).then_some(since),
-            };
-        }
-        let score = run
-            .new_result_unix_ms
-            .map_or(0., |since| decay(50., now.saturating_sub(since), 30));
+        let available = run.availability == RunAvailability::Available;
+        let score = score_run_priority(
+            &ScoreRunInput {
+                online,
+                available,
+                badge: run.last_badge,
+                pending_requests: run.pending_requests,
+                pending_since_unix_ms: run.pending_since_unix_ms,
+                new_result_unix_ms: run.new_result_unix_ms,
+            },
+            now,
+        );
+        let recent_request = (online
+            && available
+            && run.last_badge != AgentBadge::Ended
+            && run.pending_requests > 0)
+            .then_some(run.pending_since_unix_ms)
+            .flatten()
+            .filter(|&since| now.saturating_sub(since) <= REQUEST_PEAK_MS);
         Self {
             score,
-            recent_request: None,
+            recent_request,
         }
     }
-}
-
-fn decay(initial: f64, age: u64, half_life_minutes: u64) -> f64 {
-    initial * 0.5_f64.powf(age as f64 / (half_life_minutes * MINUTE_MS) as f64)
 }
 
 /// Project the existing order into a grid followed by its queue. A strictly
@@ -346,15 +337,30 @@ fn promote<T>(
 mod tests {
     use super::*;
 
+    use corvid_ai_agents::intelligence::{READY_PRIORITY_SCORE, WORKING_PRIORITY_SCORE};
+
     const NOW: u64 = 240 * MINUTE_MS;
 
     fn run(waiting: bool, minutes_ago: u64) -> DeckRun {
         let since = NOW - minutes_ago * MINUTE_MS;
         DeckRun {
             availability: RunAvailability::Available,
+            last_badge: if waiting {
+                AgentBadge::NeedsInput
+            } else {
+                AgentBadge::ResponseObserved
+            },
             pending_requests: u32::from(waiting),
             pending_since_unix_ms: waiting.then_some(since),
             new_result_unix_ms: (!waiting).then_some(since),
+            ..Default::default()
+        }
+    }
+
+    fn badge_run(last_badge: AgentBadge, availability: RunAvailability) -> DeckRun {
+        DeckRun {
+            availability,
+            last_badge,
             ..Default::default()
         }
     }
@@ -371,6 +377,26 @@ mod tests {
         assert!(score(31) > score(29));
         assert_eq!(Priority::for_run(&run(false, 60), true, NOW).score, 12.5);
         assert_eq!(Priority::for_run(&run(true, 25), false, NOW).score, 0.);
+
+        let mut working_with_stale_result =
+            badge_run(AgentBadge::Working, RunAvailability::Available);
+        working_with_stale_result.new_result_unix_ms = Some(NOW);
+        let mut ready_with_stale_result = badge_run(AgentBadge::Ready, RunAvailability::Available);
+        ready_with_stale_result.new_result_unix_ms = Some(NOW);
+        let ended = badge_run(AgentBadge::Ended, RunAvailability::Available);
+        let offline = badge_run(AgentBadge::Ready, RunAvailability::Offline);
+
+        let ready_score = Priority::for_run(&ready_with_stale_result, true, NOW).score;
+        let working_score = Priority::for_run(&working_with_stale_result, true, NOW).score;
+        let ended_score = Priority::for_run(&ended, true, NOW).score;
+        let offline_score = Priority::for_run(&offline, true, NOW).score;
+
+        assert_eq!(ready_score, READY_PRIORITY_SCORE);
+        assert_eq!(working_score, WORKING_PRIORITY_SCORE);
+        assert_eq!(ended_score, 0.);
+        assert_eq!(offline_score, 0.);
+        assert!(ready_score > working_score);
+        assert!(working_score > ended_score);
     }
 
     #[test]
@@ -404,5 +430,57 @@ mod tests {
             (*card == 'c', Priority::for_run(&run(true, age), true, now))
         });
         assert_eq!(order, ['d', 'b', 'c', 'a', 'e']);
+    }
+
+    #[test]
+    fn ready_promotes_over_working_and_working_over_ended_with_equal_status_stability() {
+        let mut order = vec!['w', 'h', 'r'];
+        prioritize(&mut order, 2, NOW, |card, now| {
+            let deck_run = match card {
+                'w' => badge_run(AgentBadge::Working, RunAvailability::Available),
+                'h' => badge_run(AgentBadge::Ended, RunAvailability::Historical),
+                'r' => badge_run(AgentBadge::Ready, RunAvailability::Available),
+                _ => unreachable!(),
+            };
+            (false, Priority::for_run(&deck_run, true, now))
+        });
+        assert_eq!(order, ['w', 'r', 'h']);
+
+        let mut ready_promotes = vec!['w', 'r'];
+        prioritize(&mut ready_promotes, 1, NOW, |card, now| {
+            let deck_run = match card {
+                'w' => badge_run(AgentBadge::Working, RunAvailability::Available),
+                'r' => badge_run(AgentBadge::Ready, RunAvailability::Available),
+                _ => unreachable!(),
+            };
+            (false, Priority::for_run(&deck_run, true, now))
+        });
+        assert_eq!(ready_promotes, ['r', 'w']);
+
+        let mut same_ready = vec!['a', 'b', 'c'];
+        prioritize(&mut same_ready, 2, NOW, |_, now| {
+            (
+                false,
+                Priority::for_run(
+                    &badge_run(AgentBadge::Ready, RunAvailability::Available),
+                    true,
+                    now,
+                ),
+            )
+        });
+        assert_eq!(same_ready, ['a', 'b', 'c']);
+
+        let mut same_working = vec!['a', 'b', 'c'];
+        prioritize(&mut same_working, 2, NOW, |_, now| {
+            (
+                false,
+                Priority::for_run(
+                    &badge_run(AgentBadge::Working, RunAvailability::Available),
+                    true,
+                    now,
+                ),
+            )
+        });
+        assert_eq!(same_working, ['a', 'b', 'c']);
     }
 }

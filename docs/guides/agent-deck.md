@@ -256,9 +256,11 @@ Desktop window detaches the presentation and retains the layout.
 New runs enter the queue in creation order, with run identity as a deterministic
 fallback. On a full grid a queued card replaces the lowest-priority unpinned
 card if its score is strictly higher. The replaced card goes to the tail.
-Working has zero priority. An unread response or failure starts at 50 and
-halves every 30 minutes. A pending input request starts at 60, rises to 90
-over 30 minutes, then halves every 90 minutes. Recent input requests use
+Unavailable or ended runs have zero priority. Working has base priority 1 and
+Ready has base priority 2, so Ready takes priority over Working. An unread
+response or failure starts at 50 and halves every 30 minutes, floored at Ready
+priority (2). A pending input request starts at 60, rises to 90 over 30
+minutes, then halves every 90 minutes, floored at Ready priority (2). Recent input requests use
 their existing visible positions in oldest-first order. Scores use observed
 event times and are recalculated as events arrive and as time passes.
 Retiring a run compacts the slots and fills the freed space from the queue.
