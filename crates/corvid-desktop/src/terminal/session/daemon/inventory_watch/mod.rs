@@ -118,9 +118,11 @@ fn publish(shared: &Shared, inventory: Inventory) {
         if !removed.is_empty() {
             let images = Arc::make_mut(&mut state.pane_images);
             let cell_sizes = Arc::make_mut(&mut state.pane_cell_sizes);
+            let colors = Arc::make_mut(&mut state.pane_colors);
             for pane in &removed {
                 images.remove(pane);
                 cell_sizes.remove(pane);
+                colors.remove(pane);
             }
             if let Ok(mut cache) = image_cache.lock() {
                 for pane in &removed {

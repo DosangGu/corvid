@@ -3,11 +3,14 @@ use std::time::Duration;
 
 use corvid_async::{mpsc, watch};
 use corvid_protocol::ansi_screen::{Decoder, Screen};
-use corvid_protocol::wire::{TerminalHistory, ViewSelection, WheelEncoding};
+use corvid_protocol::wire::{
+    TerminalColors, TerminalHistory, TerminalImagePlacement, ViewSelection, WheelEncoding,
+};
 
 use super::super::model::validate_history;
 use super::super::state::{
-    Changed, FrameModes, MAX_CACHED_PANE_SCREENS, cache_pane_screen, publish_attached_view,
+    Changed, FrameModes, MAX_CACHED_PANE_SCREENS, apply_active_screen_state, cache_pane_screen,
+    publish_attached_view,
 };
 use super::super::*;
 
@@ -818,4 +821,242 @@ fn reconnect_preserves_cached_screen_until_fresh_render_arrives() {
         );
     });
     assert_eq!(session.screen("pane-a", Screen::contents), None);
+}
+
+#[test]
+fn publish_view_with_screen_commits_selection_screen_colors_and_releases_reservation() {
+    use image::ImageEncoder;
+
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    shared.update_ui(|ui| {
+        ui.connected = true;
+        ui.changing = false;
+    });
+    let (actions, mut incoming) = mpsc::channel(4);
+    let grid = Grid::new(4, 16);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[0, 255, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    shared.cache_png_image("pane-b", 11, 1, &png);
+
+    session.select(
+        ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-2".into(),
+            pane_id: "pane-b".into(),
+        },
+        false,
+    );
+    let Action::Change { reservation, .. } = incoming.try_recv().unwrap() else {
+        panic!("expected queued view change");
+    };
+    assert!(session.ui().changing);
+
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"live-b");
+    let screen = Arc::new(parser.screen().clone());
+    let colors = TerminalColors {
+        background_rgb: Some(0x112233),
+        foreground_rgb: Some(0xccddee),
+        ..Default::default()
+    };
+    let placement = TerminalImagePlacement {
+        image_id: 11,
+        image_generation: 1,
+        grid_cols: 1,
+        grid_rows: 1,
+        ..Default::default()
+    };
+    let meta = FrameModes {
+        terminal_colors: Some(colors.clone()),
+        image_placements: vec![placement],
+        ..Default::default()
+    };
+    let images = Arc::clone(&shared.images);
+    let target = ViewSelection {
+        workspace_id: "ws".into(),
+        tab_id: "tab-2".into(),
+        pane_id: "pane-b".into(),
+    };
+    let initial_epoch = session.view_epoch();
+
+    shared.publish_view_releasing(Some(reservation), move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            target,
+            "term-b".into(),
+            false,
+            5,
+            Some((8, 16)),
+        );
+        apply_active_screen_state(state, &images, "pane-b".into(), screen, meta, Some((8, 16)));
+    });
+
+    assert_eq!(session.view_epoch(), initial_epoch + 1);
+    assert!(!session.ui().changing);
+    assert!(session.active_screen_ready("pane-b"));
+    assert_eq!(
+        session.screen_snapshot("pane-b").unwrap().contents(),
+        "live-b"
+    );
+    assert_eq!(session.terminal_colors("pane-b"), Some(colors));
+    assert_eq!(session.resolved_image_placements("pane-b").len(), 1);
+}
+
+#[test]
+fn cached_pane_colors_and_images_survive_switch_before_fresh_frame() {
+    use image::ImageEncoder;
+
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let (actions, _) = mpsc::channel(1);
+    let grid = Grid::new(4, 16);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    shared.cache_png_image("pane-a", 1, 1, &png);
+    shared.cache_png_image("pane-b", 2, 1, &png);
+
+    let colors_a = TerminalColors {
+        background_rgb: Some(0x101010),
+        ..Default::default()
+    };
+    let colors_b = TerminalColors {
+        background_rgb: Some(0x202020),
+        ..Default::default()
+    };
+    let placement_a = TerminalImagePlacement {
+        image_id: 1,
+        image_generation: 1,
+        grid_cols: 1,
+        grid_rows: 1,
+        ..Default::default()
+    };
+    let placement_b = TerminalImagePlacement {
+        image_id: 2,
+        image_generation: 1,
+        grid_cols: 1,
+        grid_rows: 1,
+        ..Default::default()
+    };
+
+    shared.publish_view(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.connected = true;
+        ui.selected = Some(ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-a".into(),
+        });
+    });
+    let mut parser_a = Decoder::new(grid.rows, grid.cols);
+    parser_a.process(b"pane-a");
+    shared.apply_ansi(
+        "pane-a".into(),
+        &mut parser_a,
+        b"",
+        FrameModes {
+            terminal_colors: Some(colors_a.clone()),
+            image_placements: vec![placement_a],
+            ..Default::default()
+        },
+    );
+
+    shared.publish_view(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.selected = Some(ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-2".into(),
+            pane_id: "pane-b".into(),
+        });
+        state.active_screen_ready = false;
+    });
+    let mut parser_b = Decoder::new(grid.rows, grid.cols);
+    parser_b.process(b"pane-b");
+    shared.apply_ansi(
+        "pane-b".into(),
+        &mut parser_b,
+        b"",
+        FrameModes {
+            terminal_colors: Some(colors_b.clone()),
+            image_placements: vec![placement_b],
+            ..Default::default()
+        },
+    );
+
+    // Switch back to pane-a before a fresh frame arrives (fallback path):
+    // pane-a keeps its own cached colors and images instead of inheriting pane-b's.
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-a".into(),
+            },
+            "term-a".into(),
+            false,
+            2,
+            None,
+        );
+    });
+    assert!(!session.active_screen_ready("pane-a"));
+    assert_eq!(session.terminal_colors("pane-a"), Some(colors_a));
+    assert_eq!(session.resolved_image_placements("pane-a").len(), 1);
+    assert_eq!(session.terminal_colors("pane-b"), Some(colors_b));
+    assert_eq!(session.terminal_colors("pane-unknown"), None);
+}
+
+#[test]
+fn is_active_pane_tracks_selected_pane() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let (actions, _) = mpsc::channel(1);
+    let (size, _) = watch::channel((0, 0, Grid::new(2, 24)));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    assert!(!session.is_active_pane("pane-a"));
+    shared.publish_view(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.connected = true;
+        ui.selected = Some(ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-a".into(),
+        });
+    });
+    assert!(session.is_active_pane("pane-a"));
+    assert!(!session.is_active_pane("pane-b"));
+
+    shared.publish_view(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.selected = Some(ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-2".into(),
+            pane_id: "pane-b".into(),
+        });
+    });
+    assert!(!session.is_active_pane("pane-a"));
+    assert!(session.is_active_pane("pane-b"));
 }

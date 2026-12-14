@@ -287,10 +287,7 @@ impl Session {
         Arc<gpui::RenderImage>,
     )> {
         let snapshot = self.shared.snapshot();
-        let active = in_pane(&snapshot.ui, pane);
-        if (active && !snapshot.active_screen_ready)
-            || (!active && !snapshot.pane_screens.contains_key(pane))
-        {
+        if !snapshot.pane_screens.contains_key(pane) {
             return Vec::new();
         }
         let Some(placements) = snapshot.pane_images.get(pane) else {
@@ -320,6 +317,10 @@ impl Session {
             return None;
         }
         snapshot.pane_screens.get(pane).cloned()
+    }
+
+    pub fn is_active_pane(&self, pane: &str) -> bool {
+        in_pane(&self.shared.snapshot().ui, pane)
     }
 
     pub fn active_screen_ready(&self, pane: &str) -> bool {
@@ -491,10 +492,10 @@ impl Session {
 
     pub fn terminal_colors(&self, pane: &str) -> Option<corvid_protocol::wire::TerminalColors> {
         let snapshot = self.shared.snapshot();
-        if !in_pane(&snapshot.ui, pane) {
-            return None;
+        if in_pane(&snapshot.ui, pane) && snapshot.active_screen_ready {
+            return snapshot.meta.terminal_colors.clone();
         }
-        snapshot.meta.terminal_colors.clone()
+        snapshot.pane_colors.get(pane).cloned()
     }
 
     pub fn update_terminal_colors(&self, colors: corvid_protocol::wire::TerminalColors) {

@@ -209,6 +209,9 @@ impl TerminalView {
                     changes.borrow_and_update();
                     if view
                         .update(cx, |view, cx| {
+                            if !view.session.is_active_pane(&view.pane) {
+                                return;
+                            }
                             if view.mouse_capture.is_some_and(|capture| {
                                 capture.is_stale(view.session.wheel_target(&view.pane))
                             }) {
@@ -276,6 +279,33 @@ impl TerminalView {
             _notifications: notifications_task,
             _dnd: dnd_task,
         }
+    }
+
+    pub(crate) fn switch_pane(
+        &mut self,
+        pane: String,
+        pending: Option<PendingPanePointer>,
+        leader_active: bool,
+    ) {
+        self.pane = pane;
+        self.leader_active = leader_active;
+        self.pending_pane_pointer = pending;
+        self.surface.set(None);
+        self.displayed.replace(None);
+        self.link_hover.replace(None);
+        self.clear_selection();
+        self.mouse_capture = None;
+        self.last_hover_cell = None;
+        self.last_hover_pixel = None;
+        self.clear_history();
+        self.copy_request = None;
+        self.notice = None;
+        self.notice_id = None;
+        self.notice_task = None;
+        self.last_focus_active = None;
+        self.gesture = WheelGesture::default();
+        self.active_drop = None;
+        self.drag_hover = None;
     }
 
     pub(crate) fn set_leader_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -814,6 +844,13 @@ impl TerminalView {
                 history: true,
             };
             return Some((displayed, highlight));
+        }
+        if !self.session.is_active_pane(&self.pane) {
+            return self
+                .displayed
+                .borrow()
+                .clone()
+                .map(|displayed| (displayed, None));
         }
         let displayed = DisplayedScreen {
             screen: self.session.screen_snapshot(&self.pane)?,

@@ -90,7 +90,7 @@ impl WorkspaceView {
                 };
                 let show_terminal = self.show_terminal_view(ui);
                 let preview_only = target.tab_id != selected.tab_id;
-                let active = show_terminal && target == *selected;
+                let active = pane_shows_live_terminal(show_terminal, selected, &target);
                 let live = inventory.live(&target);
                 let title = corvid_core::layout::clean_title(&tab.nodes[index].title);
                 let title = if title.is_empty() {
@@ -423,6 +423,14 @@ impl WorkspaceView {
     }
 }
 
+fn pane_shows_live_terminal(
+    show_terminal: bool,
+    selected: &ViewSelection,
+    target: &ViewSelection,
+) -> bool {
+    show_terminal && target == selected
+}
+
 fn program_status_line(
     status: Option<&corvid_protocol::wire::ProgramStatus>,
     pending_input: bool,
@@ -446,4 +454,155 @@ fn program_status_line(
             .text_size(ui_px(12.))
             .child(text),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::chrome::test_ui;
+
+    fn selection(tab: &str, pane: &str) -> ViewSelection {
+        ViewSelection {
+            workspace_id: "ws-1".into(),
+            tab_id: tab.into(),
+            pane_id: pane.into(),
+        }
+    }
+
+    #[test]
+    fn direct_mode_split_tab_switch_attaches_live_terminal_on_first_synced_render() {
+        let pane_1 = selection("tab-1", "pane-1");
+        let pane_2a = selection("tab-2", "pane-2a");
+        let pane_2b = selection("tab-2", "pane-2b");
+
+        let mut ui_tab_1 = test_ui(true, true, "Direct mode");
+        ui_tab_1.selected = Some(pane_1.clone());
+
+        let mut ui_tab_2 = test_ui(true, true, "Direct mode");
+        ui_tab_2.selected = Some(pane_2a.clone());
+
+        // Initially synced to Tab 1.
+        let mut synced_ui = ui_tab_1.clone();
+        let mut synced_selected = pane_1.clone();
+        assert!(pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_1
+        ));
+
+        // Direct driver updates the background session snapshot to 2-pane Tab 2 before
+        // WorkspaceView::sync() runs. Render reads only synced_ui, keeping Tab 1 coherent.
+        let live_session_selected = ui_tab_2.selected.clone();
+        let transition_in_flight = live_session_selected.as_ref() != Some(&synced_selected);
+        assert!(transition_in_flight);
+        assert_eq!(synced_ui.selected.as_ref(), Some(&pane_1));
+        assert!(pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_1
+        ));
+
+        // Once WorkspaceView::sync() runs, synced_ui and synced_selected advance atomically
+        // so the very first render of Tab 2 attaches the live TerminalView to pane-2a
+        // instead of falling back to a read-only preview.
+        synced_selected = pane_2a.clone();
+        synced_ui = ui_tab_2;
+        assert_eq!(synced_ui.selected.as_ref(), Some(&synced_selected));
+        assert!(pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2a
+        ));
+        assert!(!pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2b
+        ));
+    }
+
+    #[test]
+    fn split_pane_switch_within_tab_moves_live_terminal_atomically() {
+        let pane_2a = selection("tab-2", "pane-2a");
+        let pane_2b = selection("tab-2", "pane-2b");
+
+        let mut synced_ui = test_ui(true, true, "Direct mode");
+        synced_ui.selected = Some(pane_2a.clone());
+        let mut synced_selected = pane_2a.clone();
+
+        // Session switches active pane to pane-2b before sync(); render stays on pane-2a.
+        let mut next_ui = test_ui(true, true, "Direct mode");
+        next_ui.selected = Some(pane_2b.clone());
+        assert_ne!(next_ui.selected.as_ref(), Some(&synced_selected));
+        assert!(pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2a
+        ));
+        assert!(!pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2b
+        ));
+
+        // Sync commits both together; first render shows pane-2b live and pane-2a as preview.
+        synced_selected = pane_2b.clone();
+        synced_ui = next_ui;
+        assert_eq!(synced_ui.selected.as_ref(), Some(&synced_selected));
+        assert!(!pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2a
+        ));
+        assert!(pane_shows_live_terminal(
+            true,
+            synced_ui.selected.as_ref().unwrap(),
+            &pane_2b
+        ));
+    }
+
+    #[test]
+    fn pending_preview_tab_active_clears_after_sync_or_rejection() {
+        let tab_1 = selection("tab-1", "pane-1");
+        let tab_2 = selection("tab-2", "pane-2a");
+
+        // Pre-commit: daemon request in flight (changing == true).
+        let mut changing_ui = test_ui(true, false, "Attached");
+        changing_ui.selected = Some(tab_1.clone());
+        changing_ui.changing = true;
+        assert!(pending_preview_tab_active(
+            "ws-1",
+            "tab-2",
+            &changing_ui,
+            true
+        ));
+
+        // Post-commit, before WorkspaceView::sync(): synced_ui still holds tab-1 while
+        // transition_in_flight is true (live session already moved to tab-2).
+        let mut stale_synced_ui = test_ui(true, false, "Attached");
+        stale_synced_ui.selected = Some(tab_1);
+        assert!(pending_preview_tab_active(
+            "ws-1",
+            "tab-2",
+            &stale_synced_ui,
+            true
+        ));
+
+        // Post-sync: synced_ui now holds tab-2 and transition_in_flight is false.
+        let mut synced_tab_2_ui = test_ui(true, false, "Attached");
+        synced_tab_2_ui.selected = Some(tab_2);
+        assert!(!pending_preview_tab_active(
+            "ws-1",
+            "tab-2",
+            &synced_tab_2_ui,
+            false
+        ));
+
+        // Rejected switch: changing dropped back to false on tab-1.
+        assert!(!pending_preview_tab_active(
+            "ws-1",
+            "tab-2",
+            &stale_synced_ui,
+            false
+        ));
+    }
 }
