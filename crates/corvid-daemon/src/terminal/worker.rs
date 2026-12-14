@@ -40,9 +40,10 @@ pub(super) const PHASE_HANDLE_COMMAND: u8 = 4;
 pub(super) const PHASE_ADVANCE_POLL: u8 = 5;
 pub(super) const PHASE_ADVANCE_RENDER: u8 = 6;
 pub(super) const PHASE_TICK_SLEEP: u8 = 7;
-pub(super) const PHASE_DROP_STOP: u8 = 8;
-pub(super) const PHASE_DROP_REGISTRY: u8 = 9;
-pub(super) const PHASE_EXITED: u8 = 10;
+pub(super) const PHASE_DROP_STOP_SESSION: u8 = 8;
+pub(super) const PHASE_DROP_STOP_TERMINAL: u8 = 9;
+pub(super) const PHASE_DROP_REGISTRY: u8 = 10;
+pub(super) const PHASE_EXITED: u8 = 11;
 
 pub(super) fn phase_name(code: u8) -> &'static str {
     match code {
@@ -54,7 +55,8 @@ pub(super) fn phase_name(code: u8) -> &'static str {
         PHASE_ADVANCE_POLL => "advance_poll",
         PHASE_ADVANCE_RENDER => "advance_render",
         PHASE_TICK_SLEEP => "tick_sleep",
-        PHASE_DROP_STOP => "drop_stop",
+        PHASE_DROP_STOP_SESSION => "drop_stop_session",
+        PHASE_DROP_STOP_TERMINAL => "drop_stop_terminal",
         PHASE_DROP_REGISTRY => "drop_registry",
         PHASE_EXITED => "exited",
         _ => "unknown",
@@ -94,7 +96,11 @@ pub(super) fn run_worker(
         }
     }
     worker.run(receiver);
-    phase.store(PHASE_DROP_STOP, Ordering::Relaxed);
+    phase.store(PHASE_DROP_STOP_SESSION, Ordering::Relaxed);
+    if let Some(terminal) = worker.terminal.as_mut() {
+        terminal.stop_session();
+    }
+    phase.store(PHASE_DROP_STOP_TERMINAL, Ordering::Relaxed);
     worker.terminal = None;
     phase.store(PHASE_DROP_REGISTRY, Ordering::Relaxed);
     drop(worker);
@@ -257,9 +263,9 @@ impl Worker {
                     let _ = reply.send(self.retain(retain));
                 }
             }
-            Command::Restart(cwd, reply) => {
+            Command::Restart(cwd, launch_override, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.restart(cwd));
+                    let _ = reply.send(self.restart(cwd, launch_override));
                 }
             }
             Command::Action {
@@ -424,7 +430,11 @@ impl Worker {
         }))
     }
 
-    fn restart(&mut self, cwd: Option<std::path::PathBuf>) -> Reply<(Uuid, Option<InputRoute>)> {
+    fn restart(
+        &mut self,
+        cwd: Option<std::path::PathBuf>,
+        launch_override: Option<Launch>,
+    ) -> Reply<(Uuid, Option<InputRoute>)> {
         if self.retaining
             || self
                 .lease
@@ -449,13 +459,13 @@ impl Worker {
         };
         if let Some(mut old) = self.terminal.take() {
             self.set_phase(PHASE_RESTART_STOP);
-            let _ = old.session.stop();
+            old.stop_session();
         }
         self.set_phase(PHASE_RESTART_SPAWN);
-        let launch = Launch {
+        let launch = launch_override.unwrap_or_else(|| Launch {
             cwd,
             ..Default::default()
-        };
+        });
         let spawned = Running::spawn(launch, viewport, &self.scope).map_err(|error| {
             self.live.store(false, Ordering::Release);
             self.revoke();
@@ -1280,6 +1290,7 @@ pub(super) struct Running {
     clipboard_route: Option<InputRoute>,
     last_resume_sweep: Instant,
     pub(super) exit: Option<ExitStatus>,
+    stopped: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     process: TerminalProcess,
 }
@@ -1296,6 +1307,13 @@ struct AdvanceResult {
 impl Running {
     fn fence_input(&mut self) -> Result<()> {
         self.session.fence()
+    }
+
+    pub(super) fn stop_session(&mut self) {
+        if !self.stopped && self.exit.is_none() && !self.session.is_retained() {
+            let _ = self.session.stop();
+        }
+        self.stopped = true;
     }
 
     pub(super) fn sync_kitty_graphics_policy(&mut self, enabled: bool) {
@@ -1355,6 +1373,7 @@ impl Running {
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
             exit: None,
+            stopped: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
         })
@@ -1433,6 +1452,7 @@ impl Running {
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
             exit: None,
+            stopped: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
         })
@@ -1515,9 +1535,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if self.exit.is_none() && !self.session.is_retained() {
-            let _ = self.session.stop();
-        }
+        self.stop_session();
         let clean_exit = self.exit.as_ref().is_some_and(ExitStatus::success);
         let id = self.id;
         self.registry

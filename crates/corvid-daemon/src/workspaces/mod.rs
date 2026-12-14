@@ -782,6 +782,26 @@ impl Workspaces {
         client_id: Uuid,
         target: Location,
     ) -> Reply<(Uuid, Option<InputRoute>)> {
+        self.restart_terminal_inner(client_id, target, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn restart_terminal_with_launch(
+        &self,
+        client_id: Uuid,
+        target: Location,
+        launch: crate::terminal::Launch,
+    ) -> Reply<(Uuid, Option<InputRoute>)> {
+        self.restart_terminal_inner(client_id, target, Some(launch))
+            .await
+    }
+
+    async fn restart_terminal_inner(
+        &self,
+        client_id: Uuid,
+        target: Location,
+        launch_override: Option<crate::terminal::Launch>,
+    ) -> Reply<(Uuid, Option<InputRoute>)> {
         let (handle, cwd, old_view, client_resume_token, mut reservation) = self
             .transaction(move |registry, workspaces| {
                 let client = registry.clients.get(&client_id).ok_or_else(target_gone)?;
@@ -823,7 +843,7 @@ impl Workspaces {
             })
             .await?;
 
-        let result = handle.restart(cwd).await;
+        let result = handle.restart(cwd, launch_override).await;
         self.transaction(move |registry, _| {
             reservation.disarm();
             if let Some(slot) = registry.slots.get_mut(&target.pane) {
@@ -1941,8 +1961,13 @@ mod restart_tests {
         assert!(!reserved_after_drop);
 
         // B-02: restart_terminal preserves client.view, pane_claims, and resume_token.
+        let restart_launch = crate::terminal::Launch {
+            #[cfg(unix)]
+            argv: ["/bin/sleep", "30"].map(std::ffi::OsString::from).to_vec(),
+            ..Default::default()
+        };
         let (new_id, new_route) = workspaces
-            .restart_terminal(client_id, location)
+            .restart_terminal_with_launch(client_id, location, restart_launch)
             .await
             .expect("restart_terminal");
         assert_ne!(new_id, old_id);

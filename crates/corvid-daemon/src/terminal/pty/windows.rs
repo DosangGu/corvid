@@ -1,4 +1,5 @@
 use std::io::{self, Cursor, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,14 @@ const CHUNK: usize = 8192;
 const OUTPUT_CHUNKS: usize = 16;
 const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
+const STOP_KILL_WAIT: Duration = Duration::from_secs(2);
+const MAX_DETACHED_REAPERS: usize = 16;
+
+static DETACHED_REAPERS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct TerminalPty {
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
     output: Option<Receiver<io::Result<Vec<u8>>>>,
     chunk: Cursor<Vec<u8>>,
     input: Option<SyncSender<Vec<u8>>>,
@@ -41,8 +46,8 @@ impl TerminalPty {
             }
         };
         Ok(Self {
-            master: pair.master,
-            child,
+            master: Some(pair.master),
+            child: Some(child),
             output: Some(output),
             chunk: Cursor::default(),
             input: Some(input),
@@ -59,7 +64,10 @@ impl TerminalPty {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        self.master.resize(corvid_vt::shell::pty_size(
+        let Some(master) = &self.master else {
+            return Err(io::Error::from(ErrorKind::BrokenPipe).into());
+        };
+        master.resize(corvid_vt::shell::pty_size(
             viewport,
             cell_width_px,
             cell_height_px,
@@ -76,12 +84,14 @@ impl TerminalPty {
     }
 
     pub(crate) fn process_key(&self) -> Option<ProcessKey> {
-        ProcessKey::read(self.child.process_id()?, self.child.as_raw_handle()?)
+        let child = self.child.as_ref()?;
+        ProcessKey::read(child.process_id()?, child.as_raw_handle()?)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.exited.is_none()
-            && let Some(status) = self.child.try_wait()?
+            && let Some(child) = self.child.as_mut()
+            && let Some(status) = child.try_wait()?
         {
             self.exited = Some((status, Instant::now()));
         }
@@ -92,11 +102,43 @@ impl TerminalPty {
     }
 
     pub(crate) fn stop(&mut self) -> Option<ExitStatus> {
-        if let Some(status) = self.child.try_wait().ok()? {
+        if let Some((status, _)) = &self.exited {
+            self.input = None;
+            self.output = None;
+            self.master = None;
+            return Some(status.clone());
+        }
+        let Some(child_ref) = self.child.as_mut() else {
+            self.input = None;
+            self.output = None;
+            self.master = None;
+            return None;
+        };
+        if let Some(status) = child_ref.try_wait().ok()? {
+            self.exited = Some((status.clone(), Instant::now()));
+            self.input = None;
+            self.output = None;
+            self.master = None;
             return Some(status);
         }
-        self.child.kill().ok()?;
-        self.child.wait().ok()
+        let _ = child_ref.kill();
+        // Close ConPTY channels and master handle before waiting so the child
+        // unblocks from any console I/O promptly.
+        self.input = None;
+        self.output = None;
+        self.master = None;
+        let deadline = Instant::now() + STOP_KILL_WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = child_ref.try_wait().ok()? {
+                self.exited = Some((status.clone(), Instant::now()));
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(stuck) = self.child.take() {
+            detach_reaper(stuck);
+        }
+        None
     }
 
     pub(crate) fn complete_write(&mut self) -> io::Result<Option<usize>> {
@@ -173,9 +215,32 @@ impl Write for TerminalPty {
 impl Drop for TerminalPty {
     fn drop(&mut self) {
         self.stop();
-        drop(self.input.take());
-        // The output thread drains until EOF while ClosePseudoConsole runs.
-        drop(self.output.take());
+    }
+}
+
+fn detach_reaper(mut child: Box<dyn Child + Send + Sync>) {
+    let pid = child.process_id();
+    eprintln!(
+        "corvid-daemon: ConPTY child pid={pid:?} did not exit within {:?}; detaching reaper",
+        STOP_KILL_WAIT
+    );
+    if DETACHED_REAPERS
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
+            (count < MAX_DETACHED_REAPERS).then_some(count + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("corvid-pty-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+            DETACHED_REAPERS.fetch_sub(1, Ordering::Release);
+        })
+        .is_err()
+    {
+        DETACHED_REAPERS.fetch_sub(1, Ordering::Release);
     }
 }
 

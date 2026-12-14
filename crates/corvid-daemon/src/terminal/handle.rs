@@ -166,6 +166,7 @@ pub(super) enum Command {
     Retain(bool, oneshot::Sender<Reply<Option<RetainedTerminal>>>),
     Restart(
         Option<std::path::PathBuf>,
+        Option<Launch>,
         oneshot::Sender<Reply<(Uuid, Option<InputRoute>)>>,
     ),
 }
@@ -333,10 +334,11 @@ impl TerminalHandle {
     pub(crate) async fn restart(
         &self,
         cwd: Option<std::path::PathBuf>,
+        launch_override: Option<Launch>,
     ) -> Reply<(Uuid, Option<InputRoute>)> {
         let (send, receive) = oneshot::channel();
         self.commands
-            .try_send(Command::Restart(cwd, send))
+            .try_send(Command::Restart(cwd, launch_override, send))
             .map_err(|_| overloaded())?;
         let result = timeout_reply(receive).await;
         #[cfg(test)]
