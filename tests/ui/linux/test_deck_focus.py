@@ -251,7 +251,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
         scale = int(geometry(deck)["WIDTH"]) / 392
         frame = root / "deck.ppm"
         blue, gray, mint = "8bb8e8", "8b8b95", "6bc48d"
-        until("submitted and idle keys", lambda: key_colors(frame, (blue, gray)))
+        until("idle and submitted keys", lambda: key_colors(frame, (gray, blue)))
 
         for index, name in enumerate(("second", "first")):
             if index == 1:
@@ -290,7 +290,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                     if tooltip_screenshot:
                         run("scrot", "--overwrite", "--focused", str(tooltip_screenshot))
                 run("xdotool", "mousemove", "--window", deck, str(round(200 * scale)), str(round(20 * scale)))
-                colors = (blue, blue) if index == 0 else (mint, blue)
+                colors = (gray, mint) if index == 0 else (mint, mint)
                 until(f"live prompt status for {name}", lambda: key_colors(frame, colors))
             except AssertionError as error:
                 if screenshot:

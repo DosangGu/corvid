@@ -9,23 +9,21 @@ fn main() -> io::Result<()> {
     }
     assert!(matches!(name.as_str(), "first" | "second"));
     let root = PathBuf::from(std::env::var_os("CORVID_FIXTURE_DIR").unwrap());
-    emit_status(if name == "first" { "working" } else { "idle" })?;
+    emit_status(if name == "first" { "idle" } else { "working" })?;
     std::fs::write(root.join(format!("ready-{name}")), "")?;
     for line in io::stdin().lock().lines() {
         let line = line?;
         std::fs::write(root.join(format!("input-{name}")), &line)?;
         if line == format!("deck-focus-{name}") {
-            let state = if name == "first" {
+            if name == "first" {
+                emit_status("working")?;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !root.join("finish-turn").exists() {
                     assert!(std::time::Instant::now() < deadline, "waiting for tooltip");
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                "done"
-            } else {
-                "working"
-            };
-            emit_status(state)?;
+            }
+            emit_status("done")?;
         }
     }
     Ok(())
