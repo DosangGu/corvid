@@ -17,6 +17,8 @@ const MAX_CLAIM_ENTRIES: usize = 4096;
 const RETAINED_ENDED_AGENTS: usize = 64;
 const MINUTE_MS: u64 = 60_000;
 const REQUEST_PEAK_MS: u64 = 30 * MINUTE_MS;
+pub const WORKING_PRIORITY_SCORE: f64 = 1.0;
+pub const READY_PRIORITY_SCORE: f64 = 2.0;
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -27,14 +29,12 @@ pub fn now_unix_ms() -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentBadge {
-    #[default]
-    Unknown,
     Ended,
     NeedsInput,
     Working,
+    #[default]
     Ready,
     ResponseObserved,
-    Interrupted,
     Error,
 }
 
@@ -92,6 +92,8 @@ pub struct NormalizedAgent {
     pub terminal_available: bool,
     pub session_title: Option<String>,
     pub last_observed_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_since_unix_ms: Option<u64>,
     pub response_observed_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_resume: Option<ProgramResumeSummary>,
@@ -180,6 +182,8 @@ pub struct ClaimNotificationsResponse {
 pub struct ScoreRunInput {
     pub online: bool,
     pub available: bool,
+    #[serde(default)]
+    pub badge: AgentBadge,
     pub pending_requests: u32,
     #[serde(default)]
     pub pending_since_unix_ms: Option<u64>,
@@ -201,7 +205,7 @@ pub struct ScoreRunsResponse {
 
 /// Computes canonical attention-weighted priority score for an agent run.
 pub fn score_run_priority(input: &ScoreRunInput, now_unix_ms: u64) -> f64 {
-    if !input.online || !input.available {
+    if !input.online || !input.available || input.badge == AgentBadge::Ended {
         return 0.0;
     }
     if input.pending_requests > 0 {
@@ -209,14 +213,23 @@ pub fn score_run_priority(input: &ScoreRunInput, now_unix_ms: u64) -> f64 {
             return 60.0;
         };
         let age = now_unix_ms.saturating_sub(since);
-        if age <= REQUEST_PEAK_MS {
-            return 60.0 + age as f64 / MINUTE_MS as f64;
-        }
-        return decay(90.0, age - REQUEST_PEAK_MS, 90);
+        let score = if age <= REQUEST_PEAK_MS {
+            60.0 + age as f64 / MINUTE_MS as f64
+        } else {
+            decay(90.0, age - REQUEST_PEAK_MS, 90)
+        };
+        return score.max(READY_PRIORITY_SCORE);
     }
-    input.new_result_unix_ms.map_or(0.0, |since| {
-        decay(50.0, now_unix_ms.saturating_sub(since), 30)
-    })
+    match input.badge {
+        AgentBadge::ResponseObserved | AgentBadge::Error => input
+            .new_result_unix_ms
+            .map_or(READY_PRIORITY_SCORE, |since| {
+                decay(50.0, now_unix_ms.saturating_sub(since), 30).max(READY_PRIORITY_SCORE)
+            }),
+        AgentBadge::Ready | AgentBadge::NeedsInput => READY_PRIORITY_SCORE,
+        AgentBadge::Working => WORKING_PRIORITY_SCORE,
+        AgentBadge::Ended => 0.0,
+    }
 }
 
 fn decay(initial: f64, age: u64, half_life_minutes: u64) -> f64 {
@@ -802,14 +815,20 @@ impl AgentStateEngine {
         }
 
         let pin_index = self.pinned.iter().position(|p| *p == key);
-        let pending_since = latest_alert.map(|(ts, _)| ts);
+        let pending_since = (pending_requests > 0)
+            .then(|| latest_alert.map(|(ts, _)| ts))
+            .flatten();
+        let new_result_unix_ms = matches!(badge, AgentBadge::ResponseObserved | AgentBadge::Error)
+            .then_some(response_observed_unix_ms)
+            .flatten();
         let priority_score = score_run_priority(
             &ScoreRunInput {
                 online,
                 available: availability == NormalizedAvailability::Available,
+                badge,
                 pending_requests,
                 pending_since_unix_ms: pending_since,
-                new_result_unix_ms: response_observed_unix_ms,
+                new_result_unix_ms,
             },
             now_unix_ms,
         );
@@ -849,6 +868,7 @@ impl AgentStateEngine {
                 .as_deref()
                 .map(|t| sanitize_bounded_display(t, MAX_SESSION_TITLE_BYTES)),
             last_observed_unix_ms,
+            pending_since_unix_ms: pending_since,
             response_observed_unix_ms,
             program_resume,
             pinned: pin_index.is_some(),
@@ -1073,6 +1093,7 @@ mod tests {
         let pending_at = |mins: u64| ScoreRunInput {
             online: true,
             available: true,
+            badge: AgentBadge::NeedsInput,
             pending_requests: 1,
             pending_since_unix_ms: Some(NOW - mins * MINUTE_MS),
             new_result_unix_ms: None,
@@ -1081,10 +1102,15 @@ mod tests {
         assert_eq!(score_run_priority(&pending_at(30), NOW), 90.0);
         assert_eq!(score_run_priority(&pending_at(120), NOW), 45.0);
         assert_eq!(
+            score_run_priority(&pending_at(0), NOW + 1_000 * MINUTE_MS),
+            READY_PRIORITY_SCORE
+        );
+        assert_eq!(
             score_run_priority(
                 &ScoreRunInput {
                     online: true,
                     available: true,
+                    badge: AgentBadge::ResponseObserved,
                     pending_requests: 0,
                     pending_since_unix_ms: None,
                     new_result_unix_ms: Some(NOW - 60 * MINUTE_MS),
@@ -1096,8 +1122,79 @@ mod tests {
         assert_eq!(
             score_run_priority(
                 &ScoreRunInput {
+                    online: true,
+                    available: true,
+                    badge: AgentBadge::Error,
+                    pending_requests: 0,
+                    pending_since_unix_ms: None,
+                    new_result_unix_ms: Some(NOW - 60 * MINUTE_MS),
+                },
+                NOW
+            ),
+            12.5
+        );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
+                    online: true,
+                    available: true,
+                    badge: AgentBadge::ResponseObserved,
+                    pending_requests: 0,
+                    pending_since_unix_ms: None,
+                    new_result_unix_ms: Some(NOW),
+                },
+                NOW + 1_000 * MINUTE_MS
+            ),
+            READY_PRIORITY_SCORE
+        );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
+                    online: true,
+                    available: true,
+                    badge: AgentBadge::Ready,
+                    pending_requests: 0,
+                    pending_since_unix_ms: None,
+                    new_result_unix_ms: Some(NOW),
+                },
+                NOW
+            ),
+            READY_PRIORITY_SCORE
+        );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
+                    online: true,
+                    available: true,
+                    badge: AgentBadge::Working,
+                    pending_requests: 0,
+                    pending_since_unix_ms: None,
+                    new_result_unix_ms: Some(NOW),
+                },
+                NOW
+            ),
+            WORKING_PRIORITY_SCORE
+        );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
+                    online: true,
+                    available: true,
+                    badge: AgentBadge::Ended,
+                    pending_requests: 1,
+                    pending_since_unix_ms: Some(NOW),
+                    new_result_unix_ms: Some(NOW),
+                },
+                NOW
+            ),
+            0.0
+        );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
                     online: false,
                     available: true,
+                    badge: AgentBadge::NeedsInput,
                     pending_requests: 1,
                     pending_since_unix_ms: Some(NOW),
                     new_result_unix_ms: None,
@@ -1106,6 +1203,187 @@ mod tests {
             ),
             0.0
         );
+        assert_eq!(
+            score_run_priority(
+                &ScoreRunInput {
+                    online: true,
+                    available: false,
+                    badge: AgentBadge::Ready,
+                    pending_requests: 0,
+                    pending_since_unix_ms: None,
+                    new_result_unix_ms: None,
+                },
+                NOW
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn snapshot_guarantees_ready_fallback_and_ranks_ready_ahead_of_working_and_ended() {
+        use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
+
+        let mut engine = AgentStateEngine::default();
+        let host = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let working_key = AgentKey {
+            host_id: host,
+            epoch,
+            terminal_id: Uuid::new_v4(),
+        };
+        let unspecified_key = AgentKey {
+            host_id: host,
+            epoch,
+            terminal_id: Uuid::new_v4(),
+        };
+        let none_status_key = AgentKey {
+            host_id: host,
+            epoch,
+            terminal_id: Uuid::new_v4(),
+        };
+        let ended_key = AgentKey {
+            host_id: host,
+            epoch,
+            terminal_id: Uuid::new_v4(),
+        };
+        let ended_pane = Uuid::new_v4();
+
+        assert!(engine.apply_hub_events(&[
+            HubEvent::HostStateChanged(HostInfo {
+                host_id: host,
+                label: "local".into(),
+                epoch: Some(epoch),
+                sequence: 1,
+                connection: HostConnection::Ready,
+            }),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: Uuid::new_v4(),
+                },
+                terminal_id: Some(working_key.terminal_id),
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_title: Some("Working agent".into()),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Working,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: "claude".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
+                program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW),
+                response_observed_unix_ms: Some(NOW),
+                response_pending: false,
+            }),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: Uuid::new_v4(),
+                },
+                terminal_id: Some(unspecified_key.terminal_id),
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_title: Some("Unspecified phase agent".into()),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Unspecified,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: "codex".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
+                program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
+                response_observed_unix_ms: None,
+                response_pending: false,
+            }),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: Uuid::new_v4(),
+                },
+                terminal_id: Some(none_status_key.terminal_id),
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_title: Some("Missing status agent".into()),
+                is_live: true,
+                program_status: None,
+                program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW - 10 * MINUTE_MS),
+                response_observed_unix_ms: None,
+                response_pending: false,
+            }),
+            HubEvent::TerminalUpserted(TerminalInfo {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: ended_pane,
+                },
+                terminal_id: Some(ended_key.terminal_id),
+                workspace_id: Uuid::new_v4(),
+                tab_id: Uuid::new_v4(),
+                pane_title: Some("Ended agent".into()),
+                is_live: true,
+                program_status: Some(ProgramStatusSummary {
+                    phase: ProgramPhase::Done,
+                    wait_kind: ProgramWaitKind::Unspecified,
+                    progress: None,
+                    app: "claude".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
+                program_resume: None,
+                reported_directory: None,
+                execution_context: Vec::new(),
+                user_vars: Vec::new(),
+                program_observed_unix_ms: Some(NOW),
+                response_observed_unix_ms: Some(NOW),
+                response_pending: true,
+            }),
+            HubEvent::TerminalRemoved {
+                key: corvid_plugin_sdk::TerminalKey {
+                    host_id: host,
+                    epoch,
+                    pane_id: ended_pane,
+                },
+            },
+        ]));
+
+        let snap = engine.snapshot(&ProviderCatalog::default(), NOW);
+        assert_eq!(snap.agents.len(), 4);
+        assert_eq!(snap.agents[0].badge, AgentBadge::Ready);
+        assert_eq!(snap.agents[0].priority_score, READY_PRIORITY_SCORE);
+        assert_eq!(snap.agents[1].badge, AgentBadge::Ready);
+        assert_eq!(snap.agents[1].priority_score, READY_PRIORITY_SCORE);
+        assert_eq!(snap.agents[2].key, working_key);
+        assert_eq!(snap.agents[2].badge, AgentBadge::Working);
+        assert_eq!(snap.agents[2].priority_score, WORKING_PRIORITY_SCORE);
+        assert_eq!(snap.agents[3].key, ended_key);
+        assert_eq!(snap.agents[3].badge, AgentBadge::Ended);
+        assert_eq!(snap.agents[3].priority_score, 0.0);
     }
 
     #[test]

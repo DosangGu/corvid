@@ -23,7 +23,6 @@ pub fn badge(badge: AgentBadge) -> (&'static str, StatusColor) {
         AgentBadge::Ready => ("Ready", StatusColor::Muted),
         AgentBadge::Error => ("Error", StatusColor::Error),
         AgentBadge::Ended => ("Ended", StatusColor::Muted),
-        AgentBadge::Unknown | AgentBadge::Interrupted => ("Unknown", StatusColor::Muted),
     }
 }
 
@@ -50,11 +49,6 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
             .filter(|status| status.phase() == ProgramPhase::Blocked)
     {
         return (status.label(), StatusColor::Attention);
-    }
-    if run.last_badge == AgentBadge::Unknown
-        && let Some(status) = run.program_status.as_ref()
-    {
-        return (status.label(), StatusColor::Muted);
     }
     badge(run.last_badge)
 }
@@ -153,7 +147,7 @@ mod tests {
 
     #[test]
     fn app_status_is_passive_and_unverified_requests_prompt_inspection() {
-        let mut run = available(AgentBadge::Unknown);
+        let mut run = available(AgentBadge::Ready);
         run.program_status = Some(ProgramStatus {
             phase: ProgramPhase::Blocked as i32,
             wait_kind: ProgramWaitKind::Auth as i32,
@@ -167,7 +161,7 @@ mod tests {
         run.pending_requests = 1;
         assert_eq!(status(&run, false), ("Needs input", StatusColor::Attention));
         run.pending_requests = 0;
-        run.last_badge = AgentBadge::Unknown;
+        run.last_badge = AgentBadge::Ready;
         run.unverified_requests = 1;
         assert_eq!(
             status(&run, false),
@@ -252,7 +246,6 @@ mod tests {
         assert_eq!(badge(AgentBadge::Ready), ("Ready", StatusColor::Muted));
         assert_eq!(badge(AgentBadge::Error), ("Error", StatusColor::Error));
         assert_eq!(badge(AgentBadge::Ended), ("Ended", StatusColor::Muted));
-        assert_eq!(badge(AgentBadge::Unknown), ("Unknown", StatusColor::Muted));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use corvid_agent_deck_ui::deck_core::model::{
     Link, MAX_SLOTS, PRESENTATION_PAGE_SIZE, RunAvailability, Snapshot,
 };
 use corvid_ai_agents::intelligence::{
-    AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
+    AgentBadge, AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
 };
 use corvid_plugin_sdk::{AttentionReason, HostConnection, HostInfo};
 use corvid_protocol::wire::AttentionReason as WireAttentionReason;
@@ -218,6 +218,13 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
         last_response_unix_ms: agent.response_observed_unix_ms,
         last_observed_unix_ms: agent.last_observed_unix_ms,
         session_title: agent.session_title.clone(),
+        pending_since_unix_ms: agent.pending_since_unix_ms,
+        new_result_unix_ms: matches!(
+            agent.badge,
+            AgentBadge::ResponseObserved | AgentBadge::Error
+        )
+        .then_some(agent.response_observed_unix_ms)
+        .flatten(),
         ..Default::default()
     }
 }
@@ -234,7 +241,7 @@ fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_ai_agents::intelligence::{AgentBadge, NormalizedAgent};
+    use corvid_ai_agents::intelligence::NormalizedAgent;
 
     fn sample_agent(host_id: Uuid, epoch: Uuid, id: u128, pinned: bool) -> NormalizedAgent {
         NormalizedAgent {
@@ -268,6 +275,7 @@ mod tests {
             terminal_available: true,
             session_title: Some(format!("Session {id}")),
             last_observed_unix_ms: Some(100),
+            pending_since_unix_ms: Some(42),
             response_observed_unix_ms: None,
             program_resume: None,
             pinned,
@@ -357,5 +365,40 @@ mod tests {
             .unwrap();
         assert_eq!(ready_att.attention.len(), 1);
         assert_eq!(ready_att.attention[0].attention_id, att_id);
+    }
+
+    #[test]
+    fn to_deck_run_forwards_pending_since_and_scopes_new_result_by_badge() {
+        let host = Uuid::from_u128(1);
+        let epoch = Uuid::from_u128(2);
+
+        let mut waiting = sample_agent(host, epoch, 1, false);
+        waiting.pending_since_unix_ms = Some(1_234);
+        waiting.response_observed_unix_ms = Some(999);
+        let waiting_run = to_deck_run(&waiting);
+        assert_eq!(waiting_run.pending_since_unix_ms, Some(1_234));
+        assert_eq!(waiting_run.new_result_unix_ms, None);
+
+        for badge in [AgentBadge::ResponseObserved, AgentBadge::Error] {
+            let mut agent = sample_agent(host, epoch, 2, false);
+            agent.badge = badge;
+            agent.pending_requests = 0;
+            agent.pending_since_unix_ms = None;
+            agent.response_observed_unix_ms = Some(5_678);
+            let run = to_deck_run(&agent);
+            assert_eq!(run.new_result_unix_ms, Some(5_678));
+            assert_eq!(run.last_response_unix_ms, Some(5_678));
+        }
+
+        for badge in [AgentBadge::Working, AgentBadge::Ready, AgentBadge::Ended] {
+            let mut agent = sample_agent(host, epoch, 3, false);
+            agent.badge = badge;
+            agent.pending_requests = 0;
+            agent.pending_since_unix_ms = None;
+            agent.response_observed_unix_ms = Some(5_678);
+            let run = to_deck_run(&agent);
+            assert_eq!(run.new_result_unix_ms, None);
+            assert_eq!(run.last_response_unix_ms, Some(5_678));
+        }
     }
 }
