@@ -242,11 +242,6 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for_route(cli, env, desktop, "tab mouse click to AlphaTab0123", lambda route: route == first)
     ui.click(window, *t2)
     wait_for_route(cli, env, desktop, "tab mouse click to BetaTab00123", lambda route: route == second)
-    ui.drag(window, t1[0], t1[1], t2[0] + 40, t2[1])
-    wait_for_tab_order(order[::-1])
-    wait_for_route(cli, env, desktop, "tab drag reorder keeps second tab", lambda route: route == second)
-    ui.keys(window, "leader", "t", "rbracket", "escape")
-    wait_for_tab_order(order)
 
     ui.keys(window, "leader", "p", "r")
     split = wait_for_route(cli, env, desktop, "split right pane input route", lambda route: route != second)

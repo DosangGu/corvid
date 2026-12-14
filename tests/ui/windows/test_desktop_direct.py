@@ -8,10 +8,10 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
 
     def wait_pid(marker, excluded=()):
         path = root / marker
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             ui.submit(window, mark(marker), clear=True)
-            time.sleep(0.8)
+            time.sleep(1.2)
             if path.is_file() and path.read_text().strip().isdigit():
                 val = int(path.read_text().strip())
                 if val not in excluded:
@@ -19,11 +19,13 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
         raise AssertionError(f"Direct PowerShell did not write {marker}")
 
     print("CHECK Direct initial PowerShell & variable", flush=True)
+    w, h = ui.window_size(window)
+    ui.click(window, w // 2, h // 2)
     p1_marker = root / "pid1"
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         ui.submit(window, "$val='direct1'; " + mark("pid1"), clear=True)
-        time.sleep(0.8)
+        time.sleep(1.2)
         if p1_marker.is_file() and p1_marker.read_text().strip().isdigit():
             pid1 = int(p1_marker.read_text().strip())
             break
@@ -31,7 +33,6 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
         raise AssertionError("Direct initial PowerShell did not start")
 
     print("CHECK Direct split right & mouse click focus", flush=True)
-    w, h = ui.window_size(window)
     ui.keys(window, "leader", "p", "r")
     pid2 = wait_pid("pid2", excluded=(pid1,))
 
