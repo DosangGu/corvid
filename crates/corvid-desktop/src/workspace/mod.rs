@@ -97,6 +97,9 @@ pub struct WorkspaceView {
     updates: Option<Task<()>>,
     events: Option<Task<()>>,
     error: Option<String>,
+    toast: Option<chrome::toast::WorkspaceToast>,
+    toast_seq: u64,
+    last_ui_message: Option<String>,
     extensions: corvid_extension_host::ExtensionRegistry,
     switcher_open: bool,
     switcher: switcher::Picker,
@@ -176,6 +179,9 @@ impl WorkspaceView {
             updates: None,
             events: None,
             error: None,
+            toast: None,
+            toast_seq: 0,
+            last_ui_message: None,
             extensions,
             switcher_open: false,
             switcher: switcher::Picker::default(),
@@ -247,8 +253,7 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             windows.new_window(cx, move |error, cx| {
                 let _ = owner.update(cx, |view, cx| {
-                    view.error = Some(format!("{error:#}"));
-                    cx.notify();
+                    view.set_error(format!("{error:#}"), cx);
                 });
             });
         });
@@ -288,8 +293,7 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             if let Err(error) = windows.open_settings(page, origin, cx) {
                 let _ = owner.update(cx, |view, cx| {
-                    view.error = Some(format!("Could not open settings window: {error}"));
-                    cx.notify();
+                    view.set_error(format!("Could not open settings window: {error}"), cx);
                 });
             }
         });
@@ -307,8 +311,7 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             if let Err(error) = windows.open_plugins(Some(origin), cx) {
                 let _ = owner.update(cx, |view, cx| {
-                    view.error = Some(format!("Could not open plugins window: {error}"));
-                    cx.notify();
+                    view.set_error(format!("Could not open plugins window: {error}"), cx);
                 });
             }
         });
