@@ -13,7 +13,7 @@ PRs targeting `feature/**` run lightweight path-filtered workflows:
 
 PRs targeting `main` (from any branch, including single-PR tasks and final
 `feature/<name>` → `main` PRs) or `release/**` run full release qualification
-(**Checks / Release**) and **Checks / UI** for all non-documentation changes,
+(**Checks / Release**) for all non-documentation changes,
 alongside matching **Checks / Packaging**, **Checks / Advisories**, and
 **Checks / WSL 2** checks. A documentation-only PR to `main` or `release/**`
 runs **Checks / Basics**.
@@ -25,11 +25,11 @@ runs **Checks / Basics**.
 | **Checks / Desktop** (`feature/**` PRs) | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
 | **Checks / Agent Deck** (`feature/**` PRs) | Linux Agent Deck, Deck core, and AI Agents tests. |
 | **Checks / Plugin Platform** (`feature/**` PRs) | Linux Clippy and tests for Hub, extension host, plugin SDK, and sandbox crates. |
-| **Checks / UI** (`main`, `release/**` non-doc PRs) | Desktop and Agent Deck smoke, `desktop-lifecycle`, and `desktop-direct` tests across release targets (ARM64 Windows runs `desktop-window` smoke). Also supports manual runs by platform and case. |
+| **Checks / UI** (manual dispatch) | On-demand Desktop and Agent Deck UI tests (`smoke`, `desktop-lifecycle`, `desktop-direct`, or a selected case) by platform. |
 | **Checks / Packaging** (`main`, `feature/**`, `release/**` PRs) | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit (`cargo-deny`) when `Cargo.toml`, `Cargo.lock`, or `deny.toml` changes (also runs daily on `main`). |
 | **Checks / WSL 2** (`main`, `feature/**`, `release/**` PRs) | Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test when WSL or endpoint code changes. |
-| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy, Linux SSH/UI suites, five-target packaged UI smoke tests, macOS DMG/Dock tests, Windows Setup tests, and Cargo source package verification. |
+| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy, cross-platform Desktop UI suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck UI suites, five-target packaged UI smoke tests, macOS DMG/Dock tests, Windows Setup tests, and Cargo source package verification. |
 
 Workspace manifest, lockfile, and Rust toolchain changes trigger the matching
 workflows for the target branch. Basics runs on every PR to `main`,
@@ -86,7 +86,7 @@ before GitHub Release publication. See [build and publish](../guides/release-and
 | Linux and macOS | `interactive.py --tty-only` exercises real PTYs: fragmented UTF-8, escape sequences, bracketed paste, terminal queries, resize, Ctrl-C, exit status, TTY restoration, pairing, tabs, and reattachment to the same child. Linux runs the full interactive suite instead of the TTY-only subset. |
 | Linux | The full interactive suite also checks automatic daemon startup, shell continuity across replacement, and synthetic agent notifications. The loopback OpenSSH fixture checks abrupt disconnects, companion resynchronization, and same-PTY reattachment under a transient systemd user service. |
 | All five Desktop targets | The packaged UI smoke suite opens Desktop, connects to the fixture daemon, and opens an Agent Deck window. |
-| Linux, Windows x64, and macOS Desktop | The packaged smoke suite pastes synthetic Unicode through the system clipboard and checks the receiving shell. Linux and Windows x64 also check tab isolation. |
+| Linux, Windows x64, and macOS Desktop | Linux (`ubuntu-latest`, `ubuntu-26.04-arm`), Windows x64 (`windows-latest`), and macOS (`macos-latest`) run `desktop-lifecycle` and `desktop-direct` UI suites using the built Desktop binaries before installer packaging. The packaged smoke suite pastes synthetic Unicode through the system clipboard and checks the receiving shell; Linux and Windows x64 also check tab isolation. |
 | Linux Desktop | Xvfb/Openbox tests drive the real application with keyboard and clipboard events. They check Unicode paste, tab creation and selection, independent windows, the new-window menu, settings, close/quit/relaunch, saved window count, and retained shell variables. |
 
 The Python integration drivers run as explicit workflow steps. UI tests check

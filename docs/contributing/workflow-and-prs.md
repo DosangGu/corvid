@@ -41,7 +41,7 @@ and CI triggers apply predictably.
    sync PR). Never rebase or force-push `feature/<name>`.
 6. When the feature is complete, open a PR from `feature/<name>` to `main`,
    follow **Checks / Basics**, **Checks / Release** (cross-platform builds,
-   runtime/workspace tests, and UI suites), **Checks / UI**, and any matching
+   runtime/workspace tests, and UI suites), and any matching
    packaging, advisory, or WSL checks to completion, and merge using a
    **merge commit** so the squashed sub-PR commit history is preserved on
    `main`.
@@ -75,13 +75,13 @@ minor release ships, retire the previous `release/<major>.<minor>` branch.
    the fix needs soak validation on `main` before patching. Bugs that do not
    need an immediate patch release still target `main` directly. Full
    `main`-equivalent PR CI (**Checks / Basics**, **Checks / Release**,
-   **Checks / UI**, and matching packaging, advisory, and WSL checks) runs
+   and matching packaging, advisory, and WSL checks) runs
    automatically for non-documentation PRs; merge with **squash merge** (or a
    **merge commit**).
 3. Open a release preparation PR targeting `release/<major>.<minor>` (for
    example `chore: prepare Corvid v0.14.1`) that updates `Cargo.toml`,
    `Cargo.lock`, and `deploy/release-notes.md`, which runs **Checks / Basics**,
-   **Checks / Release**, **Checks / UI**, and **Checks / Advisories**.
+   **Checks / Release**, and **Checks / Advisories**.
 4. After merging the preparation PR, tag the merged commit `vX.Y.Z` on
    `release/<major>.<minor>` and push the tag. **Publish Corvid Release**
    qualifies the tag, publishes the GitHub Release (with SemVer-guarded
