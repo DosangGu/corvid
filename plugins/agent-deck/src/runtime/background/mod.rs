@@ -285,11 +285,11 @@ impl<N: NativeServices> Monitor<N> {
             self.last_status = None;
         }
         self.capabilities = next;
-        self.views.send_modify(|view| view.capabilities = next);
         self.update_status();
         if lost_icon {
             self.ctx.open();
         }
+        self.views.send_modify(|view| view.capabilities = next);
         self.ctx.notify();
     }
 

@@ -380,7 +380,7 @@ mod tests {
         menu_action(1, &callbacks);
         assert_eq!(
             callbacks.signal.take_presentation(),
-            Some(crate::app::signal::Presentation::Open)
+            Some(crate::app::signal::Presentation::ReopenFromTray)
         );
     }
 }
