@@ -52,6 +52,9 @@ corvid-hub.workspace = true
 tempfile.workspace = true
 resvg.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+async-process.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 

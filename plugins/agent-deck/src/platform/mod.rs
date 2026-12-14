@@ -11,7 +11,7 @@ pub(crate) struct Callbacks {
     pub signal: UiSignal,
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(not(target_os = "linux"))]
 impl Callbacks {
     pub fn issue(&self, error: NativeError) {
         self.issues.send_replace(Some(error));
