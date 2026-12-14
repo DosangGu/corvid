@@ -507,7 +507,8 @@ impl WorkspaceView {
         let highlighted = self
             .navigation
             .as_ref()
-            .and_then(|mode| mode.highlighted_tab(&workspace.workspace_id));
+            .and_then(|mode| mode.highlighted_tab(&workspace.workspace_id))
+            .or_else(|| self.pending_preview_tab_for(&workspace.workspace_id, ui));
         let inventory = ui.inventory.as_ref();
         let reorder_view = self.session.as_ref().and_then(Session::tab_reorder_view);
         let theme = cx.global::<Appearance>().palette();
@@ -608,7 +609,7 @@ impl WorkspaceView {
                         .p(px(1.))
                         .max_w(ui_px(240.))
                         .child(button)
-                        .when(ui.can_close(), |row| {
+                        .when(ui.can_write(), |row| {
                             row.child(Self::close_button(
                                 "close-tab",
                                 "End this tab and its terminals?",

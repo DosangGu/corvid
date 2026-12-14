@@ -18,22 +18,33 @@ impl Render for WorkspaceView {
             live.session.drop_evicted_images(window);
         }
         let ui = self.session.as_ref().map(Session::ui);
+        self.clear_stale_pending_preview(ui.as_ref());
+        if let Some(ui) = ui.as_ref() {
+            self.sync_selected_terminal(ui, false, window, cx);
+        }
         let selected = ui.as_ref().and_then(|ui| ui.selected.as_ref());
         let highlighted = selected.and_then(|selected| {
             self.navigation
                 .as_ref()?
                 .highlighted_tab(&selected.workspace_id)
         });
-        let preview_tab = selected
+        let daemon_preview_tab = selected
             .zip(highlighted)
             .and_then(|(selected, tab)| (selected.tab_id != tab).then_some(tab));
+        let pending_preview = ui.as_ref().zip(selected).and_then(|(ui, selected)| {
+            self.pending_preview_tab_for(&selected.workspace_id, ui)
+                .map(str::to_owned)
+        });
+        let render_preview_tab = daemon_preview_tab.or(pending_preview.as_deref());
         if let Some(session) = &self.session {
-            session.set_preview_tab(preview_tab);
+            session.set_preview_tab(daemon_preview_tab);
         }
         if !cx.has_active_drag() {
             self.tab_bar.select(
-                highlighted.or_else(|| selected.map(|selected| selected.tab_id.as_str())),
-                highlighted.is_some(),
+                highlighted
+                    .or(pending_preview.as_deref())
+                    .or_else(|| selected.map(|selected| selected.tab_id.as_str())),
+                highlighted.is_some() || pending_preview.is_some(),
             );
         }
         let inventory = ui.as_ref().and_then(|ui| ui.inventory.as_ref());
@@ -54,7 +65,7 @@ impl Render for WorkspaceView {
             None => !keep_terminal,
         };
         let content = if let Some((ui, inventory)) = ui.as_ref().zip(inventory) {
-            self.terminal_layout(ui, inventory, preview_tab, cx)
+            self.terminal_layout(ui, inventory, render_preview_tab, cx)
                 .into_any_element()
         } else if keep_terminal {
             div()

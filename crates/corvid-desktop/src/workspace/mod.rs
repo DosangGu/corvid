@@ -113,6 +113,7 @@ pub struct WorkspaceView {
     menu_index: usize,
     recent_commands: Vec<String>,
     pending_rename_tab: Option<(String, String)>,
+    pending_preview_tab: Option<(String, String)>,
 }
 
 struct KnownSessions {
@@ -197,6 +198,7 @@ impl WorkspaceView {
             menu_index: 0,
             recent_commands: Vec::new(),
             pending_rename_tab: None,
+            pending_preview_tab: None,
         };
         cx.on_release(|view, cx| {
             if let Some(session) = &view.session {
@@ -327,5 +329,33 @@ impl WorkspaceView {
             let focus = terminal.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
         }
+    }
+
+    pub(super) fn clear_stale_pending_preview(&mut self, ui: Option<&Ui>) {
+        let keep = self.pending_preview_tab.as_ref().is_some_and(|(ws, tab)| {
+            ui.is_some_and(|ui| {
+                ui.connected
+                    && ui.changing
+                    && ui
+                        .selected
+                        .as_ref()
+                        .is_some_and(|sel| sel.workspace_id == *ws && sel.tab_id != *tab)
+            })
+        });
+        if !keep {
+            self.pending_preview_tab = None;
+        }
+    }
+
+    pub(super) fn pending_preview_tab_for(&self, workspace_id: &str, ui: &Ui) -> Option<&str> {
+        let (ws, tab) = self.pending_preview_tab.as_ref()?;
+        (ws == workspace_id
+            && ui.connected
+            && ui.changing
+            && ui
+                .selected
+                .as_ref()
+                .is_some_and(|sel| sel.workspace_id == *ws && sel.tab_id != *tab))
+        .then_some(tab.as_str())
     }
 }

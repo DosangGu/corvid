@@ -19,6 +19,7 @@ pub(super) struct Snapshot {
     pub(super) pane_images:
         Arc<HashMap<String, Vec<corvid_protocol::wire::TerminalImagePlacement>>>,
     pub(super) pane_cell_sizes: Arc<HashMap<String, (u32, u32)>>,
+    pub(super) pane_colors: Arc<HashMap<String, corvid_protocol::wire::TerminalColors>>,
     pub(super) pane_order: VecDeque<String>,
     pub(super) active_screen_ready: bool,
     pub(super) meta: corvid_protocol::TerminalFrameMeta,
@@ -112,6 +113,7 @@ fn cache_pane_screen_inner(
         screens.remove(&oldest);
         Arc::make_mut(&mut state.pane_images).remove(&oldest);
         Arc::make_mut(&mut state.pane_cell_sizes).remove(&oldest);
+        Arc::make_mut(&mut state.pane_colors).remove(&oldest);
         if let Some(images) = images
             && let Ok(mut cache) = images.lock()
         {
@@ -173,6 +175,7 @@ impl Shared {
             pane_screens: Arc::new(HashMap::new()),
             pane_images: Arc::new(HashMap::new()),
             pane_cell_sizes: Arc::new(HashMap::new()),
+            pane_colors: Arc::new(HashMap::new()),
             pane_order: VecDeque::new(),
             active_screen_ready: false,
             meta: corvid_protocol::TerminalFrameMeta::default(),
@@ -368,14 +371,7 @@ impl Shared {
     ) {
         let cached_images = Arc::clone(&self.images);
         self.edit(move |state| {
-            let images = meta.image_placements.clone();
-            state.meta = meta;
-            state.active_screen_ready = true;
-            Arc::make_mut(&mut state.pane_images).insert(pane_id.clone(), images);
-            if let Some(size) = cell_size {
-                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id.clone(), size);
-            }
-            cache_pane_screen_with_images(state, &cached_images, pane_id, screen);
+            apply_active_screen_state(state, &cached_images, pane_id, screen, meta, cell_size);
             Changed::Screen
         });
     }
@@ -440,10 +436,12 @@ impl Shared {
                 let screens = Arc::make_mut(&mut state.pane_screens);
                 let images = Arc::make_mut(&mut state.pane_images);
                 let cell_sizes = Arc::make_mut(&mut state.pane_cell_sizes);
+                let colors = Arc::make_mut(&mut state.pane_colors);
                 for pane_id in &removed_panes {
                     screens.remove(pane_id);
                     images.remove(pane_id);
                     cell_sizes.remove(pane_id);
+                    colors.remove(pane_id);
                 }
                 state.pane_order.retain(|id| !removed_panes.contains(id));
             }
@@ -578,6 +576,31 @@ pub(super) enum Action {
     UpgradeDaemon,
 }
 
+pub(super) fn apply_active_screen_state(
+    state: &mut Snapshot,
+    cached_images: &std::sync::Mutex<TerminalImageCache>,
+    pane_id: String,
+    screen: Arc<Screen>,
+    meta: corvid_protocol::TerminalFrameMeta,
+    cell_size: Option<(u32, u32)>,
+) {
+    let images = meta.image_placements.clone();
+    let colors = meta.terminal_colors.clone();
+    state.meta = meta;
+    state.active_screen_ready = true;
+    Arc::make_mut(&mut state.pane_images).insert(pane_id.clone(), images);
+    let pane_colors = Arc::make_mut(&mut state.pane_colors);
+    if let Some(colors) = colors {
+        pane_colors.insert(pane_id.clone(), colors);
+    } else {
+        pane_colors.remove(&pane_id);
+    }
+    if let Some(size) = cell_size {
+        Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id.clone(), size);
+    }
+    cache_pane_screen_with_images(state, cached_images, pane_id, screen);
+}
+
 pub(super) fn publish_attached_view(
     state: &mut Snapshot,
     images: &std::sync::Mutex<TerminalImageCache>,
@@ -599,6 +622,7 @@ pub(super) fn publish_attached_view(
         Arc::make_mut(&mut state.pane_screens).clear();
         Arc::make_mut(&mut state.pane_images).clear();
         Arc::make_mut(&mut state.pane_cell_sizes).clear();
+        Arc::make_mut(&mut state.pane_colors).clear();
         state.pane_order.clear();
     }
     if let Some(size) = cell_size {
