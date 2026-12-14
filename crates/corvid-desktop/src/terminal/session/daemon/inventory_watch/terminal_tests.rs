@@ -295,20 +295,25 @@ impl Drop for Daemon {
     }
 }
 
+const STARTUP_TITLE_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_TITLE_TIMEOUT: Duration = Duration::from_secs(5);
+const READY_TITLE: &str = "READY";
+
 fn title_program() -> LaunchCommand {
     #[cfg(windows)]
     let args = [
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-Command",
-        "while ($null -ne ($title = [Console]::ReadLine())) { $Host.UI.RawUI.WindowTitle = $title }",
+        "cmd.exe",
+        "/d",
+        "/q",
+        "/v:on",
+        "/c",
+        r#"title READY & for /l %i in (1,0,2) do (set "t=" & set /p "t=" & if defined t (title !t!) else (exit /b 0))"#,
     ];
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let args = [
         "/bin/sh",
         "-c",
-        r#"stty -echo; while IFS= read -r title; do printf '\033]2;%s\007' "$title"; done"#,
+        r#"stty -echo; printf '\033]2;READY\007'; while IFS= read -r title; do printf '\033]2;%s\007' "$title"; done"#,
     ];
     LaunchCommand {
         argv: args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
@@ -368,9 +373,11 @@ async fn wait_title(
     shared: &Shared,
     pane: &str,
     expected: &str,
+    limit: Duration,
+    stage: &str,
 ) -> Result<()> {
     let mut changes = shared.ui_changed.subscribe();
-    timeout(Duration::from_secs(5), async {
+    timeout(limit, async {
         loop {
             if title(shared, pane).as_deref() == Some(expected) {
                 return Ok(());
@@ -391,7 +398,14 @@ async fn wait_title(
         }
     })
     .await
-    .context("waiting for daemon title publication")?
+    .with_context(|| {
+        let snap = shared.snapshot();
+        let observed = title(shared, pane);
+        format!(
+            "waiting for daemon title publication ({stage}): expected={expected:?}, observed={observed:?}, inventory_ready={}, inventory_offline={}",
+            snap.ui.inventory_ready, snap.ui.inventory_offline
+        )
+    })?
 }
 
 async fn verify_titles(endpoint: ControlEndpoint) -> Result<()> {
@@ -405,6 +419,15 @@ async fn verify_titles(endpoint: ControlEndpoint) -> Result<()> {
         link.session().server_epoch.clone(),
         Arc::clone(&shared),
     )?;
+    wait_title(
+        &mut link,
+        &shared,
+        &target.pane_id,
+        READY_TITLE,
+        STARTUP_TITLE_TIMEOUT,
+        "startup readiness",
+    )
+    .await?;
     let mut elapsed = Vec::new();
     for sequence in 1..=32 {
         let expected = format!("Title-{sequence}");
@@ -416,7 +439,15 @@ async fn verify_titles(endpoint: ControlEndpoint) -> Result<()> {
             data: format!("{expected}{newline}").into_bytes(),
         }))
         .await?;
-        wait_title(&mut link, &shared, &target.pane_id, &expected).await?;
+        wait_title(
+            &mut link,
+            &shared,
+            &target.pane_id,
+            &expected,
+            UPDATE_TITLE_TIMEOUT,
+            &format!("update {sequence}/32"),
+        )
+        .await?;
         elapsed.push(started.elapsed());
     }
     elapsed.sort_unstable();
@@ -442,7 +473,15 @@ async fn verify_titles(endpoint: ControlEndpoint) -> Result<()> {
         link.session().server_epoch.clone(),
         Arc::clone(&shared),
     )?;
-    wait_title(&mut link, &shared, &target.pane_id, "Title-32").await?;
+    wait_title(
+        &mut link,
+        &shared,
+        &target.pane_id,
+        "Title-32",
+        UPDATE_TITLE_TIMEOUT,
+        "reattach retained title",
+    )
+    .await?;
     link.send(Body::Detach(Detach {})).await?;
     Ok(())
 }
