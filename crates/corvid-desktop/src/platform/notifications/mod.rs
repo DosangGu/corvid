@@ -116,6 +116,7 @@ pub(crate) enum NotificationError {
     QueueFull,
     #[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
     Disconnected,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Rejected(String),
 }
 
@@ -1204,5 +1205,6 @@ mod tests {
 
         assert!(!NotificationError::QueueFull.to_string().is_empty());
         assert!(!NotificationError::Disconnected.to_string().is_empty());
+        assert_eq!(NotificationError::Rejected("bad".into()).to_string(), "bad");
     }
 }
