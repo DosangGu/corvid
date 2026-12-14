@@ -647,10 +647,12 @@ impl WorkspaceView {
                 window.window_handle().window_id(),
                 host_id,
                 epoch,
-                label,
+                label.clone(),
                 endpoint,
                 inventory,
             );
+            self.windows
+                .observe_attention_inventory(host_id, epoch, &label, inventory, cx);
         } else if !ui.connected || ui.direct_mode {
             self.windows
                 .clear_window_hub_host(window.window_handle().window_id());
@@ -738,7 +740,7 @@ impl WorkspaceView {
             self.selected = Some(selected);
             let workspace = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
-                let mut view = TerminalView::new(session, pane, window, cx);
+                let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
                 view.set_pending_pane_pointer(pending);
                 view.set_leader_active(self.leader, cx);
                 view.set_leader_handler(Rc::new(move |text, window, cx| {
