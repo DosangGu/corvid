@@ -329,6 +329,7 @@ impl TerminalView {
         self.gesture = WheelGesture::default();
         self.active_drop = None;
         self.drag_hover = None;
+        self.session.acknowledge_pane_sync(&self.pane);
     }
 
     pub(crate) fn set_leader_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -372,7 +373,8 @@ impl TerminalView {
         if !corvid_vt::is_safe_paste(&text) {
             self.set_notice("Pasted multi-line text", cx);
         }
-        self.session.send(&self.pane, text.into_bytes(), true);
+        self.session
+            .send_terminal_input(&self.pane, text.into_bytes(), true);
     }
 
     pub(crate) fn jump_previous_command(&mut self, cx: &mut Context<Self>) {
@@ -820,7 +822,7 @@ impl TerminalView {
             };
             self.clear_selection();
             cx.notify();
-            self.session.send(&self.pane, bytes, false);
+            self.session.send_terminal_input(&self.pane, bytes, false);
         }
         cx.stop_propagation();
     }
@@ -844,7 +846,7 @@ impl TerminalView {
             .unwrap_or_default();
         if let Some(bytes) = keyboard::encode_release(&event.keystroke, cursor, keypad, kitty_flags)
         {
-            self.session.send(&self.pane, bytes, false);
+            self.session.send_terminal_input(&self.pane, bytes, false);
         }
     }
 

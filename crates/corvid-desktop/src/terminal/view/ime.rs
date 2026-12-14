@@ -23,8 +23,11 @@ impl TerminalView {
         if let Some(history) = &mut self.history {
             history.edit_query(Some(&text));
         } else {
-            self.session
-                .send(&self.pane, text.as_bytes().to_vec(), text.len() > 8192);
+            self.session.send_terminal_input(
+                &self.pane,
+                text.as_bytes().to_vec(),
+                text.len() > 8192,
+            );
         }
     }
 }
@@ -117,8 +120,11 @@ impl InputHandler for TerminalInput {
                 if let Some(history) = &mut view.history {
                     history.edit_query(Some(text));
                 } else if !text.is_empty() {
-                    view.session
-                        .send(&view.pane, text.as_bytes().to_vec(), text.len() > 8192);
+                    view.session.send_terminal_input(
+                        &view.pane,
+                        text.as_bytes().to_vec(),
+                        text.len() > 8192,
+                    );
                 }
                 cx.notify();
                 None

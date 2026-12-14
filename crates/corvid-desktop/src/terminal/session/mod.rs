@@ -567,6 +567,60 @@ impl Session {
         self.queue_input(&self.shared.snapshot(), pane, bytes, paste)
     }
 
+    pub fn send_terminal_input(&self, pane: &str, bytes: Vec<u8>, paste: bool) -> bool {
+        let limit = if paste {
+            corvid_core::MAX_PASTE_BYTES
+        } else {
+            MAX_INPUT
+        };
+        if bytes.is_empty() || bytes.len() > limit {
+            return false;
+        }
+        let snapshot = self.shared.snapshot();
+        if !snapshot.ui.can_write() {
+            return false;
+        }
+        if self.changing(&snapshot) {
+            if self
+                .shared
+                .enqueue_pending_select_input(bytes.clone(), paste)
+            {
+                return true;
+            }
+            // A concurrent select commit may have drained pending_select_input
+            // right before enqueue ran; re-read the committed snapshot once.
+            let committed = self.shared.snapshot();
+            if !committed.ui.can_write()
+                || self.changing(&committed)
+                || !committed.active_screen_ready
+            {
+                return false;
+            }
+            if let Some(active_pane) = committed.ui.selected.as_ref().map(|s| s.pane_id.as_str())
+                && self.shared.resolve_pane_sync(pane, active_pane)
+            {
+                return self.queue_input(&committed, active_pane, bytes, paste);
+            }
+            return false;
+        }
+        if !snapshot.active_screen_ready {
+            return false;
+        }
+        if in_pane(&snapshot.ui, pane) {
+            return self.queue_input(&snapshot, pane, bytes, paste);
+        }
+        if let Some(active_pane) = snapshot.ui.selected.as_ref().map(|s| s.pane_id.as_str())
+            && self.shared.resolve_pane_sync(pane, active_pane)
+        {
+            return self.queue_input(&snapshot, active_pane, bytes, paste);
+        }
+        false
+    }
+
+    pub fn acknowledge_pane_sync(&self, pane: &str) {
+        self.shared.acknowledge_pane_sync(pane);
+    }
+
     pub async fn send_async(&self, pane: &str, bytes: Vec<u8>, paste: bool) -> bool {
         let snapshot = self.shared.snapshot();
         let limit = if paste {
@@ -725,6 +779,15 @@ impl Session {
         let Some(reservation) = self.shared.reserve_view_change() else {
             return;
         };
+        let select_target = match &action {
+            Action::Select(selection, false) => Some(selection.clone()),
+            _ => None,
+        };
+        if let Some(target) = select_target {
+            self.shared.arm_pending_select_input(target);
+        } else {
+            self.shared.clear_pending_select_input();
+        }
         if self
             .actions
             .try_send(Action::Change {

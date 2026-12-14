@@ -486,10 +486,25 @@ impl Client<'_> {
         let Some(deferred) = self.deferred_view_publish.take() else {
             return;
         };
+        self.shared.clear_pending_select_input();
         self.publish_view();
         if deferred.finish_deck_focus {
             self.finish_deck_focus(true);
         }
+    }
+
+    async fn flush_pending_select_input(&mut self) -> Result<()> {
+        if self.pending.is_some() || self.deferred_view_publish.is_some() || self.applied.is_none()
+        {
+            return Ok(());
+        }
+        let queued = self
+            .shared
+            .take_pending_select_input(&self.selected.pane_id);
+        for (bytes, paste) in queued {
+            self.input(bytes, paste).await?;
+        }
+        Ok(())
     }
 
     fn publish_view_with_screen(
@@ -1058,6 +1073,7 @@ impl Client<'_> {
                         self.shared
                             .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
                         self.finish_deck_focus(true);
+                        self.flush_pending_select_input().await?;
                     }
                 }
             }
@@ -1085,6 +1101,9 @@ impl Client<'_> {
                 }
                 if self.deferred_view_publish.is_some() {
                     self.flush_deferred_view_publish();
+                }
+                if matched {
+                    self.shared.clear_pending_select_input();
                 }
                 let release = matched.then(|| self.view_change.take()).flatten();
                 self.shared.update_ui_releasing(release, move |ui| {
@@ -1278,6 +1297,7 @@ impl Client<'_> {
                 frame_id: header.frame_id,
             }))
             .await?;
+        self.flush_pending_select_input().await?;
         Ok(())
     }
 }

@@ -790,7 +790,24 @@ async fn run(
                                     );
                                     next_animation_due =
                                         refresh_active_animation(&mut workspace, anim_epoch);
+                                } else {
+                                    drop(reservation.take());
                                 }
+                                let queued =
+                                    shared.take_pending_select_input(&workspace.selected.pane_id);
+                                if !queued.is_empty()
+                                    && let Some(pane) = workspace.active_pane_mut()
+                                {
+                                    for (bytes, paste) in queued {
+                                        let data = corvid_vt::input::format_paste(
+                                            bytes,
+                                            paste && pane.screen.bracketed_paste(),
+                                        );
+                                        pane.write_bytes(data);
+                                    }
+                                }
+                            } else {
+                                shared.clear_pending_select_input();
                             }
                         }
                         Action::Rename(rename) => {
