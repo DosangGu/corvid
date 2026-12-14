@@ -49,8 +49,7 @@ impl WorkspaceView {
         let alias = match SshAlias::new(name) {
             Ok(alias) => alias,
             Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
+                self.set_error(error.to_string(), cx);
                 return;
             }
         };
@@ -95,7 +94,7 @@ impl WorkspaceView {
         if self.connecting(ui.as_ref()) {
             return;
         }
-        self.error = None;
+        self.clear_error();
         self.menu_open = false;
         self.switcher_open = false;
         if matches!(target, AttachTarget::Default)
@@ -355,7 +354,7 @@ impl WorkspaceView {
         self.lifetime.retire_active(true);
 
         self.restore_picker_shown = false;
-        self.error = None;
+        self.clear_error();
         self.terminal = None;
         self.selected = None;
         self.tab_bar = tab_bar::TabBar::default();
@@ -430,8 +429,7 @@ impl WorkspaceView {
             Err(error) => {
                 let error = format!("{error:#}");
                 self.creation_failed(error.clone(), cx);
-                self.error = Some(error);
-                cx.notify();
+                self.set_error(error, cx);
                 return;
             }
         };
@@ -469,8 +467,7 @@ impl WorkspaceView {
             Err(error) => {
                 let error = format!("{error:#}");
                 self.creation_failed(error.clone(), cx);
-                self.error = Some(error);
-                cx.notify();
+                self.set_error(error, cx);
                 return;
             }
         };
@@ -488,7 +485,9 @@ impl WorkspaceView {
             .replace(job, self.destination.as_ref() != Some(&destination));
 
         self.restore_picker_shown = false;
-        self.error = None;
+        self.clear_error();
+        self.last_ui_message = None;
+        self.toast = None;
         self.terminal = None;
         self.selected = None;
         self.tab_bar = tab_bar::TabBar::default();
@@ -625,6 +624,7 @@ impl WorkspaceView {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
             return;
         };
+        self.sync_session_toast(&ui, cx);
         if ui.connected
             && ui.inventory_ready
             && let (Some(host_id), Some(epoch), Some(endpoint), Some(inventory)) = (
@@ -731,7 +731,7 @@ impl WorkspaceView {
                 .and_then(|(target, pending)| {
                     (target == selected && !pending.is_expired()).then_some(pending)
                 });
-            self.error = None;
+            self.clear_error();
             self.selected = Some(selected);
             let workspace = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {

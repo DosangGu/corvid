@@ -20,8 +20,7 @@ impl WorkspaceView {
     ) {
         self.dismiss_overlay(window, cx);
         if let Err(err) = self.extensions.authorize_action(plugin_id, origin) {
-            self.error = Some(err.to_string());
-            cx.notify();
+            self.set_error(err.to_string(), cx);
             return;
         }
         if let Some(plugin) = self
@@ -37,8 +36,7 @@ impl WorkspaceView {
                 .contains(&corvid_extension_host::PluginKind::UiSurface)
                 && let Err(err) = self.extensions.authorize_surface(plugin_id)
             {
-                self.error = Some(err.to_string());
-                cx.notify();
+                self.set_error(err.to_string(), cx);
                 return;
             }
             if let Err(err) = self.windows.invoke_external_plugin_action(
@@ -46,14 +44,13 @@ impl WorkspaceView {
                 &plugin,
                 action_id,
             ) {
-                self.error = Some(format!("{err:#}"));
-                cx.notify();
+                self.set_error(format!("{err:#}"), cx);
             }
         } else {
-            self.error = Some(format!(
-                "Plugin action '{plugin_id}:{action_id}' is not available."
-            ));
-            cx.notify();
+            self.set_error(
+                format!("Plugin action '{plugin_id}:{action_id}' is not available."),
+                cx,
+            );
         }
     }
 }

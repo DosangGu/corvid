@@ -1,6 +1,117 @@
 use super::super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnectionBanner {
+    message: String,
+    reconnect: bool,
+    attention: bool,
+}
+
+fn connection_banner_state(host_switching: bool, ui: Option<&Ui>) -> Option<ConnectionBanner> {
+    if host_switching {
+        return Some(ConnectionBanner {
+            message: "Switching connection…".into(),
+            reconnect: false,
+            attention: false,
+        });
+    }
+    let ui = ui?;
+    if ui.ssh_offline {
+        return Some(ConnectionBanner {
+            message: if ui.message.is_empty() {
+                "SSH connection lost.".into()
+            } else {
+                ui.message.clone()
+            },
+            reconnect: !ui.changing,
+            attention: true,
+        });
+    }
+    if ui.connected && ui.inventory_offline {
+        return Some(ConnectionBanner {
+            message: "Workspace updates stopped. The terminal is still connected.".into(),
+            reconnect: true,
+            attention: true,
+        });
+    }
+    if ui.reconnecting {
+        return Some(ConnectionBanner {
+            message: if ui.message.is_empty() {
+                "Reconnecting to the existing Corvid terminal…".into()
+            } else {
+                ui.message.clone()
+            },
+            reconnect: false,
+            attention: false,
+        });
+    }
+    if !ui.connected && !ui.message.is_empty() {
+        return Some(ConnectionBanner {
+            message: ui.message.clone(),
+            reconnect: false,
+            attention: true,
+        });
+    }
+    None
+}
+
 impl WorkspaceView {
+    pub(super) fn connection_banner(
+        &self,
+        ui: Option<&Ui>,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let banner = connection_banner_state(self.host_switch.is_some(), ui)?;
+        let theme = cx.global::<Appearance>().palette();
+        let dot_color = if banner.attention {
+            theme.attention
+        } else {
+            theme.accent
+        };
+        Some(
+            div()
+                .id("connection-banner")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(ui_px(10.))
+                .px(ui_px(12.))
+                .py(ui_px(6.))
+                .bg(rgb(theme.panel))
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(ui_px(8.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(ui_px(7.))
+                                .h(ui_px(7.))
+                                .rounded_full()
+                                .flex_none()
+                                .bg(rgb(dot_color)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(theme.text))
+                                .truncate()
+                                .child(banner.message),
+                        ),
+                )
+                .when(banner.reconnect, |row| {
+                    row.child(button("reconnect-ssh", "Reconnect", true, theme).on_click(
+                        cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
+                    ))
+                }),
+        )
+    }
+
     pub(super) fn restore_errors(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let inventory = ui.inventory.as_ref()?;
         let errors: Vec<_> = ui
@@ -225,9 +336,113 @@ pub(super) fn outdated_locations_in_workspace(ui: &Ui, workspace_id: &str) -> Ve
 }
 
 #[cfg(test)]
+pub(super) fn test_ui(connected: bool, direct_mode: bool, message: &str) -> Ui {
+    Ui {
+        restore_supported: false,
+        recovery_supported: false,
+        restore_results: Vec::new(),
+        restore_unavailable: false,
+        create_view_launch_supported: false,
+        host_id: None,
+        epoch: None,
+        endpoint: None,
+        terminal_id: None,
+        selected: None,
+        inventory: None,
+        inventory_ready: true,
+        message: message.into(),
+        connected,
+        changing: false,
+        restart_supported: true,
+        session_clients_supported: false,
+        closed_view: false,
+        reconnecting: false,
+        ssh_offline: false,
+        reconnect_target: None,
+        inventory_offline: false,
+        remote_host: None,
+        daemon_upgrade_available: None,
+        direct_mode,
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::super::status_bar::test_ui;
     use super::*;
+
+    #[test]
+    fn connection_banner_hides_view_change_and_inventory_sync_and_surfaces_degraded_states() {
+        assert_eq!(
+            connection_banner_state(true, None),
+            Some(ConnectionBanner {
+                message: "Switching connection…".into(),
+                reconnect: false,
+                attention: false,
+            })
+        );
+
+        let mut changing = test_ui(true, false, "Attached to Corvid daemon");
+        changing.changing = true;
+        assert_eq!(connection_banner_state(false, Some(&changing)), None);
+
+        let mut syncing = test_ui(true, false, "Attached to Corvid daemon");
+        syncing.inventory_ready = false;
+        assert_eq!(connection_banner_state(false, Some(&syncing)), None);
+
+        assert_eq!(
+            connection_banner_state(false, Some(&test_ui(true, true, "Temporary warning"))),
+            None
+        );
+
+        let mut inv_offline = test_ui(true, false, "Attached to Corvid daemon");
+        inv_offline.inventory_offline = true;
+        assert_eq!(
+            connection_banner_state(false, Some(&inv_offline)),
+            Some(ConnectionBanner {
+                message: "Workspace updates stopped. The terminal is still connected.".into(),
+                reconnect: true,
+                attention: true,
+            })
+        );
+
+        let mut ssh_offline = test_ui(false, false, "SSH disconnected");
+        ssh_offline.ssh_offline = true;
+        assert_eq!(
+            connection_banner_state(false, Some(&ssh_offline)),
+            Some(ConnectionBanner {
+                message: "SSH disconnected".into(),
+                reconnect: true,
+                attention: true,
+            })
+        );
+
+        let mut reconnecting = test_ui(
+            false,
+            false,
+            "Reconnecting to the existing Corvid terminal…",
+        );
+        reconnecting.reconnecting = true;
+        assert_eq!(
+            connection_banner_state(false, Some(&reconnecting)),
+            Some(ConnectionBanner {
+                message: "Reconnecting to the existing Corvid terminal…".into(),
+                reconnect: false,
+                attention: false,
+            })
+        );
+
+        assert_eq!(
+            connection_banner_state(
+                false,
+                Some(&test_ui(false, true, "Direct terminal closed."))
+            ),
+            Some(ConnectionBanner {
+                message: "Direct terminal closed.".into(),
+                reconnect: false,
+                attention: true,
+            })
+        );
+    }
 
     #[test]
     fn outdated_terminal_detection_respects_per_terminal_dismissal_and_workspace_scope() {

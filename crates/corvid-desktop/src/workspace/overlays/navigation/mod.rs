@@ -213,16 +213,17 @@ impl WorkspaceView {
             .extensions
             .has_permission(&launcher.plugin_id, PluginPermission::ActionLaunchPane)
         {
-            self.error = Some(format!(
-                "Plugin '{}' lacks action.launch_pane permission.",
-                launcher.plugin_id
-            ));
-            cx.notify();
+            self.set_error(
+                format!(
+                    "Plugin '{}' lacks action.launch_pane permission.",
+                    launcher.plugin_id
+                ),
+                cx,
+            );
             return;
         }
         if launcher.items.is_empty() {
-            self.error = Some(format!("{} has no launchable items.", launcher.title));
-            cx.notify();
+            self.set_error(format!("{} has no launchable items.", launcher.title), cx);
             return;
         }
         self.show_navigation(

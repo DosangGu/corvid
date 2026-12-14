@@ -1,8 +1,8 @@
 mod banners;
-mod status_bar;
 pub(super) mod tab_bar;
 pub(super) mod title;
 mod title_bar;
+pub(super) mod toast;
 #[cfg(windows)]
 pub(super) mod window_controls;
 
@@ -46,14 +46,13 @@ impl Render for WorkspaceView {
                     .iter()
                     .find(|workspace| workspace.workspace_id == selected.workspace_id)
             });
-        let status = self.status_message(ui.as_ref());
-        let reconnect = !self.connecting(ui.as_ref())
-            && ui
-                .as_ref()
-                .is_some_and(|ui| ui.ssh_offline || ui.inventory_offline);
         let keep_terminal = ui
             .as_ref()
             .is_some_and(|ui| ui.connected || (ui.reconnecting && self.terminal.is_some()));
+        let showing_placeholder = match ui.as_ref().zip(inventory) {
+            Some((ui, _)) => ui.selected.is_none(),
+            None => !keep_terminal,
+        };
         let content = if let Some((ui, inventory)) = ui.as_ref().zip(inventory) {
             self.terminal_layout(ui, inventory, preview_tab, cx)
                 .into_any_element()
@@ -125,6 +124,12 @@ impl Render for WorkspaceView {
                 ui.as_ref().and_then(|ui| self.legacy_host_banner(ui, cx)),
                 |root, banner| root.child(banner),
             )
+            .when_some(
+                (!showing_placeholder)
+                    .then(|| self.connection_banner(ui.as_ref(), cx))
+                    .flatten(),
+                |root, banner| root.child(banner),
+            )
             .child(
                 div()
                     .flex()
@@ -134,9 +139,12 @@ impl Render for WorkspaceView {
                     .min_w_0()
                     .child(content),
             )
-            .when_some(status, |root, message| {
-                root.child(self.status_bar(message, reconnect, cx))
-            })
+            .when_some(
+                (!showing_placeholder && !self.switcher_open)
+                    .then(|| self.toast_view(cx))
+                    .flatten(),
+                |root, toast| root.child(toast),
+            )
             .when(
                 self.switcher_open || self.leader || self.navigation.is_some(),
                 |root| root.child(self.overlay_backdrop(cx)),

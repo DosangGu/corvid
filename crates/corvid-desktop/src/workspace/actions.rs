@@ -152,7 +152,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn disconnect_others(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn disconnect_others(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone().filter(|session| {
             let ui = session.ui();
             ui.can_write() && ui.session_clients_supported && !ui.changing
@@ -167,8 +167,11 @@ impl WorkspaceView {
             &["Cancel", "Disconnect"],
             cx,
         );
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |view, cx| {
             if reply.await == Ok(1) {
+                let _ = view.update(cx, |view, _| {
+                    view.last_ui_message = None;
+                });
                 session.disconnect_others(revision);
             }
         })

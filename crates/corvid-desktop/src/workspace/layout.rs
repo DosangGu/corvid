@@ -5,10 +5,13 @@ impl WorkspaceView {
         let theme = cx.global::<Appearance>().palette();
         let destination = self.destination.clone().unwrap_or(Destination::Local);
         let changing = self.connecting(ui);
-        let message = self
-            .error
-            .as_deref()
-            .or_else(|| ui.map(|ui| ui.message.as_str()));
+        let message = if self.host_switch.is_some() {
+            Some("Switching connection…")
+        } else {
+            self.error
+                .as_deref()
+                .or_else(|| ui.map(|ui| ui.message.as_str()).filter(|m| !m.is_empty()))
+        };
         div()
             .flex()
             .flex_1()
@@ -33,14 +36,25 @@ impl WorkspaceView {
                         .child(message.to_owned()),
                 )
             })
-            .when(!changing && !ui.is_some_and(|ui| ui.ssh_offline), |panel| {
-                panel.child(
-                    button("open-terminal", "Open Terminal", true, theme).on_click(cx.listener(
-                        move |view, _, window, cx| {
-                            view.switch_to(destination.clone(), AttachTarget::Default, window, cx)
-                        },
-                    )),
-                )
+            .when(!changing, |panel| {
+                if ui.is_some_and(|ui| ui.ssh_offline) {
+                    panel.child(button("reconnect-ssh", "Reconnect", true, theme).on_click(
+                        cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
+                    ))
+                } else {
+                    panel.child(
+                        button("open-terminal", "Open Terminal", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                view.switch_to(
+                                    destination.clone(),
+                                    AttachTarget::Default,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                        ),
+                    )
+                }
             })
     }
 

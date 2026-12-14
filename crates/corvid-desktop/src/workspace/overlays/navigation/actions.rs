@@ -278,22 +278,22 @@ impl WorkspaceView {
             .extensions
             .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
         {
-            self.error = Some(format!(
-                "Plugin '{plugin_id}' lacks action.launch_pane permission."
-            ));
-            cx.notify();
+            self.set_error(
+                format!("Plugin '{plugin_id}' lacks action.launch_pane permission."),
+                cx,
+            );
             return;
         }
         let valid_launch =
             !item.argv.is_empty() && corvid_protocol::valid_launcher_argv(&item.argv);
         if !valid_launch {
-            self.error = Some(format!(
-                "Plugin '{plugin_id}' provided an invalid launch command."
-            ));
-            cx.notify();
+            self.set_error(
+                format!("Plugin '{plugin_id}' provided an invalid launch command."),
+                cx,
+            );
             return;
         }
-        self.error = None;
+        self.clear_error();
         self.dismiss_overlay(window, cx);
         self.create_with_launch(target, item.argv.clone());
     }
