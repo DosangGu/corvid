@@ -212,6 +212,8 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                CORVID_VIEW_STATE_DIR=str(root / "v"), CORVID_UI_ROOT=str(root))
     if os.name != "nt":
         env.update(SHELL="/bin/sh", ENV="/dev/null", LC_ALL="en_US.UTF-8")
+    else:
+        env["COMSPEC"] = "powershell.exe"
     if case == "deck-focus":
         from deck_focus_fixture import agent_environment
         from macos.test_deck_focus import launch_agents, verify_focus
@@ -290,6 +292,8 @@ def run_direct_case(root, artifacts, paths, ui):
     env.pop("CORVID_RUNTIME_DIR", None)
     if os.name != "nt":
         env.update(SHELL="/bin/sh", ENV="/dev/null", LC_ALL="en_US.UTF-8")
+    else:
+        env["COMSPEC"] = "powershell.exe"
     log_path = artifacts / "process.log"
     screenshot = artifacts / "failure.png"
     screenshot.unlink(missing_ok=True)

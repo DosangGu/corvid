@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import termios
+import threading
 import time
 
 from .test_desktop_paste import wait_for_route
@@ -294,8 +295,10 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
              desktop)
 
     print("CHECK simultaneous Desktop + TUI attach & reattach", flush=True)
+    tui_shell_ready = root / "tui-shell-ready"
     tui_marker = root / "tui-input"
     tui_shell = (
+        f"printf ready > {shlex.quote(str(tui_shell_ready))} && "
         "IFS= read -r value && "
         f'printf %s "$value" > {shlex.quote(str(tui_marker))} && exec /bin/sh'
     )
@@ -303,6 +306,13 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     @contextmanager
     def attach_tui(*arguments):
         master, slave = pty.openpty()
+        def drain():
+            while True:
+                try:
+                    if not os.read(master, 4096):
+                        break
+                except OSError:
+                    break
         try:
             termios.tcsetwinsize(slave, (24, 80))
             tui = subprocess.Popen(
@@ -310,6 +320,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
                 stdin=slave, stdout=slave, stderr=slave,
                 env=dict(env, TERM="xterm-256color"),
             )
+            threading.Thread(target=drain, daemon=True).start()
             try:
                 yield tui, master
             finally:
@@ -336,12 +347,15 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
 
     with attach_tui("--new-workspace", "TUI", "--", "/bin/sh", "-c", tui_shell) as (tui, master):
         tui_writer, tui_term = wait_for_tui_writer(tui)
+        wait_for("tui-shell-ready", lambda: tui_shell_ready.is_file() and tui_shell_ready.read_text() == "ready", desktop)
+        time.sleep(0.3)
         os.write(master, b"tui-ready\r")
         wait_for("tui-ready", lambda: tui_marker.is_file() and tui_marker.read_text() == "tui-ready", desktop)
     wait_for_route(cli, env, desktop, "Desktop writer kept after TUI detach", lambda route: route == first)
     with attach_tui("TUI") as (tui, master):
         _, resumed = wait_for_tui_writer(tui, previous=tui_writer)
         assert resumed == tui_term, "TUI reattach replaced the terminal"
+        time.sleep(0.3)
         os.write(master, f"printf resumed > {shlex.quote(str(tui_marker))}\r".encode())
         wait_for("tui-resumed", lambda: tui_marker.is_file() and tui_marker.read_text() == "resumed", desktop)
     expect("after-tui", "", "preserved", probe=True)
