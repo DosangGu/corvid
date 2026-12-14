@@ -39,6 +39,8 @@ user.GetWindowThreadProcessId.argtypes = [W.HWND, W.LPDWORD]
 user.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, W.INT]
 user.GetWindowRect.argtypes = [W.HWND, POINTER(RECT)]
 user.SetCursorPos.argtypes = [W.INT, W.INT]
+user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+user.PostMessageW.restype = W.BOOL
 user.IsWindowVisible.argtypes = [W.HWND]
 user.SetForegroundWindow.argtypes = [W.HWND]
 user.GetForegroundWindow.restype = W.HWND
@@ -224,6 +226,10 @@ class Desktop:
             Input(0, InputEvent(mouse=MouseInput(0, 0, 0, 0x0004))),
         )
         if user.SendInput(2, events, sizeof(Input)) != 2:
+            raise WinError()
+
+    def close_window(self, window):
+        if not user.PostMessageW(window, 0x0010, 0, 0):
             raise WinError()
 
     def scroll(self, window, x, y, delta_clicks, count=1):

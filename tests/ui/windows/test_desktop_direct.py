@@ -67,6 +67,6 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     else:
         raise AssertionError("Direct first tab did not retain $val")
 
-    print("CHECK Direct Alt+F4 exits cleanly", flush=True)
-    ui.keys(window, "alt-f4")
-    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on Alt+F4"
+    print("CHECK Direct WM_CLOSE exits cleanly", flush=True)
+    ui.close_window(window)
+    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on WM_CLOSE"

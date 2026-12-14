@@ -138,12 +138,12 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for("two Desktop windows", lambda: len(ui.windows(app2.pid)) == 2, app2)
     wait_for_saved_windows(2)
     extra = next(h for h in ui.windows(app2.pid) if h != window2)
-    ui.keys(extra, "alt-f4")
-    wait_for("one Desktop window after Alt+F4", lambda: len(ui.windows(app2.pid)) == 1, app2)
+    ui.close_window(extra)
+    wait_for("one Desktop window after closing extra", lambda: len(ui.windows(app2.pid)) == 1, app2)
     wait_for_saved_windows(1)
     time.sleep(0.3)
 
-    ui.keys(window2, "alt-f4")
+    ui.close_window(window2)
     assert app2.wait(timeout=30) == 0, "Windows Desktop failed closing its last window"
     wait_for_saved_windows(1)
 

@@ -205,11 +205,11 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     ui.keys(window, "escape")
 
     print("CHECK tabs & panes (create, preview/cancel, reorder, split, mouse click/drag, close)", flush=True)
-    ui.submit(window, "printf '\\033]2;AlphaTab01\\007'")
+    ui.submit(window, "printf '\\033]2;AlphaTab0123\\007'")
     ui.keys(window, "leader", "t", "n")
     second = wait_for_route(cli, env, desktop, "second tab input route", lambda route: route != first)
     wait_for_layout(tabs=2, panes=2)
-    ui.submit(window, "printf '\\033]2;BetaTab002\\007'")
+    ui.submit(window, "printf '\\033]2;BetaTab00123\\007'")
 
     ui.keys(window, "leader", "t", "h", "escape")
     wait_for_route(cli, env, desktop, "tab preview cancel keeps second tab", lambda route: route == second)
@@ -223,7 +223,10 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for_tab_order(order)
 
     # Mouse click switching & drag-to-reorder between tabs.
-    time.sleep(0.5)
+    wait_for("tab titles in daemon layout",
+             lambda: "AlphaTab0123" in read_layout() and "BetaTab00123" in read_layout(),
+             desktop)
+    time.sleep(0.3)
 
     def find_tab_center(label, fallback):
         deadline = time.monotonic() + 2
@@ -233,13 +236,13 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
             time.sleep(0.1)
         return fallback
 
-    t1 = find_tab_center("AlphaTab01", (105, 20))
-    t2 = find_tab_center("BetaTab002", (195, 20))
+    t1 = find_tab_center("AlphaTab0123", (120, 20))
+    t2 = find_tab_center("BetaTab00123", (230, 20))
     ui.click(window, *t1)
-    wait_for_route(cli, env, desktop, "tab mouse click to AlphaTab01", lambda route: route == first)
+    wait_for_route(cli, env, desktop, "tab mouse click to AlphaTab0123", lambda route: route == first)
     ui.click(window, *t2)
-    wait_for_route(cli, env, desktop, "tab mouse click to BetaTab002", lambda route: route == second)
-    ui.drag(window, t1[0], t1[1], t2[0] + 25, t2[1])
+    wait_for_route(cli, env, desktop, "tab mouse click to BetaTab00123", lambda route: route == second)
+    ui.drag(window, t1[0], t1[1], t2[0] + 40, t2[1])
     wait_for_tab_order(order[::-1])
     wait_for_route(cli, env, desktop, "tab drag reorder keeps second tab", lambda route: route == second)
     ui.keys(window, "leader", "t", "rbracket", "escape")
