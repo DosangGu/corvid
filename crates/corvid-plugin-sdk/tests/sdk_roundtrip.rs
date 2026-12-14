@@ -10,7 +10,8 @@ use corvid_hub::{
 };
 use corvid_plugin_sdk::{
     AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection, HostEvent, HubClient,
-    HubEvent, HubTopic, PluginPermission, SdkError, TerminalTarget,
+    HubEvent, HubTopic, PluginNotification, PluginNotificationAction, PluginPermission, SdkError,
+    TerminalTarget,
 };
 use corvid_protocol::wire::ProgramResumeInfo;
 use uuid::Uuid;
@@ -597,4 +598,135 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
     drop(hub_stop_tx);
     ext_thread.join().unwrap().unwrap();
     hub_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn sdk_notifications_roundtrip_enforces_permissions_and_delivers_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+
+    let write_manifest = |folder: &str, json: &str| {
+        let p = plugins_dir.join(folder);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("plugin.json"), json).unwrap();
+    };
+    write_manifest(
+        "plain",
+        r#"{
+            "schema_version": 1,
+            "id": "community.plain",
+            "name": "Plain",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "plain" },
+            "permissions": ["read.hosts"]
+        }"#,
+    );
+    write_manifest(
+        "notifier",
+        r#"{
+            "schema_version": 1,
+            "id": "community.notifier",
+            "name": "Notifier",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "notifier" },
+            "permissions": ["ui.notifications", "action.focus"]
+        }"#,
+    );
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let runtime = dir.path().join("ext");
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let (server, _handle, server_events) =
+        ExtensionServer::new(&runtime, registry, host_id, epoch).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop_rx, Some(ready_tx)))
+    });
+    ready_rx.recv_blocking().unwrap();
+
+    let (plain, _) = HostClient::connect(
+        &runtime,
+        "community.plain",
+        "0.1.0",
+        &[PluginPermission::ReadHosts],
+    )
+    .unwrap();
+    assert!(matches!(
+        plain.notify(PluginNotification {
+            id: Some("n1".into()),
+            title: "Denied".into(),
+            body: "No perm".into(),
+            sound: false,
+            action: None,
+        }),
+        Err(SdkError::PermissionDenied(_))
+    ));
+    drop(plain);
+
+    let (notifier, _) = HostClient::connect(
+        &runtime,
+        "community.notifier",
+        "0.1.0",
+        &[
+            PluginPermission::UiNotifications,
+            PluginPermission::ActionFocus,
+        ],
+    )
+    .unwrap();
+    let term_id = Uuid::new_v4();
+    notifier
+        .notify(PluginNotification {
+            id: Some("job-1".into()),
+            title: "Build passed".into(),
+            body: "Tests green".into(),
+            sound: true,
+            action: Some(PluginNotificationAction::FocusTerminal(FocusTarget {
+                host_id,
+                remote_epoch: epoch,
+                terminal_id: Some(term_id),
+                pane_id: None,
+            })),
+        })
+        .unwrap();
+    notifier.dismiss_notification("job-1").unwrap();
+
+    let mut saw_notify = false;
+    let mut saw_dismiss = false;
+    while let Ok(ev) = server_events.try_recv() {
+        match ev {
+            ExtensionHostEvent::NotificationRequested(req)
+                if req.plugin_id == "community.notifier"
+                    && req.notification_id.as_deref() == Some("job-1")
+                    && req.focus_target.as_ref().and_then(|f| f.terminal_id) == Some(term_id) =>
+            {
+                saw_notify = true;
+            }
+            ExtensionHostEvent::NotificationDismissRequested(req)
+                if req.plugin_id == "community.notifier" && req.notification_id == "job-1" =>
+            {
+                saw_dismiss = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_notify);
+    assert!(saw_dismiss);
+
+    drop(notifier);
+    drop(stop_tx);
+    server_thread.join().unwrap().unwrap();
 }

@@ -145,8 +145,6 @@ impl DeckView {
         let mut content = column().w_full().flex_1().min_h_0().p(px(16.));
         if self.section == Section::Hosts {
             content = content.child(self.hosts(cx));
-        } else if self.section == Section::Notifications {
-            content = content.child(self.notifications(cx));
         } else if self.view.snapshot.is_some()
             || !self.deck_order.is_empty()
             || !self.catalog_view.hosts.is_empty()
@@ -204,14 +202,7 @@ impl DeckView {
                     .flex_wrap()
                     .child(colors.button("hosts", "Hosts", true).on_click(
                         cx.listener(|view, _, window, cx| view.expand(Section::Hosts, window, cx)),
-                    ))
-                    .child(
-                        colors
-                            .button("notifications", "Notifications", true)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.expand(Section::Notifications, window, cx)
-                            })),
-                    ),
+                    )),
             )
             .child(self.layout_controls(cx))
     }

@@ -8,7 +8,6 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("corvid_agent_deck_ui");
-        println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
     }

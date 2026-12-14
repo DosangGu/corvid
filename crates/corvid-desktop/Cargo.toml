@@ -53,13 +53,16 @@ uuid.workspace = true
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 raw-window-handle.workspace = true
+windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_System_WinRT"] }
 windows-sys = { workspace = true, features = ["Win32_UI_Input_Ime", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-lite.workspace = true
 gpui = { workspace = true }
 gpui_platform = { workspace = true, features = ["x11"] }
 libc.workspace = true
 x11rb.workspace = true
+zbus.workspace = true
 
 [build-dependencies]
 cc.workspace = true

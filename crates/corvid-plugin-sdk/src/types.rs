@@ -562,6 +562,22 @@ pub struct ScmPrQueryResponse {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginNotificationAction {
+    FocusTerminal(FocusTarget),
+    InvokeAction { action_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNotification {
+    pub id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub sound: bool,
+    pub action: Option<PluginNotificationAction>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     ActionInvoked {

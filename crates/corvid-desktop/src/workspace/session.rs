@@ -656,13 +656,25 @@ impl WorkspaceView {
                 window.window_handle().window_id(),
                 host_id,
                 epoch,
-                label,
+                label.clone(),
                 endpoint,
                 inventory,
             );
+            let current_terminal = self.active_terminal_run();
+            self.windows.observe_attention_inventory(
+                window.window_handle().window_id(),
+                window.is_window_active(),
+                current_terminal,
+                host_id,
+                epoch,
+                &label,
+                inventory,
+                cx,
+            );
         } else if !ui.connected || ui.direct_mode {
-            self.windows
-                .clear_window_hub_host(window.window_handle().window_id());
+            let window_id = window.window_handle().window_id();
+            self.windows.clear_window_hub_host(window_id);
+            self.windows.clear_window_terminal_run(window_id);
         }
         self.sync_creation(&ui, window, cx);
         if !ui.connected || ui.closed_view {
@@ -789,7 +801,7 @@ impl WorkspaceView {
         } else {
             let workspace = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
-                let mut view = TerminalView::new(session, pane, window, cx);
+                let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
                 view.set_pending_pane_pointer(pending);
                 view.set_leader_active(leader, cx);
                 view.set_leader_handler(Rc::new(move |text, window, cx| {

@@ -48,6 +48,8 @@ pub enum PluginPermission {
     UiCommands,
     #[serde(rename = "ui.surface")]
     UiSurface,
+    #[serde(rename = "ui.notifications")]
+    UiNotifications,
 }
 
 impl PluginPermission {
@@ -72,6 +74,7 @@ impl PluginPermission {
             Self::UiSettings => "ui.settings",
             Self::UiCommands => "ui.commands",
             Self::UiSurface => "ui.surface",
+            Self::UiNotifications => "ui.notifications",
         }
     }
 
@@ -96,6 +99,7 @@ impl PluginPermission {
             "ui.settings" => Some(Self::UiSettings),
             "ui.commands" => Some(Self::UiCommands),
             "ui.surface" => Some(Self::UiSurface),
+            "ui.notifications" => Some(Self::UiNotifications),
             _ => None,
         }
     }

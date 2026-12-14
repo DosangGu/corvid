@@ -341,9 +341,7 @@ workspaces continue running.
 Open **Agents** via `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), **⋯ → Plugins…**, **Ctrl+] Commands**, or **Settings → Agents → Open Agents**
 to see the daemon's observed Codex and Claude Code activity, including
 **Working**, **Input needed**, and **Response observed**.
-Activity lists, notification preferences, and card management stay in
-the separate Agents window. Open **Notifications** there to choose
-notification types, sound, and pauses. Click a live agent's key to open its pane
+Activity lists and card management stay in the separate Agents window, while native OS notification settings live in Desktop under **Settings → Notifications**. Click a live agent's key to open its pane
 in Desktop. See the
 [provider setup](../qualification/providers.md) for hook coverage.
 
@@ -455,8 +453,8 @@ flowchart LR
 | --- | --- | --- |
 | Linux daemon | Owns PTYs, workspaces, writer leases, agent state, and the authoritative snapshot. | [corvid-daemon](../../crates/corvid-daemon/src/lib.rs) |
 | SSH client and relay | Carry the interactive TUI and control connections. The control connection uses `corvid control --stdio` directly or through the remote Corvid launcher. | [corvid-client](../../crates/corvid-client/src/lib.rs) |
-| Desktop app | Attaches as a writer to the daemon, displays its tabs and split panes, hosts ExtensionHost/Hub plugins, and opens agent panes requested by Corvid Agent Deck. | [corvid-desktop](../../crates/corvid-desktop/src/main.rs) |
-| Corvid Agent Deck | Displays slots and queue as a Desktop-hosted `ui-surface` plugin, watches attention via `corvid.ai-agents`, and owns Windows tray/toasts/settings. | [corvid-agent-deck](../../plugins/agent-deck/src/main.rs) |
+| Desktop app | Attaches as a writer to the daemon, displays its tabs and split panes, owns unified native OS notifications (`Settings → Notifications`), hosts ExtensionHost/Hub plugins, and opens agent panes requested by Corvid Agent Deck. | [corvid-desktop](../../crates/corvid-desktop/src/main.rs) |
+| Corvid Agent Deck | Displays slots and queue as a Desktop-hosted `ui-surface` plugin, watches attention via `corvid.ai-agents`, and owns its Windows tray and macOS menu-bar status icon. | [corvid-agent-deck](../../plugins/agent-deck/src/main.rs) |
 | Wire contract | Defines the bounded Protobuf messages shared by daemon and client connections. | [corvid.proto](../../crates/corvid-protocol/proto/corvid.proto) |
 
 The Linux PTYs and
@@ -465,10 +463,19 @@ its host remain alive.
 
 ### Planned desktop convergence
 
-The former Agent Board is now **Corvid Agent Deck**, with independent background
-operation, a Windows system tray, native notifications, and a packaged icon. See
-[Agent Deck](../guides/agent-deck.md) for implemented behavior, source consolidation,
-notification policy, and platform qualification limits.
+The former Agent Board is now **Corvid Agent Deck**, a Desktop-hosted `ui-surface` plugin with a Windows system tray icon, macOS menu-bar panel, and packaged icon, while Corvid Desktop handles unified native OS notifications (**Settings → Notifications**). See
+[Agent Deck](../guides/agent-deck.md) for implemented deck behavior and
+platform notes.
+
+### Native OS notifications
+
+Corvid Desktop owns unified native OS notifications across terminal OSC events (`OSC 9`, `OSC 777;notify`, `OSC 99`), observed daemon agent attention (questions/approvals, new responses, and errors), and plugins holding `ui.notifications`:
+
+- **macOS**: Uses `UNUserNotificationCenter` inside the bundled `Corvid.app`. Unbundled launches (such as `cargo run`) cannot register a bundle identifier with `UNUserNotificationCenter` and mark notifications unavailable without an `osascript` fallback. Notification permission is controlled in System Settings.
+- **Windows**: Uses WinRT `ToastNotificationManager` with the shared `Corvid.Desktop` `AppUserModelID`.
+- **Linux**: Connects directly over D-Bus to `org.freedesktop.Notifications` (`zbus`) and adapts sound and click-to-focus support from `GetCapabilities`.
+- **Suppression & routing**: Terminal and attention notifications only fire when the target pane or window is inactive, clear automatically when resolved or focused, and route clicks directly to the target terminal pane, window, or plugin action.
+- **Settings**: **Settings → Notifications** persists preferences privately in `desktop-preferences/notifications.json` (`OS notifications`, `Terminal OSC notifications (OSC 9 / 777 / 99)`, `Plugin notifications`, `Questions and approvals`, `New responses`, `Errors`, `Play notification sound` when supported, `Pause for 1 hour` / `Resume notifications`, `Send test notification`, and **System status**).
 
 The GUI is the graphical presentation of the same multiplexer behavior as the
 TUI. Tabs and panes must share creation, selection, split, resize, and close
@@ -603,10 +610,9 @@ the pane stays open. Additional agents queue in arrival order. Process exit and
 pane closure shift following cards forward and fill vacancies from the queue.
 Pins follow their cards.
 
-On Windows, closing the Deck window hides it to the tray. **Notifications &
-settings** controls categories, sound, and pauses. Use
-**Quit Corvid Agent Deck** to exit. Linux currently supports `notify-send`
-notifications without a tray; closing its window exits. Details and limits are
+On Windows, closing the Deck window hides it to the tray; use
+**Quit Corvid Agent Deck** from the tray menu to exit. On Linux, Agent Deck has
+no tray icon and closing its window exits. Native OS notification settings and delivery live in Corvid Desktop (**Settings → Notifications**). Details and limits are
 in [Agent Deck](../guides/agent-deck.md).
 
 On disconnection the board keeps the last snapshot visible and disables its
@@ -644,15 +650,10 @@ Quitting Desktop leaves daemon-owned PTYs running. Existing composed-text input
 and terminal Control-key encoding remain in use.
 
 Agent Deck opens in a panel under its menu bar icon. Click the icon to toggle
-it, or right-click for settings and quit. The panel follows the system appearance,
+it, or right-click to open Agent Deck or quit. The panel follows the system appearance,
 uses Liquid Glass on macOS 26 and later and the popover material on macOS 15,
 and uses a solid system background when Reduce Transparency is enabled.
-See **Deck status** in the expanded **Notifications** view for connection and
-action messages. Agent Deck runs as a Desktop-hosted plugin and supports native
-notifications. Notification permission is controlled in System Settings.
-Click actions are scoped to notices held by the live process and go through the
-existing run/binding fences. Notifications from an exited instance cannot select
-a different run.
+Desktop handles native OS notifications in the bundled `Corvid.app` through `UNUserNotificationCenter` (see **Settings → Notifications**).
 
 ## Build and validate
 

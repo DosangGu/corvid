@@ -1360,6 +1360,7 @@ dependencies = [
  "corvid-vt",
  "embed-resource",
  "flate2",
+ "futures-lite",
  "glob",
  "gpui",
  "gpui_platform",
@@ -1381,8 +1382,10 @@ dependencies = [
  "unicode-width 0.2.3",
  "url",
  "uuid",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "x11rb 0.14.0",
+ "zbus 5.19.0",
 ]
 
 [[package]]

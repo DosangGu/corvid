@@ -19,6 +19,7 @@ use crate::config::shortcuts;
 use crate::config::terminal_fonts::TerminalFonts;
 use crate::terminal::paint::{self as paint, Frame, Metrics, PaintColors};
 use crate::terminal::session::{Grid, Session, WheelTarget};
+use crate::windows::DesktopWindows;
 
 mod dnd;
 mod history;
@@ -47,6 +48,7 @@ pub struct TerminalView {
     focus: FocusHandle,
     session: Session,
     pane: String,
+    windows: DesktopWindows,
     marked: String,
     leader_active: bool,
     leader_handler: Option<LeaderTextHandler>,
@@ -95,7 +97,13 @@ struct DisplayedScreen {
 }
 
 impl TerminalView {
-    pub fn new(session: Session, pane: String, window: &Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Session,
+        pane: String,
+        windows: DesktopWindows,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut clipboard = session.clipboard_changes();
         let clipboard_task = cx.spawn_in(window, async move |view, cx| {
             while clipboard.changed().await.is_ok() {
@@ -138,6 +146,7 @@ impl TerminalView {
                 let _ = cx.update(|window, cx| {
                     if let Some(view) = view.upgrade() {
                         let window_active = window.is_window_active();
+                        let gpui_window_id = window.window_handle().window_id();
                         view.update(cx, |view, cx| {
                             let Some(notification) = view.session.take_notification(&view.pane)
                             else {
@@ -153,28 +162,41 @@ impl TerminalView {
                                     else {
                                         return;
                                     };
-                                    view.notice_id =
-                                        (!notification.id.is_empty()).then_some(notification.id);
+                                    let osc_id = (!notification.id.is_empty())
+                                        .then(|| notification.id.clone());
+                                    view.notice_id = osc_id.clone();
                                     view.set_notice(text, cx);
-                                    if !window_active {
-                                        cx.background_spawn(
-                                            crate::platform::notifications::send_os_notification(
-                                                notification.title,
-                                                notification.body,
-                                            ),
-                                        )
-                                        .detach();
+                                    if let Some((scope_id, target)) =
+                                        notification_scope_and_target(view, gpui_window_id)
+                                    {
+                                        view.windows.send_terminal_osc_notification(
+                                            &scope_id,
+                                            osc_id.as_deref(),
+                                            &notification.title,
+                                            &notification.body,
+                                            target,
+                                            window_active,
+                                        );
                                     }
                                 }
                                 corvid_protocol::wire::TerminalNotificationAction::Close => {
-                                    if !notification.id.is_empty()
-                                        && view.notice_id.as_deref()
+                                    if !notification.id.is_empty() {
+                                        if view.notice_id.as_deref()
                                             == Some(notification.id.as_str())
-                                    {
-                                        view.notice = None;
-                                        view.notice_id = None;
-                                        view.notice_task = None;
-                                        cx.notify();
+                                        {
+                                            view.notice = None;
+                                            view.notice_id = None;
+                                            view.notice_task = None;
+                                            cx.notify();
+                                        }
+                                        if let Some((scope_id, _)) =
+                                            notification_scope_and_target(view, gpui_window_id)
+                                        {
+                                            view.windows.dismiss_terminal_osc_notification(
+                                                &scope_id,
+                                                &notification.id,
+                                            );
+                                        }
                                     }
                                 }
                                 corvid_protocol::wire::TerminalNotificationAction::Unspecified => {}
@@ -247,6 +269,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             session,
             pane,
+            windows,
             marked: String::new(),
             leader_active: false,
             leader_handler: None,
@@ -1132,4 +1155,41 @@ pub(crate) fn preview(
     )
     .size_full();
     terminal_surface(paint::BACKGROUND).child(div().flex_1().min_h_0().child(canvas))
+}
+
+fn notification_scope_and_target(
+    view: &TerminalView,
+    gpui_window_id: gpui::WindowId,
+) -> Option<(String, crate::platform::notifications::ActivationTarget)> {
+    let ui = view.session.ui();
+    if !ui.direct_mode
+        && let (Some(host_id), Some(epoch), Some(terminal_id)) = (
+            ui.host_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+            ui.epoch
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+            ui.terminal_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+        )
+    {
+        return Some((
+            terminal_id.to_string(),
+            crate::platform::notifications::ActivationTarget::Terminal {
+                host_id,
+                remote_epoch: epoch,
+                terminal_id,
+            },
+        ));
+    }
+    view.windows
+        .window_entry_id(gpui_window_id)
+        .map(|window_id| {
+            (
+                view.pane.clone(),
+                crate::platform::notifications::ActivationTarget::Window { window_id },
+            )
+        })
 }
