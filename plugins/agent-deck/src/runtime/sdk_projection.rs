@@ -98,7 +98,11 @@ fn project_host(
 
     let host_agents: Vec<&corvid_ai_agents::intelligence::NormalizedAgent> = agents
         .iter()
-        .filter(|agent| agent.key.host_id == host.host_id)
+        .filter(|agent| {
+            agent.key.host_id == host.host_id
+                && agent.availability != NormalizedAvailability::Historical
+                && agent.badge != AgentBadge::Ended
+        })
         .collect();
     let overflow_count = host_agents.len().saturating_sub(MAX_SLOTS as usize) as u32;
 
@@ -400,5 +404,93 @@ mod tests {
             assert_eq!(run.new_result_unix_ms, None);
             assert_eq!(run.last_response_unix_ms, Some(5_678));
         }
+    }
+
+    #[test]
+    fn excludes_historical_and_ended_agents_from_slots_and_overflow() {
+        let host_mixed = Uuid::from_u128(1);
+        let host_ended_only = Uuid::from_u128(2);
+        let epoch = Uuid::from_u128(10);
+
+        let mut agents = Vec::new();
+        for i in 1..=(MAX_SLOTS as u128 + 2) {
+            let mut live = sample_agent(host_mixed, epoch, i, false);
+            live.badge = if i % 2 == 0 {
+                AgentBadge::Ready
+            } else {
+                AgentBadge::Working
+            };
+            live.pending_requests = 0;
+            live.pending_since_unix_ms = None;
+            agents.push(live);
+        }
+
+        let mut historical = sample_agent(host_mixed, epoch, 900, false);
+        historical.availability = NormalizedAvailability::Historical;
+        historical.badge = AgentBadge::Ended;
+        agents.push(historical);
+
+        let mut ended_but_available = sample_agent(host_mixed, epoch, 901, false);
+        ended_but_available.badge = AgentBadge::Ended;
+        agents.push(ended_but_available);
+
+        let mut host2_historical = sample_agent(host_ended_only, epoch, 902, false);
+        host2_historical.availability = NormalizedAvailability::Historical;
+        host2_historical.badge = AgentBadge::Ended;
+        agents.push(host2_historical);
+
+        let mut host2_ended = sample_agent(host_ended_only, epoch, 903, false);
+        host2_ended.badge = AgentBadge::Ended;
+        agents.push(host2_ended);
+
+        let snapshot = AgentSnapshot {
+            hosts: vec![
+                HostInfo {
+                    host_id: host_mixed,
+                    label: "Mixed".into(),
+                    epoch: Some(epoch),
+                    sequence: 1,
+                    connection: HostConnection::Ready,
+                },
+                HostInfo {
+                    host_id: host_ended_only,
+                    label: "EndedOnly".into(),
+                    epoch: Some(epoch),
+                    sequence: 1,
+                    connection: HostConnection::Ready,
+                },
+            ],
+            agents,
+            attention: Vec::new(),
+            generated_unix_ms: 1_000,
+        };
+
+        let projected =
+            project_agent_snapshot(&snapshot, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        let mixed = &projected.hosts[&host_mixed];
+        assert_eq!(mixed.pages.len(), 1);
+        assert_eq!(mixed.pages[0].data.slots.len(), MAX_SLOTS as usize);
+        assert_eq!(mixed.pages[0].data.overflow.len(), 2);
+        assert_eq!(mixed.pages[0].data.overflow_count, 2);
+        assert!(
+            mixed.pages[0]
+                .data
+                .slots
+                .iter()
+                .filter_map(|slot| slot.run.as_ref())
+                .chain(mixed.pages[0].data.overflow.iter())
+                .all(|run| {
+                    run.availability != RunAvailability::Historical
+                        && run.last_badge != AgentBadge::Ended
+                })
+        );
+
+        let ended_only = &projected.hosts[&host_ended_only];
+        assert_eq!(ended_only.pages.len(), 1);
+        assert_eq!(ended_only.pages[0].data.slots.len(), 1);
+        assert!(ended_only.pages[0].data.slots[0].run.is_none());
+        assert!(ended_only.pages[0].data.overflow.is_empty());
+        assert_eq!(ended_only.pages[0].data.overflow_count, 0);
     }
 }
