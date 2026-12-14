@@ -1854,3 +1854,310 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
     ext_task.await.unwrap().unwrap();
     hub_task.await.unwrap().unwrap();
 }
+
+#[compio::test]
+async fn plugin_notifications_enforce_permissions_validation_and_rate_limits() {
+    use corvid_protocol::wire::{
+        DismissPluginNotification, FocusDesktopTarget, SendPluginNotification,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let p_no = plugins_dir.join("community.no-notify");
+    std::fs::create_dir_all(&p_no).unwrap();
+    std::fs::write(
+        p_no.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.no-notify",
+            "name": "NoNotify",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "no-notify" },
+            "permissions": ["read.hosts"]
+        }"#,
+    )
+    .unwrap();
+
+    let p_notify = plugins_dir.join("community.notifier");
+    std::fs::create_dir_all(&p_notify).unwrap();
+    std::fs::write(
+        p_notify.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.notifier",
+            "name": "Notifier",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "notifier" },
+            "permissions": ["ui.notifications"]
+        }"#,
+    )
+    .unwrap();
+
+    let p_focus = plugins_dir.join("community.focus-notifier");
+    std::fs::create_dir_all(&p_focus).unwrap();
+    std::fs::write(
+        p_focus.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.focus-notifier",
+            "name": "FocusNotifier",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.14.0",
+            "entrypoint": { "unix": "focus-notifier" },
+            "permissions": ["ui.notifications", "action.focus"]
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let (server, _handle, events) =
+        ExtensionServer::new(&runtime, registry, host_id, epoch).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let task = spawn(server.run(stop_rx, Some(ready_tx)));
+    ready_rx.recv().await.unwrap();
+
+    let register = |plugin_id: String, perms: Vec<String>| {
+        let runtime = runtime.clone();
+        async move {
+            let stream = connect_extension(&runtime).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                format!("hello-{plugin_id}"),
+                Some(plugin_id.clone()),
+                vec![
+                    EXTENSION_HOST_CAPABILITY.into(),
+                    DESKTOP_FOCUS_TARGET_CAPABILITY.into(),
+                ],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id,
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: perms,
+                        auth_token: None,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let _ = reader.next_envelope().await.unwrap().unwrap();
+            (session, reader, writer)
+        }
+    };
+
+    // 1. Missing ui.notifications -> PermissionDenied.
+    let (s_no, mut r_no, mut w_no) =
+        register("community.no-notify".into(), vec!["read.hosts".into()]).await;
+    let _ = events.recv().await.unwrap();
+    w_no.envelope(&s_no.envelope(
+        Some("n1".into()),
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: "community.no-notify".into(),
+            notification_id: None,
+            title: "Hello".into(),
+            body: "World".into(),
+            sound: false,
+            focus_target: None,
+            action_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_no.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    // 2. ui.notifications without action.focus rejects focus_target, conflicting action, and enforces rate limit.
+    let (s_n, mut r_n, mut w_n) =
+        register("community.notifier".into(), vec!["ui.notifications".into()]).await;
+    let _ = events.recv().await.unwrap();
+    w_n.envelope(&s_n.envelope(
+        Some("n-focus-denied".into()),
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: "community.notifier".into(),
+            notification_id: Some("id-1".into()),
+            title: "Build".into(),
+            body: "Done".into(),
+            sound: false,
+            focus_target: Some(FocusDesktopTarget {
+                host_id: host_id.to_string(),
+                remote_epoch: epoch.to_string(),
+                terminal_id: Some(Uuid::new_v4().to_string()),
+                pane_id: None,
+            }),
+            action_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_n.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    // Both focus_target and action_id -> InvalidArgument.
+    w_n.envelope(&s_n.envelope(
+        Some("n-conflict".into()),
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: "community.notifier".into(),
+            notification_id: Some("id-1".into()),
+            title: "Build".into(),
+            body: "Done".into(),
+            sound: false,
+            focus_target: Some(FocusDesktopTarget {
+                host_id: host_id.to_string(),
+                remote_epoch: epoch.to_string(),
+                terminal_id: Some(Uuid::new_v4().to_string()),
+                pane_id: None,
+            }),
+            action_id: Some("open".into()),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_n.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "InvalidArgument"
+    ));
+
+    // Send 10 notifications (succeed), then 11th -> RateLimited.
+    for i in 0..10 {
+        w_n.envelope(&s_n.envelope(
+            Some(format!("ok-{i}")),
+            Body::SendPluginNotification(SendPluginNotification {
+                plugin_id: "community.notifier".into(),
+                notification_id: Some(format!("id-{i}")),
+                title: "Build".into(),
+                body: format!("Job {i}"),
+                sound: false,
+                focus_target: None,
+                action_id: Some("open".into()),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r_n.next_envelope().await.unwrap().unwrap().body,
+            Some(Body::Pong(_))
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ExtensionHostEvent::NotificationRequested(req)
+                if req.plugin_id == "community.notifier"
+                    && req.notification_id.as_deref() == Some(format!("id-{i}").as_str())
+                    && req.action_id.as_deref() == Some("open")
+        ));
+    }
+    w_n.envelope(&s_n.envelope(
+        Some("rate-limit".into()),
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: "community.notifier".into(),
+            notification_id: None,
+            title: "Too fast".into(),
+            body: "Rate limited".into(),
+            sound: false,
+            focus_target: None,
+            action_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_n.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "RateLimited"
+    ));
+
+    // Dismiss emits NotificationDismissRequested.
+    w_n.envelope(&s_n.envelope(
+        Some("dismiss-ok".into()),
+        Body::DismissPluginNotification(DismissPluginNotification {
+            plugin_id: "community.notifier".into(),
+            notification_id: "id-0".into(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_n.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::NotificationDismissRequested(req)
+            if req.plugin_id == "community.notifier" && req.notification_id == "id-0"
+    ));
+
+    // 3. Plugin with both ui.notifications and action.focus can attach FocusDesktopTarget.
+    let (s_f, mut r_f, mut w_f) = register(
+        "community.focus-notifier".into(),
+        vec!["ui.notifications".into(), "action.focus".into()],
+    )
+    .await;
+    let _ = events.recv().await.unwrap();
+    let term_id = Uuid::new_v4();
+    w_f.envelope(&s_f.envelope(
+        Some("n-focus-ok".into()),
+        Body::SendPluginNotification(SendPluginNotification {
+            plugin_id: "community.focus-notifier".into(),
+            notification_id: None,
+            title: "Ready".into(),
+            body: "Click to jump".into(),
+            sound: true,
+            focus_target: Some(FocusDesktopTarget {
+                host_id: host_id.to_string(),
+                remote_epoch: epoch.to_string(),
+                terminal_id: Some(term_id.to_string()),
+                pane_id: None,
+            }),
+            action_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_f.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::NotificationRequested(req)
+            if req.plugin_id == "community.focus-notifier"
+                && req.sound
+                && req.focus_target.as_ref().and_then(|f| f.terminal_id) == Some(term_id)
+    ));
+
+    drop((w_no, r_no, w_n, r_n, w_f, r_f));
+    drop(stop_tx);
+    task.await.unwrap().unwrap();
+}

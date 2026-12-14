@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use compio::runtime::spawn;
@@ -27,8 +28,9 @@ use crate::server::http_proxy::execute_http_proxy;
 use super::{
     ExtensionHostEvent, ExtensionHostMediator, ExtensionServerHandle,
     MAX_PENDING_SERVICE_CALLS_PER_PEER, MAX_SUBSCRIBERS_PER_SERVICE, OutboundCommand,
-    PendingServiceCall, PluginLauncherItemState, PluginLauncherState, ReplyCommand,
-    ServiceSubscription, SessionRestoreRequest,
+    PendingServiceCall, PluginLauncherItemState, PluginLauncherState,
+    PluginNotificationDismissRequest, PluginNotificationFocus, PluginNotificationRequest,
+    ReplyCommand, ServiceSubscription, SessionRestoreRequest,
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -913,6 +915,216 @@ pub(super) async fn handle_rpc(
                         workspace_id: req.workspace_id,
                         pane_id: req.pane_id,
                         mode: req.mode,
+                    },
+                ));
+            Some(Body::Pong(Pong {}))
+        }
+        Body::SendPluginNotification(req) => {
+            const MAX_TITLE_BYTES: usize = 256;
+            const MAX_BODY_BYTES: usize = 1024;
+            const MAX_ID_BYTES: usize = 128;
+            const RATE_LIMIT_MAX: usize = 10;
+            const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+
+            if !granted.contains(&PluginPermission::UiNotifications) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.notifications permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id
+                || req.title.len() > MAX_TITLE_BYTES
+                || req.body.len() > MAX_BODY_BYTES
+                || (req.title.trim().is_empty() && req.body.trim().is_empty())
+                || (req.focus_target.is_some() && req.action_id.is_some())
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin notification request")
+                        .into_wire(),
+                ));
+            }
+            if let Some(id) = &req.notification_id
+                && (id.is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control))
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin notification_id")
+                        .into_wire(),
+                ));
+            }
+            if let Some(action_id) = &req.action_id
+                && (action_id.is_empty()
+                    || action_id.len() > MAX_ID_BYTES
+                    || action_id.chars().any(char::is_control))
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin action_id").into_wire(),
+                ));
+            }
+            let focus_target = match req.focus_target {
+                Some(focus) => {
+                    if !granted.contains(&PluginPermission::ActionFocus) {
+                        return Some(Body::Error(
+                            ProtocolFault::new(
+                                "PermissionDenied",
+                                "session was not granted action.focus permission",
+                            )
+                            .into_wire(),
+                        ));
+                    }
+                    let Ok(host_id) = Uuid::parse_str(&focus.host_id) else {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
+                        ));
+                    };
+                    let Ok(remote_epoch) = Uuid::parse_str(&focus.remote_epoch) else {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "invalid remote_epoch")
+                                .into_wire(),
+                        ));
+                    };
+                    let terminal_id = match focus.terminal_id.as_deref() {
+                        Some(raw) => match Uuid::parse_str(raw) {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                return Some(Body::Error(
+                                    ProtocolFault::new("InvalidArgument", "invalid terminal_id")
+                                        .into_wire(),
+                                ));
+                            }
+                        },
+                        None => None,
+                    };
+                    let pane_id = match focus.pane_id.as_deref() {
+                        Some(raw) => match Uuid::parse_str(raw) {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                return Some(Body::Error(
+                                    ProtocolFault::new("InvalidArgument", "invalid pane_id")
+                                        .into_wire(),
+                                ));
+                            }
+                        },
+                        None => None,
+                    };
+                    if terminal_id.is_none() && pane_id.is_none() {
+                        return Some(Body::Error(
+                            ProtocolFault::new("InvalidArgument", "missing terminal_id or pane_id")
+                                .into_wire(),
+                        ));
+                    }
+                    Some(PluginNotificationFocus {
+                        host_id,
+                        remote_epoch,
+                        terminal_id,
+                        pane_id,
+                    })
+                }
+                None => None,
+            };
+
+            let mut inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::UiNotifications)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks ui.notifications permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if focus_target.is_some()
+                && let Err(err) = inner.registry.authorize_focus(plugin_id)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", &err.to_string()).into_wire(),
+                ));
+            }
+            let now = Instant::now();
+            inner.notification_rates.retain(|_, times| {
+                while times
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= RATE_LIMIT_WINDOW)
+                {
+                    times.pop_front();
+                }
+                !times.is_empty()
+            });
+            let history = inner
+                .notification_rates
+                .entry(plugin_id.to_owned())
+                .or_default();
+            if history.len() >= RATE_LIMIT_MAX {
+                return Some(Body::Error(
+                    ProtocolFault::new("RateLimited", "plugin notification rate limit exceeded")
+                        .into_wire(),
+                ));
+            }
+            history.push_back(now);
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::NotificationRequested(
+                    PluginNotificationRequest {
+                        plugin_id: req.plugin_id,
+                        notification_id: req.notification_id,
+                        title: req.title,
+                        body: req.body,
+                        sound: req.sound,
+                        focus_target,
+                        action_id: req.action_id,
+                    },
+                ));
+            Some(Body::Pong(Pong {}))
+        }
+        Body::DismissPluginNotification(req) => {
+            const MAX_ID_BYTES: usize = 128;
+
+            if !granted.contains(&PluginPermission::UiNotifications) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.notifications permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id
+                || req.notification_id.is_empty()
+                || req.notification_id.len() > MAX_ID_BYTES
+                || req.notification_id.chars().any(char::is_control)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "InvalidArgument",
+                        "invalid plugin notification dismissal request",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::UiNotifications)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "plugin lacks ui.notifications permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::NotificationDismissRequested(
+                    PluginNotificationDismissRequest {
+                        plugin_id: req.plugin_id,
+                        notification_id: req.notification_id,
                     },
                 ));
             Some(Body::Pong(Pong {}))

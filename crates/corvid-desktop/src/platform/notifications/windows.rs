@@ -17,7 +17,12 @@ use super::{
 };
 
 const MAX_ACTIVE_TOASTS: usize = 64;
-const TOAST_GROUPS: [&str; 3] = ["desktop-terminal", "desktop-attention", "desktop-system"];
+const TOAST_GROUPS: [&str; 4] = [
+    "desktop-terminal",
+    "desktop-attention",
+    "desktop-plugin",
+    "desktop-system",
+];
 
 enum Command {
     Send(NotificationRequest),

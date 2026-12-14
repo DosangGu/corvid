@@ -288,6 +288,8 @@ impl Session {
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
                 | Body::ScmPrQueryRequest(_)
+                | Body::SendPluginNotification(_)
+                | Body::DismissPluginNotification(_)
                 | Body::SubscribeHubEvents(_)
                 | Body::ListHubHosts(_)
                 | Body::ListHubAttention(_)
