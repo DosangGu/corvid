@@ -217,6 +217,36 @@ pub(crate) fn configure_base_command(cmd: &mut Command, policy: &SandboxPolicy) 
         .stderr(Stdio::inherit());
 }
 
+#[cfg(unix)]
+pub(crate) const ETXTBSY_RETRY_DELAYS_MS: &[u64] = &[2, 5, 10, 20, 40, 80];
+
+#[cfg(unix)]
+pub(crate) fn is_etxtbsy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
+        || err.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn spawn_retrying_etxtbsy<F>(mut spawn_once: F) -> std::io::Result<Child>
+where
+    F: FnMut() -> std::io::Result<Child>,
+{
+    let mut attempt = 0;
+    loop {
+        match spawn_once() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_etxtbsy(&err) && attempt < ETXTBSY_RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ETXTBSY_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Spawns a plugin executable under the platform's OS process sandbox.
 pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     #[cfg(target_os = "linux")]
@@ -250,6 +280,9 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 Ok(())
             });
         }
+        #[cfg(unix)]
+        let child = spawn_retrying_etxtbsy(|| cmd.spawn())?;
+        #[cfg(not(unix))]
         let child = cmd.spawn()?;
         Ok(SandboxedChild {
             #[cfg(not(windows))]
@@ -311,5 +344,41 @@ mod tests {
         ui_policy.profile = SandboxProfile::UiSurface;
         let ui_env = build_scrubbed_env(&ui_policy);
         assert!(ui_env.iter().any(|(k, _)| k == "DISPLAY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_retrying_etxtbsy_recovers_and_respects_budget() {
+        let mut attempts = 0usize;
+        let err = spawn_retrying_etxtbsy(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(attempts, 1, "non-ETXTBSY error must fail immediately");
+
+        let mut attempts = 0usize;
+        let err = spawn_retrying_etxtbsy(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        })
+        .unwrap_err();
+        assert!(is_etxtbsy(&err));
+        assert_eq!(attempts, ETXTBSY_RETRY_DELAYS_MS.len() + 1);
+
+        let mut attempts = 0usize;
+        let mut child = spawn_retrying_etxtbsy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Command::new("true").spawn()
+            }
+        })
+        .expect("transient ETXTBSY should recover");
+        assert_eq!(attempts, 3);
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
     }
 }
