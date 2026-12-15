@@ -15,6 +15,9 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    corvid_plugin_sdk::watch_host_liveness(|| {
+        std::process::exit(0);
+    });
     let env = PluginEnv::from_env().ok();
     let (client, events) = match cli.extension_runtime_dir {
         Some(dir) => {

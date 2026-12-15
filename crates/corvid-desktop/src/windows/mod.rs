@@ -49,6 +49,29 @@ pub(crate) struct WorkspaceOrigin {
     pub(crate) window: WindowHandle<WorkspaceView>,
 }
 
+pub(crate) type PluginShutdownSlot = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            corvid_extension_host::ExtensionServerHandle,
+            std::sync::Arc<std::sync::Mutex<corvid_extension_host::PluginSupervisor>>,
+        )>,
+    >,
+>;
+
+pub(crate) fn shutdown_plugins_from_slot(slot: &PluginShutdownSlot) {
+    let taken = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((extension_handle, supervisor)) = taken {
+        retire_and_shutdown(
+            &extension_handle,
+            &supervisor,
+            DEFAULT_GRACEFUL_STOP_TIMEOUT,
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct DesktopWindows(pub(crate) Rc<Inner>);
 
@@ -63,6 +86,7 @@ pub(crate) struct Inner {
     pub(super) ready_to_quit: Cell<bool>,
     pub(super) closing: RefCell<Vec<watch::Receiver<()>>>,
     pub(crate) plugins: RefCell<Option<PluginServices>>,
+    pub(crate) plugin_shutdown: PluginShutdownSlot,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
     window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
     pub(super) last_action_window: Cell<Option<WindowId>>,
@@ -85,6 +109,7 @@ impl DesktopWindows {
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
+            plugin_shutdown: Default::default(),
             notifications: RefCell::new(None),
             window_terminal_runs: RefCell::new(HashMap::new()),
             last_action_window: Cell::new(None),
@@ -751,16 +776,11 @@ impl DesktopWindows {
             services.hub_stop.take();
             services.extension_stop.take();
             let (done_tx, done_rx) = watch::channel(());
-            let extension_handle = services.extension_handle;
-            let supervisor = services.supervisor;
+            let slot = std::sync::Arc::clone(&self.0.plugin_shutdown);
             if std::thread::Builder::new()
                 .name("corvid-plugin-shutdown".into())
                 .spawn(move || {
-                    retire_and_shutdown(
-                        &extension_handle,
-                        &supervisor,
-                        DEFAULT_GRACEFUL_STOP_TIMEOUT,
-                    );
+                    shutdown_plugins_from_slot(&slot);
                     let _ = done_tx.send(());
                 })
                 .is_ok()

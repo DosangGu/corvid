@@ -13,6 +13,8 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+pub const ENV_HOST_LIFETIME_STDIN: &str = "CORVID_HOST_LIFETIME_STDIN";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxProfile {
     Strict,
@@ -62,6 +64,8 @@ pub struct SandboxedChild {
     status: SandboxStatus,
     #[cfg(unix)]
     reaped: bool,
+    #[cfg(unix)]
+    _stdin_keepalive: Option<std::process::ChildStdin>,
     #[cfg(windows)]
     _job_handle: Option<windows::JobHandle>,
 }
@@ -212,6 +216,12 @@ pub(crate) fn configure_base_command(cmd: &mut Command, policy: &SandboxPolicy) 
     {
         cmd.current_dir(dir);
     }
+    #[cfg(unix)]
+    cmd.env(ENV_HOST_LIFETIME_STDIN, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    #[cfg(not(unix))]
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -281,9 +291,11 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             });
         }
         #[cfg(unix)]
-        let child = spawn_retrying_etxtbsy(|| cmd.spawn())?;
+        let mut child = spawn_retrying_etxtbsy(|| cmd.spawn())?;
         #[cfg(not(unix))]
         let child = cmd.spawn()?;
+        #[cfg(unix)]
+        let _stdin_keepalive = child.stdin.take();
         Ok(SandboxedChild {
             #[cfg(not(windows))]
             child,
@@ -296,6 +308,8 @@ pub fn spawn_sandboxed(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             },
             #[cfg(unix)]
             reaped: false,
+            #[cfg(unix)]
+            _stdin_keepalive,
             #[cfg(windows)]
             _job_handle: None,
         })
@@ -380,5 +394,63 @@ mod tests {
         assert_eq!(attempts, 3);
         let status = child.wait().expect("wait child");
         assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_sandboxed_child_delivers_eof_on_host_liveness_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        let runtime_dir = dir.path().join("runtime");
+        let data_dir = dir.path().join("data");
+        for d in [&install_dir, &runtime_dir, &data_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let marker = data_dir.join("eof.txt");
+        let script = install_dir.join("wait_eof.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nenv_val=\"${ENV_HOST_LIFETIME_STDIN}\"\ncat >/dev/null\nprintf '%s|eof\\n' \"$env_val\" > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.liveness-test".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: script,
+            args: Vec::new(),
+            current_dir: Some(install_dir.clone()),
+            install_dir,
+            runtime_dir,
+            plugin_data_dir: data_dir,
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let child = spawn_sandboxed(&policy).expect("spawn sandboxed child");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !marker.exists(),
+            "child should block on stdin while SandboxedChild is alive"
+        );
+        drop(child);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && text.trim() == "1|eof"
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("child did not observe stdin EOF after dropping SandboxedChild");
     }
 }

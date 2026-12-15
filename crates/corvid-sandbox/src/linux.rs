@@ -566,7 +566,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
     };
 
     let mut attempt = 0;
-    let child = loop {
+    let mut child = loop {
         match spawn_once() {
             Ok(child) => break child,
             Err(err)
@@ -583,11 +583,13 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             Err(err) => return Err(err),
         }
     };
+    let _stdin_keepalive = child.stdin.take();
 
     Ok(SandboxedChild {
         child,
         status,
         reaped: false,
+        _stdin_keepalive,
     })
 }
 

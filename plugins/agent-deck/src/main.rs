@@ -60,6 +60,12 @@ fn main() -> Result<()> {
     );
 
     let signal = ui_signal::UiSignal::default();
+    let liveness_signal = signal.clone();
+    corvid_plugin_sdk::watch_host_liveness(move || {
+        liveness_signal.quit();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::exit(0);
+    });
     let (ai_agents, snapshots) =
         ai_agents_client::AiAgentsBridge::connect_sdk(ext_dir, signal.clone());
     let preferences = shell::Window::load(&data_dir, options.background)?;
