@@ -2,11 +2,15 @@ use std::collections::BTreeMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_BAD_LENGTH, FILETIME, GetLastError, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Threading::GetProcessTimes;
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const MAX_PROCESSES: usize = 8192;
 
@@ -37,11 +41,51 @@ pub(crate) fn shell_has_no_child(shell: ProcessKey) -> bool {
     let Some(entries) = snapshot() else {
         return false;
     };
-    entries.contains_key(&shell.pid) && !entries.values().any(|parent| *parent == shell.pid)
+    entries.contains_key(&shell.pid)
+        && !entries.iter().any(|(&pid, &parent)| {
+            parent == shell.pid && pid != shell.pid && is_live_child_process(pid, shell.created)
+        })
+}
+
+fn is_live_child_of_shell(shell_created: u64, child_created: u64, child_exit: u64) -> bool {
+    child_created != 0 && child_created >= shell_created && child_exit == 0
+}
+
+fn is_live_child_process(pid: u32, shell_created: u64) -> bool {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let child_created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+    let child_exit = u64::from(exit.dwHighDateTime) << 32 | u64::from(exit.dwLowDateTime);
+    is_live_child_of_shell(shell_created, child_created, child_exit)
 }
 
 fn snapshot() -> Option<BTreeMap<u32, u32>> {
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let mut raw = INVALID_HANDLE_VALUE;
+    for _ in 0..3 {
+        raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw != INVALID_HANDLE_VALUE || unsafe { GetLastError() } != ERROR_BAD_LENGTH {
+            break;
+        }
+    }
     if raw == INVALID_HANDLE_VALUE {
         return None;
     }
@@ -128,5 +172,19 @@ mod tests {
             saw_child,
             "expected shell_has_no_child to become false while ping is running"
         );
+    }
+
+    #[test]
+    fn live_child_check_ignores_reused_pid_orphans_and_exited_handles() {
+        let shell_created = 1_000_000;
+        assert!(!is_live_child_of_shell(shell_created, shell_created - 1, 0));
+        assert!(!is_live_child_of_shell(
+            shell_created,
+            shell_created + 10,
+            1
+        ));
+        assert!(!is_live_child_of_shell(shell_created, 0, 0));
+        assert!(is_live_child_of_shell(shell_created, shell_created, 0));
+        assert!(is_live_child_of_shell(shell_created, shell_created + 10, 0));
     }
 }
