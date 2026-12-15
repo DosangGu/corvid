@@ -1,18 +1,206 @@
-#![cfg(all(unix, feature = "plugin-runtime"))]
+#![cfg(feature = "plugin-runtime")]
 
+use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
-
-use corvid_extension_host::discovery::discover_in_dirs;
+use corvid_extension_host::discovery::{DiscoveredPlugin, discover_in_dirs};
 use corvid_extension_host::host::ExtensionRegistry;
 use corvid_extension_host::manifest::PluginScope;
 use corvid_extension_host::supervisor::PluginSupervisor;
 
-const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const TEST_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[cfg(windows)]
+const PROBE_SPEC_MARKER: &[u8] = b"\nCORVID_SUPERVISOR_PROBE_SPEC:";
+
+enum TestPluginSpec {
+    EnvAndSleep,
+    VersionAndSleep(PathBuf),
+    TextAndSleep { marker: PathBuf, text: String },
+    PidTagAndSleep { marker: PathBuf, tag: String },
+    PidAndSleep(PathBuf),
+    Crash,
+}
+
+fn discover_test_plugins(plugins_dir: &Path) -> Vec<DiscoveredPlugin> {
+    let dir_buf = plugins_dir.to_path_buf();
+    let dirs = std::slice::from_ref(&dir_buf);
+    #[cfg(windows)]
+    {
+        discover_in_dirs(dirs, &[])
+    }
+    #[cfg(not(windows))]
+    {
+        discover_in_dirs(&[], dirs)
+    }
+}
+
+fn entrypoint_json_snippet() -> &'static str {
+    #[cfg(windows)]
+    {
+        r#""entrypoint": { "windows": "plugin.exe", "args": ["--exact", "supervisor_probe_entrypoint", "--nocapture"] }"#
+    }
+    #[cfg(not(windows))]
+    {
+        r#""entrypoint": { "unix": "run.sh" }"#
+    }
+}
+
+fn install_plugin_entrypoint(plugin_dir: &Path, spec: &TestPluginSpec) {
+    #[cfg(unix)]
+    {
+        let script = plugin_dir.join("run.sh");
+        let body = match spec {
+            TestPluginSpec::EnvAndSleep => {
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$CORVID_PLUGIN_ID\" \"$CORVID_PLUGIN_VERSION\" \"$CORVID_EXTENSION_RUNTIME_DIR\" \"$CORVID_HUB_RUNTIME_DIR\" > \"$CORVID_PLUGIN_DATA_DIR/env.txt\"\nsleep 30\n".to_owned()
+            }
+            TestPluginSpec::VersionAndSleep(marker) => format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CORVID_PLUGIN_VERSION\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+            TestPluginSpec::TextAndSleep { marker, text } => format!(
+                "#!/bin/sh\necho \"{text}\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+            TestPluginSpec::PidTagAndSleep { marker, tag } => format!(
+                "#!/bin/sh\nprintf '%s|{tag}\\n' \"$$\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+            TestPluginSpec::PidAndSleep(marker) => format!(
+                "#!/bin/sh\necho \"$$\" > \"{}\"\nsleep 30\n",
+                marker.display()
+            ),
+            TestPluginSpec::Crash => "#!/bin/sh\nexit 1\n".to_owned(),
+        };
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static GEN: AtomicUsize = AtomicUsize::new(1);
+        let generation = GEN.fetch_add(1, Ordering::Relaxed);
+        let payload = match spec {
+            TestPluginSpec::EnvAndSleep => "env_sleep||".to_owned(),
+            TestPluginSpec::VersionAndSleep(marker) => {
+                format!("ver_sleep|{}|", marker.display())
+            }
+            TestPluginSpec::TextAndSleep { marker, text } => {
+                format!("text_sleep|{}|{text}", marker.display())
+            }
+            TestPluginSpec::PidTagAndSleep { marker, tag } => {
+                format!("pid_tag_sleep|{}|{tag}", marker.display())
+            }
+            TestPluginSpec::PidAndSleep(marker) => {
+                format!("pid_sleep|{}|", marker.display())
+            }
+            TestPluginSpec::Crash => "crash||".to_owned(),
+        };
+        let pad = "x".repeat(generation);
+        let trailer = format!(
+            "{}{payload}|gen={generation}|{pad}",
+            std::str::from_utf8(PROBE_SPEC_MARKER).unwrap()
+        );
+
+        let exe = plugin_dir.join("plugin.exe");
+        let tmp = plugin_dir.join(format!("plugin.exe.tmp.{generation}"));
+        std::fs::copy(std::env::current_exe().unwrap(), &tmp).unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+        f.write_all(trailer.as_bytes()).unwrap();
+        drop(f);
+
+        if exe.exists() {
+            let old = plugin_dir.join(format!("plugin.exe.old.{generation}"));
+            std::fs::rename(&exe, &old).unwrap();
+        }
+        std::fs::rename(&tmp, &exe).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn supervisor_probe_entrypoint() {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let Some(_plugin_id) = std::env::var_os("CORVID_PLUGIN_ID") else {
+        return;
+    };
+
+    let exe_path = std::env::current_exe().expect("current_exe");
+    let mut file = std::fs::File::open(&exe_path).expect("open current_exe");
+    let len = file.metadata().expect("exe metadata").len();
+    let tail_len = len.min(8192);
+    file.seek(SeekFrom::Start(len - tail_len))
+        .expect("seek tail");
+    let mut tail = Vec::with_capacity(tail_len as usize);
+    file.read_to_end(&mut tail).expect("read tail");
+
+    let pos = tail
+        .windows(PROBE_SPEC_MARKER.len())
+        .rposition(|w| w == PROBE_SPEC_MARKER)
+        .expect("probe spec marker in trailer");
+    let raw_spec = std::str::from_utf8(&tail[pos + PROBE_SPEC_MARKER.len()..]).expect("utf8 spec");
+    let mut parts = raw_spec.split('|');
+    let kind = parts.next().expect("spec kind");
+    let marker = parts.next().expect("spec marker");
+    let extra = parts.next().expect("spec extra");
+
+    match kind {
+        "crash" => std::process::exit(1),
+        "env_sleep" => {
+            let id = std::env::var("CORVID_PLUGIN_ID").unwrap_or_default();
+            let ver = std::env::var("CORVID_PLUGIN_VERSION").unwrap_or_default();
+            let ext = std::env::var("CORVID_EXTENSION_RUNTIME_DIR").unwrap_or_default();
+            let hub = std::env::var("CORVID_HUB_RUNTIME_DIR").unwrap_or_default();
+            let data_dir = PathBuf::from(std::env::var_os("CORVID_PLUGIN_DATA_DIR").unwrap());
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(
+                data_dir.join("env.txt"),
+                format!("{id}|{ver}|{ext}|{hub}\n"),
+            )
+            .unwrap();
+        }
+        "ver_sleep" => {
+            let ver = std::env::var("CORVID_PLUGIN_VERSION").unwrap_or_default();
+            let path = Path::new(marker);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, format!("{ver}\n")).unwrap();
+        }
+        "text_sleep" => {
+            let path = Path::new(marker);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, format!("{extra}\n")).unwrap();
+        }
+        "pid_tag_sleep" => {
+            let path = Path::new(marker);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, format!("{}|{extra}\n", std::process::id())).unwrap();
+        }
+        "pid_sleep" => {
+            let path = Path::new(marker);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, format!("{}\n", std::process::id())).unwrap();
+        }
+        other => panic!("unknown probe spec kind: {other}"),
+    }
+
+    std::thread::sleep(Duration::from_secs(30));
+}
 
 fn assert_no_errors(errs: Vec<(String, anyhow::Error)>, context: &str) {
     if !errs.is_empty() {
@@ -52,33 +240,30 @@ fn spawns_plugin_with_env_vars_and_shuts_down() {
         .join("plugin-data")
         .join("community.dummy")
         .join("env.txt");
-    let script = plugin_dir.join("run.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$CORVID_PLUGIN_ID\" \"$CORVID_PLUGIN_VERSION\" \"$CORVID_EXTENSION_RUNTIME_DIR\" \"$CORVID_HUB_RUNTIME_DIR\" > \"$CORVID_PLUGIN_DATA_DIR/env.txt\"\nsleep 30\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_plugin_entrypoint(&plugin_dir, &TestPluginSpec::EnvAndSleep);
 
+    let entrypoint = entrypoint_json_snippet();
     std::fs::write(
         plugin_dir.join("plugin.json"),
-        r#"{
-            "schema_version": 1,
-            "id": "community.dummy",
-            "name": "Dummy",
-            "version": "0.2.0",
-            "publisher": "community",
-            "trust": "user",
-            "kind": ["background-service"],
-            "min_corvid_version": "0.13.0",
-            "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.terminals"]
-        }"#,
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "community.dummy",
+                "name": "Dummy",
+                "version": "0.2.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.13.0",
+                {entrypoint},
+                "permissions": ["read.terminals"]
+            }}"#
+        ),
     )
     .unwrap();
 
     let registry =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let ext_dir = dir.path().join("ext");
     let mut supervisor = PluginSupervisor::default();
     let errs = supervisor.spawn_background_services(&registry, &ext_dir);
@@ -109,33 +294,30 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
         .join("plugin-data")
         .join("community.dummy")
         .join("ver.txt");
-    let script = plugin_dir.join("run.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$CORVID_PLUGIN_VERSION\" > \"{}\"\nsleep 30\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_plugin_entrypoint(
+        &plugin_dir,
+        &TestPluginSpec::VersionAndSleep(marker.clone()),
+    );
 
-    let manifest_v1 = r#"{
-        "schema_version": 1,
-        "id": "community.dummy",
-        "name": "Dummy",
-        "version": "0.1.0",
-        "publisher": "community",
-        "trust": "user",
-        "kind": ["background-service"],
-        "min_corvid_version": "0.14.0",
-        "entrypoint": { "unix": "run.sh" },
-        "permissions": ["read.terminals"]
-    }"#;
-    std::fs::write(plugin_dir.join("plugin.json"), manifest_v1).unwrap();
+    let entrypoint = entrypoint_json_snippet();
+    let manifest_v1 = format!(
+        r#"{{
+            "schema_version": 1,
+            "id": "community.dummy",
+            "name": "Dummy",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.14.0",
+            {entrypoint},
+            "permissions": ["read.terminals"]
+        }}"#
+    );
+    std::fs::write(plugin_dir.join("plugin.json"), &manifest_v1).unwrap();
 
     let reg_v1 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let mut supervisor = PluginSupervisor::default();
     assert_no_errors(
         supervisor.reconcile_with_grace(
@@ -155,7 +337,7 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
     )
     .unwrap();
     let reg_v2 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     assert_no_errors(
         supervisor.reconcile_with_grace(
             &reg_v2,
@@ -177,6 +359,7 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
 #[test]
 fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
     let dir = tempfile::tempdir().unwrap();
+    let entrypoint = entrypoint_json_snippet();
     let make_plugin = |folder: &str, id: &str, scope_json: &str| -> PathBuf {
         let pdir = dir.path().join("plugins").join(folder);
         std::fs::create_dir_all(&pdir).unwrap();
@@ -185,15 +368,13 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
             .join("plugin-data")
             .join(id)
             .join(format!("{folder}.ran.txt"));
-        let script = pdir.join("run.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\necho ok > \"{}\"\nsleep 30\n", marker.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        install_plugin_entrypoint(
+            &pdir,
+            &TestPluginSpec::TextAndSleep {
+                marker: marker.clone(),
+                text: "ok".to_owned(),
+            },
+        );
         std::fs::write(
             pdir.join("plugin.json"),
             format!(
@@ -207,7 +388,7 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
                     "kind": ["background-service"],
                     "scope": {scope_json},
                     "min_corvid_version": "0.14.0",
-                    "entrypoint": {{ "unix": "run.sh" }},
+                    {entrypoint},
                     "permissions": ["read.terminals"]
                 }}"#
             ),
@@ -220,7 +401,7 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
     let local_marker = make_plugin("local-svc", "community.local", r#"["local"]"#);
 
     let reg =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let mut supervisor = PluginSupervisor::with_scope(PluginScope::Remote);
     assert_no_errors(
         supervisor.spawn_background_services(&reg, &dir.path().join("ext")),
@@ -248,38 +429,36 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
         .join("plugin-data")
         .join("community.dummy")
         .join("marker.txt");
-    let script = plugin_dir.join("run.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s|build-1\\n' \"$$\" > \"{}\"\nsleep 30\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    install_plugin_entrypoint(
+        &plugin_dir,
+        &TestPluginSpec::PidTagAndSleep {
+            marker: marker.clone(),
+            tag: "build-1".to_owned(),
+        },
+    );
 
+    let entrypoint = entrypoint_json_snippet();
     std::fs::write(
         plugin_dir.join("plugin.json"),
-        r#"{
-            "schema_version": 1,
-            "id": "community.dummy",
-            "name": "Dummy",
-            "version": "0.1.0",
-            "publisher": "community",
-            "trust": "user",
-            "kind": ["background-service"],
-            "min_corvid_version": "0.14.0",
-            "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.terminals"]
-        }"#,
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "community.dummy",
+                "name": "Dummy",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                {entrypoint},
+                "permissions": ["read.terminals"]
+            }}"#
+        ),
     )
     .unwrap();
 
     let reg_v1 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let mut supervisor = PluginSupervisor::default();
     assert_no_errors(
         supervisor.reconcile_with_grace(
@@ -298,20 +477,16 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
     });
 
     // Replace the entrypoint in-place at the exact same path and manifest version.
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s|build-2\\n' \"$$\" > \"{}\"\nsleep 30\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    install_plugin_entrypoint(
+        &plugin_dir,
+        &TestPluginSpec::PidTagAndSleep {
+            marker: marker.clone(),
+            tag: "build-2".to_owned(),
+        },
+    );
 
     let reg_v2 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     assert_no_errors(
         supervisor.reconcile_with_grace(
             &reg_v2,
@@ -342,31 +517,30 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
         .join("plugin-data")
         .join("community.crashy")
         .join("marker.txt");
-    let script = plugin_dir.join("run.sh");
-    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    install_plugin_entrypoint(&plugin_dir, &TestPluginSpec::Crash);
 
+    let entrypoint = entrypoint_json_snippet();
     std::fs::write(
         plugin_dir.join("plugin.json"),
-        r#"{
-            "schema_version": 1,
-            "id": "community.crashy",
-            "name": "Crashy",
-            "version": "0.1.0",
-            "publisher": "community",
-            "trust": "user",
-            "kind": ["background-service"],
-            "min_corvid_version": "0.14.0",
-            "entrypoint": { "unix": "run.sh" },
-            "permissions": ["read.terminals"]
-        }"#,
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "community.crashy",
+                "name": "Crashy",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                {entrypoint},
+                "permissions": ["read.terminals"]
+            }}"#
+        ),
     )
     .unwrap();
 
     let reg =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let mut supervisor = PluginSupervisor::default();
     supervisor = supervisor.with_crash_backoff(Duration::ZERO);
 
@@ -390,20 +564,16 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
     );
 
     // Replace the crashing script with a healthy one at the same path/version.
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho healthy > \"{}\"\nsleep 30\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    install_plugin_entrypoint(
+        &plugin_dir,
+        &TestPluginSpec::TextAndSleep {
+            marker: marker.clone(),
+            text: "healthy".to_owned(),
+        },
+    );
 
     let reg_fixed =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     assert_no_errors(
         supervisor.reconcile_with_grace(
             &reg_fixed,
@@ -434,19 +604,9 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
         .join("plugin-data")
         .join("community.perms")
         .join("pid.txt");
-    let script = plugin_dir.join("run.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho \"$$\" > \"{}\"\nsleep 30\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    install_plugin_entrypoint(&plugin_dir, &TestPluginSpec::PidAndSleep(marker.clone()));
 
+    let entrypoint = entrypoint_json_snippet();
     let manifest_with_perms = |perms_json: &str| {
         format!(
             r#"{{
@@ -458,7 +618,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
                 "trust": "user",
                 "kind": ["background-service"],
                 "min_corvid_version": "0.14.0",
-                "entrypoint": {{ "unix": "run.sh" }},
+                {entrypoint},
                 "permissions": {perms_json}
             }}"#
         )
@@ -470,7 +630,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     .unwrap();
 
     let reg_1 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     let mut supervisor = PluginSupervisor::default();
     assert_no_errors(
         supervisor.reconcile_with_grace(
@@ -497,7 +657,7 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     )
     .unwrap();
     let reg_2 =
-        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
     assert_no_errors(
         supervisor.reconcile_with_grace(
             &reg_2,
@@ -524,22 +684,18 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
     let dir = tempfile::tempdir().unwrap();
     let plugins_dir = dir.path().join("plugins");
     let order_log = dir.path().join("plugin-data");
+    let entrypoint = entrypoint_json_snippet();
 
     let make_plugin = |folder: &str, id: &str, extra_json: &str| {
         let pdir = plugins_dir.join(folder);
         std::fs::create_dir_all(&pdir).unwrap();
-        let script = pdir.join("run.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"{id}\" > \"{}/{id}/started.txt\"\nsleep 30\n",
-                order_log.display()
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        install_plugin_entrypoint(
+            &pdir,
+            &TestPluginSpec::TextAndSleep {
+                marker: order_log.join(id).join("started.txt"),
+                text: id.to_owned(),
+            },
+        );
         std::fs::write(
             pdir.join("plugin.json"),
             format!(
@@ -552,7 +708,7 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
                     "trust": "user",
                     "kind": ["background-service"],
                     "min_corvid_version": "0.15.0",
-                    "entrypoint": {{ "unix": "run.sh" }},
+                    {entrypoint},
                     {extra_json}
                 }}"#
             ),
@@ -572,10 +728,7 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         r#""provides": ["ai.agents.v1"], "permissions": ["service.provide"]"#,
     );
 
-    let reg_both = ExtensionRegistry::from_discovered(discover_in_dirs(
-        &[],
-        std::slice::from_ref(&plugins_dir),
-    ));
+    let reg_both = ExtensionRegistry::from_discovered(discover_test_plugins(&plugins_dir));
     let mut supervisor = PluginSupervisor::default();
     let errs = supervisor.reconcile_with_grace(
         &reg_both,
@@ -595,10 +748,18 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         (p.trim() == "corvid.z-provider" && c.trim() == "corvid.a-consumer").then_some(())
     });
 
-    // Disable provider -> consumer is stopped and blocked once without spamming on repeat reconcile.
+    // Disable/remove provider -> consumer is stopped and blocked once without spamming on repeat reconcile.
+    #[cfg(not(windows))]
     let reg_disabled = ExtensionRegistry::from_discovered_with_disabled(
-        discover_in_dirs(&[], std::slice::from_ref(&plugins_dir)),
-        BTreeSet::from(["corvid.z-provider".to_owned()]),
+        discover_test_plugins(&plugins_dir),
+        std::collections::BTreeSet::from(["corvid.z-provider".to_owned()]),
+    );
+    #[cfg(windows)]
+    let reg_disabled = ExtensionRegistry::from_discovered(
+        discover_test_plugins(&plugins_dir)
+            .into_iter()
+            .filter(|p| p.manifest.id != "corvid.z-provider")
+            .collect(),
     );
     let errs_once = supervisor.reconcile_with_grace(
         &reg_disabled,
@@ -630,4 +791,46 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
     assert!(supervisor.is_running("corvid.z-provider"));
     assert!(supervisor.is_running("corvid.a-consumer"));
     supervisor.shutdown_all();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_refuses_untrusted_user_plugin_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("untrusted");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    install_plugin_entrypoint(&plugin_dir, &TestPluginSpec::EnvAndSleep);
+
+    let entrypoint = entrypoint_json_snippet();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "community.untrusted",
+                "name": "Untrusted",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "min_corvid_version": "0.14.0",
+                {entrypoint},
+                "permissions": ["read.terminals"]
+            }}"#
+        ),
+    )
+    .unwrap();
+
+    let registry =
+        ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
+    let mut supervisor = PluginSupervisor::default();
+    let errs = supervisor.spawn_background_services(&registry, &dir.path().join("ext"));
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].0, "community.untrusted");
+    let msg = format!("{:#}", errs[0].1);
+    assert!(
+        msg.contains("AppContainer") || msg.contains("untrusted"),
+        "expected FailClosed error, got: {msg}"
+    );
+    assert!(!supervisor.is_running("community.untrusted"));
 }
