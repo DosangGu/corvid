@@ -16,6 +16,14 @@ fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {
     )
 }
 
+#[test]
+fn resize_does_not_block_navigation_or_drop_pane_split_and_close() -> Result<()> {
+    isolated_fixture(
+        "terminal::session::tests::restore::resize_does_not_block_navigation_or_drop_pane_split_and_close",
+        run_resize_navigation_fixture,
+    )
+}
+
 // Run the backend in a subprocess so environment overrides never affect other tests.
 fn isolated_fixture(test: &str, run: impl AsyncFnOnce(&Path) -> Result<()>) -> Result<()> {
     if let Some(root) = std::env::var_os("CORVID_DESKTOP_RESTORE_FIXTURE") {
@@ -456,5 +464,86 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
     drop(windows);
     let restored = registry.restore()?;
     ensure!(restored.len() == 1 && restored[0].id == remaining_id);
+    Ok(())
+}
+
+async fn run_resize_navigation_fixture(root: &Path) -> Result<()> {
+    with_daemon(root, async |runtime| {
+        verify_resize_and_queued_changes(runtime, &root.join("desktop")).await
+    })
+    .await
+}
+
+async fn verify_resize_and_queued_changes(runtime: &Path, state: &Path) -> Result<()> {
+    let attached = AttachedSession::start(state)?;
+    let initial = wait_view(&attached.session, |ui| ui.inventory_ready)
+        .await?
+        .selected
+        .unwrap();
+
+    attached.session.create(Target::SplitAxis(
+        corvid_protocol::wire::SplitAxis::Vertical as i32,
+    ));
+    let second = wait_view(&attached.session, |ui| {
+        ui.selected
+            .as_ref()
+            .is_some_and(|view| view.pane_id != initial.pane_id)
+    })
+    .await?
+    .selected
+    .unwrap();
+
+    // Pure viewport resize must not mark `ui.changing = true`.
+    let mut ui_changes = attached.session.changes();
+    let resized_grid = Grid::new(20, 70);
+    attached.session.resize(&second.pane_id, resized_grid);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            ensure!(
+                !attached.session.ui().changing,
+                "viewport resize unexpectedly set ui.changing = true"
+            );
+            if let Some(screen) = attached.session.screen_snapshot(&second.pane_id)
+                && screen.size() == (resized_grid.rows, resized_grid.cols)
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            corvid_async::select! {
+                _ = ui_changes.changed() => {}
+                _ = corvid_async::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .context("waiting for non-blocking resize")??;
+
+    // Select issued immediately alongside a new resize must not be dropped.
+    attached.session.resize(&second.pane_id, Grid::new(22, 74));
+    attached.session.select(initial.clone(), false);
+    wait_view(&attached.session, |ui| {
+        ui.selected.as_ref().is_some_and(|view| view == &initial)
+    })
+    .await?;
+
+    // Close with expected_view_revision issued immediately alongside a resize must
+    // restamp the revision if queued behind ResizeViewport and commit cleanly.
+    attached.session.resize(&initial.pane_id, Grid::new(24, 80));
+    attached.session.close(CloseView {
+        expected_view_revision: Some(attached.session.view_revision()),
+        workspace_id: initial.workspace_id.clone(),
+        tab_id: Some(initial.tab_id.clone()),
+        pane_id: Some(initial.pane_id.clone()),
+    });
+    wait_view(&attached.session, |ui| {
+        ui.selected.as_ref().is_some_and(|view| view == &second)
+    })
+    .await?;
+    ensure!(
+        attached.session.ui().connected && !attached.session.ui().changing,
+        "expected session connected and settled after queued close"
+    );
+
+    attached.detach().await?;
+    wait_for_client_release(runtime).await?;
     Ok(())
 }

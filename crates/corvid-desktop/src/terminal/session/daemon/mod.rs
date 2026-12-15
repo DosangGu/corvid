@@ -45,6 +45,7 @@ use inventory_watch::InventoryWatch;
 const INPUT_CHUNK: usize = 8192;
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_TAB_REORDERS: usize = 32;
+const MAX_PENDING_RESIZE_INPUT: usize = 16;
 const VIEW_CHANGE_RENDER_WAIT: Duration = Duration::from_millis(50);
 
 pub(super) struct DaemonDriver {
@@ -185,6 +186,9 @@ struct Client<'a> {
     applied: Option<(u64, u64)>,
     sequence: u64,
     pending: Option<Pending>,
+    queued_change: Option<QueuedChange>,
+    pending_resize_input: VecDeque<(Vec<u8>, bool)>,
+    pending_resize_input_bytes: usize,
     pending_tab_reorders: VecDeque<(String, Instant)>,
     view_change: Option<ViewChange>,
     deferred_view_publish: Option<DeferredViewPublish>,
@@ -206,6 +210,11 @@ struct Pending {
     id: String,
     deadline: Instant,
     kind: Operation,
+}
+
+struct QueuedChange {
+    action: Action,
+    pre_resize_revision: u64,
 }
 
 struct DeferredViewPublish {
@@ -285,6 +294,9 @@ pub(super) async fn run(
         applied: None,
         sequence: 0,
         pending: None,
+        queued_change: None,
+        pending_resize_input: VecDeque::new(),
+        pending_resize_input_bytes: 0,
         pending_tab_reorders: VecDeque::new(),
         view_change: None,
         deferred_view_publish: None,
@@ -318,11 +330,19 @@ pub(super) async fn run(
             close = &mut *closing => break close.unwrap_or(false),
             _ = deferred_sleep => {
                 client.flush_deferred_view_publish();
+                let size = *sizes.borrow();
+                client.maybe_resize(size).await?;
             }
             frame = client.link.receive() => {
                 if let Some(message) = client.receive(frame?).await? {
                     return Ok(message);
                 }
+                let size = *sizes.borrow();
+                client.maybe_resize(size).await?;
+            }
+            Ok(()) = sizes.changed() => {
+                let size = *sizes.borrow_and_update();
+                client.maybe_resize(size).await?;
             }
             action = actions.recv() => match action {
                 Some(Action::UpgradeDaemon) => {
@@ -394,7 +414,10 @@ pub(super) async fn run(
             }
             _ = &mut inventory.finished => bail!("workspace synchronization stopped"),
         }
-        if client.pending.is_none() && client.deferred_view_publish.is_none() {
+        if client.pending.is_none()
+            && client.deferred_view_publish.is_none()
+            && client.queued_change.is_none()
+        {
             client.view_change = None;
         }
     };
@@ -459,11 +482,53 @@ impl Client<'_> {
         }
     }
 
+    fn has_user_view_change(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !matches!(pending.kind, Operation::Resize { .. }))
+            || self.queued_change.is_some()
+    }
+
+    fn is_resize_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.kind, Operation::Resize { .. }))
+    }
+
+    fn clear_pending_resize_input(&mut self) {
+        self.pending_resize_input.clear();
+        self.pending_resize_input_bytes = 0;
+    }
+
+    fn push_pending_resize_input(&mut self, bytes: Vec<u8>, paste: bool) {
+        if self.pending_resize_input.len() >= MAX_PENDING_RESIZE_INPUT
+            || self.pending_resize_input_bytes.saturating_add(bytes.len())
+                > corvid_core::MAX_PASTE_BYTES
+        {
+            return;
+        }
+        self.pending_resize_input_bytes += bytes.len();
+        self.pending_resize_input.push_back((bytes, paste));
+    }
+
+    async fn flush_pending_resize_input(&mut self) -> Result<()> {
+        if self.pending.is_some() || self.deferred_view_publish.is_some() || self.applied.is_none()
+        {
+            return Ok(());
+        }
+        while let Some((bytes, paste)) = self.pending_resize_input.pop_front() {
+            self.pending_resize_input_bytes =
+                self.pending_resize_input_bytes.saturating_sub(bytes.len());
+            self.input(bytes, paste).await?;
+        }
+        Ok(())
+    }
+
     fn publish_view(&mut self) {
         self.record_view();
         let selected = self.selected.clone();
         let terminal_id = self.route.terminal_id.clone();
-        let changing = self.pending.is_some();
+        let changing = self.has_user_view_change();
         let release = (!changing).then(|| self.view_change.take()).flatten();
         let revision = self.route.view_revision;
         let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
@@ -482,15 +547,21 @@ impl Client<'_> {
         });
     }
 
-    fn flush_deferred_view_publish(&mut self) {
+    fn finish_deferred_view_publish(&mut self, clear_select_input: bool) {
         let Some(deferred) = self.deferred_view_publish.take() else {
             return;
         };
-        self.shared.clear_pending_select_input();
+        if clear_select_input {
+            self.shared.clear_pending_select_input();
+        }
         self.publish_view();
         if deferred.finish_deck_focus {
             self.finish_deck_focus(true);
         }
+    }
+
+    fn flush_deferred_view_publish(&mut self) {
+        self.finish_deferred_view_publish(true);
     }
 
     async fn flush_pending_select_input(&mut self) -> Result<()> {
@@ -516,7 +587,7 @@ impl Client<'_> {
         let selected = self.selected.clone();
         let pane_id = selected.pane_id.clone();
         let terminal_id = self.route.terminal_id.clone();
-        let changing = self.pending.is_some();
+        let changing = self.has_user_view_change();
         let release = (!changing).then(|| self.view_change.take()).flatten();
         let revision = self.route.view_revision;
         let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
@@ -564,7 +635,15 @@ impl Client<'_> {
         }
         if let Some(pending) = &self.pending {
             ensure!(now < pending.deadline, "daemon view change timed out");
-        } else if self.deferred_view_publish.is_none()
+        } else {
+            self.maybe_resize((view_epoch, revision, grid)).await?;
+        }
+        Ok(())
+    }
+
+    async fn maybe_resize(&mut self, (view_epoch, revision, grid): (u64, u64, Grid)) -> Result<()> {
+        if self.pending.is_none()
+            && self.deferred_view_publish.is_none()
             && self.matches_view(view_epoch, revision)
             && !self.grid.matches_viewport(grid, self.cell_size_supported)
         {
@@ -584,10 +663,21 @@ impl Client<'_> {
                 view_epoch,
                 reservation,
             } => {
-                if self.pending.is_some()
-                    || self.deferred_view_publish.is_some()
-                    || view_epoch != self.shared.snapshot().view_epoch
-                {
+                if view_epoch != self.shared.snapshot().view_epoch {
+                    return Ok(());
+                }
+                if self.pending.is_none() && self.deferred_view_publish.is_some() {
+                    self.finish_deferred_view_publish(false);
+                }
+                if self.is_resize_pending() && self.queued_change.is_none() {
+                    self.view_change = Some(reservation);
+                    self.queued_change = Some(QueuedChange {
+                        action: *action,
+                        pre_resize_revision: self.route.view_revision,
+                    });
+                    return Ok(());
+                }
+                if self.pending.is_some() {
                     return Ok(());
                 }
                 self.view_change = Some(reservation);
@@ -595,6 +685,39 @@ impl Client<'_> {
             }
             action => action,
         };
+        self.dispatch_action(action).await
+    }
+
+    async fn drain_queued_change(&mut self, pre_resize_revision: u64) -> Result<()> {
+        let Some(mut queued) = self.queued_change.take() else {
+            return Ok(());
+        };
+        if queued.pre_resize_revision == pre_resize_revision
+            && restamp_queued_change_revision(
+                &mut queued.action,
+                queued.pre_resize_revision,
+                self.route.view_revision,
+            )
+        {
+            if matches!(
+                queued.action,
+                Action::Select(..)
+                    | Action::Create(..)
+                    | Action::Close(_)
+                    | Action::RestartTerminal(_)
+            ) {
+                self.clear_pending_resize_input();
+            }
+            self.dispatch_action(queued.action).await?;
+        } else {
+            self.shared.clear_pending_select_input();
+            self.shared
+                .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+        }
+        Ok(())
+    }
+
+    async fn dispatch_action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Change { .. } => unreachable!("view change already unwrapped"),
             Action::FocusAgent(request) => self.focus_from_deck(request).await?,
@@ -644,10 +767,22 @@ impl Client<'_> {
                 bytes,
                 paste,
             } if self.pending.is_none()
+                && self.deferred_view_publish.is_none()
                 && self.applied.is_some()
                 && self.matches_view(view_epoch, revision) =>
             {
                 self.input(bytes, paste).await?;
+            }
+            Action::Input {
+                view_epoch,
+                revision,
+                bytes,
+                paste,
+            } if self.is_resize_pending()
+                && self.queued_change.is_none()
+                && self.matches_view(view_epoch, revision) =>
+            {
+                self.push_pending_resize_input(bytes, paste);
             }
             Action::Input { .. } => {}
             Action::UpdateTerminalColors(colors) => {
@@ -860,11 +995,6 @@ impl Client<'_> {
             connection_generation: self.route.connection_generation,
             viewport: Some(grid.wire()),
         });
-        let Some(reservation) = self.shared.reserve_view_change() else {
-            return Ok(());
-        };
-        self.view_change = Some(reservation);
-        self.shared.ui_changed.send_replace(());
         self.request(
             body,
             Operation::Resize {
@@ -1021,6 +1151,14 @@ impl Client<'_> {
                                 == Some(route.view_revision)),
                     "invalid daemon view update"
                 );
+                let pending_kind = self
+                    .pending
+                    .as_ref()
+                    .filter(|pending| {
+                        id.as_deref() == Some(&pending.id)
+                            || (id.is_none() && matches!(pending.kind, Operation::Resize { .. }))
+                    })
+                    .map(|pending| matches!(pending.kind, Operation::Resize { .. }));
                 let pending_resize_cell_size = self.pending.as_ref().and_then(|pending| {
                     (id.as_deref() == Some(&pending.id)
                         || (id.is_none() && matches!(pending.kind, Operation::Resize { .. })))
@@ -1032,10 +1170,9 @@ impl Client<'_> {
                     })
                     .flatten()
                 });
-                let pending = self.pending.as_ref().is_some_and(|pending| {
-                    id.as_deref() == Some(&pending.id)
-                        || (id.is_none() && matches!(pending.kind, Operation::Resize { .. }))
-                });
+                let pending = pending_kind.is_some();
+                let was_resize = pending_kind == Some(true);
+                let prev_revision = self.route.view_revision;
                 if pending {
                     self.pending = None;
                 }
@@ -1057,18 +1194,35 @@ impl Client<'_> {
                             .take()
                             .is_some_and(|deferred| deferred.finish_deck_focus);
                     if switched_pane {
+                        self.clear_pending_resize_input();
+                        if self.queued_change.take().is_some() {
+                            self.shared.clear_pending_select_input();
+                        }
                         self.deferred_view_publish = Some(DeferredViewPublish {
                             deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
                             finish_deck_focus,
                         });
                     } else {
                         self.publish_view();
-                        if finish_deck_focus {
+                        if finish_deck_focus && !self.has_user_view_change() {
                             self.finish_deck_focus(true);
+                        }
+                        if was_resize {
+                            self.drain_queued_change(prev_revision).await?;
                         }
                     }
                 } else if pending {
-                    if let Some(deferred) = &mut self.deferred_view_publish {
+                    if was_resize {
+                        self.drain_queued_change(prev_revision).await?;
+                        if self.pending.is_none() {
+                            self.shared
+                                .update_ui_releasing(self.view_change.take(), |ui| {
+                                    ui.changing = false;
+                                });
+                            self.finish_deck_focus(true);
+                            self.flush_pending_resize_input().await?;
+                        }
+                    } else if let Some(deferred) = &mut self.deferred_view_publish {
                         deferred.finish_deck_focus = true;
                     } else {
                         self.shared
@@ -1104,6 +1258,8 @@ impl Client<'_> {
                     self.flush_deferred_view_publish();
                 }
                 if matched {
+                    self.clear_pending_resize_input();
+                    self.queued_change = None;
                     self.shared.clear_pending_select_input();
                 }
                 let release = matched.then(|| self.view_change.take()).flatten();
@@ -1299,6 +1455,92 @@ impl Client<'_> {
             }))
             .await?;
         self.flush_pending_select_input().await?;
+        self.flush_pending_resize_input().await?;
         Ok(())
+    }
+}
+
+fn restamp_queued_change_revision(
+    action: &mut Action,
+    pre_resize_revision: u64,
+    next_revision: u64,
+) -> bool {
+    match action {
+        Action::Close(target) => restamp_expected_revision(
+            &mut target.expected_view_revision,
+            pre_resize_revision,
+            next_revision,
+        ),
+        Action::Rename(target) => restamp_expected_revision(
+            &mut target.expected_view_revision,
+            pre_resize_revision,
+            next_revision,
+        ),
+        Action::DisconnectOthers(revision) => {
+            if *revision != pre_resize_revision {
+                return false;
+            }
+            *revision = next_revision;
+            true
+        }
+        Action::Select(..) | Action::Create(..) | Action::RestartTerminal(_) => true,
+        _ => false,
+    }
+}
+
+fn restamp_expected_revision(
+    expected: &mut Option<u64>,
+    pre_resize_revision: u64,
+    next_revision: u64,
+) -> bool {
+    match expected {
+        Some(rev) if *rev == pre_resize_revision => {
+            *rev = next_revision;
+            true
+        }
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_protocol::wire::{CloseView, RenameView};
+
+    #[test]
+    fn restamp_queued_change_updates_matching_revisions_and_rejects_stale_ones() {
+        let mut close = Action::Close(CloseView {
+            expected_view_revision: Some(5),
+            ..Default::default()
+        });
+        assert!(restamp_queued_change_revision(&mut close, 5, 6));
+        match close {
+            Action::Close(target) => assert_eq!(target.expected_view_revision, Some(6)),
+            _ => panic!("expected Close"),
+        }
+
+        let mut rename = Action::Rename(RenameView {
+            expected_view_revision: Some(5),
+            name: "Renamed".into(),
+        });
+        assert!(restamp_queued_change_revision(&mut rename, 5, 6));
+        match rename {
+            Action::Rename(target) => assert_eq!(target.expected_view_revision, Some(6)),
+            _ => panic!("expected Rename"),
+        }
+
+        let mut disconnect = Action::DisconnectOthers(5);
+        assert!(restamp_queued_change_revision(&mut disconnect, 5, 6));
+        assert!(matches!(disconnect, Action::DisconnectOthers(6)));
+
+        let mut select = Action::Select(ViewSelection::default(), false);
+        assert!(restamp_queued_change_revision(&mut select, 5, 6));
+
+        let mut stale_close = Action::Close(CloseView {
+            expected_view_revision: Some(4),
+            ..Default::default()
+        });
+        assert!(!restamp_queued_change_revision(&mut stale_close, 5, 6));
     }
 }

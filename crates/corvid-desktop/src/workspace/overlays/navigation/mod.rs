@@ -177,11 +177,7 @@ impl WorkspaceView {
     pub(in crate::workspace) fn navigation_target(
         &self,
     ) -> Option<(ViewSelection, Arc<Inventory>)> {
-        let ui = self.session.as_ref()?.ui();
-        if !ui.can_write() || ui.changing {
-            return None;
-        }
-        Some((ui.selected?, ui.inventory?))
+        navigation_target_from_ui(self.session.as_ref()?.ui())
     }
 
     pub(in crate::workspace) fn pane_highlight(&self, id: &str) -> bool {
@@ -362,4 +358,90 @@ pub(in crate::workspace) fn collect_panes(tab: &TabState) -> Vec<PaneEntry> {
     let mut panes = Vec::new();
     visit(tab, 0, &mut panes);
     panes
+}
+
+/// Opening and stepping through leader/overlay navigation is a read-only local UI
+/// projection; do not block it on `ui.changing` or background viewport resizes
+/// after consuming the leader prefix.
+fn navigation_target_from_ui(ui: Ui) -> Option<(ViewSelection, Arc<Inventory>)> {
+    if !ui.can_write() {
+        return None;
+    }
+    Some((ui.selected?, ui.inventory?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_protocol::wire::WorkspaceState;
+
+    fn sample_ui() -> Ui {
+        let selection = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t1".into(),
+            pane_id: "p1".into(),
+        };
+        Ui {
+            restore_supported: false,
+            recovery_supported: false,
+            restore_results: Vec::new(),
+            restore_unavailable: false,
+            create_view_launch_supported: false,
+            host_id: None,
+            epoch: None,
+            endpoint: None,
+            terminal_id: None,
+            selected: Some(selection),
+            inventory: Some(Arc::new(Inventory {
+                workspaces: vec![WorkspaceState {
+                    workspace_id: "w1".into(),
+                    label: "Local".into(),
+                    tabs: Vec::new(),
+                }],
+                terminals: Vec::new(),
+                clients: Vec::new(),
+                attention: Vec::new(),
+                hub_snapshot: None,
+            })),
+            inventory_ready: true,
+            message: String::new(),
+            connected: true,
+            changing: false,
+            restart_supported: false,
+            session_clients_supported: false,
+            closed_view: false,
+            reconnecting: false,
+            ssh_offline: false,
+            reconnect_target: None,
+            inventory_offline: false,
+            remote_host: None,
+            daemon_upgrade_available: None,
+            direct_mode: false,
+        }
+    }
+
+    #[test]
+    fn navigation_target_stays_available_while_view_change_is_in_flight() {
+        let mut ui = sample_ui();
+        ui.changing = true;
+
+        let target = navigation_target_from_ui(ui);
+        assert!(target.is_some());
+        assert_eq!(target.unwrap().0.pane_id, "p1");
+    }
+
+    #[test]
+    fn navigation_target_requires_writable_connected_session_with_selection() {
+        let mut disconnected = sample_ui();
+        disconnected.connected = false;
+        assert!(navigation_target_from_ui(disconnected).is_none());
+
+        let mut no_selection = sample_ui();
+        no_selection.selected = None;
+        assert!(navigation_target_from_ui(no_selection).is_none());
+
+        let mut no_inventory = sample_ui();
+        no_inventory.inventory = None;
+        assert!(navigation_target_from_ui(no_inventory).is_none());
+    }
 }
