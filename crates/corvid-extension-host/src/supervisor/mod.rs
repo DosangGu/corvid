@@ -587,7 +587,13 @@ mod tests {
             &HashSet::new(),
             Duration::ZERO,
         );
-        assert!(errs.is_empty());
+        assert!(
+            errs.is_empty(),
+            "unexpected reconcile errors: {:?}",
+            errs.iter()
+                .map(|(id, err)| format!("{id}: {err:#}"))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             supervisor.spawn_history,
             vec![

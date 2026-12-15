@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "plugin-runtime"))]
 
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -10,6 +10,36 @@ use corvid_extension_host::discovery::discover_in_dirs;
 use corvid_extension_host::host::ExtensionRegistry;
 use corvid_extension_host::manifest::PluginScope;
 use corvid_extension_host::supervisor::PluginSupervisor;
+
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn assert_no_errors(errs: Vec<(String, anyhow::Error)>, context: &str) {
+    if !errs.is_empty() {
+        let details: Vec<String> = errs
+            .into_iter()
+            .map(|(id, err)| format!("{id}: {err:#}"))
+            .collect();
+        panic!(
+            "{context}: unexpected plugin errors: {}",
+            details.join("; ")
+        );
+    }
+}
+
+fn wait_until<T>(timeout: Duration, description: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {description}"
+        );
+        std::thread::sleep(TEST_POLL_INTERVAL);
+    }
+}
 
 #[test]
 fn spawns_plugin_with_env_vars_and_shuts_down() {
@@ -52,16 +82,14 @@ fn spawns_plugin_with_env_vars_and_shuts_down() {
     let ext_dir = dir.path().join("ext");
     let mut supervisor = PluginSupervisor::default();
     let errs = supervisor.spawn_background_services(&registry, &ext_dir);
-    assert!(errs.is_empty());
+    assert_no_errors(errs, "spawns_plugin_with_env_vars_and_shuts_down");
     assert!(supervisor.is_running("community.dummy"));
 
-    for _ in 0..40 {
-        if marker.is_file() && std::fs::metadata(&marker).unwrap().len() > 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let recorded = std::fs::read_to_string(&marker).unwrap();
+    let recorded = wait_until(TEST_WAIT_TIMEOUT, "env marker file", || {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
     assert_eq!(
         recorded.trim(),
         format!("community.dummy|0.2.0|{}|", ext_dir.display())
@@ -109,15 +137,14 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
     let reg_v1 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     let mut supervisor = PluginSupervisor::default();
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_v1,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_v1,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_version_changes v1",
     );
     assert!(supervisor.is_running("community.dummy"));
 
@@ -129,23 +156,21 @@ fn reconcile_restarts_running_plugin_when_version_changes() {
     .unwrap();
     let reg_v2 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_v2,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_v2,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_version_changes v2",
     );
-    for _ in 0..40 {
-        if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "0.2.0") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "0.2.0");
+    let version = wait_until(TEST_WAIT_TIMEOUT, "version 0.2.0 marker", || {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .filter(|s| s.trim() == "0.2.0")
+    });
+    assert_eq!(version.trim(), "0.2.0");
     supervisor.shutdown_all();
 }
 
@@ -197,20 +222,17 @@ fn with_scope_spawns_matching_scope_and_ignores_other_scope() {
     let reg =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     let mut supervisor = PluginSupervisor::with_scope(PluginScope::Remote);
-    assert!(
-        supervisor
-            .spawn_background_services(&reg, &dir.path().join("ext"))
-            .is_empty()
+    assert_no_errors(
+        supervisor.spawn_background_services(&reg, &dir.path().join("ext")),
+        "with_scope_spawns_matching_scope_and_ignores_other_scope",
     );
     assert!(supervisor.is_running("community.remote"));
     assert!(!supervisor.is_running("community.local"));
-    for _ in 0..40 {
-        if remote_marker.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert!(remote_marker.exists());
+    wait_until(TEST_WAIT_TIMEOUT, "remote scope marker", || {
+        std::fs::read_to_string(&remote_marker)
+            .ok()
+            .filter(|s| s.trim() == "ok")
+    });
     assert!(!local_marker.exists());
     supervisor.shutdown_all();
 }
@@ -259,29 +281,21 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
     let reg_v1 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     let mut supervisor = PluginSupervisor::default();
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_v1,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_v1,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_binary_changes_in_place v1",
     );
 
-    let mut first_pid = None;
-    for _ in 0..40 {
-        if let Ok(content) = std::fs::read_to_string(&marker)
-            && let Some((pid_str, tag)) = content.trim().split_once('|')
-            && tag == "build-1"
-        {
-            first_pid = pid_str.parse::<u32>().ok();
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let first_pid = first_pid.expect("initial build should write marker");
+    let first_pid = wait_until(TEST_WAIT_TIMEOUT, "initial build-1 marker", || {
+        let content = std::fs::read_to_string(&marker).ok()?;
+        let (pid_str, tag) = content.trim().split_once('|')?;
+        (tag == "build-1").then(|| pid_str.parse::<u32>().ok())?
+    });
 
     // Replace the entrypoint in-place at the exact same path and manifest version.
     std::fs::write(
@@ -298,29 +312,21 @@ fn reconcile_restarts_running_plugin_when_binary_changes_in_place() {
 
     let reg_v2 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_v2,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_v2,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_binary_changes_in_place v2",
     );
 
-    let mut second_pid = None;
-    for _ in 0..40 {
-        if let Ok(content) = std::fs::read_to_string(&marker)
-            && let Some((pid_str, tag)) = content.trim().split_once('|')
-            && tag == "build-2"
-        {
-            second_pid = pid_str.parse::<u32>().ok();
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let second_pid = second_pid.expect("reconcile should restart with new build");
+    let second_pid = wait_until(TEST_WAIT_TIMEOUT, "restarted build-2 marker", || {
+        let content = std::fs::read_to_string(&marker).ok()?;
+        let (pid_str, tag) = content.trim().split_once('|')?;
+        (tag == "build-2").then(|| pid_str.parse::<u32>().ok())?
+    });
     assert_ne!(second_pid, first_pid);
     supervisor.shutdown_all();
 }
@@ -364,20 +370,23 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
     let mut supervisor = PluginSupervisor::default();
     supervisor = supervisor.with_crash_backoff(Duration::ZERO);
 
-    let mut paused_errors = 0;
-    for _ in 0..12 {
+    let mut paused_errors = 0usize;
+    let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
         let errs = supervisor.spawn_background_services(&reg, &dir.path().join("ext"));
         paused_errors += errs.len();
+        if paused_errors >= 1 {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
         paused_errors, 1,
         "paused plugin should report its pause error once instead of spamming"
     );
-    assert!(
-        supervisor
-            .spawn_background_services(&reg, &dir.path().join("ext"))
-            .is_empty()
+    assert_no_errors(
+        supervisor.spawn_background_services(&reg, &dir.path().join("ext")),
+        "paused plugin repeat spawn_background_services",
     );
 
     // Replace the crashing script with a healthy one at the same path/version.
@@ -395,24 +404,22 @@ fn reconcile_resets_paused_crash_state_when_binary_changes() {
 
     let reg_fixed =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_fixed,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_fixed,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_resets_paused_crash_state_when_binary_changes",
     );
     assert!(supervisor.is_running("community.crashy"));
-    for _ in 0..40 {
-        if marker.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "healthy");
+    let healthy = wait_until(TEST_WAIT_TIMEOUT, "healthy marker", || {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .filter(|s| s.trim() == "healthy")
+    });
+    assert_eq!(healthy.trim(), "healthy");
     supervisor.shutdown_all();
 }
 
@@ -465,30 +472,23 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     let reg_1 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
     let mut supervisor = PluginSupervisor::default();
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_1,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_1,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_permissions_change reg_1",
     );
 
-    let mut first_pid = None;
-    for _ in 0..40 {
-        if let Ok(pid) = std::fs::read_to_string(&marker)
-            .unwrap_or_default()
+    let first_pid = wait_until(TEST_WAIT_TIMEOUT, "initial plugin pid", || {
+        std::fs::read_to_string(&marker)
+            .ok()?
             .trim()
             .parse::<u32>()
-        {
-            first_pid = Some(pid);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let first_pid = first_pid.expect("initial plugin should write pid");
+            .ok()
+    });
 
     let _ = std::fs::remove_file(&marker);
     std::fs::write(
@@ -498,30 +498,23 @@ fn reconcile_restarts_running_plugin_when_permissions_change() {
     .unwrap();
     let reg_2 =
         ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().join("plugins")]));
-    assert!(
-        supervisor
-            .reconcile_with_grace(
-                &reg_2,
-                &dir.path().join("ext"),
-                &HashSet::new(),
-                Duration::ZERO,
-            )
-            .is_empty()
+    assert_no_errors(
+        supervisor.reconcile_with_grace(
+            &reg_2,
+            &dir.path().join("ext"),
+            &HashSet::new(),
+            Duration::ZERO,
+        ),
+        "reconcile_restarts_running_plugin_when_permissions_change reg_2",
     );
 
-    let mut second_pid = None;
-    for _ in 0..40 {
-        if let Ok(pid) = std::fs::read_to_string(&marker)
-            .unwrap_or_default()
+    let second_pid = wait_until(TEST_WAIT_TIMEOUT, "restarted plugin pid", || {
+        std::fs::read_to_string(&marker)
+            .ok()?
             .trim()
             .parse::<u32>()
-        {
-            second_pid = Some(pid);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let second_pid = second_pid.expect("reconcile should restart after permission change");
+            .ok()
+    });
     assert_ne!(second_pid, first_pid);
     supervisor.shutdown_all();
 }
@@ -590,26 +583,17 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         &HashSet::new(),
         Duration::ZERO,
     );
-    assert!(errs.is_empty());
+    assert_no_errors(errs, "supervisor_orders_providers_before_consumers initial");
     assert!(supervisor.is_running("corvid.z-provider"));
     assert!(supervisor.is_running("corvid.a-consumer"));
 
     let provider_started = order_log.join("corvid.z-provider").join("started.txt");
     let consumer_started = order_log.join("corvid.a-consumer").join("started.txt");
-    for _ in 0..40 {
-        if provider_started.exists() && consumer_started.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        std::fs::read_to_string(&provider_started).unwrap().trim(),
-        "corvid.z-provider"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&consumer_started).unwrap().trim(),
-        "corvid.a-consumer"
-    );
+    wait_until(TEST_WAIT_TIMEOUT, "provider and consumer markers", || {
+        let p = std::fs::read_to_string(&provider_started).ok()?;
+        let c = std::fs::read_to_string(&consumer_started).ok()?;
+        (p.trim() == "corvid.z-provider" && c.trim() == "corvid.a-consumer").then_some(())
+    });
 
     // Disable provider -> consumer is stopped and blocked once without spamming on repeat reconcile.
     let reg_disabled = ExtensionRegistry::from_discovered_with_disabled(
@@ -633,7 +617,7 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         &HashSet::new(),
         Duration::ZERO,
     );
-    assert!(errs_repeat.is_empty());
+    assert_no_errors(errs_repeat, "disabled consumer repeat reconcile");
 
     // Re-enable provider -> both start again.
     let errs_re_enabled = supervisor.reconcile_with_grace(
@@ -642,7 +626,7 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
         &HashSet::new(),
         Duration::ZERO,
     );
-    assert!(errs_re_enabled.is_empty());
+    assert_no_errors(errs_re_enabled, "re-enabled provider and consumer");
     assert!(supervisor.is_running("corvid.z-provider"));
     assert!(supervisor.is_running("corvid.a-consumer"));
     supervisor.shutdown_all();

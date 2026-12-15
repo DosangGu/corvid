@@ -180,7 +180,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
+        let child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())?;
         return Ok(SandboxedChild {
             child,
             status: SandboxStatus {
@@ -208,8 +208,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         });
     }
 
-    let child = cmd
-        .spawn()
+    let child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())
         .with_context(|| format!("spawning sandboxed plugin '{}'", policy.plugin_id))?;
 
     Ok(SandboxedChild {
