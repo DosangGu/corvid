@@ -316,3 +316,151 @@ fn escape_xml(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::platform::notifications::ActivationTarget;
+
+    #[test]
+    fn escape_xml_escapes_all_five_xml_entities() {
+        assert_eq!(escape_xml("plain"), "plain");
+        assert_eq!(
+            escape_xml(r#"<tag attr="a&b">'c'</tag>"#),
+            "&lt;tag attr=&quot;a&amp;b&quot;&gt;&apos;c&apos;&lt;/tag&gt;"
+        );
+        assert_eq!(escape_xml("한글 & emoji 🐦"), "한글 &amp; emoji 🐦");
+    }
+
+    #[test]
+    fn toast_tag_is_deterministic_16_char_lowercase_hex_and_distinct() {
+        let a = NotificationId("terminal-1:attention-1".into());
+        let b = NotificationId("terminal-1:attention-2".into());
+        let long = NotificationId("x".repeat(256));
+
+        let tag_a = toast_tag(&a);
+        let tag_a2 = toast_tag(&a);
+        let tag_b = toast_tag(&b);
+        let tag_long = toast_tag(&long);
+
+        assert_eq!(tag_a, tag_a2);
+        assert_ne!(tag_a, tag_b);
+        for tag in [&tag_a, &tag_b, &tag_long] {
+            assert_eq!(tag.len(), 16);
+            assert!(tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+    }
+
+    #[test]
+    fn toast_xml_loads_into_winrt_xml_document_and_sets_tag_and_group() {
+        std::thread::spawn(|| -> windows::core::Result<()> {
+            let _apartment = Apartment::new()?;
+            for sound in [false, true] {
+                let id = NotificationId(format!("winrt-xml-{sound}"));
+                let tag = toast_tag(&id);
+                let audio = if sound {
+                    ""
+                } else {
+                    "<audio silent=\"true\"/>"
+                };
+                let xml = format!(
+                    "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
+                    escape_xml("Build & <Test> \"Done\""),
+                    escape_xml("Agent 'corvid' finished > 1 step"),
+                );
+                let document = XmlDocument::new()?;
+                document.LoadXml(&HSTRING::from(xml))?;
+                let toast = ToastNotification::CreateToastNotification(&document)?;
+                toast.SetTag(&HSTRING::from(tag.as_str()))?;
+                toast.SetGroup(&HSTRING::from("desktop-attention"))?;
+                assert_eq!(toast.Tag()?.to_string(), tag);
+                assert_eq!(toast.Group()?.to_string(), "desktop-attention");
+            }
+            Ok(())
+        })
+        .join()
+        .expect("WinRT XML test thread panicked")
+        .expect("WinRT XML/ToastNotification check failed");
+    }
+
+    #[test]
+    fn windows_backend_queue_full_disconnected_and_unavailable_errors() {
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let callbacks = BackendCallbacks::new(event_tx);
+        let (tx, rx) = mpsc::sync_channel::<Command>(1);
+        let backend = WindowsBackend {
+            tx,
+            callbacks: callbacks.clone(),
+            worker: None,
+        };
+        let req = |name: &str| NotificationRequest {
+            id: NotificationId(name.into()),
+            title: "Title".into(),
+            body: "Body".into(),
+            sound: false,
+            group: "desktop-attention",
+            target: ActivationTarget::OpenSettings,
+        };
+
+        callbacks.set_capabilities(unavailable());
+        assert_eq!(
+            backend.send(req("unavail")),
+            Err(NotificationError::Unavailable)
+        );
+        assert_eq!(
+            backend.dismiss(&NotificationId("unavail".into())),
+            Err(NotificationError::Unavailable)
+        );
+
+        callbacks.set_capabilities(NotificationCapabilities {
+            delivery: Availability::Ready,
+            activation: Availability::Ready,
+            dismissal: Availability::Ready,
+            sound: Availability::Ready,
+        });
+        assert_eq!(backend.send(req("first")), Ok(()));
+        assert_eq!(
+            backend.send(req("second")),
+            Err(NotificationError::QueueFull)
+        );
+        assert_eq!(
+            backend.dismiss(&NotificationId("first".into())),
+            Err(NotificationError::QueueFull)
+        );
+
+        drop(rx);
+        assert_eq!(
+            backend.send(req("after-drop")),
+            Err(NotificationError::Disconnected)
+        );
+        assert_eq!(
+            backend.dismiss(&NotificationId("after-drop".into())),
+            Err(NotificationError::Disconnected)
+        );
+        assert_eq!(backend.dismiss_all(), Ok(()));
+    }
+
+    #[test]
+    fn windows_backend_starts_transitions_out_of_starting_and_shuts_down_cleanly() {
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let callbacks = BackendCallbacks::new(event_tx);
+        let backend = start(callbacks.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.capabilities().delivery == Availability::Starting {
+            assert!(
+                Instant::now() < deadline,
+                "Windows notification backend stayed in Starting"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(
+            backend.capabilities().delivery,
+            Availability::Ready | Availability::Unavailable
+        ));
+        assert_eq!(backend.dismiss_all(), Ok(()));
+        drop(backend);
+        assert_eq!(callbacks.current_capabilities(), unavailable());
+    }
+}

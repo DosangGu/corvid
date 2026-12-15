@@ -15,6 +15,10 @@ name = "macos_text"
 harness = false
 
 [[test]]
+name = "windows_text"
+harness = false
+
+[[test]]
 name = "desktop_symbols"
 harness = false
 
