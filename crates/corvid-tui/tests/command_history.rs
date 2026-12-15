@@ -343,10 +343,28 @@ async fn next_history(
 }
 
 #[cfg(unix)]
+const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
+#[cfg(unix)]
+const END_SYNC: &[u8] = b"\x1b[?2026l";
+
+#[cfg(unix)]
+fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
+    let max = buf.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max).rev() {
+        if buf.ends_with(&needle[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+#[cfg(unix)]
 struct PtyHandle {
     master: File,
     screen: vt100::Parser,
     raw_output: Vec<u8>,
+    pending: Vec<u8>,
+    in_sync: bool,
 }
 
 #[cfg(unix)]
@@ -360,12 +378,50 @@ impl PtyHandle {
                 0,
             ),
             raw_output: Vec::new(),
+            pending: Vec::new(),
+            in_sync: false,
         }
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.master.write_all(bytes)?;
         Ok(())
+    }
+
+    fn process_pending(&mut self) {
+        loop {
+            if self.in_sync {
+                if let Some(end) = self
+                    .pending
+                    .windows(END_SYNC.len())
+                    .position(|w| w == END_SYNC)
+                {
+                    self.screen.process(&self.pending[..end]);
+                    self.pending.drain(..end + END_SYNC.len());
+                    self.in_sync = false;
+                } else {
+                    break;
+                }
+            } else if let Some(start) = self
+                .pending
+                .windows(BEGIN_SYNC.len())
+                .position(|w| w == BEGIN_SYNC)
+            {
+                if start > 0 {
+                    self.screen.process(&self.pending[..start]);
+                }
+                self.pending.drain(..start + BEGIN_SYNC.len());
+                self.in_sync = true;
+            } else {
+                let keep = trailing_prefix_len(&self.pending, BEGIN_SYNC);
+                let flush = self.pending.len() - keep;
+                if flush > 0 {
+                    self.screen.process(&self.pending[..flush]);
+                    self.pending.drain(..flush);
+                }
+                break;
+            }
+        }
     }
 
     fn poll_once(&mut self) -> Result<()> {
@@ -375,7 +431,8 @@ impl PtyHandle {
                 Ok(0) => bail!("TUI PTY closed unexpectedly"),
                 Ok(count) => {
                     self.raw_output.extend_from_slice(&buffer[..count]);
-                    self.screen.process(&buffer[..count]);
+                    self.pending.extend_from_slice(&buffer[..count]);
+                    self.process_pending();
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error).context("reading TUI PTY"),
