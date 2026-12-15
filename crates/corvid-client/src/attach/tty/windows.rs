@@ -348,4 +348,95 @@ mod tests {
             "\u{fffd}\x1b\u{fffd}".as_bytes(),
         );
     }
+
+    #[test]
+    fn console_input_mouse_emits_sgr_with_window_offset_dedups_and_filters_flags() {
+        use windows_sys::Win32::System::Console::{COORD, SMALL_RECT};
+
+        let mut input = ConsoleInput::default();
+        let info = CONSOLE_SCREEN_BUFFER_INFO {
+            srWindow: SMALL_RECT {
+                Left: 5,
+                Top: 10,
+                Right: 84,
+                Bottom: 33,
+            },
+            ..Default::default()
+        };
+
+        // Left press at (7, 13) -> cell (3, 4).
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 7, Y: 13 },
+                dwButtonState: FROM_LEFT_1ST_BUTTON_PRESSED,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+        // Duplicate left press -> ignored.
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 7, Y: 13 },
+                dwButtonState: FROM_LEFT_1ST_BUTTON_PRESSED,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+        // Non-zero dwEventFlags -> ignored.
+        for flag in [1, 4] {
+            input.mouse(
+                MOUSE_EVENT_RECORD {
+                    dwMousePosition: COORD { X: 8, Y: 13 },
+                    dwButtonState: 0,
+                    dwControlKeyState: 0,
+                    dwEventFlags: flag,
+                },
+                info,
+            );
+        }
+        // Out-of-bounds position (x == 0) -> ignored, though left_down updates.
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 4, Y: 10 },
+                dwButtonState: 0,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+        // Re-press and release at (9, 14) -> cell (5, 5).
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 9, Y: 14 },
+                dwButtonState: FROM_LEFT_1ST_BUTTON_PRESSED,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 9, Y: 14 },
+                dwButtonState: 0,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+        // Duplicate release -> ignored.
+        input.mouse(
+            MOUSE_EVENT_RECORD {
+                dwMousePosition: COORD { X: 9, Y: 14 },
+                dwButtonState: 0,
+                dwControlKeyState: 0,
+                dwEventFlags: 0,
+            },
+            info,
+        );
+
+        let bytes: Vec<u8> = input.pending.into_iter().collect();
+        assert_eq!(bytes, b"\x1b[<0;3;4M\x1b[<0;5;5M\x1b[<0;5;5m");
+    }
 }

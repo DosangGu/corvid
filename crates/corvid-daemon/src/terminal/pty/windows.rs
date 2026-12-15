@@ -315,3 +315,137 @@ fn input_thread(mut writer: impl Write + Send + 'static) -> io::Result<InputPipe
         })?;
     Ok((input, completion))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_shell_filters_shell_names_and_arguments() {
+        assert!(interactive_shell(&CommandBuilder::new("cmd.exe")));
+        let mut cmd_dq = CommandBuilder::new("cmd");
+        cmd_dq.args(["/D", "/q"]);
+        assert!(interactive_shell(&cmd_dq));
+
+        let mut cmd_c = CommandBuilder::new("cmd.exe");
+        cmd_c.args(["/C", "echo", "hi"]);
+        assert!(!interactive_shell(&cmd_c));
+
+        let mut ps_ok = CommandBuilder::new("powershell.exe");
+        ps_ok.args(["-NoLogo", "-NoProfile", "-NoExit", "-Login", "-Interactive"]);
+        assert!(interactive_shell(&ps_ok));
+
+        let mut pwsh_bad = CommandBuilder::new("pwsh.exe");
+        pwsh_bad.args(["-NoLogo", "-Command", "hi"]);
+        assert!(!interactive_shell(&pwsh_bad));
+
+        assert!(!interactive_shell(&CommandBuilder::new("ping.exe")));
+        assert!(!interactive_shell(&CommandBuilder::new_default_prog()));
+    }
+
+    fn write_all_pty(pty: &mut TerminalPty, payload: &[u8]) {
+        let mut offset = 0;
+        let write_deadline = Instant::now() + Duration::from_secs(3);
+        while offset < payload.len() && Instant::now() < write_deadline {
+            match pty.write(&payload[offset..]) {
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if let Ok(Some(n)) = pty.complete_write() {
+                        offset += n;
+                    }
+                }
+                Err(e) => panic!("write error: {e}"),
+            }
+        }
+        let _ = pty.complete_write();
+    }
+
+    fn answer_conpty_queries(pty: &mut TerminalPty, buf: &mut Vec<u8>) {
+        if buf.windows(4).any(|w| w == b"\x1b[6n") {
+            write_all_pty(pty, b"\x1b[1;1R");
+            buf.clear();
+        } else if buf.windows(3).any(|w| w == b"\x1b[c") || buf.windows(4).any(|w| w == b"\x1b[0c")
+        {
+            write_all_pty(pty, b"\x1b[?61;4c");
+            buf.clear();
+        }
+    }
+
+    #[test]
+    fn terminal_pty_foreground_shell_transitions_and_exit_drain_retains_final_output() {
+        let viewport = Viewport::new(80, 24).unwrap();
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/D"]);
+        let mut pty = TerminalPty::spawn(cmd, viewport).expect("spawn interactive cmd");
+        assert!(pty.interactive_shell);
+
+        let mut buf = [0u8; 4096];
+        let mut seen = Vec::new();
+        let mut query_buf = Vec::new();
+        let fg_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < fg_deadline
+            && (!pty.foreground_shell(false) || !seen.windows(1).any(|w| w == b">"))
+        {
+            match pty.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    seen.extend_from_slice(&buf[..n]);
+                    query_buf.extend_from_slice(&buf[..n]);
+                    answer_conpty_queries(&mut pty, &mut query_buf);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read error: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pty.foreground_shell(false));
+
+        write_all_pty(&mut pty, b"ping -n 30 127.0.0.1 >nul\r\n");
+        let child_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < child_deadline && pty.foreground_shell(false) {
+            if let Ok(n @ 1..) = pty.read(&mut buf) {
+                query_buf.extend_from_slice(&buf[..n]);
+                answer_conpty_queries(&mut pty, &mut query_buf);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pty.foreground_shell(false));
+        pty.stop();
+
+        let mut drain_cmd = CommandBuilder::new("cmd.exe");
+        drain_cmd.args(["/D", "/C", "echo", "FINAL_DRAIN_MARKER_909"]);
+        let mut drain_pty = TerminalPty::spawn(drain_cmd, viewport).expect("spawn echo cmd");
+        let mut output = Vec::new();
+        let mut drain_query_buf = Vec::new();
+        let mut buf = [0u8; 4096];
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match drain_pty.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    output.extend_from_slice(&buf[..n]);
+                    drain_query_buf.extend_from_slice(&buf[..n]);
+                    answer_conpty_queries(&mut drain_pty, &mut drain_query_buf);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read error: {e}"),
+            }
+            if let Some(status) = drain_pty.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                Instant::now() < drain_deadline,
+                "timed out waiting for exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        assert!(
+            output
+                .windows(b"FINAL_DRAIN_MARKER_909".len())
+                .any(|w| w == b"FINAL_DRAIN_MARKER_909"),
+            "missing final output in {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+}

@@ -373,3 +373,151 @@ pub async fn probe(runtime: &Path, deadline: Instant) -> Result<bool> {
         Err(_) => Ok(false),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
+    };
+
+    use super::*;
+
+    #[compio::test]
+    async fn windows_managed_upgrade_publish_and_rollback_restore_or_remove_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let install = dir.path().join("install");
+        let state = dir.path().join("state");
+        let directory = StateDirectory::create_all(&runtime).unwrap();
+        let installation = StateDirectory::create_all(&install).unwrap();
+        let exe_path = install.join(corvid_update::daemon::EXECUTABLE);
+
+        // Case 1: previous binary exists -> publish overwrites, rollback restores previous bytes.
+        let mut ops_restore = WindowsManagedUpgrade {
+            runtime: &runtime,
+            directory: &directory,
+            installation: &installation,
+            executable: exe_path.clone(),
+            image: b"new-daemon-image".to_vec(),
+            previous: Some(b"old-daemon-image".to_vec()),
+            previous_running: None,
+            state: state.clone(),
+            ssh: false,
+        };
+        ops_restore.publish_staged().await.unwrap();
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"new-daemon-image");
+        ops_restore.rollback().await.unwrap();
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"old-daemon-image");
+
+        // Case 2: previous is None -> rollback removes executable.
+        let mut ops_remove = WindowsManagedUpgrade {
+            runtime: &runtime,
+            directory: &directory,
+            installation: &installation,
+            executable: exe_path.clone(),
+            image: b"staged-only".to_vec(),
+            previous: None,
+            previous_running: None,
+            state: state.clone(),
+            ssh: false,
+        };
+        ops_remove.publish_staged().await.unwrap();
+        assert!(exe_path.is_file());
+        ops_remove.rollback().await.unwrap();
+        assert!(!exe_path.exists());
+
+        // restart_previous is a no-op when target is None.
+        ops_remove.restart_previous(None).await.unwrap();
+
+        // restart_previous reports context when target is Some and previous exe exits immediately.
+        let cmd_exe = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        ops_remove.previous_running = Some(cmd_exe);
+        let target = UpgradeTarget {
+            state_directory: state,
+            host_id: Uuid::new_v4().to_string(),
+            server_epoch: Uuid::new_v4().to_string(),
+        };
+        let err = ops_remove
+            .restart_previous(Some(&target))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("restarting the previous Windows daemon"),
+            "unexpected restart_previous error: {err:#}"
+        );
+    }
+
+    #[compio::test]
+    async fn start_image_before_and_wait_for_daemon_enforce_deadline_and_terminate_unresponsive_process()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let state = dir.path().join("state");
+        StateDirectory::create_all(&runtime).unwrap();
+
+        let cmd_exe = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+        // Past deadline fails before launch.
+        let past = Instant::now() - Duration::from_secs(1);
+        let err = start_image_before(&cmd_exe, &runtime, &state, false, past)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("deadline elapsed"),
+            "unexpected past deadline error: {err}"
+        );
+
+        // Immediate exit fails with exit status context.
+        let err = start_image_before(
+            &cmd_exe,
+            &runtime,
+            &state,
+            false,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exited during startup"),
+            "unexpected immediate exit error: {err}"
+        );
+
+        // Unresponsive running process times out and terminate() kills it cleanly.
+        let child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                0,
+                child.id(),
+            )
+        };
+        assert!(!handle.is_null());
+        drop(child);
+        let proc = DaemonProcess(unsafe { OwnedHandle::from_raw_handle(handle) });
+        let err = wait_for_daemon(&runtime, &proc, Instant::now() + Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("did not answer the control pipe"),
+            "unexpected wait_for_daemon error: {err}"
+        );
+        proc.terminate();
+        assert_eq!(proc.exit_code().unwrap(), Some(1));
+    }
+}

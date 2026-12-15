@@ -1122,4 +1122,170 @@ mod tests {
             );
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bootstrap_scripts_pass_powershell_ast_syntax_check() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let ast_checker = r#"
+$src = [Console]::In.ReadToEnd()
+$tokens = $null
+$errors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {
+    foreach ($e in $errors) { [Console]::Error.WriteLine($e.ToString()) }
+    exit 1
+}
+"#;
+        for (name, script) in [
+            ("WINDOWS_SCRIPT", WINDOWS_SCRIPT),
+            ("WINDOWS_INSTALL", WINDOWS_INSTALL),
+            ("WINDOWS_PROBE", WINDOWS_PROBE),
+        ] {
+            let mut child = Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ast_checker,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{name} failed PowerShell AST syntax check: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bootstrap_semver_selection_path_cli_and_security_rejections() {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        };
+        let cli_dir = root.join("cli-bin");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::write(cli_dir.join("corvid.exe"), []).unwrap();
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let system32 = sys_root.join("System32");
+        let ps_dir = system32.join("WindowsPowerShell/v1.0");
+        let cli_path = std::env::join_paths([&cli_dir, &system32, &ps_dir]).unwrap();
+
+        let invoke = |action: &str, input: &[u8], path_override: Option<&std::ffi::OsStr>| {
+            let action = format!("$base = $env:CORVID_TEST_INSTALL_ROOT\n{action}");
+            let command = windows_setup(&action);
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{command}\""))
+                .env("CORVID_TEST_INSTALL_ROOT", root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(p) = path_override {
+                cmd.env("PATH", p);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. path-cli detection when only corvid.exe is on PATH.
+        let out = invoke(WINDOWS_PROBE, b"", Some(&cli_path));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(response(&out.stdout), b"path-cli");
+
+        // 2. Multi-version SemVerGt selection: 0.13.2 beats 0.13.1-rc.1 and 0.9.0; non-SemVer ignored.
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let archive = windows_archive(b"abc").unwrap();
+        for ver in ["0.9.0", "0.13.1-rc.1", "0.13.2"] {
+            let script = windows_install(ver, 3, digest);
+            let res = invoke(&script, &archive, Some(&cli_path));
+            assert!(
+                res.status.success(),
+                "install {ver} failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+        let store = root.join("Corvid").join("daemon").join("daemon-bin");
+        std::fs::create_dir_all(store.join("not-a-semver")).unwrap();
+        let out = invoke(
+            "[Console]::WriteLine((ManagedDaemon))",
+            b"",
+            Some(&cli_path),
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected_0132 = store.join("0.13.2").join(target).join("corvidd.exe");
+        assert_eq!(
+            String::from_utf8_lossy(response(&out.stdout)),
+            expected_0132.to_string_lossy()
+        );
+
+        // 3. PathDaemon on PATH blocks install with exit 74.
+        let daemon_dir = root.join("daemon-bin-path");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        std::fs::write(daemon_dir.join("corvidd.exe"), []).unwrap();
+        let daemon_path = std::env::join_paths([&daemon_dir, &system32, &ps_dir]).unwrap();
+        let out = invoke(
+            &windows_install("0.14.0", 3, digest),
+            &archive,
+            Some(&daemon_path),
+        );
+        assert_eq!(out.status.code(), Some(74));
+
+        // 4. Unprotected ACL on daemon-bin is rejected with exit 71.
+        let icacls = Command::new("icacls")
+            .arg(&store)
+            .arg("/inheritance:e")
+            .output()
+            .unwrap();
+        assert!(icacls.status.success());
+        let out = invoke(WINDOWS_PROBE, b"", Some(&cli_path));
+        assert_eq!(out.status.code(), Some(71));
+
+        // 5. Directory junction at daemon-bin is rejected with exit 71.
+        let backup = root.join("store-bak");
+        std::fs::rename(&store, &backup).unwrap();
+        let mklink = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&store)
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert!(mklink.status.success());
+        let out = invoke(WINDOWS_PROBE, b"", Some(&cli_path));
+        assert_eq!(out.status.code(), Some(71));
+    }
 }
