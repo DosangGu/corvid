@@ -12,8 +12,9 @@ import sys
 import tempfile
 import time
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPOSITORY / "tests/ui"))
+sys.path.insert(0, str(REPOSITORY / "tests/ui/linux"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deck_focus_fixture import agent_environment, launch_agent
 from x11_harness import managed_process, openbox_session

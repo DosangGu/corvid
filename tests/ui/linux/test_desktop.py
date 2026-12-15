@@ -27,7 +27,6 @@ parser.add_argument("assets", type=Path, nargs="?", help="directory containing t
 parser.add_argument("--build", type=Path, help="directory containing built Desktop and runtime binaries")
 selection = parser.add_mutually_exclusive_group()
 selection.add_argument("--paste-only", action="store_true", help="run the tab and Unicode paste smoke test")
-selection.add_argument("--deck-only", action="store_true", help="run the Agent Deck window smoke test")
 selection.add_argument("--standalone-daemon", action="store_true", help="attach Desktop and TUI to corvidd")
 args = parser.parse_args()
 if (args.assets is None) == (args.build is None):
@@ -105,55 +104,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             raise AssertionError(f"{title} did not open with its app identity and icon:\n{windows}")
 
         window = wait_for_icon("Corvid Desktop")
-
-        def open_deck():
-            # Open Deck after the monitor already synchronized. Only this isolated,
-            # empty deck is captured; terminal windows are excluded from the image.
-            subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
-            for _ in range(40):
-                subprocess.run(["xdotool", "key", "--clearmodifiers", "--delay", "150",
-                                "ctrl+bracketright", "question"], check=True, timeout=10)
-                subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "100", "Agents"],
-                               check=True, timeout=10)
-                time.sleep(0.2)
-                subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=10)
-                for _ in range(10):
-                    windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
-                    if match := re.search(r'(0x[0-9a-f]+) "Corvid Agent Deck"', windows):
-                        deck_window = match[1]
-                        break
-                    time.sleep(0.1)
-                else:
-                    subprocess.run(["xdotool", "key", "--clearmodifiers", "Escape"], check=True, timeout=10)
-                    time.sleep(0.2)
-                    continue
-                break
-            else:
-                raise AssertionError("Agent Deck did not open")
-            if screenshot := os.environ.get("CORVID_AGENT_DECK_SCREENSHOT"):
-                subprocess.run(["xdotool", "windowactivate", "--sync", deck_window], check=True, timeout=10)
-                time.sleep(1)
-                subprocess.run(["scrot", "--overwrite", "--focused", screenshot], check=True, timeout=10)
-
-            if screenshot := os.environ.get("CORVID_AGENT_DECK_SETTINGS_SCREENSHOT"):
-                geometry = subprocess.check_output(
-                    ["xdotool", "getwindowgeometry", "--shell", deck_window], text=True
-                )
-                width = int(re.search(r"^WIDTH=(\d+)$", geometry, re.M)[1])
-                subprocess.run(["xdotool", "windowactivate", "--sync", deck_window,
-                                "mousemove", "--window", deck_window, str(width - 53), "18", "click", "1"],
-                               check=True, timeout=10)
-                time.sleep(0.5)
-                subprocess.run(["xdotool", "mousemove", "--window", deck_window, "95", "60", "click", "1",
-                                "mousemove", "--window", deck_window, "390", "370"],
-                               check=True, timeout=10)
-                time.sleep(0.5)
-                subprocess.run(["scrot", "--overwrite", "--focused", screenshot], check=True, timeout=10)
-
-        if args.deck_only:
-            open_deck()
-            print("PASS deck-window")
-            sys.exit(0)
 
         def writers():
             clients = subprocess.check_output(
@@ -804,8 +754,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             cwd = shlex.quote(str(project.resolve()))
             marker = shlex.quote(str(workspace_marker))
             write_marker(window, workspace_marker, f'test "$(pwd -P)" = {cwd} && printf preserved > {marker}')
-
-        open_deck()
 
         print("PASS Desktop keyboard input, Unicode clipboard paste, tab creation/switching, independent windows, new-window menu, close/quit/relaunch, shell continuity, settings, and X11 icons")
     except Exception:

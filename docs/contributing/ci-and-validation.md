@@ -129,15 +129,16 @@ starts the runner's user manager before invoking that fixture.
 
 ### Desktop and Agent Deck UI
 
-Desktop and Agent Deck UI scenarios and drivers live in
-`tests/ui/linux/`, `tests/ui/macos/`, and `tests/ui/windows/`.
-The platform directories also contain the Linux SSH and the macOS Dock and
-DMG scenarios. Their shared monitor fixture lives in `tests/ui/`.
-The plugin manifest registers the Windows Deck tray integration test from
-`plugins/agent-deck/tests/ui/windows_tray.rs`. The TUI PTY suite lives
-alongside the other integration tests in `crates/corvid-tui/tests/`.
+Core Desktop UI scenarios and drivers live in `tests/ui/linux/`,
+`tests/ui/macos/`, and `tests/ui/windows/`, with shared harness helpers in
+`tests/ui/harness.py` and `tests/ui/scenario.py`. The platform directories also
+contain the Linux SSH and the macOS Dock and DMG scenarios. Agent Deck plugin
+UI tests, drivers, and fixtures live separately under
+`plugins/agent-deck/tests/ui/` (including `linux_deck.rs` and
+`windows_tray.rs`). The TUI PTY suite lives alongside the other integration
+tests in `crates/corvid-tui/tests/`.
 
-Build the executables and run the smoke suite from the checkout. Use `python3`
+Build the executables and run either suite from the checkout. Use `python3`
 where the platform installs Python under that name.
 
 ```sh
@@ -146,6 +147,10 @@ python tests/ui/run.py --list
 python tests/ui/run.py --build target/debug --suite smoke
 python tests/ui/run.py --build target/debug --case desktop-paste
 python tests/ui/run.py --assets target/dist --suite smoke
+
+python plugins/agent-deck/tests/ui/run.py --list
+python plugins/agent-deck/tests/ui/run.py --build target/debug --suite smoke
+python plugins/agent-deck/tests/ui/run.py --assets target/dist --suite smoke
 ```
 
 `--assets` takes a release asset directory containing the Linux Desktop archive,

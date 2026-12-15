@@ -223,23 +223,12 @@ def open_deck_from_desktop(ui, app, window):
 
 
 def run_case(case, root, artifacts, paths, ui, verify_paste):
+    from harness import isolated_env
+
     cli, desktop, _ = paths
     artifacts.mkdir(parents=True, exist_ok=True)
     state = root / "c"
-    local = root / "local"
-    local.mkdir()
-    env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), LOCALAPPDATA=str(local),
-               APPDATA=str(local), CORVID_RUNTIME_DIR=str(root / "r"),
-               CORVID_VIEW_STATE_DIR=str(root / "v"), CORVID_UI_ROOT=str(root))
-    if os.name != "nt":
-        env.update(SHELL="/bin/sh", ENV="/dev/null", LC_ALL="en_US.UTF-8")
-    else:
-        env["COMSPEC"] = "powershell.exe"
-    if case == "deck-focus":
-        from deck_focus_fixture import agent_environment
-        from macos.test_deck_focus import launch_agents, verify_focus
-
-        env = agent_environment(cli, root, env)
+    env = isolated_env(root, include_runtime=True)
     log_path = artifacts / "process.log"
     screenshot = artifacts / "failure.png"
     screenshot.unlink(missing_ok=True)
@@ -250,8 +239,6 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
         window = None
         with ExitStack() as processes:
             try:
-                if case == "deck-focus":
-                    names = launch_agents(cli, env, root, daemon)
                 command = [desktop, "--state-dir", state]
                 app = processes.enter_context(running(command, env, root, log,
                                                       children=(os.name != "nt")))
@@ -276,22 +263,6 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
                         log=log,
                         processes=processes,
                     )
-                elif case == "deck-focus":
-                    deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
-                    if os.name != "nt":
-                        processes.callback(terminate_process_tree, deck_pid)
-                    verify_focus(ui, app, window, deck_pid, root,
-                                 cli=cli, env=env, names=names)
-                    with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
-                        verify_focus(ui, app, window, deck_pid, root,
-                                     cli=cli, env=env, names=names, other=other)
-                elif case == "deck-window":
-                    shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
-                    window = open_deck_from_desktop(ui, app, window)
-                    if os.name != "nt":
-                        processes.callback(terminate_process_tree, int(window[0]))
-                    if os.name == "nt":
-                        assert ui.agent_deck_shortcuts() == shortcuts
             except Exception:
                 if window:
                     try:
@@ -303,18 +274,12 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
 
 
 def run_direct_case(root, artifacts, paths, ui):
+    from harness import isolated_env
+
     _, desktop, _ = paths
     artifacts.mkdir(parents=True, exist_ok=True)
     state = root / "c"
-    local = root / "local"
-    local.mkdir()
-    env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), LOCALAPPDATA=str(local),
-               APPDATA=str(local), CORVID_VIEW_STATE_DIR=str(root / "v"), CORVID_UI_ROOT=str(root))
-    env.pop("CORVID_RUNTIME_DIR", None)
-    if os.name != "nt":
-        env.update(SHELL="/bin/sh", ENV="/dev/null", LC_ALL="en_US.UTF-8")
-    else:
-        env["COMSPEC"] = "powershell.exe"
+    env = isolated_env(root, include_runtime=False)
     log_path = artifacts / "process.log"
     screenshot = artifacts / "failure.png"
     screenshot.unlink(missing_ok=True)

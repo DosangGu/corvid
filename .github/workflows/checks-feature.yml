@@ -136,6 +136,8 @@ jobs:
                           "plugins/agent-deck/",
                           "deploy/macos/relaunch.swift",
                           "deploy/macos_package.py",
+                          "tests/ui/harness.py",
+                          "tests/ui/scenario.py",
                           "tests/ui/linux/test_desktop.py",
                           "tests/ui/macos/macos_dock_fixture.swift",
                           "tests/ui/macos/test_dock_update.py",
