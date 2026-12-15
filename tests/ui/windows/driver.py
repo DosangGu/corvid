@@ -1,6 +1,6 @@
 """Win32 window discovery, foreground keyboard input, and clipboard."""
 from ctypes import POINTER, Structure, Union, WinDLL, WINFUNCTYPE, WinError, byref, create_unicode_buffer, c_wchar_p, memmove, sizeof, wstring_at
-from ctypes import c_size_t
+from ctypes import c_size_t, c_ssize_t
 from ctypes import wintypes as W
 from pathlib import Path
 import subprocess
@@ -41,9 +41,13 @@ user.GetWindowRect.argtypes = [W.HWND, POINTER(RECT)]
 user.SetCursorPos.argtypes = [W.INT, W.INT]
 user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.PostMessageW.restype = W.BOOL
+user.SendMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+user.SendMessageW.restype = c_ssize_t
 user.IsWindowVisible.argtypes = [W.HWND]
 user.IsIconic.argtypes = [W.HWND]
 user.IsIconic.restype = W.BOOL
+user.IsZoomed.argtypes = [W.HWND]
+user.IsZoomed.restype = W.BOOL
 user.ShowWindow.argtypes = [W.HWND, W.INT]
 user.ShowWindow.restype = W.BOOL
 user.GetClientRect.argtypes = [W.HWND, POINTER(RECT)]
@@ -79,6 +83,12 @@ kernel.GlobalSize.argtypes = [W.HANDLE]
 kernel.GlobalSize.restype = c_size_t
 kernel.GlobalFree.argtypes = [W.HANDLE]
 kernel.GlobalFree.restype = W.HANDLE
+kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+kernel.OpenProcess.restype = W.HANDLE
+kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+kernel.WaitForSingleObject.restype = W.DWORD
+kernel.CloseHandle.argtypes = [W.HANDLE]
+kernel.CloseHandle.restype = W.BOOL
 shell.SHGetFolderPathW.argtypes = [W.HWND, W.INT, W.HANDLE, W.DWORD, W.LPWSTR]
 shell.SHGetFolderPathW.restype = W.LONG
 
@@ -111,6 +121,12 @@ KEYS = {
     "return": (0x0D,),
     "clear": (0x1B,),
     "escape": (0x1B,),
+    "bang": (SHIFT, ord("1")),
+    "shift-return": (SHIFT, 0x0D),
+    "ctrl-home": (CONTROL, 0x24),
+    "shift-delete": (SHIFT, 0x2E),
+    "ctrl-shift-x": (CONTROL, SHIFT, ord("X")),
+    "ctrl-v": (CONTROL, ord("V")),
     **{str(d): (ord(str(d)),) for d in range(10)},
 }
 
@@ -179,6 +195,19 @@ def clipboard(text):
             user.CloseClipboard()
     finally:
         user.DestroyWindow(owner)
+
+
+def wait_pid_dead(pid, timeout=10):
+    synchronize = 0x00100000
+    handle = kernel.OpenProcess(synchronize, False, int(pid))
+    if not handle:
+        return
+    try:
+        result = kernel.WaitForSingleObject(handle, int(timeout * 1000))
+        if result != 0:
+            raise AssertionError(f"Process {pid} did not exit within {timeout}s (wait={result})")
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def clipboard_text(text):
@@ -255,8 +284,30 @@ class Desktop:
     def minimize(self, window):
         user.ShowWindow(window, 6)  # SW_MINIMIZE
 
+    def restore(self, window):
+        user.ShowWindow(window, 9)  # SW_RESTORE
+
     def is_iconic(self, window):
         return bool(user.IsIconic(window))
+
+    def is_zoomed(self, window):
+        return bool(user.IsZoomed(window))
+
+    def syscommand(self, window, command):
+        if not user.PostMessageW(window, 0x0112, command, 0):
+            raise WinError()
+
+    def hit_test(self, window, x, y):
+        rect = RECT()
+        if not user.GetWindowRect(window, byref(rect)):
+            raise WinError()
+        sx = rect.left + int(x)
+        sy = rect.top + int(y)
+        lparam = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
+        return user.SendMessageW(window, 0x0084, 0, lparam)
+
+    def clear_clipboard(self):
+        clipboard("")
 
     def dpi_scale(self, window):
         dpi = user.GetDpiForWindow(window)
@@ -287,17 +338,33 @@ class Desktop:
 
     def click(self, window, x, y):
         focus(window)
-        rect = RECT()
-        if not user.GetWindowRect(window, byref(rect)):
+        lparam = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+        for message, wparam in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+            if not user.PostMessageW(window, message, wparam, lparam):
+                raise WinError()
+
+    def drag(self, window, x1, y1, x2, y2, *, steps=10):
+        focus(window)
+        scale = self.dpi_scale(window)
+        sx1, sy1 = round(x1 * scale), round(y1 * scale)
+        sx2, sy2 = round(x2 * scale), round(y2 * scale)
+        start = ((sy1 & 0xFFFF) << 16) | (sx1 & 0xFFFF)
+        end = ((sy2 & 0xFFFF) << 16) | (sx2 & 0xFFFF)
+        if not user.PostMessageW(window, 0x0200, 0, start):
             raise WinError()
-        user.SetCursorPos(rect.left + int(x), rect.top + int(y))
+        if not user.PostMessageW(window, 0x0201, 1, start):
+            raise WinError()
         time.sleep(0.03)
-        events = (Input * 2)(
-            Input(0, InputEvent(mouse=MouseInput(0, 0, 0, 0x0002))),
-            Input(0, InputEvent(mouse=MouseInput(0, 0, 0, 0x0004))),
-        )
-        if user.SendInput(2, events, sizeof(Input)) != 2:
+        for step in range(1, steps + 1):
+            px = round(sx1 + (sx2 - sx1) * step / steps)
+            py = round(sy1 + (sy2 - sy1) * step / steps)
+            pos = ((py & 0xFFFF) << 16) | (px & 0xFFFF)
+            if not user.PostMessageW(window, 0x0200, 1, pos):
+                raise WinError()
+            time.sleep(0.015)
+        if not user.PostMessageW(window, 0x0202, 0, end):
             raise WinError()
+        time.sleep(0.05)
 
     def close_window(self, window):
         if not user.PostMessageW(window, 0x0010, 0, 0):
@@ -308,12 +375,12 @@ class Desktop:
         rect = RECT()
         if not user.GetWindowRect(window, byref(rect)):
             raise WinError()
-        user.SetCursorPos(rect.left + int(x), rect.top + int(y))
-        time.sleep(0.03)
-        wheel_delta = (int(delta_clicks) * 120) & 0xFFFFFFFF
+        sx = rect.left + int(x)
+        sy = rect.top + int(y)
+        wparam = ((int(delta_clicks) * 120) & 0xFFFF) << 16
+        lparam = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
         for _ in range(count):
-            event = Input(0, InputEvent(mouse=MouseInput(0, 0, wheel_delta, 0x0800)))
-            if user.SendInput(1, byref(event), sizeof(Input)) != 1:
+            if not user.PostMessageW(window, 0x020A, wparam, lparam):
                 raise WinError()
             time.sleep(0.03)
 
