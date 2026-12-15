@@ -2,6 +2,10 @@ name: Package Corvid
 
 on:
   workflow_call:
+    inputs:
+      require_wsl:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -157,6 +161,46 @@ jobs:
           $setup = (Get-ChildItem target/dist -Filter '*-setup.exe').FullName
           python deploy/test_native.py --archive $archive --package $setup --iscc $env:INNO_COMPILER
           exit $LASTEXITCODE
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        with:
+          name: wsl-desktop-test-x86_64-pc-windows-msvc
+          path: target/wsl
+      - name: Download Alpine fixture for WSL 2
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $image = 'alpine-minirootfs-3.22.8-x86_64.tar.gz'
+          Invoke-WebRequest "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$image" -OutFile target/wsl/rootfs.tar.gz -MaximumRetryCount 3
+          $expected = '2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5'
+          if ((Get-FileHash -Algorithm SHA256 target/wsl/rootfs.tar.gz).Hash -ne $expected) {
+            throw 'Alpine rootfs checksum mismatch'
+          }
+      - name: Boot a disposable WSL 2 distribution
+        id: wsl-probe
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python deploy/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --probe
+      - name: Retry with a fresh WSL 2 distribution
+        id: wsl-retry
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && steps.wsl-probe.outcome == 'failure' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python deploy/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --probe
+      - name: Record unavailable WSL 2 environment
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && steps.wsl-probe.outcome != 'success' && steps.wsl-retry.outcome != 'success' }}
+        shell: pwsh
+        env:
+          CORVID_REQUIRE_WSL: ${{ inputs.require_wsl }}
+        run: |
+          'WSL 2 did not boot on this runner. Lifecycle qualification was skipped.' >> $env:GITHUB_STEP_SUMMARY
+          if ($env:CORVID_REQUIRE_WSL -eq 'true') { throw 'WSL 2 did not boot' }
+      - name: Verify WSL 2 installation and terminal handoff
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && (steps.wsl-probe.outcome == 'success' || steps.wsl-retry.outcome == 'success') }}
+        timeout-minutes: 10
+        run: python deploy/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --daemon target/runtimes/runtime-x86_64-unknown-linux-musl/corvidd --desktop-test target/wsl/corvid-desktop-test.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:

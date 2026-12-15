@@ -32,8 +32,8 @@ and CI triggers apply predictably.
 2. Start each sub-task in a dedicated task branch and Git worktree based on
    `origin/feature/<name>`, then open a sub-PR targeting `feature/<name>`.
 3. Sub-PRs automatically run lightweight CI (**Checks / Basics** plus matching
-   component, packaging, advisory, and WSL checks). Run relevant local tests
-   and lints before opening.
+   **Checks / Feature** and **Checks / Advisories** checks). Run relevant local
+   tests and lints before opening.
 4. Merge sub-PRs into `feature/<name>` using **squash merge** so each sub-task
    lands as one focused commit on `feature/<name>`.
 5. When incorporating newer `main` changes into `feature/<name>`, use a
@@ -41,8 +41,8 @@ and CI triggers apply predictably.
    sync PR). Never rebase or force-push `feature/<name>`.
 6. When the feature is complete, open a PR from `feature/<name>` to `main`,
    follow **Checks / Basics**, **Checks / Release** (cross-platform builds,
-   runtime/workspace tests, and UI suites), and any matching
-   packaging, advisory, or WSL checks to completion, and merge using a
+   runtime/workspace tests, UI suites, and WSL 2 qualification), and any
+   matching **Checks / Advisories** checks to completion, and merge using a
    **merge commit** so the squashed sub-PR commit history is preserved on
    `main`.
 7. Remove local task worktrees and artifacts once finished; GitHub deletes the
@@ -75,7 +75,7 @@ minor release ships, retire the previous `release/<major>.<minor>` branch.
    the fix needs soak validation on `main` before patching. Bugs that do not
    need an immediate patch release still target `main` directly. Full
    `main`-equivalent PR CI (**Checks / Basics**, **Checks / Release**,
-   and matching packaging, advisory, and WSL checks) runs
+   and matching **Checks / Advisories** checks) runs
    automatically for non-documentation PRs; merge with **squash merge** (or a
    **merge commit**).
 3. Open a release preparation PR targeting `release/<major>.<minor>` (for

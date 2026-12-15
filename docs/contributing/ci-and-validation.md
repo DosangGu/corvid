@@ -4,32 +4,27 @@
 
 **Checks / Basics** runs automatically on PRs targeting `main`, `feature/**`,
 or `release/**` and verifies whitespace, Rust formatting, Python script syntax
-and undefined names (`pyflakes3`), and workspace version consistency.
+and undefined names (`pyflakes3`), workspace version consistency, shared icons,
+package manifests, and installer shell syntax.
 
-PRs targeting `feature/**` run lightweight path-filtered workflows:
-**Checks / Core and daemon**, **Checks / TUI**, **Checks / Desktop**,
-**Checks / Agent Deck**, **Checks / Plugin Platform**, **Checks / Packaging**,
-**Checks / Advisories**, and **Checks / WSL 2**.
+PRs targeting `feature/**` run **Checks / Feature**, which detects changed
+components and runs the matching Linux and native (`macos-latest`,
+`windows-latest`) checks in a unified workflow, alongside **Checks / Advisories**
+when dependency manifests change.
 
 PRs targeting `main` (from any branch, including single-PR tasks and final
 `feature/<name>` → `main` PRs) or `release/**` run full release qualification
 (**Checks / Release**) for all non-documentation changes,
-alongside matching **Checks / Packaging**, **Checks / Advisories**, and
-**Checks / WSL 2** checks. A documentation-only PR to `main` or `release/**`
-runs **Checks / Basics**.
+alongside **Checks / Advisories** when dependency manifests change. A
+documentation-only PR to `main` or `release/**` runs **Checks / Basics**.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
-| **Checks / Core and daemon** (`feature/**` PRs) | Linux Clippy and tests for async, core, wire protocol, daemon, and updater crates. Includes libghostty VT and history fixtures, the Compio-only protocol build, and a dependency graph check for Tokio. |
-| **Checks / TUI** (`feature/**` PRs) | Linux client tests, scripted peer attach, integration tests using one standalone daemon build for IPC, PTY routing and relay, reconnect, workspace and monitor endpoints, plus `crates/corvid-tui/tests/interactive.py --tty-only`. |
-| **Checks / Desktop** (`feature/**` PRs) | Linux Desktop unit tests and scripted IPC tests for inventory, render state, and attach negotiation, plus macOS/Windows native font checks, macOS `control` runtime tests, and Windows `windows_daemon` ConPTY tests. |
-| **Checks / Agent Deck** (`feature/**` PRs) | Linux Agent Deck, Deck core, and AI Agents tests. |
-| **Checks / Plugin Platform** (`feature/**` PRs) | Linux Clippy and tests for Hub, extension host, plugin SDK, and sandbox crates. |
+| **Checks / Basics** (`main`, `feature/**`, `release/**` PRs) | Whitespace, Rust formatting, Python syntax/`pyflakes3`, workspace version consistency, shared icons, manifest and packaging fixtures, and installer shell syntax. |
+| **Checks / Feature** (`feature/**` PRs) | Path-filtered Linux and native checks across Core/daemon (`corvid-async`, `corvid-core`, `corvid-protocol`, `corvid-vt`, `corvid-daemon`, `corvid-update`, Compio-only protocol build, Tokio dependency graph), TUI (`corvid-client`, `corvid-tui` integration and `interactive.py --tty-only`), Desktop (unit/IPC fixtures, `desktop_symbols`, standalone daemon attach, macOS/Windows native font checks, macOS `control`, Windows `windows_daemon` ConPTY), Agent Deck (`corvid-agent-deck-ui`, `corvid-ai-agents`), and Plugin Platform (`corvid-hub`, `corvid-extension-host`, `corvid-plugin-sdk`, `corvid-sandbox`). |
 | **Checks / UI** (manual dispatch) | On-demand Desktop and Agent Deck UI tests (`smoke`, `desktop-lifecycle`, `desktop-direct`, or a selected case) by platform. |
-| **Checks / Packaging** (`main`, `feature/**`, `release/**` PRs) | Shared icons, manifest and packaging fixtures, and installer shell syntax. |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit (`cargo-deny`) when `Cargo.toml`, `Cargo.lock`, or `deny.toml` changes (also runs daily on `main`). |
-| **Checks / WSL 2** (`main`, `feature/**`, `release/**` PRs) | Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test when WSL or endpoint code changes. |
-| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy, cross-platform Desktop UI suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck UI suites, five-target packaged UI smoke tests, macOS DMG/Dock tests, Windows Setup tests, and Cargo source package verification. |
+| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy, cross-platform Desktop UI suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck UI suites, five-target packaged UI smoke tests, macOS DMG/Dock tests, Windows Setup tests, Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test on Windows x64, and Cargo source package verification. |
 
 Workspace manifest, lockfile, and Rust toolchain changes trigger the matching
 workflows for the target branch. Basics runs on every PR to `main`,
@@ -48,9 +43,9 @@ See [GitHub's stack CI documentation](https://docs.github.com/en/pull-requests/h
 If GitHub cancels a `macos-latest` job before assigning a runner, check the
 job annotation for limited Apple Silicon capacity. **Retry macOS runner
 assignment** retries one confirmed pre-assignment cancellation in a first
-attempt of Desktop, UI, release qualification, or release publication from
-this repository. If multiple jobs lost their runner or the retry also loses
-its runner, use the job links to select which work to resume. Once the
+attempt of **Checks / Feature**, **Checks / UI**, **Checks / Release**, or
+**Publish Corvid Release** from this repository. If multiple jobs lost their
+runner or the retry also loses its runner, use the job links to select which work to resume. Once the
 workflow attempt has completed, set `JOB_ID` to the number at the end of the
 job URL and rerun that job. GitHub retains the completed matrix results and
 reruns jobs that depend on the selected job. [GitHub Actions rerun documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
@@ -208,15 +203,14 @@ See [Remaining Device Qualification](../qualification/platforms.md#remaining-dev
 
 ## WSL 2 lifecycle check
 
-`Checks / WSL 2` first boots an isolated Alpine distribution on a Windows
-runner. The probe logs import, boot, and cleanup, and retries once with a
-fresh distribution if the first attempt fails or times out. If both attempts
-fail, the PR workflow records a skipped lifecycle in the summary. Explicit
-qualification runs fail. On a WSL 2 Windows host, the same check can reuse
-a trusted Linux rootfs archive and matching built artifacts.
-
-For a stacked branch, dispatch `checks-wsl.yml` directly to run WSL
-qualification. Manual dispatches require a bootable WSL 2 runner.
+**Checks / Release** (via Windows x64 installer qualification) boots an isolated
+Alpine distribution on the Windows runner, reusing the already-built Linux musl
+`corvidd` daemon and Windows Desktop test executable. The probe logs import,
+boot, and cleanup, and retries once with a fresh distribution if the first
+attempt fails or times out. If both attempts fail, the PR workflow records a
+skipped lifecycle in the summary; manual dispatches of `checks-release.yml`
+with `require_wsl: true` fail instead. On a WSL 2 Windows host, the same check
+can reuse a trusted Linux rootfs archive and matching built artifacts.
 
 ```powershell
 python deploy/test_wsl.py --rootfs rootfs.tar.gz --desktop-test corvid_desktop_test.exe --daemon corvidd

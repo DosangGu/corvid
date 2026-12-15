@@ -254,9 +254,9 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 
 | Change or trigger | Workflow and result |
 | --- | --- |
-| Any PR | **Checks / Basics** validates formatting, whitespace, and workspace version consistency. |
-| PR to `feature/**` changes matching inputs | Matching lightweight workflows run the [component, packaging, advisory, or WSL checks](../contributing/ci-and-validation.md#pull-requests). |
-| Non-documentation PR to `main` or `release/**` | **Checks / Release** builds all five release targets, runs full runtime/workspace/UI/installer qualification, and verifies Cargo source packages (alongside matching packaging, advisory, and WSL checks). |
+| Any PR | **Checks / Basics** validates formatting, whitespace, workspace version consistency, packaging scripts, and installer syntax. |
+| PR to `feature/**` changes matching inputs | **Checks / Feature** runs the [matching component checks](../contributing/ci-and-validation.md#pull-requests), alongside **Checks / Advisories** when dependencies change. |
+| Non-documentation PR to `main` or `release/**` | **Checks / Release** builds all five release targets, runs full runtime/workspace/UI/installer/WSL 2 qualification, and verifies Cargo source packages (alongside matching **Checks / Advisories** checks). |
 | Push to `main` updating lockfile, toolchain, or build configuration | **Checks / Release** warms release caches on `main` (skipped when `deploy/release-notes.md` changes to avoid overlapping with a release tag push). |
 | Manual **Run workflow** on **Checks / Release** | Full release qualification runs for the selected ref. |
 | Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release**, then publishes the GitHub release and Cargo source packages to crates.io. |
@@ -267,7 +267,8 @@ Managed remote installs keep the existing on-disk filename so an older client
 can still find the daemon it installed. The client accepts version banners
 from both executables.
 The native workflow caches Cargo dependencies and build outputs separately for
-Runtime and Desktop on each runner and target. Commits with the same lockfile,
+Linux Runtime and Linux Desktop, and uses a single unified job and cache per
+target on Windows and macOS. Commits with the same lockfile,
 toolchain, and CI build configuration can share the cache.
 
 The version preparation PR runs live daemon, PTY, SSH, Desktop, and native

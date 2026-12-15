@@ -2,7 +2,7 @@ name: Retry macOS runner assignment
 
 on:
   workflow_run:
-    workflows: [Checks / Desktop, Checks / UI, Checks / Release, Publish Corvid Release]
+    workflows: [Checks / Feature, Checks / UI, Checks / Release, Publish Corvid Release]
     types: [completed]
 
 permissions: {}
