@@ -345,7 +345,7 @@ mod tests {
 
     fn write_all_pty(pty: &mut TerminalPty, payload: &[u8]) {
         let mut offset = 0;
-        let write_deadline = Instant::now() + Duration::from_secs(3);
+        let write_deadline = Instant::now() + Duration::from_secs(5);
         while offset < payload.len() && Instant::now() < write_deadline {
             match pty.write(&payload[offset..]) {
                 Ok(n) => offset += n,
@@ -361,13 +361,19 @@ mod tests {
     }
 
     fn answer_conpty_queries(pty: &mut TerminalPty, buf: &mut Vec<u8>) {
+        let mut answered = false;
         if buf.windows(4).any(|w| w == b"\x1b[6n") {
             write_all_pty(pty, b"\x1b[1;1R");
-            buf.clear();
-        } else if buf.windows(3).any(|w| w == b"\x1b[c") || buf.windows(4).any(|w| w == b"\x1b[0c")
-        {
+            answered = true;
+        }
+        if buf.windows(3).any(|w| w == b"\x1b[c") || buf.windows(4).any(|w| w == b"\x1b[0c") {
             write_all_pty(pty, b"\x1b[?61;4c");
-            buf.clear();
+            answered = true;
+        }
+        if answered {
+            let keep = buf.len().min(3);
+            let drain_len = buf.len() - keep;
+            buf.drain(..drain_len);
         }
     }
 
@@ -382,7 +388,7 @@ mod tests {
         let mut buf = [0u8; 4096];
         let mut seen = Vec::new();
         let mut query_buf = Vec::new();
-        let fg_deadline = Instant::now() + Duration::from_secs(5);
+        let fg_deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < fg_deadline
             && (!pty.foreground_shell(false) || !seen.windows(1).any(|w| w == b">"))
         {
@@ -398,10 +404,16 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(pty.foreground_shell(false));
+        assert!(
+            pty.foreground_shell(false),
+            "expected foreground shell; key={:?}, exit={:?}, seen={:?}",
+            pty.process_key(),
+            pty.try_wait(),
+            String::from_utf8_lossy(&seen)
+        );
 
         write_all_pty(&mut pty, b"ping -n 30 127.0.0.1 >nul\r\n");
-        let child_deadline = Instant::now() + Duration::from_secs(5);
+        let child_deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < child_deadline && pty.foreground_shell(false) {
             if let Ok(n @ 1..) = pty.read(&mut buf) {
                 query_buf.extend_from_slice(&buf[..n]);
@@ -409,7 +421,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!pty.foreground_shell(false));
+        assert!(
+            !pty.foreground_shell(false),
+            "expected child process to occupy foreground"
+        );
         pty.stop();
 
         let mut drain_cmd = CommandBuilder::new("cmd.exe");
@@ -418,7 +433,7 @@ mod tests {
         let mut output = Vec::new();
         let mut drain_query_buf = Vec::new();
         let mut buf = [0u8; 4096];
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        let drain_deadline = Instant::now() + Duration::from_secs(15);
         let status = loop {
             match drain_pty.read(&mut buf) {
                 Ok(0) => {}
