@@ -41,7 +41,11 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     ui.submit(window, mark("left-click"))
     deadline = time.monotonic() + 8
     while not (left.is_file() and left.read_text().strip() == str(pid1)):
-        assert time.monotonic() < deadline, "Left pane click did not focus pid1"
+        if time.monotonic() >= deadline:
+            observed = left.read_text().strip() if left.is_file() else None
+            raise AssertionError(
+                f"Left pane click did not focus pid1 (expected={pid1}, observed={observed!r})"
+            )
         time.sleep(0.05)
 
     ui.click(window, w * 3 // 4, h // 2)
@@ -49,7 +53,11 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     ui.submit(window, mark("right-click"))
     deadline = time.monotonic() + 8
     while not (right.is_file() and right.read_text().strip() == str(pid2)):
-        assert time.monotonic() < deadline, "Right pane click did not focus pid2"
+        if time.monotonic() >= deadline:
+            observed = right.read_text().strip() if right.is_file() else None
+            raise AssertionError(
+                f"Right pane click did not focus pid2 (expected={pid2}, observed={observed!r})"
+            )
         time.sleep(0.05)
 
     print("CHECK Direct new tab & tab switch isolation", flush=True)

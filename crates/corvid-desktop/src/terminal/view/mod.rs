@@ -329,6 +329,7 @@ impl TerminalView {
         self.gesture = WheelGesture::default();
         self.active_drop = None;
         self.drag_hover = None;
+        self.session.acknowledge_pane_sync(&self.pane);
     }
 
     pub(crate) fn set_leader_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -353,7 +354,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(text) = read_clipboard_text(cx) else {
             return;
         };
         if text.len() > corvid_core::MAX_PASTE_BYTES {
@@ -372,7 +373,8 @@ impl TerminalView {
         if !corvid_vt::is_safe_paste(&text) {
             self.set_notice("Pasted multi-line text", cx);
         }
-        self.session.send(&self.pane, text.into_bytes(), true);
+        self.session
+            .send_terminal_input(&self.pane, text.into_bytes(), true);
     }
 
     pub(crate) fn jump_previous_command(&mut self, cx: &mut Context<Self>) {
@@ -729,7 +731,7 @@ impl TerminalView {
                 return true;
             }
             ("v", true, _) if history.search.is_some() => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some(text) = read_clipboard_text(cx) {
                     history.edit_query(Some(&text));
                 }
             }
@@ -820,7 +822,7 @@ impl TerminalView {
             };
             self.clear_selection();
             cx.notify();
-            self.session.send(&self.pane, bytes, false);
+            self.session.send_terminal_input(&self.pane, bytes, false);
         }
         cx.stop_propagation();
     }
@@ -844,7 +846,7 @@ impl TerminalView {
             .unwrap_or_default();
         if let Some(bytes) = keyboard::encode_release(&event.keystroke, cursor, keypad, kitty_flags)
         {
-            self.session.send(&self.pane, bytes, false);
+            self.session.send_terminal_input(&self.pane, bytes, false);
         }
     }
 
@@ -1144,6 +1146,7 @@ pub(crate) fn preview(
                 surface.set(Some((bounds, metrics)));
             }
             let grid = metrics.grid(bounds);
+            session.resize_preview(&pane, grid);
             let frame = session
                 .preview(&pane, |screen| Frame::new(screen, grid))
                 .unwrap_or_default();
@@ -1192,4 +1195,127 @@ fn notification_scope_and_target(
                 crate::platform::notifications::ActivationTarget::Window { window_id },
             )
         })
+}
+
+/// Retries reading clipboard text only while the caller reports text is present,
+/// absorbing transient `OpenClipboard` access denial from competing Windows listeners.
+#[cfg(any(windows, test))]
+fn read_clipboard_text_with_retry<F, G>(
+    mut read: F,
+    mut has_text: G,
+    max_retries: usize,
+    delay: std::time::Duration,
+) -> Option<String>
+where
+    F: FnMut() -> Option<String>,
+    G: FnMut() -> bool,
+{
+    if let Some(text) = read() {
+        return Some(text);
+    }
+    for _ in 0..max_retries {
+        if !has_text() {
+            return None;
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if let Some(text) = read() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn read_clipboard_text(cx: &mut App) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let has_unicode_text = || unsafe {
+            windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(
+                windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32,
+            ) != 0
+        };
+        let text = read_clipboard_text_with_retry(
+            || cx.read_from_clipboard().and_then(|item| item.text()),
+            has_unicode_text,
+            10,
+            std::time::Duration::from_millis(5),
+        );
+        if text.is_none() && has_unicode_text() {
+            eprintln!("corvid: clipboard read failed after retries");
+        }
+        text
+    }
+    #[cfg(not(windows))]
+    {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_retry_returns_immediately_when_first_read_succeeds() {
+        let mut reads = 0;
+        let mut checks = 0;
+        let text = read_clipboard_text_with_retry(
+            || {
+                reads += 1;
+                Some("ok".to_owned())
+            },
+            || {
+                checks += 1;
+                true
+            },
+            10,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(text.as_deref(), Some("ok"));
+        assert_eq!(reads, 1);
+        assert_eq!(checks, 0);
+    }
+
+    #[test]
+    fn clipboard_retry_stops_immediately_when_no_text_format_is_available() {
+        let mut reads = 0;
+        let mut checks = 0;
+        let text = read_clipboard_text_with_retry(
+            || {
+                reads += 1;
+                None
+            },
+            || {
+                checks += 1;
+                false
+            },
+            10,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(text, None);
+        assert_eq!(reads, 1);
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn clipboard_retry_recovers_after_transient_contention() {
+        let mut reads = 0;
+        let mut checks = 0;
+        let text = read_clipboard_text_with_retry(
+            || {
+                reads += 1;
+                (reads >= 3).then(|| "ok".to_owned())
+            },
+            || {
+                checks += 1;
+                true
+            },
+            10,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(text.as_deref(), Some("ok"));
+        assert_eq!(reads, 3);
+        assert_eq!(checks, 2);
+    }
 }

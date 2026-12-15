@@ -825,4 +825,81 @@ mod tests {
         assert_eq!(tab.label, "Shell 1");
         assert_eq!(session.tab_reorder_view().unwrap().view_epoch, epoch_before);
     }
+
+    #[compio::test]
+    async fn direct_preview_resize_updates_inactive_split_pane_before_select() {
+        let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
+            Destination::DirectLocal,
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Preview Resize".into()),
+                directory: None,
+            },
+            true,
+            crate::terminal::session::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.ui().connected && std::time::Instant::now() < deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let first_sel = session.ui().selected.clone().unwrap();
+
+        session.create(Target::SplitAxis(SplitAxis::Horizontal as i32));
+        let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session
+            .ui()
+            .selected
+            .as_ref()
+            .is_none_or(|sel| sel.pane_id == first_sel.pane_id)
+            && std::time::Instant::now() < split_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let second_sel = session.ui().selected.clone().unwrap();
+        assert_ne!(second_sel.pane_id, first_sel.pane_id);
+
+        let half_grid = Grid::with_cell_size(24, 40, 9, 18);
+        session.resize(&second_sel.pane_id, half_grid);
+        session.resize_preview(&first_sel.pane_id, half_grid);
+
+        let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut both_resized = false;
+        while std::time::Instant::now() < resize_deadline {
+            let first_ok = session
+                .preview(&first_sel.pane_id, |screen| screen.size())
+                .is_some_and(|(rows, cols)| (rows.get(), cols.get()) == (24, 40));
+            let second_ok = session
+                .screen_snapshot(&second_sel.pane_id)
+                .is_some_and(|screen| {
+                    let (rows, cols) = screen.size();
+                    (rows.get(), cols.get()) == (24, 40)
+                });
+            if first_ok && second_ok {
+                both_resized = true;
+                break;
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            both_resized,
+            "expected resize_preview to resize inactive split pane before switching to it"
+        );
+        assert_eq!(session.ui().selected.as_ref(), Some(&second_sel));
+
+        session.select(first_sel.clone(), false);
+        let select_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.ui().selected.as_ref() != Some(&first_sel)
+            && std::time::Instant::now() < select_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(session.ui().selected.as_ref(), Some(&first_sel));
+        let active_size = session
+            .screen_snapshot(&first_sel.pane_id)
+            .map(|screen| screen.size());
+        assert_eq!(active_size.map(|(r, c)| (r.get(), c.get())), Some((24, 40)));
+    }
 }
