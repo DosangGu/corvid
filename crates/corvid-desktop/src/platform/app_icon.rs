@@ -117,3 +117,34 @@ fn owned_windows(connection: &x11rb::rust_connection::RustConnection) -> anyhow:
     anyhow::ensure!(!owned.is_empty(), "Corvid X11 window is not available yet");
     Ok(owned)
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *const core::ffi::c_void);
+    }
+
+    #[test]
+    fn identify_sets_desktop_app_user_model_id() -> anyhow::Result<()> {
+        identify()?;
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe {
+            windows_sys::Win32::UI::Shell::GetCurrentProcessExplicitAppUserModelID(&mut raw)
+        };
+        anyhow::ensure!(hr >= 0, "reading AppUserModelID: {hr:#x}");
+        assert!(!raw.is_null());
+        let mut len = 0usize;
+        unsafe {
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let actual = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+        unsafe { CoTaskMemFree(raw.cast()) };
+        assert_eq!(actual, APP_ID);
+        Ok(())
+    }
+}
