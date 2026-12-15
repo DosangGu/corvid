@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Verify Linux Desktop Direct Local mode (no daemon) shell, split click focus, tabs, and Alt+F4 cleanup."""
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import tarfile
@@ -13,8 +13,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "tests/ui"))
-from scenario import terminate_process_tree
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from x11_harness import openbox_session, stop_process
 
 
 def wait_pid_dead(pid, timeout=8):
@@ -96,9 +96,10 @@ def main():
         )
         env.pop("CORVID_RUNTIME_DIR", None)
 
-        manager = subprocess.Popen(["openbox"], env=env, start_new_session=True)
+        wm_stack = ExitStack()
         desktop = None
         try:
+            openbox_session(wm_stack, env)
             desktop = subprocess.Popen([str(desktop_bin), "--state-dir", str(state / "desktop")],
                                        env=env, start_new_session=True)
             window = window_for_pid(desktop.pid)
@@ -183,11 +184,10 @@ def main():
                 wait_pid_dead(child_pid)
             print("PASS desktop-direct", flush=True)
         finally:
-            if desktop is not None and desktop.poll() is None:
-                terminate_process_tree(desktop.pid, process=desktop)
-            if manager.poll() is None:
-                os.killpg(manager.pid, signal.SIGTERM)
-                manager.wait(timeout=10)
+            try:
+                stop_process(desktop, label="corvid-desktop")
+            finally:
+                wm_stack.close()
 
 
 if __name__ == "__main__":

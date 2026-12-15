@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 import os
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -88,23 +89,43 @@ def _targets_alive(pids, pgids):
     return False
 
 
-def terminate_process_tree(root_pid, *, process=None, timeout=10.0):
+def terminate_process_tree(root_pid, *, process=None, timeout=10.0, label=None):
     if os.name == "nt":
         return
     pids, pgids = _descendant_targets(root_pid)
     _signal_targets(pids, pgids, signal.SIGTERM)
     deadline = time.monotonic() + timeout
+    escalated = False
+
+    def escalate_to_sigkill():
+        nonlocal escalated
+        more_pids, more_pgids = _descendant_targets(root_pid)
+        pids.update(more_pids)
+        pgids.update(more_pgids)
+        if not escalated:
+            escalated = True
+            target = label or f"pid {root_pid}"
+            print(
+                f"note: {target} did not exit after SIGTERM ({timeout:.1f}s); escalated to SIGKILL",
+                file=sys.stderr,
+                flush=True,
+            )
+        _signal_targets(pids, pgids, signal.SIGKILL)
+
     if process is not None and process.poll() is None:
         try:
             process.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            _signal_targets(pids, pgids, signal.SIGKILL)
-            process.kill()
+            escalate_to_sigkill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
             process.wait(timeout=10)
     while _targets_alive(pids, pgids) and time.monotonic() < deadline:
         time.sleep(0.05)
     if _targets_alive(pids, pgids):
-        _signal_targets(pids, pgids, signal.SIGKILL)
+        escalate_to_sigkill()
         kill_deadline = time.monotonic() + 5.0
         while _targets_alive(pids, pgids) and time.monotonic() < kill_deadline:
             time.sleep(0.05)

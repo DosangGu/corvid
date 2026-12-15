@@ -5,7 +5,6 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import struct
 import subprocess
@@ -15,7 +14,9 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY / "tests/ui"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deck_focus_fixture import agent_environment, launch_agent
+from x11_harness import managed_process, openbox_session
 
 WAIT = 15
 
@@ -32,18 +33,6 @@ def until(description, check):
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=8, **kwargs)
-
-
-def processes(stack, *args, **kwargs):
-    child = subprocess.Popen(args, start_new_session=True, **kwargs)
-
-    def stop():
-        if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=8)
-
-    stack.callback(stop)
-    return child
 
 
 def window(title):
@@ -156,7 +145,7 @@ def prepare_handoff(command, runtime, schema):
     return identity
 
 
-def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control):
+def recover_agent_cards(daemon_stack, daemon, corvid, env, runtime, terminals, control):
     previous = {
         line.split()[0] for line in control("terminals").splitlines()
         if line and "phase=None" not in line
@@ -165,7 +154,7 @@ def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control)
     identity = prepare_handoff([corvid, "--runtime-dir", str(runtime)], runtime,
                                REPOSITORY / "crates/corvid-protocol/proto/corvid.proto")
     assert daemon.wait(timeout=5) == 0
-    processes(stack, corvid, "daemon", "--autostarted", env=env)
+    managed_process(daemon_stack, [corvid, "daemon", "--autostarted"], env=env, label="corvid daemon")
     until("replacement daemon", lambda: subprocess.run(
         [corvid, "control", "ping"], env=env, capture_output=True, timeout=5
     ).returncode == 0)
@@ -188,139 +177,142 @@ def recover_agent_cards(stack, daemon, corvid, env, runtime, terminals, control)
 
 
 def main(build, screenshot, tooltip_screenshot, failure_screenshot):
-    with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".deck-focus-", dir=Path.home())))
-        runtime = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".cvf-", dir=Path.home())))
+    with ExitStack() as wm_stack:
+        root = Path(wm_stack.enter_context(tempfile.TemporaryDirectory(prefix=".deck-focus-", dir=Path.home())))
+        runtime = Path(wm_stack.enter_context(tempfile.TemporaryDirectory(prefix=".cvf-", dir=Path.home())))
         corvid = str(build / "corvid")
         env = dict(os.environ, HOME=str(root), CORVID_RUNTIME_DIR=str(runtime / "corvid"),
                    CORVID_VIEW_STATE_DIR=str(root / "views"), XDG_STATE_HOME=str(root / "state"),
-                   SHELL="/bin/sh", TERM="xterm-256color", XDG_RUNTIME_DIR=str(runtime))
+                   XDG_CONFIG_HOME=str(root / "config"), SHELL="/bin/sh",
+                   TERM="xterm-256color", XDG_RUNTIME_DIR=str(runtime))
         env = agent_environment(corvid, root, env)
-        daemon = processes(stack, corvid, "daemon", "--autostarted", env=env)
-        processes(stack, "openbox", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        until("daemon", lambda: subprocess.run(
-            [corvid, "control", "ping"], env=env, capture_output=True, timeout=5
-        ).returncode == 0 and daemon.poll() is None)
-        until("window manager", lambda: "_NET_ACTIVE_WINDOW" in run(
-            "xprop", "-root", "_NET_SUPPORTED", capture_output=True, text=True
-        ).stdout)
-        def control(command):
-            return run(corvid, "control", command, env=env, capture_output=True, text=True).stdout
-
-        terminals = {}
-        for name in ("second", "first"):
-            launch_agent(corvid, env, root, name)
-
-            def new_terminal():
-                seen = {
-                    line.split()[0] for line in control("terminals").splitlines()
-                    if line and "phase=None" not in line
-                }
-                added = seen - set(terminals.values())
-                if len(added) == 1:
-                    return added.pop()
-
-            terminals[name] = until(f"{name} fixture terminal", new_terminal)
-            if name == "second":
-                time.sleep(0.05)
-        processes(stack, str(build / "corvid-desktop"), env=env)
-        desktop = until("Desktop window", lambda: window("Corvid Desktop"))
-
-        def capture_failure(exc_type, _value, _traceback):
-            if exc_type is not None and failure_screenshot:
-                try:
-                    run("scrot", "--overwrite", "--focused", failure_screenshot)
-                except (OSError, subprocess.SubprocessError) as error:
-                    print(f"Could not capture fixture window: {error}")
-
-        stack.push(capture_failure)
-
-        try:
-            until(
-                "two running agents",
-                lambda: sum(
-                    1 for line in control("terminals").splitlines()
-                    if line and "phase=None" not in line
-                ) == 2,
+        openbox_session(wm_stack, env)
+        with ExitStack() as daemon_stack:
+            daemon = managed_process(
+                daemon_stack, [corvid, "daemon", "--autostarted"], env=env, label="corvid daemon"
             )
-        except AssertionError as error:
-            raise AssertionError(f"{error}\n{control('terminals')}") from error
-        until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
-        deck = open_deck(desktop)
-        run("xdotool", "windowactivate", "--sync", deck)
-        scale = int(geometry(deck)["WIDTH"]) / 392
-        frame = root / "deck.ppm"
-        blue, gray, mint = "8bb8e8", "8b8b95", "6bc48d"
-        until("idle and submitted keys", lambda: key_colors(frame, (gray, blue)))
+            until("daemon", lambda: subprocess.run(
+                [corvid, "control", "ping"], env=env, capture_output=True, timeout=5
+            ).returncode == 0 and daemon.poll() is None)
+            def control(command):
+                return run(corvid, "control", command, env=env, capture_output=True, text=True).stdout
 
-        for index, name in enumerate(("second", "first")):
-            if index == 1:
-                run("xdotool", "windowminimize", "--sync", desktop)
-                until("minimized Desktop", lambda: "Iconic" in run(
-                    "xprop", "-id", desktop, "WM_STATE", capture_output=True, text=True
-                ).stdout)
-            def focus_card():
-                run("xdotool", "windowactivate", "--sync", deck)
-                click(deck, round((55 + (1 - index) * 94) * scale), round(84 * scale))
-                time.sleep(0.3)
-                return has_keyboard_focus(desktop)
+            terminals = {}
+            for name in ("second", "first"):
+                launch_agent(corvid, env, root, name)
 
-            try:
-                until(f"Desktop keyboard focus for {name}", focus_card)
-                until(f"Desktop writer for {name}'s pane", lambda: any(
-                    f"terminal={terminals[name]}" in line.split() and "pane-writer=" in line
-                    for line in control("clients").splitlines()
-                ))
-                # A restored window can resize the newly selected terminal. Wait for
-                # its full frame, as in the Desktop keyboard-input smoke test.
-                time.sleep(0.5)
-                token = f"deck-focus-{name}"
-                # Toolbar discovery can send Escape to the initial pane. Clear
-                # the fixture's canonical input line before typing its marker.
-                run("xdotool", "key", "--clearmodifiers", "ctrl+u")
-                run("xdotool", "type", "--delay", "20", "--clearmodifiers", token)
-                run("xdotool", "key", "Return")
-                marker = root / f"input-{name}"
-                until(f"input in {name}'s pane", lambda: marker.exists() and marker.read_text() == token)
+                def new_terminal():
+                    seen = {
+                        line.split()[0] for line in control("terminals").splitlines()
+                        if line and "phase=None" not in line
+                    }
+                    added = seen - set(terminals.values())
+                    if len(added) == 1:
+                        return added.pop()
+
+                terminals[name] = until(f"{name} fixture terminal", new_terminal)
+                if name == "second":
+                    time.sleep(0.05)
+
+            with ExitStack() as app_stack:
+                managed_process(app_stack, [str(build / "corvid-desktop")], env=env, label="corvid-desktop")
+                desktop = until("Desktop window", lambda: window("Corvid Desktop"))
+
+                def capture_failure(exc_type, _value, _traceback):
+                    if exc_type is not None and failure_screenshot:
+                        try:
+                            run("scrot", "--overwrite", "--focused", failure_screenshot)
+                        except (OSError, subprocess.SubprocessError) as error:
+                            print(f"Could not capture fixture window: {error}")
+
+                app_stack.push(capture_failure)
+
+                try:
+                    until(
+                        "two running agents",
+                        lambda: sum(
+                            1 for line in control("terminals").splitlines()
+                            if line and "phase=None" not in line
+                        ) == 2,
+                    )
+                except AssertionError as error:
+                    raise AssertionError(f"{error}\n{control('terminals')}") from error
+                until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
+                deck = open_deck(desktop)
                 run("xdotool", "windowactivate", "--sync", deck)
-                if name == "first":
-                    until("open working tooltip", lambda: tooltip_color(frame, blue))
-                    (root / "finish-turn").touch()
-                    until("same open tooltip showing a response", lambda: tooltip_color(frame, mint))
-                    if tooltip_screenshot:
-                        run("scrot", "--overwrite", "--focused", str(tooltip_screenshot))
-                run("xdotool", "mousemove", "--window", deck, str(round(200 * scale)), str(round(20 * scale)))
-                colors = (gray, mint) if index == 0 else (mint, mint)
-                until(f"live prompt status for {name}", lambda: key_colors(frame, colors))
-            except AssertionError as error:
+                scale = int(geometry(deck)["WIDTH"]) / 392
+                frame = root / "deck.ppm"
+                blue, gray, mint = "8bb8e8", "8b8b95", "6bc48d"
+                until("idle and submitted keys", lambda: key_colors(frame, (gray, blue)))
+
+                for index, name in enumerate(("second", "first")):
+                    if index == 1:
+                        run("xdotool", "windowminimize", "--sync", desktop)
+                        until("minimized Desktop", lambda: "Iconic" in run(
+                            "xprop", "-id", desktop, "WM_STATE", capture_output=True, text=True
+                        ).stdout)
+                    def focus_card():
+                        run("xdotool", "windowactivate", "--sync", deck)
+                        click(deck, round((55 + (1 - index) * 94) * scale), round(84 * scale))
+                        time.sleep(0.3)
+                        return has_keyboard_focus(desktop)
+
+                    try:
+                        until(f"Desktop keyboard focus for {name}", focus_card)
+                        until(f"Desktop writer for {name}'s pane", lambda: any(
+                            f"terminal={terminals[name]}" in line.split() and "pane-writer=" in line
+                            for line in control("clients").splitlines()
+                        ))
+                        # A restored window can resize the newly selected terminal. Wait for
+                        # its full frame, as in the Desktop keyboard-input smoke test.
+                        time.sleep(0.5)
+                        token = f"deck-focus-{name}"
+                        # Toolbar discovery can send Escape to the initial pane. Clear
+                        # the fixture's canonical input line before typing its marker.
+                        run("xdotool", "key", "--clearmodifiers", "ctrl+u")
+                        run("xdotool", "type", "--delay", "20", "--clearmodifiers", token)
+                        run("xdotool", "key", "Return")
+                        marker = root / f"input-{name}"
+                        until(f"input in {name}'s pane", lambda: marker.exists() and marker.read_text() == token)
+                        run("xdotool", "windowactivate", "--sync", deck)
+                        if name == "first":
+                            until("open working tooltip", lambda: tooltip_color(frame, blue))
+                            (root / "finish-turn").touch()
+                            until("same open tooltip showing a response", lambda: tooltip_color(frame, mint))
+                            if tooltip_screenshot:
+                                run("scrot", "--overwrite", "--focused", str(tooltip_screenshot))
+                        run("xdotool", "mousemove", "--window", deck, str(round(200 * scale)), str(round(20 * scale)))
+                        colors = (gray, mint) if index == 0 else (mint, mint)
+                        until(f"live prompt status for {name}", lambda: key_colors(frame, colors))
+                    except AssertionError as error:
+                        if screenshot:
+                            run("scrot", "--overwrite", "--focused", str(screenshot))
+                        markers = {path.name: path.read_text() for path in root.glob("input-*")}
+                        raise AssertionError(f"{error}\n{control('clients')}\n{control('terminals')}\nFixture input: {markers!r}") from error
                 if screenshot:
                     run("scrot", "--overwrite", "--focused", str(screenshot))
-                markers = {path.name: path.read_text() for path in root.glob("input-*")}
-                raise AssertionError(f"{error}\n{control('clients')}\n{control('terminals')}\nFixture input: {markers!r}") from error
-        if screenshot:
-            run("scrot", "--overwrite", "--focused", str(screenshot))
 
-        recover_agent_cards(stack, daemon, corvid, env, runtime / "corvid", terminals, control)
-        focused = set()
-        expected_terminals = set(terminals.values())
-        for slot_index in (0, 1):
-            def focus_recovered():
-                run("xdotool", "windowactivate", "--sync", deck)
-                click(deck, round((55 + slot_index * 94) * scale), round(84 * scale))
-                time.sleep(0.3)
-                if not has_keyboard_focus(desktop):
-                    return None
-                for line in control("clients").splitlines():
-                    if "pane-writer=" in line:
-                        terminal = fields(line).get("terminal")
-                        if terminal in expected_terminals and terminal not in focused:
-                            return terminal
-                return None
+                recover_agent_cards(daemon_stack, daemon, corvid, env, runtime / "corvid", terminals, control)
+                focused = set()
+                expected_terminals = set(terminals.values())
+                for slot_index in (0, 1):
+                    def focus_recovered():
+                        run("xdotool", "windowactivate", "--sync", deck)
+                        click(deck, round((55 + slot_index * 94) * scale), round(84 * scale))
+                        time.sleep(0.3)
+                        if not has_keyboard_focus(desktop):
+                            return None
+                        for line in control("clients").splitlines():
+                            if "pane-writer=" in line:
+                                terminal = fields(line).get("terminal")
+                                if terminal in expected_terminals and terminal not in focused:
+                                    return terminal
+                        return None
 
-            focused_terminal = until(f"Deck card {slot_index} focused a retained terminal", focus_recovered)
-            focused.add(focused_terminal)
-        assert focused == expected_terminals, (focused, terminals)
-        print("PASS Deck followed live prompts and focused both retained agents after daemon handoff")
+                    focused_terminal = until(f"Deck card {slot_index} focused a retained terminal", focus_recovered)
+                    focused.add(focused_terminal)
+                assert focused == expected_terminals, (focused, terminals)
+                print("PASS Deck followed live prompts and focused both retained agents after daemon handoff")
 
 
 if __name__ == "__main__":

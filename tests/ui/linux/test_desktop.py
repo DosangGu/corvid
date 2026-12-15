@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Linux Desktop UI interactions under an isolated X11 display."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 import platform
 import pty
@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import signal
 import sys
 import subprocess
 import tarfile
@@ -20,6 +19,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/ui"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from x11_harness import openbox_session, stop_process
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("assets", type=Path, nargs="?", help="directory containing the Desktop archive")
@@ -62,17 +63,20 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
     )
     environment = dict(os.environ, HOME=str(root), CORVID_RUNTIME_DIR=str(runtime / "corvid"),
                        CORVID_VIEW_STATE_DIR=str(root / "views"), XDG_STATE_HOME=str(root / "state"),
-                       SHELL="/bin/sh", ENV=str(shell_init), XDG_RUNTIME_DIR=str(runtime))
+                       XDG_CONFIG_HOME=str(root / "config"), SHELL="/bin/sh",
+                       ENV=str(shell_init), XDG_RUNTIME_DIR=str(runtime))
     # A foreground process keeps this test in control of the daemon lifecycle.
     daemon_command = [str(root / "corvid"), "daemon"]
     if args.standalone_daemon:
         daemon_command = [str(root / "corvidd"), "--autostarted"]
         environment.pop("TERMINFO", None)
-    daemon = subprocess.Popen(daemon_command, env=environment, start_new_session=True)
-    manager = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    wm_stack = ExitStack()
+    daemon = None
     desktop = None
     previous = None
     try:
+        openbox_session(wm_stack, environment)
+        daemon = subprocess.Popen(daemon_command, env=environment, start_new_session=True)
         for _ in range(80):
             ping = subprocess.run([str(root / "corvid"), "control", "ping"], env=environment, capture_output=True)
             if ping.returncode == 0:
@@ -80,18 +84,6 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             time.sleep(0.1)
         else:
             raise AssertionError("Daemon did not start")
-
-        # Openbox starts asynchronously. xdotool needs its EWMH activation
-        # support, even if a Desktop window is already visible on the display.
-        for _ in range(80):
-            if manager.poll() is not None:
-                raise AssertionError(f"Openbox exited with {manager.returncode}")
-            supported = subprocess.check_output(["xprop", "-root", "_NET_SUPPORTED"], text=True)
-            if "_NET_ACTIVE_WINDOW" in supported:
-                break
-            time.sleep(0.1)
-        else:
-            raise AssertionError("Openbox did not register window activation support")
 
         desktop = subprocess.Popen([str(root / "corvid-desktop")], env=environment, start_new_session=True)
         def wait_for_icon(title, excluded=()):
@@ -825,7 +817,19 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
                 print(f"Could not capture fixture window: {error}", file=sys.stderr)
         raise
     finally:
-        for process in [desktop, previous, daemon, manager]:
-            if process is not None and process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=15)
+        errors = []
+        for process, label in (
+            (desktop, "corvid-desktop"),
+            (previous, "corvid-desktop"),
+            (daemon, "corvid daemon"),
+        ):
+            try:
+                stop_process(process, label=label)
+            except Exception as error:
+                errors.append(error)
+        try:
+            wm_stack.close()
+        except Exception as error:
+            errors.append(error)
+        if errors:
+            raise errors[0]
