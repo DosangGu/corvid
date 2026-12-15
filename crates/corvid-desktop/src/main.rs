@@ -113,6 +113,39 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     let windows = DesktopWindows::new(state)?;
     let app_windows = windows.clone();
 
+    #[cfg(unix)]
+    let (unix_sig_rx, unix_shutdown_done) = {
+        let shutdown_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sig_tx, sig_rx) = async_channel::bounded::<()>(1);
+        let watchdog_done = std::sync::Arc::clone(&shutdown_done);
+        let watchdog_plugins = std::sync::Arc::clone(&windows.0.plugin_shutdown);
+        if let Err(err) = corvid_async::task::worker("corvid-desktop-signal", move |runtime| {
+            let received = runtime.block_on(async {
+                let term = compio::signal::unix::signal(libc::SIGTERM);
+                let int = compio::signal::unix::signal(libc::SIGINT);
+                corvid_async::select! {
+                    res = term => res.is_ok(),
+                    res = int => res.is_ok(),
+                }
+            });
+            if received {
+                let _ = sig_tx.try_send(());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if watchdog_done.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                desktop_windows::shutdown_plugins_from_slot(&watchdog_plugins);
+                std::process::exit(0);
+            }
+        }) {
+            eprintln!("Could not start Unix signal handler: {err:#}");
+        }
+        (sig_rx, shutdown_done)
+    };
+
     #[cfg(target_os = "linux")]
     let application = gpui_platform::linux(gpui::WindowingModes::X11);
     #[cfg(not(target_os = "linux"))]
@@ -130,6 +163,8 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             cx.activate(true);
         });
     }
+    #[cfg(unix)]
+    let app_shutdown_done = std::sync::Arc::clone(&unix_shutdown_done);
     application.run(move |cx| {
         #[cfg(target_os = "macos")]
         macos::menus(&app_windows, cx);
@@ -141,8 +176,26 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             cx.text_system(),
         ));
         let quitting = app_windows.clone();
-        cx.on_app_quit(move |_| desktop_windows::wait_for_shutdown(quitting.start_shutdown()))
-            .detach();
+        #[cfg(unix)]
+        let quit_done = std::sync::Arc::clone(&app_shutdown_done);
+        cx.on_app_quit(move |_| {
+            let pending = quitting.start_shutdown();
+            #[cfg(unix)]
+            let quit_done = std::sync::Arc::clone(&quit_done);
+            async move {
+                desktop_windows::wait_for_shutdown(pending).await;
+                #[cfg(unix)]
+                quit_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+        })
+        .detach();
+        #[cfg(unix)]
+        cx.spawn(async move |cx| {
+            if unix_sig_rx.recv().await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         app_windows.watch_installed_version(cx);
         app_windows.start_notifications(cx);
         app_windows.restore(destination, ready_directory, options.restore_window, cx);
@@ -156,5 +209,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     if !pending.is_empty() {
         corvid_async::task::block_on(desktop_windows::wait_for_shutdown(pending))?;
     }
+    #[cfg(unix)]
+    unix_shutdown_done.store(true, std::sync::atomic::Ordering::Release);
     Ok(std::process::ExitCode::SUCCESS)
 }

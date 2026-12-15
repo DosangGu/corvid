@@ -90,13 +90,22 @@ impl DesktopWindows {
         })?;
 
         let (supervisor_stop, supervisor_stop_rx) = async_channel::bounded::<()>(1);
+        let supervisor_arc = std::sync::Arc::new(std::sync::Mutex::new(supervisor));
+        *self
+            .0
+            .plugin_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+            extension_handle.clone(),
+            std::sync::Arc::clone(&supervisor_arc),
+        ));
         *self.0.plugins.borrow_mut() = Some(PluginServices {
             hub_handle,
             hub_stop: Some(hub_stop),
             extension_handle,
             extension_stop: Some(extension_stop),
             extension_runtime_dir: ext_runtime_dir,
-            supervisor: std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+            supervisor: supervisor_arc,
             supervisor_stop: Some(supervisor_stop),
             host_endpoints,
             window_hosts: HashMap::new(),

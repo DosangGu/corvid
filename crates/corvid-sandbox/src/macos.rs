@@ -180,7 +180,8 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 Ok(())
             });
         }
-        let child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())?;
+        let mut child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())?;
+        let _stdin_keepalive = child.stdin.take();
         return Ok(SandboxedChild {
             child,
             status: SandboxStatus {
@@ -189,6 +190,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
                 detail: Some("sandbox-exec binary not found".to_owned()),
             },
             reaped: false,
+            _stdin_keepalive,
         });
     }
 
@@ -208,8 +210,9 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
         });
     }
 
-    let child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())
+    let mut child = crate::spawn_retrying_etxtbsy(|| cmd.spawn())
         .with_context(|| format!("spawning sandboxed plugin '{}'", policy.plugin_id))?;
+    let _stdin_keepalive = child.stdin.take();
 
     Ok(SandboxedChild {
         child,
@@ -222,6 +225,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             }),
         },
         reaped: false,
+        _stdin_keepalive,
     })
 }
 

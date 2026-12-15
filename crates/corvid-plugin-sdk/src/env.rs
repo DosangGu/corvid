@@ -6,6 +6,8 @@ use corvid_extension_host::{
 
 use crate::error::SdkError;
 
+pub const ENV_HOST_LIFETIME_STDIN: &str = "CORVID_HOST_LIFETIME_STDIN";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginEnv {
     pub plugin_id: String,
