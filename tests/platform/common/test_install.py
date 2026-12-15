@@ -16,7 +16,7 @@ import time
 import tomllib
 import zipfile
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
 FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}

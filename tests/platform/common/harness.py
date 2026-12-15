@@ -7,10 +7,12 @@ import tempfile
 import time
 import zipfile
 
-UI_DIR = Path(__file__).resolve().parent
-ROOT = UI_DIR.parents[1]
+COMMON_DIR = Path(__file__).resolve().parent
+PLATFORM_DIR = COMMON_DIR.parent
+ROOT = PLATFORM_DIR.parents[1]
 DEPLOY = ROOT / "deploy"
-for _path in (str(UI_DIR), str(DEPLOY)):
+AGENT_DECK_TESTS = ROOT / "plugins/agent-deck/tests/platform"
+for _path in (str(PLATFORM_DIR), str(COMMON_DIR), str(DEPLOY)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 

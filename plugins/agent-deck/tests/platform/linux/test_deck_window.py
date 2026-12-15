@@ -13,9 +13,9 @@ import tarfile
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT / "tests/ui"))
-sys.path.insert(0, str(ROOT / "tests/ui/linux"))
+ROOT = Path(__file__).resolve().parents[5]
+sys.path.insert(0, str(ROOT / "tests/platform/common"))
+sys.path.insert(0, str(ROOT / "tests/platform/linux"))
 from x11_harness import managed_process, openbox_session
 
 parser = argparse.ArgumentParser(description=__doc__)

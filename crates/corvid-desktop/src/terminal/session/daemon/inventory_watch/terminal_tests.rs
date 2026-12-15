@@ -30,7 +30,7 @@ use super::InventoryWatch;
 
 #[cfg(target_os = "linux")]
 #[compio::test]
-#[ignore = "requires the isolated tests/ui/linux/test_title_ssh.py fixture"]
+#[ignore = "requires the isolated tests/platform/linux/test_title_ssh.py fixture"]
 async fn ssh_workspace_restores_the_selected_pane_on_reconnect_and_reopen() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("CORVID_SSH_TEST_ROOT").context("SSH fixture root")?);
     let alias = SshAlias::new(std::env::var("CORVID_TITLE_TEST_SSH_ALIAS")?)?;

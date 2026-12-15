@@ -4,9 +4,9 @@ import subprocess
 import sys
 import time
 
-UI_DIR = Path(__file__).resolve().parents[1]
-if str(UI_DIR) not in sys.path:
-    sys.path.insert(0, str(UI_DIR))
+COMMON_DIR = Path(__file__).resolve().parents[1] / "common"
+if str(COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMMON_DIR))
 
 from scenario import terminate_process_tree
 

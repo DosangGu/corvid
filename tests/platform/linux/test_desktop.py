@@ -18,7 +18,7 @@ import termios
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "tests/ui"))
+sys.path.insert(0, str(ROOT / "tests/platform/common"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from x11_harness import openbox_session, stop_process
 

@@ -10,7 +10,11 @@ import sys
 import time
 import tty
 
-from interactive import OuterTerminal, read_exact
+_COMMON_DIR = str(Path(__file__).resolve().parent)
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+
+from pty_interactive import OuterTerminal, read_exact
 
 
 NS_PER_MS = 1_000_000
