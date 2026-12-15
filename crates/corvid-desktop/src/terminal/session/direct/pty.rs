@@ -226,3 +226,61 @@ pub(super) fn build_command(
     command.env("TERM_PROGRAM_VERSION", corvid_vt::GHOSTTY_COMPAT_VERSION);
     Ok(command)
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use corvid_client::WslDistribution;
+
+    use super::*;
+
+    #[test]
+    fn direct_wsl_build_command_sets_distribution_cd_and_terminal_env() {
+        let distro = WslDistribution::new("Ubuntu".into()).expect("valid distro");
+        let cmd = build_command(&Destination::DirectWsl(distro), Some("/home/user/proj"))
+            .expect("build_command");
+        let argv: Vec<&OsStr> = cmd.get_argv().iter().map(|s| s.as_os_str()).collect();
+        assert_eq!(
+            argv,
+            vec![
+                OsStr::new("wsl.exe"),
+                OsStr::new("--distribution"),
+                OsStr::new("Ubuntu"),
+                OsStr::new("--cd"),
+                OsStr::new("/home/user/proj"),
+            ]
+        );
+        assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(cmd.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(cmd.get_env("TERM_PROGRAM"), Some(OsStr::new("ghostty")));
+        assert_eq!(
+            cmd.get_env("TERM_PROGRAM_VERSION"),
+            Some(OsStr::new(corvid_vt::GHOSTTY_COMPAT_VERSION))
+        );
+        assert_eq!(cmd.get_env(corvid_vt::PROGRAM_RESUME_TOKEN_ENV), None);
+    }
+
+    #[test]
+    fn direct_wsl_build_command_handles_empty_whitespace_and_trimmed_directories() {
+        let distro = WslDistribution::new("Debian".into()).expect("valid distro");
+        for dir in [None, Some(""), Some("   ")] {
+            let cmd = build_command(&Destination::DirectWsl(distro.clone()), dir)
+                .expect("build_command empty dir");
+            let argv: Vec<&OsStr> = cmd.get_argv().iter().map(|s| s.as_os_str()).collect();
+            assert_eq!(argv.last().copied(), Some(OsStr::new("~")));
+        }
+
+        let trimmed = build_command(&Destination::DirectWsl(distro), Some("  /srv/app  "))
+            .expect("build_command trimmed dir");
+        let argv: Vec<&OsStr> = trimmed.get_argv().iter().map(|s| s.as_os_str()).collect();
+        assert_eq!(argv.last().copied(), Some(OsStr::new("/srv/app")));
+    }
+
+    #[test]
+    fn direct_wsl_rejects_leading_dash_and_non_direct_destination() {
+        assert!(WslDistribution::new("-Ubuntu".into()).is_err());
+        assert!(WslDistribution::new("--exec".into()).is_err());
+        assert!(build_command(&Destination::Local, None).is_err());
+    }
+}

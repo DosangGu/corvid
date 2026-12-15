@@ -1,17 +1,20 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-
 mod common;
 
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
 use async_process::{Child, Command};
-use compio::runtime::fd::AsyncFd;
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::history::{
     command_output, jumpable_commands, last_command_output, validate_history,
@@ -22,33 +25,29 @@ use corvid_protocol::wire::{
     Viewport,
 };
 use corvid_protocol::{
-    COMMAND_HISTORY_CAPABILITY, CompioFrameReader, CompioFrameWriter, Frame, FrameRole, PeerRole,
+    COMMAND_HISTORY_CAPABILITY, CompioFrameReader, Frame, FrameRole, PeerRole,
     TERMINAL_HISTORY_CAPABILITY, check_hello_result, decode_envelope, hello,
 };
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+#[cfg(unix)]
 use nix::pty::{Winsize, openpty};
 
-use common::{WAIT, command, daemon};
+use common::{WAIT, command, daemon, spawn_relay, temp_fixture_dir};
 
 #[compio::test]
 async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() -> Result<()> {
-    let home = std::env::home_dir().context("fixture needs a private home directory")?;
-    let temporary = tempfile::tempdir_in(home)?;
+    let temporary = temp_fixture_dir()?;
     let runtime = temporary.path().join("runtime");
     let state = temporary.path().join("state");
     let _daemon = daemon(&runtime, &state).await;
 
     timeout(WAIT, async {
         // 1. Launch a PTY emitting two OSC 133/633 commands and verify ReadTerminalHistory.
-        let mut relay = command(&runtime)
-            .arg("terminal-relay")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap())?)?;
-        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap())?)?;
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly).await?;
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::TuiOutput).await?;
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.arg("terminal-relay");
+        let (mut relay, mut writer, mut reader) =
+            spawn_relay(relay_cmd, FrameRole::StructuredOnly, FrameRole::TuiOutput).await?;
         let greeting = hello(
             "history-probe".into(),
             None,
@@ -63,12 +62,40 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
         let hello_reply = reader.next_envelope().await?.context("missing HelloResult")?;
         let session = check_hello_result(&greeting, &hello_reply, PeerRole::Tui)?;
 
-        let script = concat!(
-            "printf '\\033]133;A\\007$ echo wrap\\033]133;C\\007\\nabcdefghijkl\\n\\033]133;D;0\\007'; ",
-            "printf '\\033]633;A\\007$ printf lines\\033]633;C\\007\\nline1\\nline2\\n\\033]633;D;0\\007'; ",
-            "printf '\\033]133;A\\007$ READY\\n'; ",
-            "sleep 15"
-        );
+        #[cfg(not(windows))]
+        let launch_argv = {
+            let script = concat!(
+                "printf '\\033]133;A\\007$ echo wrap\\033]133;C\\007\\nabcdefghijkl\\n\\033]133;D;0\\007'; ",
+                "printf '\\033]633;A\\007$ printf lines\\033]633;C\\007\\nline1\\nline2\\n\\033]633;D;0\\007'; ",
+                "printf '\\033]133;A\\007$ READY\\n'; ",
+                "sleep 15"
+            );
+            vec![
+                b"/bin/sh".to_vec(),
+                b"-c".to_vec(),
+                script.as_bytes().to_vec(),
+            ]
+        };
+        #[cfg(windows)]
+        let launch_argv = {
+            let ps_script = concat!(
+                "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\"kernel32.dll\")]public static extern bool SetConsoleMode(IntPtr h,int m);'; ",
+                "[void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-11),0x0007); ",
+                "$e=[char]27; $b=[char]7; ",
+                "[Console]::Write($e+']133;A'+$b+'$ wrap'+$e+']133;C'+$b+\"`r`nabcdefghijkl`r`n\"+$e+']133;D;0'+$b); ",
+                "[Console]::Write($e+']633;A'+$b+'$ lines'+$e+']633;C'+$b+\"`r`nline1`r`nline2`r`n\"+$e+']633;D;0'+$b); ",
+                "[Console]::Write($e+']133;A'+$b+'$ '+('REA'+'DY')+\"`r`n\"); ",
+                "Start-Sleep -Seconds 15"
+            );
+            vec![
+                b"powershell.exe".to_vec(),
+                b"-NoLogo".to_vec(),
+                b"-NoProfile".to_vec(),
+                b"-Command".to_vec(),
+                ps_script.as_bytes().to_vec(),
+            ]
+        };
+
         writer
             .envelope(&session.envelope(
                 Some("attach".into()),
@@ -85,7 +112,7 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
                     ],
                     requested_role: AttachRole::Writer as i32,
                     launch: Some(LaunchCommand {
-                        argv: vec![b"/bin/sh".to_vec(), b"-c".to_vec(), script.as_bytes().to_vec()],
+                        argv: launch_argv,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -160,7 +187,11 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
         let h1 = next_history(&session, &mut reader, "h1").await?;
         validate_history(&h1).map_err(anyhow::Error::msg)?;
         let jumpable = jumpable_commands(&h1);
-        ensure!(jumpable.len() == 2, "expected 2 commands, got {:?}", h1.commands);
+        ensure!(
+            jumpable.len() == 2,
+            "expected 2 commands, got {:?}",
+            h1.commands
+        );
         ensure!(command_output(&h1, jumpable[0]).unwrap().text == "abcdefghijkl");
         ensure!(last_command_output(&h1).unwrap().text == "line1\nline2");
 
@@ -204,49 +235,56 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
 
         // 2. Attach real TUI with CORVID_ALLOW_CLIPBOARD_WRITE=0 and exercise Ctrl+] ? palette actions.
         let (mut tui, mut pty) = spawn_tui(&runtime, &temporary.path().join("views"))?;
-        wait_for(&mut pty, b"READY", "waiting for READY on TUI PTY").await?;
+        pty.wait_for_screen("READY", "waiting for READY on TUI PTY")
+            .await?;
 
         pty.write_all(b"\x1d?")?;
-        wait_for(
-            &mut pty,
-            b"CORVID COMMANDS",
-            "waiting for command palette on TUI PTY",
-        )
-        .await?;
+        pty.wait_for_screen("CORVID COMMANDS", "waiting for command palette on TUI PTY")
+            .await?;
         pty.write_all(b"Previous command\r")?;
-        wait_for(&mut pty, b"Command 2/2", "waiting for Command 2/2 on TUI PTY").await?;
+        pty.wait_for_screen("Command 2/2", "waiting for Command 2/2 on TUI PTY")
+            .await?;
 
         pty.write_all(b"[")?;
-        wait_for(&mut pty, b"Command 1/2", "waiting for Command 1/2 on TUI PTY").await?;
-        drain_pty(&mut pty).await?;
+        pty.wait_for_screen("Command 1/2", "waiting for Command 1/2 on TUI PTY")
+            .await?;
+        pty.drain().await?;
 
         pty.write_all(b"\x1b")?;
-        wait_for(
-            &mut pty,
-            b"READY",
+        #[cfg(windows)]
+        pty.wait_without_screen(
+            "Command 1/2",
+            "waiting for history overlay to close",
+        )
+        .await?;
+        pty.wait_for_screen(
+            "READY",
             "waiting for live terminal restore after closing history",
         )
         .await?;
-        drain_pty(&mut pty).await?;
+        pty.drain().await?;
 
         pty.write_all(b"\x1d?")?;
-        wait_for(
-            &mut pty,
-            b"CORVID COMMANDS",
+        pty.wait_for_screen(
+            "CORVID COMMANDS",
             "waiting for command palette for copy on TUI PTY",
         )
         .await?;
         pty.write_all(b"Copy last command output\r")?;
         // Base64 of "line1\nline2" is "bGluZTEKbGluZTI=".
-        wait_for(
-            &mut pty,
-            b"\x1b]52;c;bGluZTEKbGluZTI=\x1b\\",
-            "waiting for OSC 52 on TUI PTY",
-        )
-        .await?;
+        pty.wait_for_osc52(b"bGluZTEKbGluZTI=", "waiting for OSC 52 on TUI PTY")
+            .await?;
 
-        let _ = tui.kill();
-        let _ = tui.status().await;
+        #[cfg(unix)]
+        {
+            let _ = tui.kill();
+            let _ = tui.status().await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = tui.kill();
+            let _ = tui.wait();
+        }
         Ok(())
     })
     .await?
@@ -271,7 +309,86 @@ async fn next_history(
     }
 }
 
-fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, File)> {
+#[cfg(unix)]
+struct PtyHandle(File);
+
+#[cfg(unix)]
+impl PtyHandle {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        self.0.write_all(bytes)?;
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<()> {
+        sleep(Duration::from_millis(50)).await;
+        let mut buffer = [0; 4096];
+        loop {
+            match self.0.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error).context("draining TUI PTY"),
+            }
+        }
+    }
+
+    async fn wait_for_screen(&mut self, expected: &str, label: &str) -> Result<()> {
+        self.wait_for_raw(expected.as_bytes(), label).await
+    }
+
+    async fn wait_for_osc52(&mut self, b64: &[u8], label: &str) -> Result<()> {
+        let mut needle = Vec::from(&b"\x1b]52;c;"[..]);
+        needle.extend_from_slice(b64);
+        needle.extend_from_slice(b"\x1b\\");
+        self.wait_for_raw(&needle, label).await
+    }
+
+    async fn wait_for_raw(&mut self, expected: &[u8], label: &str) -> Result<()> {
+        let mut bytes = Vec::new();
+        match timeout(
+            Duration::from_secs(4),
+            read_until_unix(&mut self.0, expected, &mut bytes),
+        )
+        .await
+        {
+            Ok(result) => {
+                result.with_context(|| label.to_owned())?;
+                Ok(())
+            }
+            Err(_) => {
+                let tail_start = bytes.len().saturating_sub(1024);
+                let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+                bail!("{label}: timed out; tail={tail:?}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_until_unix(pty: &mut File, expected: &[u8], bytes: &mut Vec<u8>) -> Result<Vec<u8>> {
+    let mut buffer = [0; 4096];
+    loop {
+        match pty.read(&mut buffer) {
+            Ok(0) => bail!(
+                "TUI PTY closed before {:?} appeared",
+                String::from_utf8_lossy(expected)
+            ),
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.windows(expected.len()).any(|w| w == expected) {
+                    return Ok(std::mem::take(bytes));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error).context("reading TUI PTY"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, PtyHandle)> {
     let size = Winsize {
         ws_row: 24,
         ws_col: 80,
@@ -294,7 +411,7 @@ fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, File)> {
     unsafe {
         command.pre_exec(|| {
             if nix::libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
+                return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
@@ -306,57 +423,192 @@ fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, File)> {
         .kill_on_drop(true)
         .spawn()
         .context("starting TUI")?;
-    Ok((child, File::from(pty.master)))
+    Ok((child, PtyHandle(File::from(pty.master))))
 }
 
-async fn drain_pty(pty: &mut File) -> Result<()> {
-    sleep(Duration::from_millis(50)).await;
-    let mut buffer = [0; 4096];
-    loop {
-        match pty.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error).context("draining TUI PTY"),
+#[cfg(windows)]
+#[derive(Default)]
+struct ConsoleReplies {
+    bytes: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl vt100::Callbacks for ConsoleReplies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        action: char,
+    ) {
+        if first.is_some() || second.is_some() {
+            return;
+        }
+        match (action, params) {
+            ('c', &[] | &[&[0]]) => {
+                self.bytes.extend_from_slice(b"\x1b[?61;4c");
+            }
+            ('n', &[&[6]]) => {
+                let (row, col) = screen.cursor_position();
+                let (_, cols) = screen.size();
+                let reply = format!("\x1b[{};{}R", row + 1, (col + 1).min(cols.get()));
+                self.bytes.extend_from_slice(reply.as_bytes());
+            }
+            _ => {}
         }
     }
 }
 
-async fn wait_for(pty: &mut File, expected: &[u8], label: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    match timeout(
-        Duration::from_secs(4),
-        read_until(pty, expected, &mut bytes),
-    )
-    .await
-    {
-        Ok(result) => result.with_context(|| label.to_owned()),
-        Err(_) => {
-            let tail_start = bytes.len().saturating_sub(1024);
-            let tail = String::from_utf8_lossy(&bytes[tail_start..]);
-            bail!("{label}: timed out; tail={tail:?}");
-        }
-    }
+#[cfg(windows)]
+struct PtyHandle {
+    input: std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    screen: std::sync::Arc<std::sync::Mutex<vt100::Parser<ConsoleReplies>>>,
+    raw_output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
-async fn read_until(pty: &mut File, expected: &[u8], bytes: &mut Vec<u8>) -> Result<Vec<u8>> {
-    let mut buffer = [0; 4096];
-    loop {
-        match pty.read(&mut buffer) {
-            Ok(0) => bail!(
-                "TUI PTY closed before {:?} appeared",
-                String::from_utf8_lossy(expected)
-            ),
-            Ok(count) => {
-                bytes.extend_from_slice(&buffer[..count]);
-                if bytes.windows(expected.len()).any(|w| w == expected) {
-                    return Ok(std::mem::take(bytes));
+#[cfg(windows)]
+impl PtyHandle {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut input = self.input.lock().unwrap();
+        input.write_all(bytes)?;
+        input.flush()?;
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<()> {
+        sleep(Duration::from_millis(80)).await;
+        Ok(())
+    }
+
+    async fn wait_for_screen(&mut self, expected: &str, label: &str) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if self
+                .screen
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains(expected)
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+        let contents = self.screen.lock().unwrap().screen().contents();
+        bail!("{label}: timed out; screen={contents:?}");
+    }
+
+    async fn wait_without_screen(&mut self, retired: &str, label: &str) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if !self
+                .screen
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains(retired)
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+        let contents = self.screen.lock().unwrap().screen().contents();
+        bail!("{label}: timed out waiting for {retired:?} to clear; screen={contents:?}");
+    }
+
+    async fn wait_for_osc52(&mut self, b64: &[u8], label: &str) -> Result<()> {
+        let mut st = Vec::from(&b"\x1b]52;c;"[..]);
+        st.extend_from_slice(b64);
+        st.extend_from_slice(b"\x1b\\");
+        let mut bel = Vec::from(&b"\x1b]52;c;"[..]);
+        bel.extend_from_slice(b64);
+        bel.push(0x07);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            {
+                let raw = self.raw_output.lock().unwrap();
+                if raw.windows(st.len()).any(|w| w == st)
+                    || raw.windows(bel.len()).any(|w| w == bel)
+                {
+                    return Ok(());
                 }
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) => return Err(error).context("reading TUI PTY"),
+            sleep(Duration::from_millis(15)).await;
         }
+        let raw = self.raw_output.lock().unwrap();
+        let tail_start = raw.len().saturating_sub(1024);
+        let tail = String::from_utf8_lossy(&raw[tail_start..]);
+        bail!("{label}: timed out; tail={tail:?}");
     }
+}
+
+#[cfg(windows)]
+fn spawn_tui(
+    runtime: &Path,
+    views: &Path,
+) -> Result<(Box<dyn portable_pty::Child + Send + Sync>, PtyHandle)> {
+    use std::num::NonZeroU16;
+    use std::sync::{Arc, Mutex};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut reader = pair.master.try_clone_reader()?;
+    let input = Arc::new(Mutex::new(pair.master.take_writer()?));
+    let screen = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+        ConsoleReplies::default(),
+    )));
+    let raw_output = Arc::new(Mutex::new(Vec::new()));
+    let input_for_reader = Arc::clone(&input);
+    let screen_for_reader = Arc::clone(&screen);
+    let raw_for_reader = Arc::clone(&raw_output);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(count @ 1..) = reader.read(&mut buf) {
+            raw_for_reader
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buf[..count]);
+            let replies = {
+                let mut parser = screen_for_reader.lock().unwrap();
+                parser.process(&buf[..count]);
+                std::mem::take(&mut parser.callbacks_mut().bytes)
+            };
+            if !replies.is_empty() {
+                let mut writer = input_for_reader.lock().unwrap();
+                let _ = writer.write_all(&replies);
+                let _ = writer.flush();
+            }
+        }
+    });
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_corvid"));
+    command.arg("--runtime-dir");
+    command.arg(runtime);
+    command.arg("attach");
+    command.env("CORVID_ALLOW_CLIPBOARD_WRITE", "0");
+    command.env("CORVID_VIEW_STATE_DIR", views);
+    let child = pair.slave.spawn_command(command).context("starting TUI")?;
+    Ok((
+        child,
+        PtyHandle {
+            input,
+            _master: pair.master,
+            screen,
+            raw_output,
+        },
+    ))
 }

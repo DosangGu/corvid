@@ -1,11 +1,21 @@
 use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(unix)]
+use anyhow::Context as _;
 use async_process::{Child, Command};
+use compio::runtime::fd::AsyncFd;
 use corvid_async::time::{sleep, timeout};
+#[cfg(unix)]
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
+use corvid_protocol::{CompioFrameReader, CompioFrameWriter, FrameRole};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_corvid");
+#[cfg(windows)]
+pub const WAIT: Duration = Duration::from_secs(12);
+#[cfg(not(windows))]
 pub const WAIT: Duration = Duration::from_secs(8);
 
 pub fn routing_diagnostics() -> bool {
@@ -102,9 +112,19 @@ pub async fn wait_for_daemon(mut daemon: Child, runtime: &Path) -> Child {
             if let Some(status) = daemon.try_status().unwrap() {
                 panic!("daemon pid={pid} exited during startup: {status}");
             }
+            #[cfg(unix)]
             if let Ok(directory) = RuntimeDir::open(runtime)
                 && corvid_client::ping(runtime).await.is_ok()
                 && directory.connect(SocketRole::Client).await.is_ok()
+            {
+                break;
+            }
+            #[cfg(windows)]
+            if corvid_client::ping(runtime).await.is_ok()
+                && corvid_protocol::windows::DaemonPipe::Client
+                    .connect_compio(runtime)
+                    .await
+                    .is_ok()
             {
                 break;
             }
@@ -117,4 +137,54 @@ pub async fn wait_for_daemon(mut daemon: Child, runtime: &Path) -> Child {
         eprintln!("daemon pid={pid} ready");
     }
     daemon
+}
+
+#[cfg(unix)]
+pub type RelayPipe = AsyncFd<std::os::fd::OwnedFd>;
+#[cfg(windows)]
+pub type RelayPipe = AsyncFd<std::os::windows::io::OwnedHandle>;
+
+#[allow(dead_code)]
+pub fn temp_fixture_dir() -> anyhow::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        let home = std::env::home_dir().context("fixture needs a private home directory")?;
+        Ok(tempfile::tempdir_in(home)?)
+    }
+    #[cfg(windows)]
+    {
+        Ok(tempfile::tempdir()?)
+    }
+}
+
+#[allow(dead_code)]
+pub async fn spawn_relay(
+    mut cmd: Command,
+    write_role: FrameRole,
+    read_role: FrameRole,
+) -> anyhow::Result<(
+    Child,
+    CompioFrameWriter<RelayPipe>,
+    CompioFrameReader<RelayPipe>,
+)> {
+    #[cfg(unix)]
+    {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(child.stdin.take().unwrap())?)?;
+        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(
+            child.stdout.take().unwrap(),
+        )?)?;
+        let writer = CompioFrameWriter::start(stdin, write_role).await?;
+        let reader = CompioFrameReader::start(stdout, read_role).await?;
+        Ok((child, writer, reader))
+    }
+    #[cfg(windows)]
+    {
+        let (stdin, child_stdin) = corvid_protocol::windows::child_stdio_pipe(true).await?;
+        let (stdout, child_stdout) = corvid_protocol::windows::child_stdio_pipe(false).await?;
+        let child = cmd.stdin(child_stdin).stdout(child_stdout).spawn()?;
+        let writer = CompioFrameWriter::start(stdin, write_role).await?;
+        let reader = CompioFrameReader::start(stdout, read_role).await?;
+        Ok((child, writer, reader))
+    }
 }

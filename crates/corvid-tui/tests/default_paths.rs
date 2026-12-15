@@ -1,9 +1,9 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+#[cfg(not(windows))]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use async_process::{Child, Command};
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::wire::HostInfo;
@@ -12,12 +12,14 @@ const WAIT: Duration = Duration::from_secs(10);
 
 fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_corvid"));
+    #[cfg(windows)]
+    command.env("LOCALAPPDATA", home);
+    #[cfg(not(windows))]
     command
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)
-        .env("XDG_STATE_HOME", home.join("state"))
-        .env_remove("CORVID_RUNTIME_DIR")
-        .kill_on_drop(true);
+        .env("XDG_STATE_HOME", home.join("state"));
+    command.env_remove("CORVID_RUNTIME_DIR").kill_on_drop(true);
     command
 }
 
@@ -41,8 +43,13 @@ async fn start_daemon(home: &Path, runtime: &Path) -> Result<(Child, HostInfo)> 
 
 #[compio::test]
 async fn daemon_restarts_using_existing_default_locations() -> Result<()> {
+    #[cfg(windows)]
+    let fixture = tempfile::tempdir()?;
+    #[cfg(not(windows))]
     let fixture = tempfile::tempdir_in(std::env::home_dir().context("home directory")?)?;
     let home = fixture.path();
+    #[cfg(windows)]
+    let runtime = home.join("Corvid").join("runtime");
     #[cfg(target_os = "linux")]
     let runtime = home.join("corvid");
     #[cfg(target_os = "macos")]
