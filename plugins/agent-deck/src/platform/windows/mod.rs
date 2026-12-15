@@ -383,4 +383,45 @@ mod tests {
             Some(crate::app::signal::Presentation::ReopenFromTray)
         );
     }
+
+    #[test]
+    fn set_text_truncates_with_nul_terminator() {
+        let mut buf = [0xFFFFu16; 6];
+        set_text(&mut buf, "abc");
+        assert_eq!(&buf[..4], &[b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+
+        let mut exact = [0xFFFFu16; 6];
+        set_text(&mut exact, "12345");
+        assert_eq!(exact[5], 0);
+        assert_eq!(String::from_utf16_lossy(&exact[..5]), "12345");
+
+        let mut overflow = [0xFFFFu16; 6];
+        set_text(&mut overflow, "123456789");
+        assert_eq!(overflow[5], 0);
+        assert_eq!(String::from_utf16_lossy(&overflow[..5]), "12345");
+
+        let mut unicode = [0xFFFFu16; 6];
+        set_text(&mut unicode, "한글테스트입니다");
+        assert_eq!(unicode[5], 0);
+        assert_eq!(String::from_utf16_lossy(&unicode[..5]), "한글테스트");
+    }
+
+    #[test]
+    fn identify_sets_desktop_app_user_model_id() -> Result<()> {
+        identify()?;
+        let mut raw: *mut u16 = null_mut();
+        let hr = unsafe { GetCurrentProcessExplicitAppUserModelID(&mut raw) };
+        ensure!(hr >= 0, "reading AppUserModelID: {hr:#x}");
+        assert!(!raw.is_null());
+        let mut len = 0usize;
+        unsafe {
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let actual = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(raw.cast())) };
+        assert_eq!(actual, DESKTOP_APP_ID);
+        Ok(())
+    }
 }

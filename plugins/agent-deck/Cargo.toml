@@ -56,6 +56,7 @@ resvg.workspace = true
 async-process.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+image = { workspace = true, features = ["png"] }
 windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [[example]]
@@ -65,6 +66,11 @@ path = "tools/render_icons.rs"
 [[test]]
 name = "windows_tray"
 path = "tests/ui/windows_tray.rs"
+required-features = ["ui-tests"]
+
+[[test]]
+name = "windows_deck"
+path = "tests/ui/windows_deck.rs"
 required-features = ["ui-tests"]
 
 [[test]]
