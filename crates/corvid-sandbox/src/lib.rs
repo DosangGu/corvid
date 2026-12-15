@@ -227,6 +227,7 @@ pub(crate) fn is_etxtbsy(err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn spawn_retrying_etxtbsy<F>(mut spawn_once: F) -> std::io::Result<Child>
 where
     F: FnMut() -> std::io::Result<Child>,
