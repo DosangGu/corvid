@@ -328,3 +328,138 @@ pub(super) fn spawn_error_message(display_label: Option<&str>, error: &anyhow::E
         (None, true) => "unable to start the requested terminal".into(),
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    struct EnvRestore {
+        path: Option<OsString>,
+        pathext: Option<OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                match &self.pathext {
+                    Some(v) => std::env::set_var("PATHEXT", v),
+                    None => std::env::remove_var("PATHEXT"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_resolve_program_and_launch_into_command_semantics() {
+        let _restore = EnvRestore {
+            path: std::env::var_os("PATH"),
+            pathext: std::env::var_os("PATHEXT"),
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        let rel_dir = std::path::PathBuf::from("rel_corvid_launch_test");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let exe_path = bin_dir.join("agent_tool.exe");
+        std::fs::write(&exe_path, []).unwrap();
+        std::fs::write(bin_dir.join("agent_tool.cmd"), []).unwrap();
+        std::fs::write(bin_dir.join("agent_tool.bat"), []).unwrap();
+        std::fs::write(bin_dir.join("agent_tool.com"), []).unwrap();
+        let cmd_only = bin_dir.join("script_only.cmd");
+        std::fs::write(&cmd_only, []).unwrap();
+
+        let existing_path = _restore.path.clone().unwrap_or_default();
+        let joined_path = std::env::join_paths(
+            [rel_dir.as_path(), bin_dir.as_path()]
+                .into_iter()
+                .map(PathBuf::from)
+                .chain(std::env::split_paths(&existing_path)),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("PATH", &joined_path);
+            std::env::set_var("PATHEXT", ".COM;.BAT;.CMD;.EXE");
+        }
+
+        // .exe takes precedence over .com/.bat/.cmd regardless of PATHEXT order.
+        let resolved = resolve_windows_program("agent_tool").expect("resolve agent_tool");
+        assert_eq!(resolved, exe_path);
+
+        // Relative PATH entries are ignored.
+        assert!(resolve_windows_program("unique_relative_tool_909").is_err());
+
+        // Missing absolute path is rejected.
+        let missing_abs = root.path().join("missing_tool.exe");
+        let err = Launch {
+            argv: vec![missing_abs.into_os_string()],
+            ..Default::default()
+        }
+        .into_command()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not installed on the daemon host"),
+            "unexpected error: {err}"
+        );
+
+        // use_shell_env sets PATHEXT=.EXE for .exe targets, but not for .cmd targets or when false.
+        let cmd_exe_shell = Launch {
+            argv: vec![OsString::from("agent_tool")],
+            use_shell_env: true,
+            ..Default::default()
+        }
+        .into_command()
+        .unwrap();
+        assert_eq!(cmd_exe_shell.get_env("PATHEXT"), Some(OsStr::new(".EXE")));
+
+        let cmd_exe_plain = Launch {
+            argv: vec![OsString::from("agent_tool")],
+            use_shell_env: false,
+            ..Default::default()
+        }
+        .into_command()
+        .unwrap();
+        assert_ne!(cmd_exe_plain.get_env("PATHEXT"), Some(OsStr::new(".EXE")));
+
+        let cmd_script_shell = Launch {
+            argv: vec![OsString::from("script_only")],
+            use_shell_env: true,
+            ..Default::default()
+        }
+        .into_command()
+        .unwrap();
+        assert_ne!(
+            cmd_script_shell.get_env("PATHEXT"),
+            Some(OsStr::new(".EXE"))
+        );
+
+        // Empty argv defaults to SystemRoot PowerShell and sets terminal env.
+        let default_cmd = Launch::default().into_command().unwrap();
+        let sys_root = std::env::var_os("SystemRoot").unwrap();
+        let expected_ps =
+            PathBuf::from(sys_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        assert_eq!(default_cmd.get_argv()[0], expected_ps.as_os_str());
+        assert_eq!(
+            default_cmd.get_env("TERM"),
+            Some(OsStr::new("xterm-256color"))
+        );
+        assert_eq!(
+            default_cmd.get_env("COLORTERM"),
+            Some(OsStr::new("truecolor"))
+        );
+        assert_eq!(
+            default_cmd.get_env("TERM_PROGRAM"),
+            Some(OsStr::new("ghostty"))
+        );
+        assert_eq!(
+            default_cmd.get_env("TERM_PROGRAM_VERSION"),
+            Some(OsStr::new(corvid_vt::GHOSTTY_COMPAT_VERSION))
+        );
+    }
+}

@@ -202,3 +202,31 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn default_shell_command_uses_comspec_cwd_and_terminal_env() {
+        let dir = std::env::temp_dir();
+        let cmd = default_shell_command(Some(&dir));
+        let expected_shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+        assert_eq!(cmd.get_argv()[0], OsStr::new(&expected_shell));
+        assert_eq!(cmd.get_cwd().map(|s| s.as_os_str()), Some(dir.as_os_str()));
+        assert_eq!(cmd.get_env(crate::PROGRAM_RESUME_TOKEN_ENV), None);
+        assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(cmd.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(cmd.get_env("TERM_PROGRAM"), Some(OsStr::new("ghostty")));
+        assert_eq!(
+            cmd.get_env("TERM_PROGRAM_VERSION"),
+            Some(OsStr::new(crate::GHOSTTY_COMPAT_VERSION))
+        );
+
+        let missing = dir.join("corvid-vt-does-not-exist-909");
+        assert_eq!(default_shell_command(None).get_cwd(), None);
+        assert_eq!(default_shell_command(Some(&missing)).get_cwd(), None);
+    }
+}

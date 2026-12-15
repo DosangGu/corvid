@@ -58,3 +58,75 @@ fn snapshot() -> Option<BTreeMap<u32, u32>> {
     }
     Some(entries)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess,
+    };
+
+    use super::*;
+
+    #[test]
+    fn process_key_reads_current_process_and_rejects_invalid_pid_or_handle() {
+        let key = ProcessKey::read(std::process::id(), unsafe { GetCurrentProcess() })
+            .expect("current process key");
+        assert_eq!(key.pid, std::process::id());
+        assert_ne!(key.created, 0);
+
+        assert!(ProcessKey::read(0, unsafe { GetCurrentProcess() }).is_none());
+        assert!(ProcessKey::read(std::process::id(), std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
+    fn shell_has_no_child_reflects_live_child_presence() {
+        let mut standalone = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let standalone_key =
+            ProcessKey::read(standalone.id(), standalone.as_raw_handle()).expect("standalone key");
+        assert!(shell_has_no_child(standalone_key));
+        let _ = standalone.kill();
+        let _ = standalone.wait();
+
+        let mut shell = Command::new("cmd.exe")
+            .args(["/D", "/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd with child");
+        let shell_key = ProcessKey::read(shell.id(), shell.as_raw_handle()).expect("shell key");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_child = false;
+        while Instant::now() < deadline {
+            if !shell_has_no_child(shell_key) {
+                saw_child = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &shell.id().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = shell.wait();
+        assert!(
+            saw_child,
+            "expected shell_has_no_child to become false while ping is running"
+        );
+    }
+}

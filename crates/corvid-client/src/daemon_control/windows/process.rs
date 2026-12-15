@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
-pub(super) struct DaemonProcess(OwnedHandle);
+pub(super) struct DaemonProcess(pub(super) OwnedHandle);
 
 impl DaemonProcess {
     pub(super) async fn open(runtime: &Path) -> Result<Self> {
@@ -143,4 +143,39 @@ fn append_path(command: &mut Vec<u16>, path: &Path) -> Result<()> {
     command.extend(std::iter::repeat_n(slash, trailing_slashes));
     command.push(quote);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(buf: &[u16]) -> String {
+        String::from_utf16_lossy(buf)
+    }
+
+    #[test]
+    fn append_path_quotes_spaces_doubles_trailing_backslashes_and_rejects_quotes_and_nul() {
+        let mut buf = Vec::new();
+        append_path(&mut buf, Path::new(r"C:\plain\corvid.exe")).unwrap();
+        assert_eq!(decode(&buf), r#""C:\plain\corvid.exe""#);
+
+        buf.clear();
+        append_path(&mut buf, Path::new(r"C:\Program Files\Corvid\corvid.exe")).unwrap();
+        assert_eq!(decode(&buf), r#""C:\Program Files\Corvid\corvid.exe""#);
+
+        buf.clear();
+        append_path(&mut buf, Path::new(r"C:\dir with space\")).unwrap();
+        assert_eq!(decode(&buf), r#""C:\dir with space\\""#);
+
+        buf.clear();
+        append_path(&mut buf, Path::new(r"C:\dir\\")).unwrap();
+        assert_eq!(decode(&buf), r#""C:\dir\\\\""#);
+
+        buf.clear();
+        assert!(append_path(&mut buf, Path::new(r#"C:\bad"path"#)).is_err());
+
+        let with_nul = OsString::from_wide(&['C' as u16, ':' as u16, '\\' as u16, 0, 'a' as u16]);
+        buf.clear();
+        assert!(append_path(&mut buf, Path::new(&with_nul)).is_err());
+    }
 }

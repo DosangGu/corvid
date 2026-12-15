@@ -249,4 +249,27 @@ mod tests {
             );
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_altgr_delegates_text_producing_ctrl_alt_and_encodes_chords() {
+        assert_eq!(
+            encode(&Keystroke::parse("ctrl-alt-q->q").unwrap(), false, false, 0),
+            None
+        );
+        assert_eq!(
+            encode(&Keystroke::parse("ctrl-alt-e->€").unwrap(), false, false, 0),
+            None
+        );
+        assert!(encode(&Keystroke::parse("ctrl-alt-q").unwrap(), false, false, 0).is_some());
+        assert!(
+            encode(
+                &Keystroke::parse("ctrl-alt-super-q->@").unwrap(),
+                false,
+                false,
+                0
+            )
+            .is_some()
+        );
+    }
 }
