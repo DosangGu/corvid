@@ -5,12 +5,13 @@ use std::fs::File;
 #[cfg(unix)]
 use std::io::ErrorKind;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(unix)]
@@ -211,12 +212,47 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
                 }),
             ))
             .await?;
+        let resized_revision = loop {
+            match reader.next_frame().await?.context("relay closed during resize")? {
+                Frame::Render(render) => {
+                    writer
+                        .envelope(&session.envelope(
+                            Some(format!("applied-resize-{}", render.header.frame_id)),
+                            Body::FrameApplied(FrameApplied {
+                                render_generation: render.header.render_generation,
+                                frame_id: render.header.frame_id,
+                            }),
+                        ))
+                        .await?;
+                }
+                Frame::Structured(payload) => {
+                    let envelope = decode_envelope(&payload)?;
+                    session.validate_scope(&envelope)?;
+                    match envelope.body {
+                        Some(Body::ViewChanged(view))
+                            if view.view_revision > route.view_revision =>
+                        {
+                            break view.view_revision;
+                        }
+                        Some(Body::Error(error)) => {
+                            bail!(
+                                "relay error during resize: {} {}",
+                                error.code,
+                                error.message
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        route.view_revision = resized_revision;
         sleep(Duration::from_millis(220)).await;
         writer
             .envelope(&session.envelope(
                 Some("h2".into()),
                 Body::ReadTerminalHistory(ReadTerminalHistory {
-                    expected_view_revision: Some(route.view_revision + 1),
+                    expected_view_revision: Some(route.view_revision),
                     shell_only: false,
                 }),
             ))
@@ -248,10 +284,8 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
         pty.write_all(b"[")?;
         pty.wait_for_screen("Command 1/2", "waiting for Command 1/2 on TUI PTY")
             .await?;
-        pty.drain().await?;
 
         pty.write_all(b"\x1b")?;
-        #[cfg(windows)]
         pty.wait_without_screen(
             "Command 1/2",
             "waiting for history overlay to close",
@@ -262,7 +296,6 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
             "waiting for live terminal restore after closing history",
         )
         .await?;
-        pty.drain().await?;
 
         pty.write_all(b"\x1d?")?;
         pty.wait_for_screen(
@@ -310,80 +343,89 @@ async fn next_history(
 }
 
 #[cfg(unix)]
-struct PtyHandle(File);
+struct PtyHandle {
+    master: File,
+    screen: vt100::Parser,
+    raw_output: Vec<u8>,
+}
 
 #[cfg(unix)]
 impl PtyHandle {
+    fn new(master: File) -> Self {
+        Self {
+            master,
+            screen: vt100::Parser::new(
+                NonZeroU16::new(24).unwrap(),
+                NonZeroU16::new(80).unwrap(),
+                0,
+            ),
+            raw_output: Vec::new(),
+        }
+    }
+
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.0.write_all(bytes)?;
+        self.master.write_all(bytes)?;
         Ok(())
     }
 
-    async fn drain(&mut self) -> Result<()> {
-        sleep(Duration::from_millis(50)).await;
+    fn poll_once(&mut self) -> Result<()> {
         let mut buffer = [0; 4096];
         loop {
-            match self.0.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
+            match self.master.read(&mut buffer) {
+                Ok(0) => bail!("TUI PTY closed unexpectedly"),
+                Ok(count) => {
+                    self.raw_output.extend_from_slice(&buffer[..count]);
+                    self.screen.process(&buffer[..count]);
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error).context("draining TUI PTY"),
+                Err(error) => return Err(error).context("reading TUI PTY"),
             }
         }
     }
 
     async fn wait_for_screen(&mut self, expected: &str, label: &str) -> Result<()> {
-        self.wait_for_raw(expected.as_bytes(), label).await
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            self.poll_once()?;
+            if self.screen.screen().contents().contains(expected) {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let contents = self.screen.screen().contents();
+        let tail_start = self.raw_output.len().saturating_sub(1024);
+        let tail = String::from_utf8_lossy(&self.raw_output[tail_start..]);
+        bail!("{label}: timed out; screen={contents:?}; tail={tail:?}");
+    }
+
+    async fn wait_without_screen(&mut self, retired: &str, label: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            self.poll_once()?;
+            if !self.screen.screen().contents().contains(retired) {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let contents = self.screen.screen().contents();
+        bail!("{label}: timed out waiting for {retired:?} to clear; screen={contents:?}");
     }
 
     async fn wait_for_osc52(&mut self, b64: &[u8], label: &str) -> Result<()> {
         let mut needle = Vec::from(&b"\x1b]52;c;"[..]);
         needle.extend_from_slice(b64);
         needle.extend_from_slice(b"\x1b\\");
-        self.wait_for_raw(&needle, label).await
-    }
-
-    async fn wait_for_raw(&mut self, expected: &[u8], label: &str) -> Result<()> {
-        let mut bytes = Vec::new();
-        match timeout(
-            Duration::from_secs(4),
-            read_until_unix(&mut self.0, expected, &mut bytes),
-        )
-        .await
-        {
-            Ok(result) => {
-                result.with_context(|| label.to_owned())?;
-                Ok(())
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            self.poll_once()?;
+            if self.raw_output.windows(needle.len()).any(|w| w == needle) {
+                return Ok(());
             }
-            Err(_) => {
-                let tail_start = bytes.len().saturating_sub(1024);
-                let tail = String::from_utf8_lossy(&bytes[tail_start..]);
-                bail!("{label}: timed out; tail={tail:?}");
-            }
+            sleep(Duration::from_millis(10)).await;
         }
-    }
-}
-
-#[cfg(unix)]
-async fn read_until_unix(pty: &mut File, expected: &[u8], bytes: &mut Vec<u8>) -> Result<Vec<u8>> {
-    let mut buffer = [0; 4096];
-    loop {
-        match pty.read(&mut buffer) {
-            Ok(0) => bail!(
-                "TUI PTY closed before {:?} appeared",
-                String::from_utf8_lossy(expected)
-            ),
-            Ok(count) => {
-                bytes.extend_from_slice(&buffer[..count]);
-                if bytes.windows(expected.len()).any(|w| w == expected) {
-                    return Ok(std::mem::take(bytes));
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) => return Err(error).context("reading TUI PTY"),
-        }
+        let tail_start = self.raw_output.len().saturating_sub(1024);
+        let tail = String::from_utf8_lossy(&self.raw_output[tail_start..]);
+        bail!("{label}: timed out; tail={tail:?}");
     }
 }
 
@@ -423,7 +465,7 @@ fn spawn_tui(runtime: &Path, views: &Path) -> Result<(Child, PtyHandle)> {
         .kill_on_drop(true)
         .spawn()
         .context("starting TUI")?;
-    Ok((child, PtyHandle(File::from(pty.master))))
+    Ok((child, PtyHandle::new(File::from(pty.master))))
 }
 
 #[cfg(windows)]
@@ -477,14 +519,9 @@ impl PtyHandle {
         Ok(())
     }
 
-    async fn drain(&mut self) -> Result<()> {
-        sleep(Duration::from_millis(80)).await;
-        Ok(())
-    }
-
     async fn wait_for_screen(&mut self, expected: &str, label: &str) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
             if self
                 .screen
                 .lock()
@@ -502,8 +539,8 @@ impl PtyHandle {
     }
 
     async fn wait_without_screen(&mut self, retired: &str, label: &str) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
             if !self
                 .screen
                 .lock()
@@ -528,8 +565,8 @@ impl PtyHandle {
         bel.extend_from_slice(b64);
         bel.push(0x07);
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
             {
                 let raw = self.raw_output.lock().unwrap();
                 if raw.windows(st.len()).any(|w| w == st)
@@ -552,7 +589,6 @@ fn spawn_tui(
     runtime: &Path,
     views: &Path,
 ) -> Result<(Box<dyn portable_pty::Child + Send + Sync>, PtyHandle)> {
-    use std::num::NonZeroU16;
     use std::sync::{Arc, Mutex};
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
