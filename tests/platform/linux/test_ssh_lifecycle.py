@@ -16,8 +16,12 @@ import tempfile
 import time
 import uuid
 
-from input_latency import measure_input
-from interactive import OuterTerminal, stop, verify_osc_agent_notifications
+COMMON_DIR = Path(__file__).resolve().parents[1] / "common"
+if str(COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMMON_DIR))
+
+from pty_latency import measure_input
+from pty_interactive import OuterTerminal, stop, verify_osc_agent_notifications
 
 
 def fields(text):
@@ -170,7 +174,7 @@ def check_working_ssh(ssh, command, directory):
 
 
 def check_monitored_ssh(ssh, command, directory, local):
-    fixture = Path(__file__).with_name("interactive.py").resolve()
+    fixture = (COMMON_DIR / "pty_interactive.py").resolve()
     progress = directory / "progress"
     attach = [*command, "attach"]
     start = [*attach, "--", sys.executable, str(fixture), "--child", str(progress)]

@@ -13,7 +13,7 @@ name = "corvid-agent-deck"
 path = "src/main.rs"
 
 [features]
-ui-tests = []
+platform-tests = []
 
 [dependencies]
 compio.workspace = true
@@ -65,18 +65,18 @@ path = "tools/render_icons.rs"
 
 [[test]]
 name = "windows_tray"
-path = "tests/ui/windows_tray.rs"
-required-features = ["ui-tests"]
+path = "tests/platform/windows/windows_tray.rs"
+required-features = ["platform-tests"]
 
 [[test]]
 name = "windows_deck"
-path = "tests/ui/windows_deck.rs"
-required-features = ["ui-tests"]
+path = "tests/platform/windows/windows_deck.rs"
+required-features = ["platform-tests"]
 
 [[test]]
 name = "linux_deck"
-path = "tests/ui/linux_deck.rs"
-required-features = ["ui-tests"]
+path = "tests/platform/linux/linux_deck.rs"
+required-features = ["platform-tests"]
 
 [lints]
 workspace = true

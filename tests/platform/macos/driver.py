@@ -2,6 +2,11 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+_DEPLOY = str(Path(__file__).resolve().parents[3] / "deploy")
+if _DEPLOY not in sys.path:
+    sys.path.insert(0, _DEPLOY)
 
 from macos_package import plist, sign
 

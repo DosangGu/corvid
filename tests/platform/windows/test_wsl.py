@@ -14,7 +14,7 @@ import tomllib
 import uuid
 
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[3]
 TEST = "terminal::session::tests::wsl::wsl_session_installs_and_reconnects_to_the_same_shell"
 
 

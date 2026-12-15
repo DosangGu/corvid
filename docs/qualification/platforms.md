@@ -84,7 +84,7 @@ local release fixtures in a separate Setup installation. The app rejected a
 checksum mismatch, then verified and ran the real Setup. Restart opened the
 updated Desktop and restored the existing terminal screen.
 
-`deploy/test_install.py` exercises the actual installers with isolated paths,
+`tests/platform/common/test_install.py` exercises the actual installers with isolated paths,
 including spaces, a synthetic older version, repeat installation, concurrent
 installation rejection, corrupted downloads, and a running foreground daemon.
 The older executable is a version-probe fixture: this tests installation
@@ -92,11 +92,12 @@ transactions, not historical daemon compatibility. Existing daemon handoff tests
 cover the protocol. Every subsequent release should also qualify an upgrade from
 the previous published release with live terminal sessions.
 
-`deploy/test_native.py` checks Windows Setup install, upgrade from a synthetic earlier
+`tests/platform/windows/test_native_setup.py` checks Windows Setup install, upgrade from a synthetic earlier
 version with a running daemon, and uninstall with retained user state.
-`tests/ui/run.py` and `plugins/agent-deck/tests/ui/run.py` exercise the packaged
-Desktop and Agent Deck on Linux, Windows, and macOS before publication. See the
-[UI test commands](../contributing/ci-and-validation.md#desktop-and-agent-deck-ui).
+`tests/platform/run.py` (dispatching to `tests/platform/<os>/run.py`) exercises
+the packaged Desktop and Agent Deck on Linux, Windows, and macOS before
+publication. See the
+[platform test commands](../contributing/ci-and-validation.md#platform-tests-desktop-agent-deck-and-os-integration).
 On WSL, run Unix integration tests from a Linux filesystem checkout: fixtures
 under a Windows mount can fail the runtime's parent-directory permission checks.
 
@@ -114,7 +115,7 @@ that Desktop comes to the foreground, including from a minimized window, and
 that typed input reaches the selected agent's terminal.
 
 On an interactive Windows desktop, run
-`cargo test -p corvid-agent-deck-ui --features ui-tests --test windows_tray -- --nocapture`
+`cargo test -p corvid-agent-deck-ui --features platform-tests --test windows_tray -- --nocapture`
 to check tray reopening. The fixture launches a separate Deck and delivers
 the Win32 icon and menu messages. It measures the native window bounds and
 styles before and after reopening the mini, moved and resized expanded, and

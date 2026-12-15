@@ -53,8 +53,8 @@ these ranges. Package energy was unavailable on that host.
 
 ```sh
 cargo test --locked --workspace
-python3 crates/corvid-tui/tests/interactive.py target/debug/corvid
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/ssh_lifecycle.py target/debug/corvid
+python3 tests/platform/common/pty_interactive.py target/debug/corvid
+PYTHONDONTWRITEBYTECODE=1 python3 tests/platform/linux/test_ssh_lifecycle.py target/debug/corvid
 ```
 
 The tests use real Linux Unix sockets and PTYs. The interactive driver uses an
@@ -232,7 +232,7 @@ local workload on the recorded host.
 ### Interactive key latency
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 crates/corvid-tui/tests/ssh_lifecycle.py \
+PYTHONDONTWRITEBYTECODE=1 python3 tests/platform/linux/test_ssh_lifecycle.py \
   --measure-input target/debug/corvid
 ```
 

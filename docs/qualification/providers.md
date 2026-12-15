@@ -25,7 +25,7 @@ provider hooks:
    - `create_view_launch_runs_with_shell_env_and_syncs_osc_title`: verifies
      shell-env launch and dynamic OSC title synchronization.
 
-3. **Live TTY & SSH Notification Suite (`crates/corvid-tui/tests/interactive.py`, `ssh_lifecycle.py`)**:
+3. **Live TTY & SSH Notification Suite (`tests/platform/common/pty_interactive.py`, `tests/platform/linux/test_ssh_lifecycle.py`)**:
    - `verify_osc_agent_notifications`: exercises `OSC 7501` (`working` →
      `done`) inside a live `OuterTerminal` PTY locally and over loopback OpenSSH,
      verifying `corvid control terminals` and `corvid control attention` output.

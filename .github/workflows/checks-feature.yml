@@ -11,6 +11,20 @@ on:
       - '.github/dependabot.yml'
       - '.github/issue-labeler.yml'
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to run
+        type: choice
+        options: [all, linux, macos, windows]
+        default: all
+      suite:
+        description: Platform test suite to run when case is empty
+        type: choice
+        options: [feature, smoke, qualify]
+        default: feature
+      case:
+        description: Specific platform test case name (optional)
+        type: string
 
 permissions:
   contents: read
@@ -23,6 +37,8 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONUNBUFFERED: '1'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
 
 jobs:
   changes:
@@ -35,7 +51,12 @@ jobs:
       desktop: ${{ steps.detect.outputs.desktop }}
       agent_deck: ${{ steps.detect.outputs.agent_deck }}
       plugins: ${{ steps.detect.outputs.plugins }}
-      any_linux: ${{ steps.detect.outputs.any_linux }}
+      platform_linux: ${{ steps.detect.outputs.platform_linux }}
+      platform_macos: ${{ steps.detect.outputs.platform_macos }}
+      platform_windows: ${{ steps.detect.outputs.platform_windows }}
+      run_linux: ${{ steps.detect.outputs.run_linux }}
+      run_macos: ${{ steps.detect.outputs.run_macos }}
+      run_windows: ${{ steps.detect.outputs.run_windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +66,9 @@ jobs:
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_CASE: ${{ inputs.case }}
         shell: python3 {0}
         run: |
           import os
@@ -52,20 +76,32 @@ jobs:
           from pathlib import PurePosixPath
 
           def write_outputs(flags):
-              flags["any_linux"] = any(flags.values())
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                   for key, value in flags.items():
                       fh.write(f"{key}={'true' if value else 'false'}\n")
-              enabled = [k for k, v in flags.items() if v and k != "any_linux"]
+              enabled = [k for k, v in flags.items() if v]
               print("Enabled feature checks:", ", ".join(enabled) or "none")
 
           if os.environ["EVENT_NAME"] == "workflow_dispatch":
+              target = os.environ.get("INPUT_PLATFORM") or "all"
+              suite = os.environ.get("INPUT_SUITE") or "feature"
+              case = (os.environ.get("INPUT_CASE") or "").strip()
+              run_platform = suite != "feature" or bool(case)
+              run_linux = target in ("all", "linux")
+              run_macos = target in ("all", "macos")
+              run_windows = target in ("all", "windows")
               write_outputs({
-                  "daemon": True,
-                  "tui": True,
+                  "daemon": not run_platform,
+                  "tui": not run_platform,
                   "desktop": True,
                   "agent_deck": True,
-                  "plugins": True,
+                  "plugins": not run_platform,
+                  "platform_linux": run_linux and run_platform,
+                  "platform_macos": run_macos and run_platform,
+                  "platform_windows": run_windows and run_platform,
+                  "run_linux": run_linux,
+                  "run_macos": run_macos,
+                  "run_windows": run_windows,
               })
               raise SystemExit(0)
 
@@ -103,101 +139,148 @@ jobs:
           )
 
           all_groups = any(matches(path, shared) for path in files)
-          flags = {
-              "daemon": all_groups or any(
+          platform_common = any(
+              matches(path, (
+                  "tests/platform/run.py",
+                  "tests/platform/common/",
+                  "plugins/agent-deck/tests/platform/common/",
+              ))
+              for path in files
+          )
+          platform_linux = platform_common or any(
+              matches(path, (
+                  "tests/platform/linux/",
+                  "plugins/agent-deck/tests/platform/linux/",
+              ))
+              for path in files
+          )
+          platform_macos = platform_common or any(
+              matches(path, (
+                  "tests/platform/macos/",
+                  "plugins/agent-deck/tests/platform/macos/",
+              ))
+              for path in files
+          )
+          platform_windows = platform_common or any(
+              matches(path, (
+                  "tests/platform/windows/",
+                  "plugins/agent-deck/tests/platform/windows/",
+              ))
+              for path in files
+          )
+
+          daemon = all_groups or any(
+              matches(path, (
+                  "crates/corvid-client/",
+                  "crates/corvid-daemon/",
+                  "crates/corvid-vt/",
+                  "crates/corvid-update/",
+              ))
+              for path in files
+          )
+          tui = all_groups or any(
+              matches(path, (
+                  ".github/scripts/linux-routing-backtrace.sh",
+                  "crates/corvid-daemon/",
+                  "crates/corvid-update/",
+                  "crates/corvid-client/",
+                  "crates/corvid-tui/",
+                  "tests/platform/common/pty_",
+                  "tests/platform/linux/test_ssh_lifecycle.py",
+              ))
+              for path in files
+          )
+          desktop = all_groups or any(
+              (
                   matches(path, (
-                      "crates/corvid-client/",
+                      "assets/icons/",
+                      "assets/fonts/",
                       "crates/corvid-daemon/",
                       "crates/corvid-vt/",
                       "crates/corvid-update/",
-                  ))
-                  for path in files
-              ),
-              "tui": all_groups or any(
-                  matches(path, (
-                      ".github/scripts/linux-routing-backtrace.sh",
-                      "crates/corvid-daemon/",
-                      "crates/corvid-update/",
                       "crates/corvid-client/",
-                      "crates/corvid-tui/",
-                  ))
-                  for path in files
-              ),
-              "desktop": all_groups or any(
-                  (
-                      matches(path, (
-                          "assets/icons/",
-                          "assets/fonts/",
-                          "crates/corvid-daemon/",
-                          "crates/corvid-vt/",
-                          "crates/corvid-update/",
-                          "crates/corvid-client/",
-                          "crates/corvid-desktop/",
-                          "plugins/agent-deck/",
-                          "deploy/macos/relaunch.swift",
-                          "deploy/macos_package.py",
-                          "tests/ui/harness.py",
-                          "tests/ui/scenario.py",
-                          "tests/ui/linux/test_desktop.py",
-                          "tests/ui/windows/",
-                          "tests/ui/macos/macos_dock_fixture.swift",
-                          "tests/ui/macos/test_dock_update.py",
-                          "crates/corvid-tui/build.rs",
-                          "crates/corvid-tui/Cargo.toml",
-                          "crates/corvid-tui/assets/",
-                          "crates/corvid-tui/tests/control.rs",
-                          "crates/corvid-tui/tests/windows_daemon.rs",
-                      ))
-                      or (path.startswith("crates/corvid-tui/src/") and path != "crates/corvid-tui/src/main.rs")
-                  )
-                  for path in files
-              ),
-              "agent_deck": all_groups or any(
-                  matches(path, (
-                      "crates/corvid-client/",
-                      "crates/corvid-update/",
+                      "crates/corvid-desktop/",
                       "plugins/agent-deck/",
-                      "plugins/ai-agents/",
+                      "deploy/macos/relaunch.swift",
+                      "deploy/macos_package.py",
+                      "tests/platform/",
+                      "crates/corvid-tui/build.rs",
+                      "crates/corvid-tui/Cargo.toml",
+                      "crates/corvid-tui/assets/",
+                      "crates/corvid-tui/tests/control.rs",
+                      "crates/corvid-tui/tests/windows_daemon.rs",
                   ))
-                  for path in files
-              ),
-              "plugins": all_groups or any(
-                  matches(path, (
-                      "crates/corvid-hub/",
-                      "crates/corvid-extension-host/",
-                      "crates/corvid-plugin-sdk/",
-                      "crates/corvid-sandbox/",
-                  ))
-                  for path in files
-              ),
-          }
-          write_outputs(flags)
+                  or (path.startswith("crates/corvid-tui/src/") and path != "crates/corvid-tui/src/main.rs")
+              )
+              for path in files
+          )
+          agent_deck = all_groups or any(
+              matches(path, (
+                  "crates/corvid-client/",
+                  "crates/corvid-update/",
+                  "plugins/agent-deck/",
+                  "plugins/ai-agents/",
+              ))
+              for path in files
+          )
+          plugins = all_groups or any(
+              matches(path, (
+                  "crates/corvid-hub/",
+                  "crates/corvid-extension-host/",
+                  "crates/corvid-plugin-sdk/",
+                  "crates/corvid-sandbox/",
+              ))
+              for path in files
+          )
+
+          any_component = daemon or tui or desktop or agent_deck or plugins
+          write_outputs({
+              "daemon": daemon,
+              "tui": tui,
+              "desktop": desktop,
+              "agent_deck": agent_deck,
+              "plugins": plugins,
+              "platform_linux": platform_linux,
+              "platform_macos": platform_macos,
+              "platform_windows": platform_windows,
+              "run_linux": any_component or platform_linux,
+              "run_macos": desktop or platform_macos,
+              "run_windows": any_component or platform_windows,
+          })
 
   linux:
     name: Linux
     needs: changes
-    if: needs.changes.outputs.any_linux == 'true'
+    if: needs.changes.outputs.run_linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-zig
-        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
+        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.platform_linux == 'true'
         timeout-minutes: 7
+      - name: Install Linux platform and Desktop dependencies
+        if: needs.changes.outputs.platform_linux == 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji
+      - name: Prepare sshd runtime directory
+        if: needs.changes.outputs.platform_linux == 'true'
+        run: sudo mkdir -p /run/sshd
       - name: Install Linux Desktop dependencies
-        if: needs.changes.outputs.desktop == 'true'
+        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop == 'true'
         uses: ./.github/actions/apt-install
         with:
           packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool openbox fonts-dejavu-core fonts-noto-color-emoji
       - name: Install Linux Agent Deck dependencies
-        if: needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck == 'true'
+        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck == 'true'
         uses: ./.github/actions/apt-install
         with:
           packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb
       - name: Install Linux runtime dependencies
-        if: needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck != 'true' && (needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true')
+        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck != 'true' && (needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true')
         uses: ./.github/actions/apt-install
         with:
           packages: ncurses-bin gdb
@@ -238,9 +321,9 @@ jobs:
           cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
           cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
       - name: Agent Deck clippy and tests
-        if: needs.changes.outputs.agent_deck == 'true'
+        if: needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.platform_linux == 'true'
         run: |
-          cargo clippy --locked -p corvid-agent-deck-ui -p corvid-ai-agents --features corvid-agent-deck-ui/ui-tests --all-targets -- -D warnings
+          cargo clippy --locked -p corvid-agent-deck-ui -p corvid-ai-agents --features corvid-agent-deck-ui/platform-tests --all-targets -- -D warnings
           cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents
       - name: TUI clippy and unit tests
         if: needs.changes.outputs.tui == 'true'
@@ -277,10 +360,10 @@ jobs:
           cargo test --locked -p corvid-tui
           --test command_history --test control --test routing --test scripted_attach
           --test workspace_directory -- --test-threads=4
-      - name: Unix PTY qualification
+      - name: Linux Unix PTY platform test
         if: needs.changes.outputs.tui == 'true'
         timeout-minutes: 10
-        run: python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
+        run: python3 tests/platform/linux/run.py --build target/debug --case tui-pty-tty
       - name: Desktop clippy
         if: needs.changes.outputs.desktop == 'true'
         run: cargo clippy --locked -p corvid-desktop --all-targets -- -D warnings
@@ -292,14 +375,40 @@ jobs:
           --skip terminal::session::daemon::inventory_watch::terminal_tests
           --skip terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal
           --skip terminal::session::tests::restore::desktop_startup_attempts_recovery_and_leaves_failed_panes_empty
-      - name: Desktop font fallback and emoji presentation
-        if: needs.changes.outputs.desktop == 'true'
-        run: xvfb-run -a cargo test --locked -p corvid-desktop --test desktop_symbols
-      - name: Attach Desktop and TUI to the same standalone daemon
-        if: needs.changes.outputs.desktop == 'true'
+      - name: Linux Desktop font fallback and standalone daemon platform tests
+        if: needs.changes.outputs.desktop == 'true' && needs.changes.outputs.platform_linux != 'true'
         run: |
           cargo build --locked -p corvid-daemon -p corvid-tui -p corvid-desktop
-          xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/ui/linux/test_desktop.py --build target/debug --standalone-daemon
+          python3 tests/platform/linux/run.py --build target/debug --case desktop-fonts
+          python3 tests/platform/linux/run.py --build target/debug --case desktop-standalone-daemon
+      - name: Linux platform test suite
+        if: needs.changes.outputs.platform_linux == 'true'
+        timeout-minutes: 20
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TEST_SUITE: ${{ inputs.suite }}
+          TEST_CASE: ${{ inputs.case }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$TEST_CASE" ]]; then
+              python3 tests/platform/linux/run.py --build target/debug --case "$TEST_CASE"
+            else
+              python3 tests/platform/linux/run.py --build target/debug --suite "$TEST_SUITE"
+            fi
+          else
+            python3 tests/platform/linux/run.py --build target/debug --case desktop-fonts
+            python3 tests/platform/linux/run.py --build target/debug --suite smoke
+            python3 tests/platform/linux/run.py --build target/debug --suite qualify
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: feature-platform-failure-linux
+          path: target/platform-tests/
+          if-no-files-found: ignore
       - uses: ./.github/actions/rust-cache/save
         if: success()
         with:
@@ -314,9 +423,9 @@ jobs:
   native-macos:
     name: Native (macos-latest)
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.run_macos == 'true'
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -334,16 +443,51 @@ jobs:
           target-key: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
           target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
       - name: Workspace lints
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        env:
+          CHECK_PLATFORM_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.platform_macos == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if [[ "$CHECK_PLATFORM_TESTS" == "true" ]]; then
+            cargo clippy --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
+          fi
       - name: Build Desktop, TUI, and the standalone daemon
+        if: needs.changes.outputs.platform_macos != 'true'
         run: cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
-      - name: Desktop font fallback and emoji presentation
-        run: cargo test --locked -p corvid-desktop --test desktop_symbols
-      - name: Relaunch a pinned macOS Desktop through the installed bundle
-        run: python3 tests/ui/macos/test_dock_update.py --relaunch-binary target/debug/corvid-desktop
-      - name: macOS runtime fallback and control tests
-        timeout-minutes: 10
-        run: cargo test --locked -p corvid-tui --test control
+      - name: macOS feature platform tests
+        if: needs.changes.outputs.platform_macos != 'true'
+        timeout-minutes: 15
+        run: python3 tests/platform/macos/run.py --build target/debug --suite feature
+      - name: macOS platform test suite
+        if: needs.changes.outputs.platform_macos == 'true'
+        timeout-minutes: 20
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TEST_SUITE: ${{ inputs.suite }}
+          TEST_CASE: ${{ inputs.case }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$TEST_CASE" ]]; then
+              python3 tests/platform/macos/run.py --build target/debug --case "$TEST_CASE"
+            else
+              python3 tests/platform/macos/run.py --build target/debug --suite "$TEST_SUITE"
+            fi
+          else
+            python3 tests/platform/macos/run.py --build target/debug --suite feature
+            python3 tests/platform/macos/run.py --build target/debug --suite smoke
+            python3 tests/platform/macos/run.py --build target/debug --case desktop-lifecycle
+            python3 tests/platform/macos/run.py --build target/debug --case desktop-direct
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: feature-platform-failure-macos
+          path: target/platform-tests/
+          if-no-files-found: ignore
       - uses: ./.github/actions/rust-cache/save
         if: success()
         with:
@@ -358,15 +502,15 @@ jobs:
   native-windows:
     name: Native (windows-latest)
     needs: changes
-    if: needs.changes.outputs.any_linux == 'true'
+    if: needs.changes.outputs.run_windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-zig
-        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
+        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.platform_windows == 'true'
         timeout-minutes: 7
       - run: rustup toolchain install --no-self-update
       - uses: ./.github/actions/rust-cache/restore
@@ -377,13 +521,13 @@ jobs:
           target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
       - name: Workspace lints
         env:
-          CHECK_UI_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.desktop == 'true' }}
+          CHECK_PLATFORM_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.platform_windows == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          if [[ "$CHECK_UI_TESTS" == "true" ]]; then
-            cargo clippy --locked -p corvid-agent-deck-ui --features ui-tests --all-targets -- -D warnings
+          if [[ "$CHECK_PLATFORM_TESTS" == "true" ]]; then
+            cargo clippy --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
           fi
       - name: Windows core and daemon tests
         if: needs.changes.outputs.daemon == 'true'
@@ -404,12 +548,38 @@ jobs:
           set -euo pipefail
           cargo test --locked -p corvid-client
           cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
-          cargo test --locked -p corvid-tui --test windows_daemon
+          python tests/platform/windows/run.py --build target/debug --case conpty-daemon
           if [[ "$CHECK_DESKTOP" == "true" ]]; then
-            cargo test --locked -p corvid-desktop --test desktop_symbols
-            cargo test --locked -p corvid-desktop --bin corvid-desktop terminal::session::direct
-            cargo test --locked -p corvid-desktop --test windows_text
+            python tests/platform/windows/run.py --build target/debug --case desktop-fonts
+            python tests/platform/windows/run.py --build target/debug --case desktop-direct-unit
           fi
+      - name: Windows platform test suite
+        if: needs.changes.outputs.platform_windows == 'true'
+        timeout-minutes: 20
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TEST_SUITE: ${{ inputs.suite }}
+          TEST_CASE: ${{ inputs.case }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$TEST_CASE" ]]; then
+              python tests/platform/windows/run.py --build target/debug --case "$TEST_CASE"
+            else
+              python tests/platform/windows/run.py --build target/debug --suite "$TEST_SUITE"
+            fi
+          else
+            python tests/platform/windows/run.py --build target/debug --suite smoke
+            python tests/platform/windows/run.py --build target/debug --suite qualify
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: feature-platform-failure-windows
+          path: target/platform-tests/
+          if-no-files-found: ignore
       - uses: ./.github/actions/rust-cache/save
         if: success()
         with:

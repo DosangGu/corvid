@@ -37,11 +37,11 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     std::fs::create_dir_all(plugins_dir.join("ai-agents"))?;
     std::fs::write(
         plugins_dir.join("agent-deck/plugin.json"),
-        include_str!("../../plugin.json"),
+        include_str!("../../../plugin.json"),
     )?;
     std::fs::write(
         plugins_dir.join("ai-agents/plugin.json"),
-        include_str!("../../../ai-agents/plugin.json"),
+        include_str!("../../../../ai-agents/plugin.json"),
     )?;
     let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
     let (ext_server, ext_handle, _ext_events) =

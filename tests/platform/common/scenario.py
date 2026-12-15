@@ -306,3 +306,85 @@ def run_direct_case(root, artifacts, paths, ui):
                     print(f"Could not capture fixture window: {error}", flush=True)
             raise
     print("PASS desktop-direct", flush=True)
+
+
+def run_deck_case(case, root, artifacts, paths, ui):
+    from harness import AGENT_DECK_TESTS, isolated_env
+    import sys
+
+    cli, desktop, _ = paths
+    artifacts.mkdir(parents=True, exist_ok=True)
+    state = root / "c"
+    env = isolated_env(root, include_runtime=True)
+    if case == "deck-focus":
+        for extra in (
+            str(AGENT_DECK_TESTS / "common"),
+            str(AGENT_DECK_TESTS / ("windows" if os.name == "nt" else "macos")),
+        ):
+            if extra not in sys.path:
+                sys.path.insert(0, extra)
+        from deck_focus_fixture import agent_environment
+        from test_deck_focus import launch_agents, verify_focus
+
+        env = agent_environment(cli, root, env)
+    log_path = artifacts / "process.log"
+    screenshot = artifacts / "failure.png"
+    screenshot.unlink(missing_ok=True)
+    with log_path.open("wb") as log, running([cli, "daemon", "--state-dir", root / "d"],
+                                             env, root, log, children=True) as daemon:
+        wait_for("fixture daemon", lambda: subprocess.run([cli, "control", "ping"], env=env,
+                 capture_output=True, timeout=5).returncode == 0, daemon)
+        window = None
+        deck_window = None
+        with ExitStack() as processes:
+            try:
+                if case == "deck-focus":
+                    names = launch_agents(cli, env, root, daemon)
+                command = [desktop, "--state-dir", state]
+                app = processes.enter_context(running(command, env, root, log,
+                                                      children=(os.name != "nt")))
+                window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
+                if case == "deck-focus":
+                    if os.name == "nt":
+                        deck = open_deck_from_desktop(ui, app, window)
+                        deck_window = deck
+                        deck_pid = ui.window_pid(deck)
+                        processes.callback(
+                            subprocess.run,
+                            ["taskkill.exe", "/t", "/f", "/pid", str(deck_pid)],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        verify_focus(ui, app, window, deck, root,
+                                     cli=cli, env=env, names=names)
+                        with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
+                            verify_focus(ui, app, window, deck, root,
+                                         cli=cli, env=env, names=names, other=other)
+                    else:
+                        deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
+                        processes.callback(terminate_process_tree, deck_pid)
+                        verify_focus(ui, app, window, deck_pid, root,
+                                     cli=cli, env=env, names=names)
+                        with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
+                            verify_focus(ui, app, window, deck_pid, root,
+                                         cli=cli, env=env, names=names, other=other)
+                elif case == "deck-window":
+                    shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
+                    window = open_deck_from_desktop(ui, app, window)
+                    if os.name != "nt":
+                        processes.callback(terminate_process_tree, int(window[0]))
+                    if os.name == "nt":
+                        assert ui.agent_deck_shortcuts() == shortcuts
+            except Exception:
+                if window:
+                    try:
+                        ui.screenshot(window, screenshot)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        print(f"Could not capture fixture window: {error}", flush=True)
+                if deck_window:
+                    try:
+                        ui.screenshot(deck_window, artifacts / "deck-failure.png")
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        print(f"Could not capture Deck window: {error}", flush=True)
+                raise
+    print(f"PASS {case}", flush=True)

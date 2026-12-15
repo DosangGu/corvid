@@ -3,9 +3,14 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT / "deploy") not in sys.path:
+    sys.path.insert(0, str(ROOT / "deploy"))
 
 from native_package import build, unpack
 from package import digest, write_json

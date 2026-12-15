@@ -11,8 +11,8 @@ import sys
 import tempfile
 import time
 
-UI_TESTS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(UI_TESTS), str(UI_TESTS.parents[1] / "deploy")]
+PLATFORM_DIR = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(PLATFORM_DIR), str(PLATFORM_DIR / "common"), str(PLATFORM_DIR.parents[1] / "deploy")]
 from macos.driver import Desktop
 from package import MACOS, RUNTIME_TARGETS, WINDOWS_TARGETS, digest
 from scenario import open_deck_from_desktop, terminate_process_tree, wait_for

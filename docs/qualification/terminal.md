@@ -7,7 +7,7 @@ terminal behavior across their process boundary.
 
 ## Reproduce
 
-Historical Phase 0 spike checks have been superseded by `crates/corvid-tui/tests/interactive.py --tty-only` and `crates/corvid-vt` tests.
+Historical Phase 0 spike checks have been superseded by `tests/platform/common/pty_interactive.py --tty-only` and `crates/corvid-vt` tests.
 
 The integration driver needs Linux PTYs and Python with curses.
 The spike takes the child program and its arguments as separate CLI arguments.

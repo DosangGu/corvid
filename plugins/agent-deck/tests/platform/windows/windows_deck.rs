@@ -1,18 +1,17 @@
-#![cfg(target_os = "linux")]
+#![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Command};
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use async_process::{Child, Command};
 use corvid_agent_deck_ui::deck_core::layout::{BAR_HEIGHT, GAP, KEY_HEIGHT, KEY_WIDTH};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
-use corvid_ai_agents::intelligence::{AgentBadge, AgentKey};
 use corvid_ai_agents::intelligence::{
-    AgentSnapshot, NormalizedAgent, NormalizedAvailability, ResolveProviderRequest,
-    ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
+    AgentBadge, AgentKey, AgentSnapshot, NormalizedAgent, NormalizedAvailability,
+    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::time::{sleep, timeout};
 use corvid_extension_host::{
@@ -20,13 +19,39 @@ use corvid_extension_host::{
 };
 use corvid_plugin_sdk::{HostClient, HostConnection, HostEvent, HostInfo};
 use corvid_protocol::COMMAND_TIMEOUT;
-use image::GenericImageView;
+use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use uuid::Uuid;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HDC, SelectObject,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, flags: u32) -> i32;
+}
 
 fn deck_binary() -> PathBuf {
     std::env::var_os("CORVID_UI_DECK_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_corvid-agent-deck")))
+}
+
+struct DeckProcess {
+    child: Child,
+}
+
+impl Drop for DeckProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 struct ExpectedFocus {
@@ -103,11 +128,11 @@ impl MockExtensionHarness {
         std::fs::create_dir_all(plugins_dir.join("ai-agents"))?;
         std::fs::write(
             plugins_dir.join("agent-deck/plugin.json"),
-            include_str!("../../plugin.json"),
+            include_str!("../../../plugin.json"),
         )?;
         std::fs::write(
             plugins_dir.join("ai-agents/plugin.json"),
-            include_str!("../../../ai-agents/plugin.json"),
+            include_str!("../../../../ai-agents/plugin.json"),
         )?;
 
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
@@ -234,8 +259,7 @@ impl Drop for MockExtensionHarness {
 
 #[compio::test]
 async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() -> Result<()> {
-    let root = tempfile::tempdir_in(std::env::home_dir().context("home")?)?;
-    // Sharing an agent run ID deliberately rules out lookup by a label or an unqualified run.
+    let root = tempfile::tempdir()?;
     let common_run = Uuid::new_v4();
     let local = ExpectedFocus {
         host_id: Uuid::from_u128(1),
@@ -304,18 +328,13 @@ async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() 
     };
 
     let mut harness = MockExtensionHarness::start(root.path(), initial.clone())?;
-    let _manager = Command::new("openbox")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-
-    let mut deck = Command::new(deck_binary())
-        .env("CORVID_EXTENSION_RUNTIME_DIR", &harness.ext_dir)
-        .env("CORVID_PLUGIN_DATA_DIR", &harness.data_dir)
-        .kill_on_drop(true)
-        .spawn()?;
-    let window = window_id(&mut deck).await?;
+    let mut deck = DeckProcess {
+        child: Command::new(deck_binary())
+            .env("CORVID_EXTENSION_RUNTIME_DIR", &harness.ext_dir)
+            .env("CORVID_PLUGIN_DATA_DIR", &harness.data_dir)
+            .spawn()?,
+    };
+    let window = wait_for_deck_window(&mut deck.child).await?;
     harness.wait_for_deck_connected().await?;
 
     // Reopening via ExtensionHost surface action reuses the single visible window.
@@ -325,28 +344,11 @@ async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() 
             .invoke_or_queue_action("corvid.agent-deck", "open_surface".into())?,
         "open_surface was not delivered to connected Agent Deck"
     );
-    let visible_deadline = Instant::now() + COMMAND_TIMEOUT;
-    loop {
-        let visible = Command::new("xdotool")
-            .args(["search", "--onlyvisible", "--name", "^Corvid Agent Deck$"])
-            .output()
-            .await?;
-        let windows = String::from_utf8(visible.stdout)?
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if windows == [window.as_str()] {
-            break;
-        }
-        ensure!(
-            Instant::now() < visible_deadline,
-            "timed out waiting for single Corvid Agent Deck window {window:?}; last={windows:?}"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(visible_deck_windows(deck.child.id()), vec![window]);
 
-    click_card(&window, 0, &local, &mut harness.ext_events).await?;
-    click_card(&window, 1, &first, &mut harness.ext_events).await?;
+    click_card(window, 0, &local, &mut harness.ext_events).await?;
+    click_card(window, 1, &first, &mut harness.ext_events).await?;
 
     let mut expanded = initial;
     expanded.hosts.push(HostInfo {
@@ -371,11 +373,7 @@ async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() 
     expanded.generated_unix_ms = 2_000;
     harness.publish(expanded)?;
 
-    click_card(&window, 2, &second, &mut harness.ext_events).await?;
-    if let Some(path) = std::env::var_os("CORVID_MULTI_HOST_GRID_SCREENSHOT") {
-        capture_focused(Path::new(&path)).await?;
-    }
-    deck.kill()?;
+    click_card(window, 2, &second, &mut harness.ext_events).await?;
     println!(
         "PASS: Local and two SSH cards routed exact host, epoch, run, and pane IDs via ExtensionHost"
     );
@@ -384,7 +382,7 @@ async fn grid_routes_clicks_to_local_and_two_ssh_scopes_including_a_late_host() 
 
 #[compio::test]
 async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
-    let root = tempfile::tempdir_in(std::env::home_dir().context("home")?)?;
+    let root = tempfile::tempdir()?;
     let host_id = Uuid::from_u128(1);
     let epoch = Uuid::new_v4();
     let initial = AgentSnapshot {
@@ -426,17 +424,13 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     };
 
     let mut harness = MockExtensionHarness::start(root.path(), initial)?;
-    let mut manager = Command::new("openbox")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut deck = Command::new(deck_binary())
-        .env("CORVID_EXTENSION_RUNTIME_DIR", &harness.ext_dir)
-        .env("CORVID_PLUGIN_DATA_DIR", &harness.data_dir)
-        .kill_on_drop(true)
-        .spawn()?;
-    let _window = window_id(&mut deck).await?;
+    let mut deck = DeckProcess {
+        child: Command::new(deck_binary())
+            .env("CORVID_EXTENSION_RUNTIME_DIR", &harness.ext_dir)
+            .env("CORVID_PLUGIN_DATA_DIR", &harness.data_dir)
+            .spawn()?,
+    };
+    let window = wait_for_deck_window(&mut deck.child).await?;
     timeout(COMMAND_TIMEOUT, async {
         while !*harness.synced_rx.borrow_and_update() {
             ensure!(
@@ -449,21 +443,19 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     .await
     .context("waiting for initial Agent Deck run sync")??;
 
-    // Wait for the initial card paint to settle before capturing frame1.
-    let frame1_path = root.path().join("frame1.png");
+    let scale = dpi_scale(window);
     let frame1 = timeout(COMMAND_TIMEOUT, async {
-        let mut prev: Option<image::DynamicImage> = None;
+        let mut prev: Option<DynamicImage> = None;
         loop {
-            capture_focused(&frame1_path).await?;
-            let candidate = image::open(&frame1_path)?;
+            let candidate = capture_client(window)?;
             let (w, h) = candidate.dimensions();
-            let band = card_title_band(0, w, h);
+            let band = card_title_band(0, w, h, scale);
             let painted = band_has_multiple_colors(&candidate, band);
             let settled = prev.as_ref().is_some_and(|previous| {
                 previous.dimensions() == (w, h) && diff_pixels(previous, &candidate, band) == 0
             });
             if painted && settled {
-                return Ok::<image::DynamicImage, anyhow::Error>(candidate);
+                return Ok::<DynamicImage, anyhow::Error>(candidate);
             }
             prev = Some(candidate);
             sleep(Duration::from_millis(250)).await;
@@ -471,44 +463,17 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     })
     .await
     .context("waiting for initial Agent Deck card paint to settle")??;
+
     sleep(Duration::from_millis(1800)).await;
-    let frame2_path = root.path().join("frame2.png");
-    capture_focused(&frame2_path).await?;
-
-    if let Some(preview_dir) = std::env::var_os("CORVID_DECK_MARQUEE_PREVIEW_DIR") {
-        let dir = PathBuf::from(preview_dir);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::copy(&frame1_path, dir.join("deck-marquee-frame1.png"))?;
-        std::fs::copy(&frame2_path, dir.join("deck-marquee-frame2.png"))?;
-    }
-
-    let frame2 = image::open(&frame2_path)?;
+    let frame2 = capture_client(window)?;
     ensure!(
         frame1.dimensions() == frame2.dimensions(),
         "focused window dimensions changed between marquee frames"
     );
 
     let (width, height) = frame1.dimensions();
-    let short_diff = diff_pixels(&frame1, &frame2, card_title_band(0, width, height));
-    let long_diff = diff_pixels(&frame1, &frame2, card_title_band(1, width, height));
-    deck.kill()?;
-    let _ = deck.status().await;
-    let _ = manager.kill();
-    let _ = manager.status().await;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let shown = Command::new("xdotool")
-                .args(["search", "--onlyvisible", "--name", "^Corvid Agent Deck$"])
-                .output()
-                .await?;
-            if String::from_utf8(shown.stdout)?.lines().next().is_none() {
-                return Ok::<(), anyhow::Error>(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .context("waiting for first Deck window to close")??;
+    let short_diff = diff_pixels(&frame1, &frame2, card_title_band(0, width, height, scale));
+    let long_diff = diff_pixels(&frame1, &frame2, card_title_band(1, width, height, scale));
 
     ensure!(
         short_diff == 0,
@@ -522,23 +487,30 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     Ok(())
 }
 
-fn card_title_band(index: u32, image_width: u32, image_height: u32) -> (u32, u32, u32, u32) {
-    let card_w = KEY_WIDTH as u32;
-    let card_h = KEY_HEIGHT as u32;
-    let gap = GAP as u32;
-    let x0 = 12 + index * (card_w + gap) + 4;
-    let x1 = (x0 + card_w - 8).min(image_width);
-    // Anchor from the bottom of the client area: footer + grid py(8) + row 1 + gap + row 0.
-    let row0_bottom = image_height.saturating_sub(BAR_HEIGHT as u32 + 8 + card_h + gap);
-    let y0 = row0_bottom.saturating_sub(34);
-    let y1 = row0_bottom.saturating_sub(4).min(image_height);
+fn dpi_scale(window: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(window) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+fn card_title_band(
+    index: u32,
+    image_width: u32,
+    image_height: u32,
+    scale: f32,
+) -> (u32, u32, u32, u32) {
+    let px = |logical: f32| (logical * scale).round() as u32;
+    let card_w = px(KEY_WIDTH);
+    let card_h = px(KEY_HEIGHT);
+    let gap = px(GAP);
+    let x0 = px(12.0) + index * (card_w + gap) + px(4.0);
+    let x1 = (x0 + card_w.saturating_sub(px(8.0))).min(image_width);
+    let row0_bottom = image_height.saturating_sub(px(BAR_HEIGHT) + px(8.0) + card_h + gap);
+    let y0 = row0_bottom.saturating_sub(px(34.0));
+    let y1 = row0_bottom.saturating_sub(px(4.0)).min(image_height);
     (x0, y0, x1, y1)
 }
 
-fn band_has_multiple_colors(
-    image: &image::DynamicImage,
-    (x0, y0, x1, y1): (u32, u32, u32, u32),
-) -> bool {
+fn band_has_multiple_colors(image: &DynamicImage, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> bool {
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
@@ -554,8 +526,8 @@ fn band_has_multiple_colors(
 }
 
 fn diff_pixels(
-    a: &image::DynamicImage,
-    b: &image::DynamicImage,
+    a: &DynamicImage,
+    b: &DynamicImage,
     (x0, y0, x1, y1): (u32, u32, u32, u32),
 ) -> usize {
     let mut changed = 0;
@@ -569,34 +541,102 @@ fn diff_pixels(
     changed
 }
 
-async fn capture_focused(path: &Path) -> Result<()> {
-    let status = Command::new("scrot")
-        .args(["--overwrite", "--focused"])
-        .arg(path)
-        .status()
-        .await?;
-    ensure!(status.success(), "capturing focused Deck window");
-    Ok(())
+fn capture_client(window: HWND) -> Result<DynamicImage> {
+    let mut win_rect = RECT::default();
+    let mut client_rect = RECT::default();
+    ensure!(
+        unsafe { GetWindowRect(window, &mut win_rect) } != 0
+            && unsafe { GetClientRect(window, &mut client_rect) } != 0,
+        "reading Deck bounds for capture"
+    );
+    let mut origin = POINT { x: 0, y: 0 };
+    ensure!(
+        unsafe { ClientToScreen(window, &mut origin) } != 0,
+        "mapping Deck client origin"
+    );
+
+    let win_w = (win_rect.right - win_rect.left).max(1);
+    let win_h = (win_rect.bottom - win_rect.top).max(1);
+    let cli_w = (client_rect.right - client_rect.left).max(1);
+    let cli_h = (client_rect.bottom - client_rect.top).max(1);
+    let off_x = (origin.x - win_rect.left).clamp(0, win_w - cli_w);
+    let off_y = (origin.y - win_rect.top).clamp(0, win_h - cli_h);
+
+    let mem_dc = unsafe { CreateCompatibleDC(null_mut()) };
+    ensure!(!mem_dc.is_null(), "CreateCompatibleDC failed");
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: win_w,
+            biHeight: -win_h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = null_mut();
+    let bitmap =
+        unsafe { CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+    if bitmap.is_null() || bits.is_null() {
+        unsafe { DeleteDC(mem_dc) };
+        anyhow::bail!("CreateDIBSection failed");
+    }
+
+    let previous = unsafe { SelectObject(mem_dc, bitmap) };
+    let printed = unsafe { PrintWindow(window, mem_dc, 2) };
+    unsafe { GdiFlush() };
+
+    let result = if printed == 0 {
+        Err(anyhow::anyhow!("PrintWindow failed"))
+    } else {
+        let len = (win_w as usize) * (win_h as usize) * 4;
+        let raw = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), len) };
+        let mut rgba = RgbaImage::new(cli_w as u32, cli_h as u32);
+        for y in 0..cli_h {
+            for x in 0..cli_w {
+                let idx = (((off_y + y) * win_w + (off_x + x)) * 4) as usize;
+                let bgra = &raw[idx..idx + 4];
+                rgba.put_pixel(x as u32, y as u32, Rgba([bgra[2], bgra[1], bgra[0], 255]));
+            }
+        }
+        Ok(DynamicImage::ImageRgba8(rgba))
+    };
+
+    unsafe {
+        SelectObject(mem_dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(mem_dc);
+    }
+    result
 }
 
-async fn window_id(deck: &mut Child) -> Result<String> {
+fn visible_deck_windows(pid: u32) -> Vec<HWND> {
+    let title: Vec<u16> = "Corvid Agent Deck".encode_utf16().chain(Some(0)).collect();
+    let mut found = Vec::new();
+    let mut window = null_mut();
+    loop {
+        window = unsafe { FindWindowExW(null_mut(), window, null(), title.as_ptr()) };
+        if window.is_null() {
+            break;
+        }
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner == pid && unsafe { IsWindowVisible(window) } != 0 {
+            found.push(window);
+        }
+    }
+    found
+}
+
+async fn wait_for_deck_window(deck: &mut Child) -> Result<HWND> {
     timeout(Duration::from_secs(10), async {
         loop {
-            ensure!(deck.try_status()?.is_none(), "Deck stopped during startup");
-            let shown = Command::new("xdotool")
-                .args(["search", "--onlyvisible", "--name", "^Corvid Agent Deck$"])
-                .output()
-                .await?;
-            if shown.status.success()
-                && let Some(id) = String::from_utf8(shown.stdout)?.lines().next()
-            {
-                let status = Command::new("xdotool")
-                    .args(["windowactivate", "--sync", id])
-                    .status()
-                    .await?;
-                if status.success() {
-                    return Ok(id.to_owned());
-                }
+            ensure!(deck.try_wait()?.is_none(), "Deck stopped during startup");
+            if let Some(window) = visible_deck_windows(deck.id()).into_iter().next() {
+                return Ok(window);
             }
             sleep(Duration::from_millis(50)).await;
         }
@@ -606,19 +646,24 @@ async fn window_id(deck: &mut Child) -> Result<String> {
 }
 
 async fn click_card(
-    window: &str,
+    window: HWND,
     index: u32,
     expected: &ExpectedFocus,
     ext_events: &mut async_channel::Receiver<ExtensionHostEvent>,
 ) -> Result<()> {
-    let x = (55 + index * 94).to_string();
+    let scale = dpi_scale(window);
+    let x = ((55 + index * 94) as f32 * scale).round() as i32;
+    let y = (85.0 * scale).round() as i32;
+    let position = ((y << 16) | (x & 0xffff)) as isize;
+
     timeout(Duration::from_secs(12), async {
         loop {
-            let status = Command::new("xdotool")
-                .args(["mousemove", "--window", window, &x, "85", "click", "1"])
-                .status()
-                .await?;
-            ensure!(status.success(), "clicking the Deck card");
+            ensure!(
+                unsafe { PostMessageW(window, WM_MOUSEMOVE, 0, position) } != 0
+                    && unsafe { PostMessageW(window, WM_LBUTTONDOWN, 1, position) } != 0
+                    && unsafe { PostMessageW(window, WM_LBUTTONUP, 0, position) } != 0,
+                "posting click to Deck card"
+            );
             let deadline = Instant::now() + Duration::from_millis(350);
             while Instant::now() < deadline {
                 if let Ok(event) = ext_events.try_recv() {
