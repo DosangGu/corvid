@@ -61,6 +61,10 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
   worktrees after completion.
 - Keep changes focused on the current task's objective; defer out-of-scope
   discoveries with `TODO: <unique, specific title>` comments.
+- When encountering an intermittent or flaky CI failure, track it in a GitHub
+  issue (open a new `ci` issue or comment on the existing tracking issue with
+  the failed workflow run/job link) before or alongside rerunning the job; see
+  [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md#intermittent-ci-failures).
 
 ## Architecture and Security Invariants
 
