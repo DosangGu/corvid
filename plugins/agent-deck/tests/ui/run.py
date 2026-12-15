@@ -30,7 +30,7 @@ CASES = {
 }
 
 
-def linux(case, build, assets, artifacts):
+def linux(case, build, assets, artifacts, *, target=None):
     screenshot = artifacts / "failure.png"
     screenshot.unlink(missing_ok=True)
     env = dict(os.environ, CORVID_UI_FAILURE_SCREENSHOT=str(screenshot), XDG_SESSION_TYPE="x11")
@@ -41,13 +41,13 @@ def linux(case, build, assets, artifacts):
             env["XDG_RUNTIME_DIR"] = runtime
             if build:
                 env["CORVID_UI_DECK_BINARY"] = str(build / "corvid-agent-deck")
-            subprocess.run(
-                ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24",
-                 "cargo", "test", "--locked", "-p", "corvid-agent-deck-ui",
-                 "--features", "ui-tests", "--test", "linux_deck",
-                 "--", "--nocapture", "--test-threads=1"],
-                cwd=ROOT, env=env, check=True,
-            )
+            command = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24",
+                       "cargo", "test", "--locked"]
+            if target:
+                command += ["--target", target]
+            command += ["-p", "corvid-agent-deck-ui", "--features", "ui-tests",
+                        "--test", "linux_deck", "--", "--nocapture", "--test-threads=1"]
+            subprocess.run(command, cwd=ROOT, env=env, check=True)
         return
     if case == "deck-focus":
         args = [HERE / "linux_deck_focus.py", "--build", build,
@@ -167,7 +167,7 @@ def stage_windows_build(build, root, paths):
     )
 
 
-def native(system, cases, build, assets, artifacts):
+def native(system, cases, build, assets, artifacts, *, target=None):
     if system == "Darwin":
         from macos.driver import Desktop, bundle_desktop
     else:
@@ -189,6 +189,8 @@ def native(system, cases, build, assets, artifacts):
                 env = dict(os.environ, CORVID_UI_DECK_BINARY=str(paths[2]))
                 test_name = "windows_tray" if case == "deck-tray" else "windows_deck"
                 command = ["cargo", "test", "--locked"]
+                if target:
+                    command += ["--target", target]
                 if not build or build.name == "release":
                     command.append("--release")
                 command += ["-p", "corvid-agent-deck-ui", "--features", "ui-tests",
@@ -211,6 +213,7 @@ def main():
     selection.add_argument("--case", help="run one scenario on the current platform")
     selection.add_argument("--list", action="store_true", help="list cases on the current platform")
     parser.add_argument("--artifacts", type=Path, default=ROOT / "target/ui-tests/agent-deck")
+    parser.add_argument("--target", help="Cargo target triple for Rust UI tests")
     args = parser.parse_args()
     system = platform.system()
     if system not in CASES:
@@ -239,13 +242,13 @@ def main():
         return
     artifacts = args.artifacts.resolve()
     if system != "Linux":
-        native(system, cases, build, assets, artifacts)
+        native(system, cases, build, assets, artifacts, target=args.target)
         return
     for case in cases:
         print(f"RUN {case}", flush=True)
         directory = artifacts / case
         directory.mkdir(parents=True, exist_ok=True)
-        linux(case, build, assets, directory)
+        linux(case, build, assets, directory, target=args.target)
 
 
 if __name__ == "__main__":

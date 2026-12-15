@@ -139,6 +139,7 @@ jobs:
                           "tests/ui/harness.py",
                           "tests/ui/scenario.py",
                           "tests/ui/linux/test_desktop.py",
+                          "tests/ui/windows/",
                           "tests/ui/macos/macos_dock_fixture.swift",
                           "tests/ui/macos/test_dock_update.py",
                           "crates/corvid-tui/build.rs",
@@ -310,15 +311,11 @@ jobs:
           sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
           profile-dirs: target/debug
 
-  native:
-    name: Native (${{ matrix.os }})
+  native-macos:
+    name: Native (macos-latest)
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,7 +325,6 @@ jobs:
         timeout-minutes: 7
       - run: rustup toolchain install --no-self-update
       - name: macOS build environment
-        if: runner.os == 'macOS'
         run: bash deploy/macos/prepare-build.sh
       - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
@@ -344,16 +340,76 @@ jobs:
       - name: Desktop font fallback and emoji presentation
         run: cargo test --locked -p corvid-desktop --test desktop_symbols
       - name: Relaunch a pinned macOS Desktop through the installed bundle
-        if: runner.os == 'macOS'
         run: python3 tests/ui/macos/test_dock_update.py --relaunch-binary target/debug/corvid-desktop
       - name: macOS runtime fallback and control tests
-        if: runner.os == 'macOS'
         timeout-minutes: 10
         run: cargo test --locked -p corvid-tui --test control
-      - name: Windows ConPTY and daemon lifecycle tests
-        if: runner.os == 'Windows'
-        timeout-minutes: 10
-        run: cargo test --locked -p corvid-tui --test windows_daemon
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *feature-native-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          profile-dirs: target/debug
+
+  native-windows:
+    name: Native (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.any_linux == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zig
+        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
+        timeout-minutes: 7
+      - run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: *feature-native-cache-paths
+          target-key: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
+      - name: Workspace lints
+        env:
+          CHECK_UI_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.desktop == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if [[ "$CHECK_UI_TESTS" == "true" ]]; then
+            cargo clippy --locked -p corvid-agent-deck-ui --features ui-tests --all-targets -- -D warnings
+          fi
+      - name: Windows core and daemon tests
+        if: needs.changes.outputs.daemon == 'true'
+        run: cargo test --locked -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update
+      - name: Windows plugin platform tests
+        if: needs.changes.outputs.plugins == 'true'
+        run: cargo test --locked -p corvid-sandbox -p corvid-extension-host -p corvid-hub -p corvid-plugin-sdk
+      - name: Windows Agent Deck tests
+        if: needs.changes.outputs.agent_deck == 'true'
+        run: cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents
+      - name: Windows client, Desktop, and ConPTY daemon tests
+        if: needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
+        timeout-minutes: 15
+        env:
+          CHECK_DESKTOP: ${{ needs.changes.outputs.desktop }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p corvid-client
+          cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
+          cargo test --locked -p corvid-tui --test windows_daemon
+          if [[ "$CHECK_DESKTOP" == "true" ]]; then
+            cargo test --locked -p corvid-desktop --test desktop_symbols
+            cargo test --locked -p corvid-desktop --bin corvid-desktop terminal::session::direct
+            cargo test --locked -p corvid-desktop --test windows_text
+          fi
       - uses: ./.github/actions/rust-cache/save
         if: success()
         with:
