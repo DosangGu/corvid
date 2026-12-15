@@ -228,6 +228,25 @@ mod tests {
         assert!(!path_has_control_chars(Path::new("/tmp/plain.png")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn shell_escape_paths_windows_quotes_backslashes_and_strips_control_chars() {
+        assert_eq!(
+            shell_escape_paths(&[PathBuf::from("plain.png")]),
+            "\"plain.png\""
+        );
+        let paths = vec![
+            PathBuf::from(r"C:\plain.png"),
+            PathBuf::from(r"C:\my dir\file's.txt"),
+            PathBuf::from("C:\\bad\x1b[201~\nfile"),
+        ];
+        let escaped = shell_escape_paths(&paths);
+        assert!(escaped.contains(r"C:\plain.png"));
+        assert!(escaped.contains(r"C:\my dir\file"));
+        assert!(!escaped.contains('\x1b'));
+        assert!(!escaped.contains('\n'));
+    }
+
     #[test]
     fn encodes_drop_chunked_data_and_errors() {
         let drop_seq =
