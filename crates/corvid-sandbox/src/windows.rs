@@ -392,4 +392,115 @@ mod tests {
         let z_pos = decoded.find("CORVID_Z=1").unwrap();
         assert!(a_pos < z_pos);
     }
+
+    #[test]
+    fn quote_win_arg_and_build_win_command_line_handle_spaces_quotes_and_backslashes() {
+        assert_eq!(quote_win_arg(OsStr::new("plain")), "plain");
+        assert_eq!(quote_win_arg(OsStr::new("")), "\"\"");
+        assert_eq!(quote_win_arg(OsStr::new("two words")), "\"two words\"");
+        assert_eq!(quote_win_arg(OsStr::new("tab\there")), "\"tab\there\"");
+        assert_eq!(quote_win_arg(OsStr::new(r#"a"b"#)), r#""a\"b""#);
+        assert_eq!(quote_win_arg(OsStr::new(r#"a\"b"#)), r#""a\\\"b""#);
+        assert_eq!(
+            quote_win_arg(OsStr::new(r"C:\trailing dir\")),
+            r#""C:\trailing dir\\""#
+        );
+        assert_eq!(
+            quote_win_arg(OsStr::new(r"C:\no-spaces\")),
+            r"C:\no-spaces\"
+        );
+
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.win-quote".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: PathBuf::from(r"C:\Program Files\Corvid\plugin.exe"),
+            args: vec![
+                "plain".into(),
+                "two words".into(),
+                r#"a"b"#.into(),
+                r"C:\trailing dir\".into(),
+            ],
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+        let cmdline = build_win_command_line(&policy);
+        assert_eq!(cmdline.last().copied(), Some(0));
+        let decoded = String::from_utf16_lossy(&cmdline[..cmdline.len() - 1]);
+        assert_eq!(
+            decoded,
+            r#""C:\Program Files\Corvid\plugin.exe" plain "two words" "a\"b" "C:\trailing dir\\""#
+        );
+    }
+
+    #[test]
+    fn win_child_raw_tracks_try_wait_exit_code_and_kill() {
+        let comspec = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let exit_policy = SandboxPolicy {
+            plugin_id: "corvid.win-raw-exit".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: comspec,
+            args: vec!["/C".into(), "exit".into(), "42".into()],
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+        let job_exit = create_kill_on_close_job().expect("job for exit test");
+        let mut child = try_spawn_restricted(&exit_policy, &job_exit)
+            .expect("try_spawn_restricted cmd /C exit 42");
+        assert!(matches!(child, WinChild::Raw(_)));
+        assert_ne!(child.id(), 0);
+        let status = child.wait().expect("wait exit 42");
+        assert_eq!(status.code(), Some(42));
+        assert_eq!(
+            child
+                .try_wait()
+                .expect("try_wait after exit")
+                .map(|s| s.code()),
+            Some(Some(42))
+        );
+        child.kill().expect("kill on already-exited WinChild::Raw");
+
+        let sys_root = std::env::var_os("SYSTEMROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ping_exe = sys_root.join("System32").join("ping.exe");
+        let sleep_policy = SandboxPolicy {
+            plugin_id: "corvid.win-raw-kill".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: ping_exe,
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+        let job_kill = create_kill_on_close_job().expect("job for kill test");
+        let mut running =
+            try_spawn_restricted(&sleep_policy, &job_kill).expect("try_spawn_restricted ping");
+        assert!(matches!(running, WinChild::Raw(_)));
+        assert!(
+            running
+                .try_wait()
+                .expect("try_wait while running")
+                .is_none()
+        );
+        running.kill().expect("kill running WinChild::Raw");
+        let killed_status = running.wait().expect("wait after kill");
+        assert!(!killed_status.success());
+        assert_eq!(killed_status.code(), Some(1));
+    }
 }

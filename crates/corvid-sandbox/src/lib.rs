@@ -90,8 +90,10 @@ impl SandboxedChild {
 
     pub fn kill(&mut self) -> std::io::Result<()> {
         #[cfg(windows)]
-        if let Some(job) = &self._job_handle {
-            let _ = job.terminate();
+        if let Some(job) = &self._job_handle
+            && job.terminate().is_ok()
+        {
+            return Ok(());
         }
         #[cfg(unix)]
         if !self.reaped {
