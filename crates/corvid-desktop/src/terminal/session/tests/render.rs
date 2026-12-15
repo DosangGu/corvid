@@ -1060,3 +1060,205 @@ fn is_active_pane_tracks_selected_pane() {
     assert!(!session.is_active_pane("pane-a"));
     assert!(session.is_active_pane("pane-b"));
 }
+
+#[test]
+fn select_transition_queues_input_for_target_and_drains_on_commit() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let grid = Grid::new(4, 16);
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"pane-a");
+    let screen_a = Arc::new(parser.screen().clone());
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-a".into(),
+            },
+            "term-a".into(),
+            false,
+            1,
+            None,
+        );
+        apply_active_screen_state(
+            state,
+            &images,
+            "pane-a".into(),
+            screen_a,
+            FrameModes::default(),
+            None,
+        );
+    });
+
+    let (actions, mut incoming) = mpsc::channel(4);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    let target = ViewSelection {
+        workspace_id: "ws".into(),
+        tab_id: "tab-1".into(),
+        pane_id: "pane-b".into(),
+    };
+    session.select(target.clone(), false);
+    assert!(session.ui().changing);
+    assert!(session.send_terminal_input("pane-a", b"echo pid1".to_vec(), true));
+    assert!(session.send_terminal_input("pane-a", b"\r".to_vec(), false));
+
+    let Action::Change { reservation, .. } = incoming.try_recv().unwrap() else {
+        panic!("expected queued select action");
+    };
+    assert!(
+        incoming.try_recv().is_err(),
+        "input during select transition must not route to old pane"
+    );
+
+    let mut parser_b = Decoder::new(grid.rows, grid.cols);
+    parser_b.process(b"pane-b");
+    let screen_b = Arc::new(parser_b.screen().clone());
+    let images = Arc::clone(&shared.images);
+    shared.publish_view_releasing(Some(reservation), move |state| {
+        publish_attached_view(state, &images, target, "term-b".into(), false, 2, None);
+        apply_active_screen_state(
+            state,
+            &images,
+            "pane-b".into(),
+            screen_b,
+            FrameModes::default(),
+            None,
+        );
+    });
+
+    assert_eq!(
+        shared.take_pending_select_input("pane-b"),
+        vec![(b"echo pid1".to_vec(), true), (b"\r".to_vec(), false)]
+    );
+
+    // Before TerminalView::switch_pane updates its local pane id, send_terminal_input
+    // routes stale "pane-a" input to committed "pane-b" until acknowledged.
+    assert!(session.send_terminal_input("pane-a", b"ls\r".to_vec(), false));
+    assert!(matches!(
+        incoming.try_recv().unwrap(),
+        Action::Input { bytes, paste: false, .. } if bytes == b"ls\r"
+    ));
+
+    session.acknowledge_pane_sync("pane-b");
+    assert!(!session.send_terminal_input("pane-a", b"stale".to_vec(), false));
+}
+
+#[test]
+fn rejected_or_failed_select_discards_pending_input_without_leaking() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let grid = Grid::new(4, 16);
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"pane-a");
+    let screen_a = Arc::new(parser.screen().clone());
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-a".into(),
+            },
+            "term-a".into(),
+            false,
+            1,
+            None,
+        );
+        apply_active_screen_state(
+            state,
+            &images,
+            "pane-a".into(),
+            screen_a,
+            FrameModes::default(),
+            None,
+        );
+    });
+
+    let (actions, mut incoming) = mpsc::channel(4);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    session.select(
+        ViewSelection {
+            workspace_id: "ws".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-b".into(),
+        },
+        false,
+    );
+    assert!(session.send_terminal_input("pane-a", b"secret".to_vec(), true));
+
+    let queued = incoming.try_recv().unwrap();
+    drop(queued);
+
+    assert!(!session.ui().changing);
+    assert!(shared.take_pending_select_input("pane-a").is_empty());
+    assert!(shared.take_pending_select_input("pane-b").is_empty());
+    assert!(incoming.try_recv().is_err());
+}
+
+#[test]
+fn create_view_change_does_not_queue_input() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let grid = Grid::new(4, 16);
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"pane-a");
+    let screen_a = Arc::new(parser.screen().clone());
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-a".into(),
+            },
+            "term-a".into(),
+            false,
+            1,
+            None,
+        );
+        apply_active_screen_state(
+            state,
+            &images,
+            "pane-a".into(),
+            screen_a,
+            FrameModes::default(),
+            None,
+        );
+    });
+
+    let (actions, mut incoming) = mpsc::channel(4);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    session.create(corvid_protocol::wire::create_view::Target::TabLabel(
+        String::new(),
+    ));
+    assert!(session.ui().changing);
+    assert!(!session.send_terminal_input("pane-a", b"dropped".to_vec(), false));
+    assert!(matches!(
+        incoming.try_recv().unwrap(),
+        Action::Change { .. }
+    ));
+    assert!(incoming.try_recv().is_err());
+}

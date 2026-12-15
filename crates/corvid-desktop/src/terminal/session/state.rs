@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as blocking};
+use std::time::{Duration, Instant};
 
 use super::focus::FocusRequest;
 use corvid_async::{mpsc, oneshot, watch};
@@ -8,7 +9,7 @@ use corvid_protocol::ansi_screen::{Decoder, Screen};
 use corvid_protocol::wire::{CloseView, ReorderTab, ViewSelection, WheelEncoding};
 
 use super::image_cache::TerminalImageCache;
-use super::model::{Destination, HistoryReply, Inventory, Ui, WheelTarget, in_pane};
+use super::model::{Destination, Grid, HistoryReply, Inventory, Ui, WheelTarget, in_pane};
 
 pub(super) const MAX_CACHED_PANE_SCREENS: usize = 32;
 
@@ -142,6 +143,33 @@ pub(crate) struct TerminalNotificationEvent {
 }
 
 pub(super) const MAX_PENDING_DND_REQUESTS: usize = 64;
+const MAX_PENDING_SELECT_ITEMS: usize = 16;
+const PENDING_SELECT_TTL: Duration = Duration::from_secs(2);
+const PENDING_PANE_SYNC_TTL: Duration = Duration::from_millis(500);
+
+pub(super) struct PendingSelectInput {
+    pub(super) target: ViewSelection,
+    pub(super) created: Instant,
+    pub(super) items: VecDeque<(Vec<u8>, bool)>,
+    pub(super) total_bytes: usize,
+}
+
+impl PendingSelectInput {
+    fn new(target: ViewSelection) -> Self {
+        Self {
+            target,
+            created: Instant::now(),
+            items: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+pub(super) struct PendingPaneSync {
+    pub(super) from_pane: String,
+    pub(super) to_pane: String,
+    pub(super) committed: Instant,
+}
 
 type StateEditMsg = (StateEdit, Option<ViewChange>, blocking::SyncSender<()>);
 
@@ -159,6 +187,9 @@ pub(super) struct Shared {
     pub(super) ui_changed: watch::Sender<()>,
     pub(super) ssh_control_reconnect: watch::Sender<()>,
     pub(super) view_change: Arc<AtomicBool>,
+    pub(super) pending_select_input: Arc<std::sync::Mutex<Option<PendingSelectInput>>>,
+    pub(super) pending_pane_sync: Arc<std::sync::Mutex<Option<PendingPaneSync>>>,
+    pub(super) preview_resize_requests: std::sync::Mutex<HashMap<String, (u64, Grid)>>,
     pub(super) images: Arc<std::sync::Mutex<TerminalImageCache>>,
 }
 
@@ -190,11 +221,27 @@ impl Shared {
         let screen = screen_changed.clone();
         let view = view_changed.clone();
         let ui = ui_changed.clone();
+        let pending_pane_sync = Arc::new(std::sync::Mutex::new(None));
+        let pending_pane_sync_actor = Arc::clone(&pending_pane_sync);
         runtime.spawn(async move {
             while let Some((edit, release, committed)) = incoming.recv().await {
+                let previous_selected = state.ui.selected.clone();
                 let changed = edit(&mut state);
                 let next = Arc::new(state.clone());
                 let released_view_change = release.is_some();
+                if released_view_change
+                    && let (Some(prev), Some(next_sel)) = (&previous_selected, &next.ui.selected)
+                    && prev.pane_id != next_sel.pane_id
+                    && next.ui.can_write()
+                    && !next.ui.changing
+                    && let Ok(mut sync) = pending_pane_sync_actor.lock()
+                {
+                    *sync = Some(PendingPaneSync {
+                        from_pane: prev.pane_id.clone(),
+                        to_pane: next_sel.pane_id.clone(),
+                        committed: Instant::now(),
+                    });
+                }
                 snapshots.send_modify(move |stored| {
                     *stored = next;
                     if let Some(reservation) = release {
@@ -226,6 +273,9 @@ impl Shared {
             ui_changed,
             ssh_control_reconnect: watch::channel(()).0,
             view_change: Arc::new(AtomicBool::new(false)),
+            pending_select_input: Arc::new(std::sync::Mutex::new(None)),
+            pending_pane_sync,
+            preview_resize_requests: std::sync::Mutex::new(HashMap::new()),
             images: Arc::new(std::sync::Mutex::new(TerminalImageCache::default())),
         }
     }
@@ -325,8 +375,107 @@ impl Shared {
         Some(ViewChange {
             busy: Arc::clone(&self.view_change),
             changed: self.ui_changed.clone(),
+            pending_select_input: Arc::clone(&self.pending_select_input),
             released: false,
         })
+    }
+
+    pub(super) fn arm_pending_select_input(&self, target: ViewSelection) {
+        if let Ok(mut pending) = self.pending_select_input.lock() {
+            *pending = Some(PendingSelectInput::new(target));
+        }
+        if let Ok(mut sync) = self.pending_pane_sync.lock() {
+            *sync = None;
+        }
+    }
+
+    pub(super) fn clear_pending_select_input(&self) {
+        if let Ok(mut pending) = self.pending_select_input.lock() {
+            *pending = None;
+        }
+        if let Ok(mut sync) = self.pending_pane_sync.lock() {
+            *sync = None;
+        }
+    }
+
+    pub(super) fn enqueue_pending_select_input(&self, bytes: Vec<u8>, paste: bool) -> bool {
+        let Ok(mut guard) = self.pending_select_input.lock() else {
+            return false;
+        };
+        let Some(pending) = guard.as_mut() else {
+            return false;
+        };
+        if pending.created.elapsed() > PENDING_SELECT_TTL {
+            *guard = None;
+            return false;
+        }
+        if pending.items.len() >= MAX_PENDING_SELECT_ITEMS
+            || pending.total_bytes.saturating_add(bytes.len()) > corvid_core::MAX_PASTE_BYTES
+        {
+            return false;
+        }
+        pending.total_bytes += bytes.len();
+        pending.items.push_back((bytes, paste));
+        true
+    }
+
+    pub(super) fn take_pending_select_input(&self, committed_pane: &str) -> Vec<(Vec<u8>, bool)> {
+        let Ok(mut guard) = self.pending_select_input.lock() else {
+            return Vec::new();
+        };
+        let Some(pending) = guard.take() else {
+            return Vec::new();
+        };
+        if pending.target.pane_id != committed_pane
+            || pending.created.elapsed() > PENDING_SELECT_TTL
+        {
+            return Vec::new();
+        }
+        pending.items.into_iter().collect()
+    }
+
+    pub(super) fn resolve_pane_sync(&self, stale_pane: &str, active_pane: &str) -> bool {
+        let Ok(mut guard) = self.pending_pane_sync.lock() else {
+            return false;
+        };
+        let Some(sync) = guard.as_ref() else {
+            return false;
+        };
+        if sync.committed.elapsed() > PENDING_PANE_SYNC_TTL {
+            *guard = None;
+            return false;
+        }
+        sync.from_pane == stale_pane && sync.to_pane == active_pane
+    }
+
+    pub(super) fn acknowledge_pane_sync(&self, pane: &str) {
+        if let Ok(mut guard) = self.pending_pane_sync.lock()
+            && guard.as_ref().is_some_and(|sync| sync.to_pane == pane)
+        {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn claim_preview_resize(&self, pane: &str, view_epoch: u64, grid: Grid) -> bool {
+        let Ok(mut requests) = self.preview_resize_requests.lock() else {
+            return false;
+        };
+        if requests.get(pane).copied() == Some((view_epoch, grid)) {
+            return false;
+        }
+        if requests.len() > MAX_CACHED_PANE_SCREENS * 2 {
+            requests.clear();
+        }
+        requests.insert(pane.to_owned(), (view_epoch, grid));
+        true
+    }
+
+    pub(super) fn unclaim_preview_resize(&self, pane: &str, view_epoch: u64, grid: Grid) {
+        if let Ok(mut requests) = self.preview_resize_requests.lock()
+            && requests.get(pane).copied() == Some((view_epoch, grid))
+        {
+            requests.remove(pane);
+        }
     }
 
     pub(super) fn apply_ansi(
@@ -520,6 +669,7 @@ impl Shared {
 pub(super) struct ViewChange {
     pub(super) busy: Arc<AtomicBool>,
     pub(super) changed: watch::Sender<()>,
+    pub(super) pending_select_input: Arc<std::sync::Mutex<Option<PendingSelectInput>>>,
     pub(super) released: bool,
 }
 
@@ -533,6 +683,9 @@ impl ViewChange {
 impl Drop for ViewChange {
     fn drop(&mut self) {
         if !self.released {
+            if let Ok(mut pending) = self.pending_select_input.lock() {
+                *pending = None;
+            }
             self.busy.store(false, Ordering::Release);
             self.changed.send_replace(());
         }
@@ -557,6 +710,11 @@ pub(super) enum Action {
         paste: bool,
     },
     UpdateTerminalColors(corvid_protocol::wire::TerminalColors),
+    ResizePane {
+        view_epoch: u64,
+        pane_id: String,
+        grid: Grid,
+    },
     Change {
         action: Box<Action>,
         view_epoch: u64,
