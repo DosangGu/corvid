@@ -1262,3 +1262,90 @@ fn create_view_change_does_not_queue_input() {
     ));
     assert!(incoming.try_recv().is_err());
 }
+
+#[test]
+fn publish_resize_revision_preserves_view_epoch_and_accepts_compatible_revisions() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let grid = Grid::new(4, 16);
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"pane-a");
+    let screen_a = Arc::new(parser.screen().clone());
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-a".into(),
+            },
+            "term-a".into(),
+            false,
+            5,
+            None,
+        );
+        apply_active_screen_state(
+            state,
+            &images,
+            "pane-a".into(),
+            screen_a,
+            FrameModes::default(),
+            None,
+        );
+    });
+
+    let (actions, _incoming) = mpsc::channel(4);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    let initial_epoch = session.view_epoch();
+    shared.publish_clipboard("keep-me".into());
+    let reservation = shared.reserve_view_change().unwrap();
+
+    shared.publish_resize_revision_releasing(
+        Some(reservation),
+        "pane-a".into(),
+        false,
+        7,
+        Some((9, 18)),
+    );
+
+    assert_eq!(session.view_epoch(), initial_epoch);
+    assert_eq!(session.view_revision(), 7);
+    assert!(!session.ui().changing);
+    assert!(session.active_screen_ready("pane-a"));
+    assert_eq!(session.take_clipboard("pane-a").as_deref(), Some("keep-me"));
+    assert!(session.matches_view(initial_epoch, 5));
+    assert!(session.matches_view(initial_epoch, 6));
+    assert!(session.matches_view(initial_epoch, 7));
+    assert!(!session.matches_view(initial_epoch, 4));
+    assert!(!session.matches_view(initial_epoch, 8));
+
+    // A subsequent view publication bumps view_epoch and resets resize_base_revision.
+    let images = Arc::clone(&shared.images);
+    shared.publish_view(move |state| {
+        publish_attached_view(
+            state,
+            &images,
+            ViewSelection {
+                workspace_id: "ws".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-b".into(),
+            },
+            "term-b".into(),
+            false,
+            8,
+            None,
+        );
+    });
+    let next_epoch = session.view_epoch();
+    assert_eq!(next_epoch, initial_epoch + 1);
+    assert!(!session.matches_view(initial_epoch, 5));
+    assert!(!session.matches_view(next_epoch, 7));
+    assert!(session.matches_view(next_epoch, 8));
+}

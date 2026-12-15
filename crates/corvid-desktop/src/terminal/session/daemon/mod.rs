@@ -180,6 +180,7 @@ struct Client<'a> {
     shared: &'a Shared,
     selected: ViewSelection,
     route: RouteToken,
+    resize_base_revision: u64,
     grid: Grid,
     cell_size_supported: bool,
     parser: Decoder,
@@ -214,7 +215,7 @@ struct Pending {
 
 struct QueuedChange {
     action: Action,
-    pre_resize_revision: u64,
+    view_epoch: u64,
 }
 
 struct DeferredViewPublish {
@@ -278,6 +279,7 @@ pub(super) async fn run(
         AttachOutcome::Attached(session) => *session,
         AttachOutcome::Finished(message) => return Ok(message),
     };
+    let resize_base_revision = route.view_revision;
     let mut client = Client {
         recorder: recorder.as_ref(),
         record_navigation,
@@ -288,6 +290,7 @@ pub(super) async fn run(
         shared,
         selected,
         route,
+        resize_base_revision,
         grid,
         cell_size_supported: true,
         parser: Decoder::new(grid.rows, grid.cols),
@@ -524,6 +527,20 @@ impl Client<'_> {
         Ok(())
     }
 
+    fn publish_resize_revision(&mut self) {
+        let changing = self.has_user_view_change();
+        let release = (!changing).then(|| self.view_change.take()).flatten();
+        let cell_size = (self.grid.cell_width_px > 0 && self.grid.cell_height_px > 0)
+            .then_some((self.grid.cell_width_px, self.grid.cell_height_px));
+        self.shared.publish_resize_revision_releasing(
+            release,
+            self.selected.pane_id.clone(),
+            changing,
+            self.route.view_revision,
+            cell_size,
+        );
+    }
+
     fn publish_view(&mut self) {
         self.record_view();
         let selected = self.selected.clone();
@@ -652,8 +669,12 @@ impl Client<'_> {
         Ok(())
     }
 
+    fn is_compatible_revision(&self, revision: u64) -> bool {
+        (self.resize_base_revision..=self.route.view_revision).contains(&revision)
+    }
+
     fn matches_view(&self, view_epoch: u64, revision: u64) -> bool {
-        revision == self.route.view_revision && view_epoch == self.shared.snapshot().view_epoch
+        self.is_compatible_revision(revision) && view_epoch == self.shared.snapshot().view_epoch
     }
 
     async fn action(&mut self, action: Action) -> Result<()> {
@@ -673,7 +694,7 @@ impl Client<'_> {
                     self.view_change = Some(reservation);
                     self.queued_change = Some(QueuedChange {
                         action: *action,
-                        pre_resize_revision: self.route.view_revision,
+                        view_epoch,
                     });
                     return Ok(());
                 }
@@ -681,21 +702,36 @@ impl Client<'_> {
                     return Ok(());
                 }
                 self.view_change = Some(reservation);
-                *action
+                let mut action = *action;
+                let _ = restamp_change_revision(
+                    &mut action,
+                    self.resize_base_revision,
+                    self.route.view_revision,
+                );
+                if matches!(
+                    action,
+                    Action::Select(..)
+                        | Action::Create(..)
+                        | Action::Close(_)
+                        | Action::RestartTerminal(_)
+                ) {
+                    self.clear_pending_resize_input();
+                }
+                action
             }
             action => action,
         };
         self.dispatch_action(action).await
     }
 
-    async fn drain_queued_change(&mut self, pre_resize_revision: u64) -> Result<()> {
+    async fn drain_queued_change(&mut self) -> Result<()> {
         let Some(mut queued) = self.queued_change.take() else {
             return Ok(());
         };
-        if queued.pre_resize_revision == pre_resize_revision
-            && restamp_queued_change_revision(
+        if queued.view_epoch == self.shared.snapshot().view_epoch
+            && restamp_change_revision(
                 &mut queued.action,
-                queued.pre_resize_revision,
+                self.resize_base_revision,
                 self.route.view_revision,
             )
         {
@@ -733,12 +769,14 @@ impl Client<'_> {
             }
             Action::ReorderTab {
                 view_epoch,
-                command,
+                mut command,
             } => {
-                if command.expected_view_revision == Some(self.route.view_revision)
-                    && self.matches_view(view_epoch, self.route.view_revision)
+                if command
+                    .expected_view_revision
+                    .is_some_and(|revision| self.matches_view(view_epoch, revision))
                     && self.pending_tab_reorders.len() < MAX_PENDING_TAB_REORDERS
                 {
+                    command.expected_view_revision = Some(self.route.view_revision);
                     let id = self.link.send(Body::ReorderTab(command)).await?;
                     self.pending_tab_reorders
                         .push_back((id, Instant::now() + COMMAND_TIMEOUT));
@@ -778,7 +816,10 @@ impl Client<'_> {
                 revision,
                 bytes,
                 paste,
-            } if self.is_resize_pending()
+            } if (self.is_resize_pending()
+                || (self.pending.is_none()
+                    && self.deferred_view_publish.is_none()
+                    && self.applied.is_none()))
                 && self.queued_change.is_none()
                 && self.matches_view(view_epoch, revision) =>
             {
@@ -856,16 +897,17 @@ impl Client<'_> {
             let _ = reply.send(Err(error.into()));
             return Ok(());
         }
+        let current_revision = self.route.view_revision;
         let id = self
             .link
             .send(Body::ReadTerminalHistory(ReadTerminalHistory {
-                expected_view_revision: Some(revision),
+                expected_view_revision: Some(current_revision),
                 shell_only,
             }))
             .await?;
         self.history = Some(HistoryRequest {
             id,
-            revision,
+            revision: current_revision,
             deadline: Instant::now() + COMMAND_TIMEOUT,
             reply,
         });
@@ -1091,7 +1133,7 @@ impl Client<'_> {
             // A quick down/up gesture or explicit shortcut can follow an in-flight read.
             self.next_history = Instant::now() + corvid_protocol::TERMINAL_HISTORY_INTERVAL;
             let result = match body {
-                Body::TerminalHistory(history) if pending.revision == self.route.view_revision => {
+                Body::TerminalHistory(history) if self.is_compatible_revision(pending.revision) => {
                     validate_history(&history)?;
                     Ok(history)
                 }
@@ -1172,7 +1214,6 @@ impl Client<'_> {
                 });
                 let pending = pending_kind.is_some();
                 let was_resize = pending_kind == Some(true);
-                let prev_revision = self.route.view_revision;
                 if pending {
                     self.pending = None;
                 }
@@ -1194,6 +1235,7 @@ impl Client<'_> {
                             .take()
                             .is_some_and(|deferred| deferred.finish_deck_focus);
                     if switched_pane {
+                        self.resize_base_revision = self.route.view_revision;
                         self.clear_pending_resize_input();
                         if self.queued_change.take().is_some() {
                             self.shared.clear_pending_select_input();
@@ -1202,18 +1244,22 @@ impl Client<'_> {
                             deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
                             finish_deck_focus,
                         });
+                    } else if was_resize {
+                        self.publish_resize_revision();
+                        if finish_deck_focus && !self.has_user_view_change() {
+                            self.finish_deck_focus(true);
+                        }
+                        self.drain_queued_change().await?;
                     } else {
+                        self.resize_base_revision = self.route.view_revision;
                         self.publish_view();
                         if finish_deck_focus && !self.has_user_view_change() {
                             self.finish_deck_focus(true);
                         }
-                        if was_resize {
-                            self.drain_queued_change(prev_revision).await?;
-                        }
                     }
                 } else if pending {
                     if was_resize {
-                        self.drain_queued_change(prev_revision).await?;
+                        self.drain_queued_change().await?;
                         if self.pending.is_none() {
                             self.shared
                                 .update_ui_releasing(self.view_change.take(), |ui| {
@@ -1329,16 +1375,19 @@ impl Client<'_> {
                         && route.terminal_id == terminal_id
                     {
                         self.route = route;
+                        self.resize_base_revision = self.route.view_revision;
                     }
                     self.applied = None;
                     self.parser = Decoder::new(self.grid.rows, self.grid.cols);
                 }
+                let active_revision = self.route.view_revision;
                 self.shared
                     .publish_view_releasing(self.view_change.take(), move |state| {
                         let ui = Arc::make_mut(&mut state.ui);
                         ui.changing = false;
                         if is_active {
                             ui.terminal_id = Some(terminal_id);
+                            state.revision = active_revision;
                         }
                         ui.message.clear();
                         Arc::make_mut(&mut state.pane_images).remove(&pane_id);
@@ -1460,27 +1509,27 @@ impl Client<'_> {
     }
 }
 
-fn restamp_queued_change_revision(
+fn restamp_change_revision(
     action: &mut Action,
-    pre_resize_revision: u64,
-    next_revision: u64,
+    resize_base_revision: u64,
+    current_revision: u64,
 ) -> bool {
     match action {
         Action::Close(target) => restamp_expected_revision(
             &mut target.expected_view_revision,
-            pre_resize_revision,
-            next_revision,
+            resize_base_revision,
+            current_revision,
         ),
         Action::Rename(target) => restamp_expected_revision(
             &mut target.expected_view_revision,
-            pre_resize_revision,
-            next_revision,
+            resize_base_revision,
+            current_revision,
         ),
         Action::DisconnectOthers(revision) => {
-            if *revision != pre_resize_revision {
+            if !(resize_base_revision..=current_revision).contains(revision) {
                 return false;
             }
-            *revision = next_revision;
+            *revision = current_revision;
             true
         }
         Action::Select(..) | Action::Create(..) | Action::RestartTerminal(_) => true,
@@ -1490,12 +1539,12 @@ fn restamp_queued_change_revision(
 
 fn restamp_expected_revision(
     expected: &mut Option<u64>,
-    pre_resize_revision: u64,
-    next_revision: u64,
+    resize_base_revision: u64,
+    current_revision: u64,
 ) -> bool {
     match expected {
-        Some(rev) if *rev == pre_resize_revision => {
-            *rev = next_revision;
+        Some(rev) if (resize_base_revision..=current_revision).contains(rev) => {
+            *rev = current_revision;
             true
         }
         Some(_) => false,
@@ -1509,38 +1558,54 @@ mod tests {
     use corvid_protocol::wire::{CloseView, RenameView};
 
     #[test]
-    fn restamp_queued_change_updates_matching_revisions_and_rejects_stale_ones() {
+    fn restamp_change_updates_compatible_revisions_and_rejects_stale_ones() {
         let mut close = Action::Close(CloseView {
             expected_view_revision: Some(5),
             ..Default::default()
         });
-        assert!(restamp_queued_change_revision(&mut close, 5, 6));
+        assert!(restamp_change_revision(&mut close, 5, 6));
         match close {
             Action::Close(target) => assert_eq!(target.expected_view_revision, Some(6)),
             _ => panic!("expected Close"),
         }
 
-        let mut rename = Action::Rename(RenameView {
+        let mut multi_resize_close = Action::Close(CloseView {
             expected_view_revision: Some(5),
+            ..Default::default()
+        });
+        assert!(restamp_change_revision(&mut multi_resize_close, 5, 8));
+        match multi_resize_close {
+            Action::Close(target) => assert_eq!(target.expected_view_revision, Some(8)),
+            _ => panic!("expected Close"),
+        }
+
+        let mut rename = Action::Rename(RenameView {
+            expected_view_revision: Some(6),
             name: "Renamed".into(),
         });
-        assert!(restamp_queued_change_revision(&mut rename, 5, 6));
+        assert!(restamp_change_revision(&mut rename, 5, 8));
         match rename {
-            Action::Rename(target) => assert_eq!(target.expected_view_revision, Some(6)),
+            Action::Rename(target) => assert_eq!(target.expected_view_revision, Some(8)),
             _ => panic!("expected Rename"),
         }
 
         let mut disconnect = Action::DisconnectOthers(5);
-        assert!(restamp_queued_change_revision(&mut disconnect, 5, 6));
-        assert!(matches!(disconnect, Action::DisconnectOthers(6)));
+        assert!(restamp_change_revision(&mut disconnect, 5, 8));
+        assert!(matches!(disconnect, Action::DisconnectOthers(8)));
 
         let mut select = Action::Select(ViewSelection::default(), false);
-        assert!(restamp_queued_change_revision(&mut select, 5, 6));
+        assert!(restamp_change_revision(&mut select, 5, 8));
 
         let mut stale_close = Action::Close(CloseView {
             expected_view_revision: Some(4),
             ..Default::default()
         });
-        assert!(!restamp_queued_change_revision(&mut stale_close, 5, 6));
+        assert!(!restamp_change_revision(&mut stale_close, 5, 8));
+
+        let mut future_close = Action::Close(CloseView {
+            expected_view_revision: Some(9),
+            ..Default::default()
+        });
+        assert!(!restamp_change_revision(&mut future_close, 5, 8));
     }
 }

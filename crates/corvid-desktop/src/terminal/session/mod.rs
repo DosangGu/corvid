@@ -209,7 +209,9 @@ impl Session {
 
     pub fn matches_view(&self, view_epoch: u64, revision: u64) -> bool {
         let snapshot = self.shared.snapshot();
-        snapshot.ui.connected && view_epoch == snapshot.view_epoch && revision == snapshot.revision
+        snapshot.ui.connected
+            && view_epoch == snapshot.view_epoch
+            && snapshot.matches_revision(revision)
     }
 
     pub fn changes(&self) -> watch::Receiver<()> {
@@ -759,7 +761,7 @@ impl Session {
         let snapshot = self.shared.snapshot();
         if !view.session.ptr_eq(&Arc::downgrade(&self.shared))
             || view.view_epoch != snapshot.view_epoch
-            || view.revision != snapshot.revision
+            || !snapshot.matches_revision(view.revision)
             || !snapshot.ui.can_reorder_tabs()
             || self.changing(&snapshot)
             || snapshot
