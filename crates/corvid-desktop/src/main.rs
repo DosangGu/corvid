@@ -192,7 +192,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         #[cfg(unix)]
         cx.spawn(async move |cx| {
             if unix_sig_rx.recv().await.is_ok() {
-                let _ = cx.update(|cx| cx.quit());
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();
