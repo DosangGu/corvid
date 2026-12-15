@@ -261,6 +261,9 @@ async fn relays_real_control_session_over_binary_stdio() {
     daemon_command
         .env("PATH", temporary.path())
         .env("CORVID_TEST_PROBE", &probe);
+    #[cfg(not(windows))]
+    let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
+    #[cfg(windows)]
     let mut daemon_child =
         start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
 
@@ -357,6 +360,9 @@ async fn relays_real_control_session_over_binary_stdio() {
 async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
     let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
+    #[cfg(not(windows))]
+    let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
+    #[cfg(windows)]
     let mut daemon_child = daemon(&runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
@@ -455,12 +461,11 @@ async fn incompatible_daemon_framing_is_reported_locally_and_through_the_relay()
     let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
     #[cfg(unix)]
-    let (socket, _instance) = {
-        let directory = RuntimeDir::create(&runtime).unwrap();
-        let instance = directory.lock_instance().unwrap();
-        let socket = instance.bind(SocketRole::Control).await.unwrap();
-        (socket, instance)
-    };
+    let directory = RuntimeDir::create(&runtime).unwrap();
+    #[cfg(unix)]
+    let _instance = directory.lock_instance().unwrap();
+    #[cfg(unix)]
+    let socket = _instance.bind(SocketRole::Control).await.unwrap();
     #[cfg(windows)]
     let (mut socket, _instance) = {
         let directory = StateDirectory::create_all(&runtime).unwrap();

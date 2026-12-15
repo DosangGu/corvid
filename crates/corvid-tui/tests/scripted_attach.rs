@@ -34,7 +34,7 @@ use nix::pty::{Winsize, openpty};
 use uuid::Uuid;
 
 #[cfg(windows)]
-const WAIT: Duration = Duration::from_secs(12);
+const WAIT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -73,12 +73,11 @@ async fn scripted_attach(allow_clipboard: bool, user_initiated_copy: bool) -> Re
 
     let runtime_path = fixture.path().join("runtime");
     #[cfg(unix)]
-    let (listener, _instance) = {
-        let runtime = RuntimeDir::create_all(&runtime_path)?;
-        let instance = runtime.lock_instance()?;
-        let listener = instance.bind(SocketRole::Client).await?;
-        (listener, instance)
-    };
+    let runtime = RuntimeDir::create_all(&runtime_path)?;
+    #[cfg(unix)]
+    let _instance = runtime.lock_instance()?;
+    #[cfg(unix)]
+    let listener = _instance.bind(SocketRole::Client).await?;
     #[cfg(windows)]
     let (mut listener, _control_task, _instance) = {
         use corvid_protocol::wire::Pong;

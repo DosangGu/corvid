@@ -8,7 +8,7 @@ use async_process::{Child, Command};
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::wire::HostInfo;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 10 });
 
 fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_corvid"));

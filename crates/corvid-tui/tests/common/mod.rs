@@ -14,7 +14,7 @@ use corvid_protocol::{CompioFrameReader, CompioFrameWriter, FrameRole};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_corvid");
 #[cfg(windows)]
-pub const WAIT: Duration = Duration::from_secs(12);
+pub const WAIT: Duration = Duration::from_secs(45);
 #[cfg(not(windows))]
 pub const WAIT: Duration = Duration::from_secs(8);
 

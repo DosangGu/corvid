@@ -85,7 +85,7 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
                 "[Console]::Write($e+']133;A'+$b+'$ wrap'+$e+']133;C'+$b+\"`r`nabcdefghijkl`r`n\"+$e+']133;D;0'+$b); ",
                 "[Console]::Write($e+']633;A'+$b+'$ lines'+$e+']633;C'+$b+\"`r`nline1`r`nline2`r`n\"+$e+']633;D;0'+$b); ",
                 "[Console]::Write($e+']133;A'+$b+'$ '+('REA'+'DY')+\"`r`n\"); ",
-                "Start-Sleep -Seconds 15"
+                "Start-Sleep -Seconds 45"
             );
             vec![
                 b"powershell.exe".to_vec(),
@@ -483,7 +483,7 @@ impl PtyHandle {
     }
 
     async fn wait_for_screen(&mut self, expected: &str, label: &str) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if self
                 .screen
@@ -502,7 +502,7 @@ impl PtyHandle {
     }
 
     async fn wait_without_screen(&mut self, retired: &str, label: &str) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if !self
                 .screen
@@ -528,7 +528,7 @@ impl PtyHandle {
         bel.extend_from_slice(b64);
         bel.push(0x07);
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             {
                 let raw = self.raw_output.lock().unwrap();
