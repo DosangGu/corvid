@@ -42,7 +42,17 @@ user.SetCursorPos.argtypes = [W.INT, W.INT]
 user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.PostMessageW.restype = W.BOOL
 user.IsWindowVisible.argtypes = [W.HWND]
+user.IsIconic.argtypes = [W.HWND]
+user.IsIconic.restype = W.BOOL
+user.ShowWindow.argtypes = [W.HWND, W.INT]
+user.ShowWindow.restype = W.BOOL
+user.GetClientRect.argtypes = [W.HWND, POINTER(RECT)]
+user.GetClientRect.restype = W.BOOL
+user.GetDpiForWindow.argtypes = [W.HWND]
+user.GetDpiForWindow.restype = W.UINT
 user.SetForegroundWindow.argtypes = [W.HWND]
+user.BringWindowToTop.argtypes = [W.HWND]
+user.BringWindowToTop.restype = W.BOOL
 user.GetForegroundWindow.restype = W.HWND
 user.AttachThreadInput.argtypes = [W.DWORD, W.DWORD, W.BOOL]
 user.OpenInputDesktop.argtypes = [W.DWORD, W.BOOL, W.DWORD]
@@ -101,6 +111,7 @@ KEYS = {
     "return": (0x0D,),
     "clear": (0x1B,),
     "escape": (0x1B,),
+    **{str(d): (ord(str(d)),) for d in range(10)},
 }
 
 
@@ -121,14 +132,27 @@ def focus(window):
     user.CloseDesktop(desktop)
     user.SetForegroundWindow(window)
     foreground = user.GetForegroundWindow()
-    if foreground and foreground != window:
+    if foreground != window:
         current = kernel.GetCurrentThreadId()
-        active = user.GetWindowThreadProcessId(foreground, None)
-        if active and active != current and user.AttachThreadInput(current, active, True):
-            try:
+        active = user.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        target = user.GetWindowThreadProcessId(window, None)
+        attached = []
+        for thread in (active, target):
+            if thread and thread != current and thread not in attached:
+                if user.AttachThreadInput(current, thread, True):
+                    attached.append(thread)
+        try:
+            user.ShowWindow(window, 9 if user.IsIconic(window) else 5)
+            user.BringWindowToTop(window)
+            user.SetForegroundWindow(window)
+            if user.GetForegroundWindow() != window:
+                alt_up = (Input * 1)(Input(1, InputEvent(keyboard=KeyboardInput(ALT, 0, 2))))
+                user.SendInput(1, alt_up, sizeof(Input))
+                user.BringWindowToTop(window)
                 user.SetForegroundWindow(window)
-            finally:
-                user.AttachThreadInput(current, active, False)
+        finally:
+            for thread in reversed(attached):
+                user.AttachThreadInput(current, thread, False)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and user.GetForegroundWindow() != window:
         time.sleep(0.05)
@@ -213,6 +237,53 @@ class Desktop:
         if not user.GetWindowRect(window, byref(rect)):
             raise WinError()
         return rect.right - rect.left, rect.bottom - rect.top
+
+    def window_pid(self, window):
+        owner = W.DWORD()
+        user.GetWindowThreadProcessId(window, byref(owner))
+        return owner.value
+
+    def foreground_window(self):
+        return user.GetForegroundWindow()
+
+    def foreground_pid(self):
+        hwnd = user.GetForegroundWindow()
+        if not hwnd:
+            return 0, None
+        return self.window_pid(hwnd), hwnd
+
+    def minimize(self, window):
+        user.ShowWindow(window, 6)  # SW_MINIMIZE
+
+    def is_iconic(self, window):
+        return bool(user.IsIconic(window))
+
+    def dpi_scale(self, window):
+        dpi = user.GetDpiForWindow(window)
+        return (dpi if dpi else 96) / 96.0
+
+    def client_size(self, window):
+        rect = RECT()
+        if not user.GetClientRect(window, byref(rect)):
+            raise WinError()
+        return rect.right - rect.left, rect.bottom - rect.top
+
+    def client_click(self, window, x, y):
+        focus(window)
+        scale = self.dpi_scale(window)
+        px = round(x * scale)
+        py = round(y * scale)
+        lparam = ((py & 0xFFFF) << 16) | (px & 0xFFFF)
+        for message, wparam in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+            if not user.PostMessageW(window, message, wparam, lparam):
+                raise WinError()
+
+    def keys_focused(self, window, *names):
+        for name in names:
+            if user.GetForegroundWindow() != window:
+                raise RuntimeError("Fixture window lost keyboard focus")
+            send(KEYS[name])
+            time.sleep(0.05)
 
     def click(self, window, x, y):
         focus(window)

@@ -188,12 +188,15 @@ def expect_shell_output(ui, desktop, window, marker, command, expected, *, probe
 @contextmanager
 def competing_desktop(ui, cli, desktop, root, env, log):
     root.mkdir()
+    local = root / "local"
+    local.mkdir(exist_ok=True)
     state = root / "c"
-    env = dict(env, HOME=str(root), CORVID_RUNTIME_DIR=str(root / "r"),
+    env = dict(env, HOME=str(root), USERPROFILE=str(root), LOCALAPPDATA=str(local),
+               APPDATA=str(local), CORVID_RUNTIME_DIR=str(root / "r"),
                CORVID_VIEW_STATE_DIR=str(root / "v"))
     with ExitStack() as processes:
         daemon = processes.enter_context(running([cli, "daemon", "--state-dir", root / "d"],
-                                                 env, root, log))
+                                                 env, root, log, children=True))
         wait_for("competing Desktop daemon", lambda: subprocess.run(
             [cli, "control", "ping"], env=env, capture_output=True, timeout=5
         ).returncode == 0, daemon)

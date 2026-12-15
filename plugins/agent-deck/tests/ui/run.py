@@ -25,7 +25,7 @@ SMOKE = {
 }
 CASES = {
     "Linux": ("deck-window", "deck-focus", "deck-ui"),
-    "Windows": ("deck-window", "deck-tray"),
+    "Windows": ("deck-window", "deck-tray", "deck-focus", "deck-ui"),
     "Darwin": ("deck-window", "deck-focus"),
 }
 
@@ -77,7 +77,10 @@ def run_native_case(case, root, artifacts, paths, ui):
     env = isolated_env(root, include_runtime=True)
     if case == "deck-focus":
         from deck_focus_fixture import agent_environment
-        from macos_deck_focus import launch_agents, verify_focus
+        if os.name == "nt":
+            from windows_deck_focus import launch_agents, verify_focus
+        else:
+            from macos_deck_focus import launch_agents, verify_focus
 
         env = agent_environment(cli, root, env)
     log_path = artifacts / "process.log"
@@ -88,6 +91,7 @@ def run_native_case(case, root, artifacts, paths, ui):
         wait_for("fixture daemon", lambda: subprocess.run([cli, "control", "ping"], env=env,
                  capture_output=True, timeout=5).returncode == 0, daemon)
         window = None
+        deck_window = None
         with ExitStack() as processes:
             try:
                 if case == "deck-focus":
@@ -97,14 +101,29 @@ def run_native_case(case, root, artifacts, paths, ui):
                                                       children=(os.name != "nt")))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 if case == "deck-focus":
-                    deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
-                    if os.name != "nt":
+                    if os.name == "nt":
+                        deck = open_deck_from_desktop(ui, app, window)
+                        deck_window = deck
+                        deck_pid = ui.window_pid(deck)
+                        processes.callback(
+                            subprocess.run,
+                            ["taskkill.exe", "/t", "/f", "/pid", str(deck_pid)],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        verify_focus(ui, app, window, deck, root,
+                                     cli=cli, env=env, names=names)
+                        with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
+                            verify_focus(ui, app, window, deck, root,
+                                         cli=cli, env=env, names=names, other=other)
+                    else:
+                        deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
                         processes.callback(terminate_process_tree, deck_pid)
-                    verify_focus(ui, app, window, deck_pid, root,
-                                 cli=cli, env=env, names=names)
-                    with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
                         verify_focus(ui, app, window, deck_pid, root,
-                                     cli=cli, env=env, names=names, other=other)
+                                     cli=cli, env=env, names=names)
+                        with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
+                            verify_focus(ui, app, window, deck_pid, root,
+                                         cli=cli, env=env, names=names, other=other)
                 elif case == "deck-window":
                     shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
                     window = open_deck_from_desktop(ui, app, window)
@@ -118,8 +137,34 @@ def run_native_case(case, root, artifacts, paths, ui):
                         ui.screenshot(window, screenshot)
                     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                         print(f"Could not capture fixture window: {error}", flush=True)
+                if deck_window:
+                    try:
+                        ui.screenshot(deck_window, artifacts / "deck-failure.png")
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        print(f"Could not capture Deck window: {error}", flush=True)
                 raise
     print(f"PASS {case}", flush=True)
+
+
+def stage_windows_build(build, root, paths):
+    if ((build / "plugins/agent-deck/plugin.json").is_file()
+            and (build / "plugins/ai-agents/plugin.json").is_file()):
+        return paths
+    staged = root / "bin"
+    staged.mkdir(exist_ok=True)
+    for name in ("corvid.exe", "corvidd.exe", "corvid-desktop.exe"):
+        shutil.copy2(build / name, staged / name)
+    for folder, binary in (("agent-deck", "corvid-agent-deck.exe"),
+                           ("ai-agents", "corvid-ai-agents.exe")):
+        plugin_dir = staged / "plugins" / folder
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "plugins" / folder / "plugin.json", plugin_dir / "plugin.json")
+        shutil.copy2(build / binary, plugin_dir / binary)
+    return (
+        staged / "corvid.exe",
+        staged / "corvid-desktop.exe",
+        staged / "plugins/agent-deck/corvid-agent-deck.exe",
+    )
 
 
 def native(system, cases, build, assets, artifacts):
@@ -138,11 +183,19 @@ def native(system, cases, build, assets, artifacts):
             if build and system == "Darwin" and case in ("deck-window", "deck-focus"):
                 cli, desktop, deck = paths
                 paths = bundle_desktop(cli, desktop, deck, root)
-            if case == "deck-tray":
+            elif build and system == "Windows" and case in ("deck-window", "deck-focus"):
+                paths = stage_windows_build(build, root, paths)
+            if case in ("deck-tray", "deck-ui"):
                 env = dict(os.environ, CORVID_UI_DECK_BINARY=str(paths[2]))
-                subprocess.run(["cargo", "test", "--locked", "--release", "-p", "corvid-agent-deck-ui",
-                                "--features", "ui-tests", "--test", "windows_tray", "--", "--nocapture"],
-                               cwd=ROOT, env=env, check=True)
+                test_name = "windows_tray" if case == "deck-tray" else "windows_deck"
+                command = ["cargo", "test", "--locked"]
+                if not build or build.name == "release":
+                    command.append("--release")
+                command += ["-p", "corvid-agent-deck-ui", "--features", "ui-tests",
+                            "--test", test_name, "--", "--nocapture"]
+                if case == "deck-ui":
+                    command.append("--test-threads=1")
+                subprocess.run(command, cwd=ROOT, env=env, check=True)
                 continue
             ui = Desktop(root) if system == "Darwin" else Desktop()
             run_native_case(case, root, artifacts / case, paths, ui)

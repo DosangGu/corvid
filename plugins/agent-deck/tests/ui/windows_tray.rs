@@ -8,11 +8,20 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
+use corvid_ai_agents::intelligence::{
+    AgentBadge, AgentKey, AgentSnapshot, NormalizedAgent, NormalizedAvailability,
+    TOPIC_AGENTS_UPDATED,
+};
 use corvid_extension_host::{ExtensionRegistry, ExtensionServer, discover_in_dirs};
+use corvid_plugin_sdk::{HostClient, HostConnection, HostEvent, HostInfo};
 use uuid::Uuid;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -25,12 +34,17 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     let plugins_dir = directory.path().join("plugins");
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(plugins_dir.join("agent-deck"))?;
+    std::fs::create_dir_all(plugins_dir.join("ai-agents"))?;
     std::fs::write(
         plugins_dir.join("agent-deck/plugin.json"),
         include_str!("../../plugin.json"),
     )?;
+    std::fs::write(
+        plugins_dir.join("ai-agents/plugin.json"),
+        include_str!("../../../ai-agents/plugin.json"),
+    )?;
     let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
-    let (ext_server, _ext_handle, _ext_events) =
+    let (ext_server, ext_handle, _ext_events) =
         ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4())?;
     let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
     let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
@@ -42,6 +56,42 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     ext_ready_rx
         .recv_blocking()
         .context("ExtensionServer failed to become ready")?;
+
+    let (ai_client, ai_events) = HostClient::connect(
+        &ext_dir,
+        "corvid.ai-agents",
+        env!("CARGO_PKG_VERSION"),
+        corvid_ai_agents::REQUIRED_PERMISSIONS,
+    )?;
+    ai_client.register_services(&[AI_AGENTS_SERVICE_ID])?;
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(AgentSnapshot {
+        hosts: Vec::new(),
+        agents: Vec::new(),
+        attention: Vec::new(),
+        generated_unix_ms: 1_000,
+    }));
+    let worker_snapshot = std::sync::Arc::clone(&snapshot);
+    let worker_client = ai_client.clone();
+    let ai_thread = std::thread::spawn(move || {
+        while let Some(event) = ai_events.next() {
+            match event {
+                HostEvent::ServiceCall(call) if call.method == "get_snapshot" => {
+                    let bytes = serde_json::to_vec(&*worker_snapshot.lock().unwrap())
+                        .expect("serialize snapshot");
+                    let _ = worker_client.respond_service_call(&call.call_id, &bytes);
+                }
+                HostEvent::ServiceCall(call) => {
+                    let _ = worker_client.respond_service_error(
+                        &call.call_id,
+                        "MethodNotFound",
+                        "unsupported",
+                    );
+                }
+                HostEvent::Retire => break,
+                _ => {}
+            }
+        }
+    });
 
     let shortcuts_before = agent_deck_shortcuts()?;
     let executable = std::env::var_os("CORVID_UI_DECK_BINARY")
@@ -74,6 +124,37 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     );
     assert_eq!(client_size(window)?, expected_client);
     assert_eq!(top_edge_hit_test(window)?, HTCLIENT as isize);
+    assert_eq!(
+        unsafe { SendMessageW(window, WM_SYSCOMMAND, SC_SIZE as usize, 0) },
+        0
+    );
+    assert_eq!(window_state(window)?, mini);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    ensure!(
+        unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+        } != 0,
+        "reading Deck monitor info"
+    );
+    let near_edge = RECT {
+        left: info.rcWork.right - (mini.bounds[2] - mini.bounds[0]) - 4,
+        top: info.rcWork.bottom - (mini.bounds[3] - mini.bounds[1]) - 4,
+        right: info.rcWork.right - 4,
+        bottom: info.rcWork.bottom - 4,
+    };
+    let mut snapped = near_edge;
+    unsafe { SendMessageW(window, WM_MOVING, 0, &mut snapped as *mut RECT as LPARAM) };
+    assert_ne!(
+        (snapped.left, snapped.top),
+        (near_edge.left, near_edge.top),
+        "expected unpinned WM_MOVING near work-area corner to snap"
+    );
     hide_and_reopen(window, tray, TrayEntry::Icon, mini)?;
     hide_and_reopen(window, tray, TrayEntry::Menu, mini)?;
 
@@ -113,8 +194,103 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     })?;
     assert_eq!(top_edge_hit_test(window)?, HTCLIENT as isize);
     assert_eq!(pinned.bounds, moved.bounds);
+    assert_eq!(
+        unsafe { SendMessageW(window, WM_SYSCOMMAND, SC_SIZE as usize, 0) },
+        0
+    );
+    let mut pinned_move = near_edge;
+    unsafe {
+        SendMessageW(
+            window,
+            WM_MOVING,
+            0,
+            &mut pinned_move as *mut RECT as LPARAM,
+        )
+    };
+    assert_eq!(
+        (
+            pinned_move.left,
+            pinned_move.top,
+            pinned_move.right,
+            pinned_move.bottom
+        ),
+        (
+            near_edge.left,
+            near_edge.top,
+            near_edge.right,
+            near_edge.bottom
+        ),
+        "expected pinned WM_MOVING not to snap"
+    );
+
     hide_and_reopen(window, tray, TrayEntry::Icon, pinned)?;
     hide_and_reopen(window, tray, TrayEntry::Menu, pinned)?;
+
+    // Exercise status.attention NIM_MODIFY icon swaps through ai-agents events.
+    let host_id = Uuid::from_u128(1);
+    let epoch = Uuid::new_v4();
+    let attention_snapshot = AgentSnapshot {
+        hosts: vec![HostInfo {
+            host_id,
+            label: "Local".into(),
+            epoch: Some(epoch),
+            sequence: 1,
+            connection: HostConnection::Ready,
+        }],
+        agents: vec![NormalizedAgent {
+            key: AgentKey {
+                host_id,
+                epoch,
+                terminal_id: Uuid::new_v4(),
+            },
+            terminal_id: Uuid::new_v4(),
+            workspace_id: Uuid::new_v4(),
+            tab_id: Uuid::new_v4(),
+            pane_id: Uuid::new_v4(),
+            provider_id: "claude".into(),
+            provider_display_name: "Claude".into(),
+            icon_hint: None,
+            accent_color: None,
+            availability: NormalizedAvailability::Available,
+            badge: AgentBadge::NeedsInput,
+            pending_requests: 1,
+            unverified_requests: 0,
+            unseen_attention: 1,
+            latest_unseen_attention_id: None,
+            terminal_available: true,
+            session_title: Some("Attention check".into()),
+            last_observed_unix_ms: Some(2_000),
+            pending_since_unix_ms: Some(2_000),
+            response_observed_unix_ms: None,
+            program_resume: None,
+            pinned: false,
+            priority_score: 100.0,
+        }],
+        attention: Vec::new(),
+        generated_unix_ms: 2_000,
+    };
+    *snapshot.lock().unwrap() = attention_snapshot.clone();
+    ai_client.publish_service_event_json(
+        AI_AGENTS_SERVICE_ID,
+        TOPIC_AGENTS_UPDATED,
+        &attention_snapshot,
+    )?;
+    sleep(Duration::from_millis(200));
+    let idle_snapshot = AgentSnapshot {
+        hosts: attention_snapshot.hosts,
+        agents: Vec::new(),
+        attention: Vec::new(),
+        generated_unix_ms: 3_000,
+    };
+    *snapshot.lock().unwrap() = idle_snapshot.clone();
+    ai_client.publish_service_event_json(
+        AI_AGENTS_SERVICE_ID,
+        TOPIC_AGENTS_UPDATED,
+        &idle_snapshot,
+    )?;
+    sleep(Duration::from_millis(200));
+    hide_and_reopen(window, tray, TrayEntry::Icon, pinned)?;
+
     post(tray, WM_COMMAND, 4, 0)?;
     let exit = until("Deck exit after choosing Quit", || {
         deck.child.try_wait().ok().flatten()
@@ -124,6 +300,8 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
         agent_deck_shortcuts()? == shortcuts_before,
         "Desktop-hosted Agent Deck left unexpected Start Menu shortcuts"
     );
+    let _ = ext_handle.retire_plugin("corvid.ai-agents");
+    let _ = ai_thread.join();
     drop(ext_stop_tx);
     let _ = ext_thread.join();
     Ok(())
