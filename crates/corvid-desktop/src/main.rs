@@ -163,6 +163,8 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             cx.activate(true);
         });
     }
+    #[cfg(unix)]
+    let app_shutdown_done = std::sync::Arc::clone(&unix_shutdown_done);
     application.run(move |cx| {
         #[cfg(target_os = "macos")]
         macos::menus(&app_windows, cx);
@@ -175,7 +177,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         ));
         let quitting = app_windows.clone();
         #[cfg(unix)]
-        let quit_done = std::sync::Arc::clone(&unix_shutdown_done);
+        let quit_done = std::sync::Arc::clone(&app_shutdown_done);
         cx.on_app_quit(move |_| {
             let pending = quitting.start_shutdown();
             #[cfg(unix)]
