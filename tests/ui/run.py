@@ -1,31 +1,29 @@
 #!/usr/bin/env python3
-"""Run Corvid's UI tests with local builds or release assets."""
+"""Run core Corvid Desktop UI tests with local builds or release assets."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
-import zipfile
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-DEPLOY = ROOT / "deploy"
-sys.path.insert(0, str(DEPLOY))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from harness import ROOT, binaries, fixture_directory, windows_machine
 
 SMOKE = {
-    "Linux": ("desktop-paste", "deck-window"),
+    "Linux": ("desktop-paste",),
     "Windows": ("desktop-window",),
-    "Darwin": ("desktop-paste", "deck-window"),
+    "Darwin": ("desktop-paste",),
 }
 CASES = {
-    "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "desktop-direct", "deck-focus", "deck-ui"),
-    "Windows": (*SMOKE["Windows"], "desktop-paste", "deck-window", "desktop-lifecycle", "desktop-direct", "deck-tray"),
-    "Darwin": (*SMOKE["Darwin"], "desktop-lifecycle", "desktop-direct", "deck-focus", "dmg-windows"),
+    "Linux": (*SMOKE["Linux"], "desktop-lifecycle", "desktop-direct"),
+    "Windows": (*SMOKE["Windows"], "desktop-paste", "desktop-lifecycle", "desktop-direct"),
+    "Darwin": (*SMOKE["Darwin"], "desktop-lifecycle", "desktop-direct", "dmg-windows"),
 }
 
 
@@ -34,29 +32,7 @@ def linux(case, build, assets, artifacts):
     screenshot.unlink(missing_ok=True)
     env = dict(os.environ, CORVID_UI_FAILURE_SCREENSHOT=str(screenshot), XDG_SESSION_TYPE="x11")
     env.pop("WAYLAND_DISPLAY", None)
-    if case == "deck-ui":
-        with tempfile.TemporaryDirectory(prefix="cv-grid-", dir=Path.home()) as runtime:
-            os.chmod(runtime, 0o700)
-            env["XDG_RUNTIME_DIR"] = runtime
-            if build:
-                env["CORVID_UI_DECK_BINARY"] = str(build / "corvid-agent-deck")
-            subprocess.run(
-                ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24",
-                 "cargo", "test", "--locked", "-p", "corvid-agent-deck-ui",
-                 "--features", "ui-tests", "--test", "linux_deck",
-                 "--", "--nocapture", "--test-threads=1"],
-                cwd=ROOT, env=env, check=True,
-            )
-        return
-    if case == "deck-focus":
-        args = [HERE / "linux/test_deck_focus.py", "--build", build,
-                "--failure-screenshot", screenshot]
-        for variable, flag in [
-            ("CORVID_DECK_TOOLTIP_SCREENSHOT", "--tooltip-screenshot"),
-        ]:
-            if destination := env.get(variable):
-                args += [flag, destination]
-    elif case == "desktop-direct":
+    if case == "desktop-direct":
         args = [HERE / "linux/test_desktop_direct.py", "--build", build] if build else [
             HERE / "linux/test_desktop_direct.py", assets,
         ]
@@ -66,67 +42,7 @@ def linux(case, build, assets, artifacts):
         ]
         if case == "desktop-paste":
             args += ["--paste-only"]
-        elif case == "deck-window":
-            args += ["--deck-only"]
     subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24", sys.executable, *args], env=env, check=True)
-
-
-def unique_asset(directory, pattern):
-    matches = list(directory.glob(pattern))
-    if len(matches) != 1:
-        raise ValueError(f"Expected one {pattern} in {directory}, found {len(matches)}")
-    return matches[0]
-
-
-def windows_machine():
-    import winreg
-
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment") as key:
-        architecture, _ = winreg.QueryValueEx(key, "PROCESSOR_ARCHITECTURE")
-    return {"AMD64": "x86_64", "ARM64": "aarch64"}[architecture.upper()]
-
-
-def binaries(stack, system, build, assets, root):
-    suffix = ".exe" if system == "Windows" else ""
-    extracted = root / "package"
-    if build:
-        payload = deck = build
-    elif system == "Windows":
-        machine = windows_machine()
-        archive = unique_asset(assets, f"corvid-desktop-*-{machine}-pc-windows-msvc.zip")
-        with zipfile.ZipFile(archive) as stream:
-            stream.extractall(extracted)
-        payload = extracted
-        deck = extracted / "plugins/agent-deck"
-    else:
-        from macos.test_dmg_windows import attach_dmg, detach_dmg
-        dmg = unique_asset(assets, "corvid-desktop-*-aarch64-apple-darwin.dmg")
-        attach_dmg(dmg, extracted)
-        stack.callback(detach_dmg, extracted)
-        app = extracted / "Corvid.app/Contents"
-        payload = app / "MacOS"
-        deck = app / "Helpers/Corvid Agent Deck.app/Contents/MacOS"
-    return (payload / f"corvid{suffix}", payload / f"corvid-desktop{suffix}",
-            deck / f"corvid-agent-deck{suffix}")
-
-
-@contextmanager
-def fixture_directory(parent):
-    directory = tempfile.TemporaryDirectory(prefix="cvui-", dir=parent)
-    try:
-        yield Path(directory.name)
-    finally:
-        deadline = time.monotonic() + 8
-        while True:
-            try:
-                directory.cleanup()
-                break
-            except PermissionError:
-                # A stopped Windows monitor can hold an executable briefly after its pipe closes.
-                if os.name != "nt" or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
 
 
 def native(system, cases, build, assets, artifacts):
@@ -150,15 +66,9 @@ def native(system, cases, build, assets, artifacts):
         with ExitStack() as stack:
             root = stack.enter_context(fixture_directory(parent))
             paths = binaries(stack, system, build, assets, root)
-            if build and system == "Darwin" and case in ("deck-window", "deck-focus", "desktop-lifecycle", "desktop-direct"):
+            if build and system == "Darwin" and case in ("desktop-lifecycle", "desktop-direct"):
                 cli, desktop, deck = paths
                 paths = bundle_desktop(cli, desktop, deck, root)
-            if case == "deck-tray":
-                env = dict(os.environ, CORVID_UI_DECK_BINARY=str(paths[2]))
-                subprocess.run(["cargo", "test", "--locked", "--release", "-p", "corvid-agent-deck-ui",
-                                "--features", "ui-tests", "--test", "windows_tray", "--", "--nocapture"],
-                               cwd=ROOT, env=env, check=True)
-                continue
             ui = Desktop(root) if system == "Darwin" else Desktop()
             if case == "desktop-direct":
                 run_direct_case(root, artifacts / case, paths, ui)
@@ -187,8 +97,6 @@ def main():
         parser.error("provide --build or --assets")
     if args.case and args.case not in CASES[system]:
         parser.error(f"unknown case for {system}: {args.case}; available: {', '.join(CASES[system])}")
-    if args.case in ("deck-focus", "deck-ui") and system == "Linux" and not args.build:
-        parser.error(f"{args.case} requires --build")
     if args.case == "dmg-windows" and not args.assets:
         parser.error("dmg-windows requires --assets")
     if system == "Linux" and not shutil.which("xvfb-run"):
@@ -197,12 +105,10 @@ def main():
     assets = args.assets.resolve() if args.assets else None
     cases = (args.case,) if args.case else SMOKE[system] if args.suite == "smoke" else CASES[system]
     if not args.case and args.suite == "smoke" and system == "Windows" and windows_machine() == "x86_64":
-        cases = ("desktop-paste", "deck-window")
+        cases = ("desktop-paste",)
     # The full suite expands with the checks supported by the selected input.
     if not args.case:
-        cases = tuple(case for case in cases
-                      if (case not in ("deck-focus", "deck-ui") or system != "Linux" or build)
-                      and (case != "dmg-windows" or assets))
+        cases = tuple(case for case in cases if case != "dmg-windows" or assets)
     artifacts = args.artifacts.resolve()
     if system != "Linux":
         native(system, cases, build, assets, artifacts)

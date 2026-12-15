@@ -94,8 +94,8 @@ the previous published release with live terminal sessions.
 
 `deploy/test_native.py` checks Windows Setup install, upgrade from a synthetic earlier
 version with a running daemon, and uninstall with retained user state.
-`tests/ui/run.py` exercises the packaged Desktop and Agent Deck on Linux,
-Windows, and macOS before publication. See the
+`tests/ui/run.py` and `plugins/agent-deck/tests/ui/run.py` exercise the packaged
+Desktop and Agent Deck on Linux, Windows, and macOS before publication. See the
 [UI test commands](../contributing/ci-and-validation.md#desktop-and-agent-deck-ui).
 On WSL, run Unix integration tests from a Linux filesystem checkout: fixtures
 under a Windows mount can fail the runtime's parent-directory permission checks.

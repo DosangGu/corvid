@@ -3,7 +3,7 @@ import subprocess
 import time
 
 from deck_focus_fixture import launch_agent
-from .test_desktop_paste import wait_for_route
+from macos.test_desktop_paste import wait_for_route
 from scenario import wait_for
 
 

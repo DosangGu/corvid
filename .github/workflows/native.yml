@@ -279,8 +279,6 @@ jobs:
       - name: Linux Desktop UI interactions
         timeout-minutes: 10
         env:
-          CORVID_AGENT_DECK_SCREENSHOT: target/agent-deck-ready.png
-          CORVID_AGENT_DECK_SETTINGS_SCREENSHOT: target/agent-deck-settings.png
           CORVID_WORKSPACE_SCREENSHOT: target/workspace-directory.png
           CORVID_TAB_MODE_SCREENSHOT: target/desktop-tab-mode.png
           CORVID_PANE_MODE_SCREENSHOT: target/desktop-pane-mode.png
@@ -296,11 +294,17 @@ jobs:
       - name: Connected managed SSH updates
         timeout-minutes: 10
         run: xvfb-run -a python3 tests/ui/linux/test_remote_update.py --build target/${{ matrix.desktop }}/release --target ${{ matrix.desktop }} --screenshot target/remote-update-prompt.png
+      - name: Linux Agent Deck window
+        timeout-minutes: 5
+        env:
+          CORVID_AGENT_DECK_SCREENSHOT: target/agent-deck-ready.png
+          CORVID_AGENT_DECK_SETTINGS_SCREENSHOT: target/agent-deck-settings.png
+        run: python3 plugins/agent-deck/tests/ui/run.py --build target/${{ matrix.desktop }}/release --case deck-window
       - name: Linux Agent Deck card focus
         timeout-minutes: 5
         env:
           CORVID_DECK_TOOLTIP_SCREENSHOT: target/agent-deck-tooltip.png
-        run: python3 tests/ui/run.py --build target/${{ matrix.desktop }}/release --case deck-focus
+        run: python3 plugins/agent-deck/tests/ui/run.py --build target/${{ matrix.desktop }}/release --case deck-focus
       - name: Linux Agent Deck UI tests
         timeout-minutes: 5
         env:
