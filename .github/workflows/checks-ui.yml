@@ -98,7 +98,7 @@ jobs:
         run: |
           if [[ -n "$TEST_CASE" ]]; then
             if [[ "$TEST_CASE" == deck-* ]]; then
-              python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --case "$TEST_CASE"
+              python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --target "$TARGET" --case "$TEST_CASE"
             else
               python tests/ui/run.py --build "target/${TARGET}/release" --case "$TEST_CASE"
             fi
@@ -112,7 +112,12 @@ jobs:
             fi
           fi
           if [[ "$TEST_SUITE" == "all" || "$TEST_SUITE" == "agent-deck" ]]; then
-            python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --suite smoke
+            python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --target "$TARGET" --suite smoke
+            if [[ "$TARGET" == "x86_64-pc-windows-msvc" ]]; then
+              python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --target "$TARGET" --case deck-focus
+              python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --target "$TARGET" --case deck-tray
+              python plugins/agent-deck/tests/ui/run.py --build "target/${TARGET}/release" --target "$TARGET" --case deck-ui
+            fi
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
