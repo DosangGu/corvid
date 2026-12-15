@@ -1,6 +1,8 @@
 """Verify Windows Desktop Direct Local mode (no daemon) shell, split click focus, tabs, and Alt+F4 exit."""
 import time
 
+from windows.driver import wait_pid_dead
+
 
 def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, processes):
     def mark(marker, value="$PID"):
@@ -62,7 +64,7 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
 
     print("CHECK Direct new tab & tab switch isolation", flush=True)
     ui.keys(window, "leader", "t", "n")
-    wait_pid("pid3", excluded=(pid1, pid2))
+    pid3 = wait_pid("pid3", excluded=(pid1, pid2))
 
     ui.keys(window, "leader", "t", "h", "return")
     ui.click(window, w // 4, h // 2)
@@ -76,6 +78,9 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     else:
         raise AssertionError("Direct first tab did not retain $val")
 
-    print("CHECK Direct WM_CLOSE exits cleanly", flush=True)
-    ui.close_window(window)
-    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on WM_CLOSE"
+    print("CHECK Direct SC_CLOSE exits cleanly and terminates child shells", flush=True)
+    # TODO: allow Alt+F4 to close Corvid Desktop windows on Windows
+    ui.syscommand(window, 0xF060)  # SC_CLOSE
+    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on SC_CLOSE"
+    for child_pid in (pid1, pid2, pid3):
+        wait_pid_dead(child_pid)
