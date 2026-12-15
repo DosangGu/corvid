@@ -121,18 +121,11 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         let watchdog_plugins = std::sync::Arc::clone(&windows.0.plugin_shutdown);
         if let Err(err) = corvid_async::task::worker("corvid-desktop-signal", move |runtime| {
             let received = runtime.block_on(async {
-                let mut sigterm = compio::signal::unix::signal(libc::SIGTERM).ok();
-                let mut sigint = compio::signal::unix::signal(libc::SIGINT).ok();
-                match (sigterm.as_mut(), sigint.as_mut()) {
-                    (Some(term), Some(int)) => {
-                        corvid_async::select! {
-                            res = term => res.is_ok(),
-                            res = int => res.is_ok(),
-                        }
-                    }
-                    (Some(term), None) => term.await.is_ok(),
-                    (None, Some(int)) => int.await.is_ok(),
-                    (None, None) => false,
+                let term = compio::signal::unix::signal(libc::SIGTERM);
+                let int = compio::signal::unix::signal(libc::SIGINT);
+                corvid_async::select! {
+                    res = term => res.is_ok(),
+                    res = int => res.is_ok(),
                 }
             });
             if received {
