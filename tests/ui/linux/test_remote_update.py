@@ -6,6 +6,7 @@ is verified without replacing the fixture daemon; this is not a historical
 binary compatibility or network transport test.
 """
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -14,50 +15,41 @@ import platform
 import re
 import shlex
 import shutil
-import signal
 import subprocess
+import sys
 import tempfile
 import time
 
-
-def stop(process):
-    if process is None or process.poll() is not None:
-        return
-    os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=5)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from x11_harness import openbox_session, stop_process
 
 
 def verify_default_and_capture(root, environment, output):
-    manager = desktop = None
-    try:
-        manager = subprocess.Popen(["openbox"], start_new_session=True)
+    with ExitStack() as wm_stack:
+        openbox_session(wm_stack, environment, wait_ewmh=False)
         desktop = subprocess.Popen(
             [str(root / "corvid-desktop"), "--ssh-alias", "corvid-update-test"],
             env=environment, start_new_session=True,
         )
-        for _ in range(160):
-            if desktop.poll() is not None:
-                raise AssertionError("Desktop exited before connecting to the remote daemon")
-            windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
-            match = re.search(r'(0x[0-9a-f]+) "Corvid Desktop"', windows)
-            if match:
-                # Allow the SSH handshake to settle, then verify no unsolicited upgrade ran.
-                time.sleep(2)
-                assert desktop.poll() is None, "Desktop exited unexpectedly after connecting"
-                assert not (root / "upgraded.json").exists(), "Compatible daemon triggered an unsolicited upgrade"
-                assert not (root / "version-queried").exists(), "Compatible daemon triggered an unsolicited version probe"
-                subprocess.run(["xdotool", "windowactivate", "--sync", match[1]], check=True)
-                subprocess.run(["scrot", "--overwrite", "--focused", str(output)], check=True)
-                return
-            time.sleep(0.1)
-        raise AssertionError("Desktop window did not appear")
-    finally:
-        stop(desktop)
-        stop(manager)
+        try:
+            for _ in range(160):
+                if desktop.poll() is not None:
+                    raise AssertionError("Desktop exited before connecting to the remote daemon")
+                windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
+                match = re.search(r'(0x[0-9a-f]+) "Corvid Desktop"', windows)
+                if match:
+                    # Allow the SSH handshake to settle, then verify no unsolicited upgrade ran.
+                    time.sleep(2)
+                    assert desktop.poll() is None, "Desktop exited unexpectedly after connecting"
+                    assert not (root / "upgraded.json").exists(), "Compatible daemon triggered an unsolicited upgrade"
+                    assert not (root / "version-queried").exists(), "Compatible daemon triggered an unsolicited version probe"
+                    subprocess.run(["xdotool", "windowactivate", "--sync", match[1]], check=True)
+                    subprocess.run(["scrot", "--overwrite", "--focused", str(output)], check=True)
+                    return
+                time.sleep(0.1)
+            raise AssertionError("Desktop window did not appear")
+        finally:
+            stop_process(desktop, label="corvid-desktop")
 
 
 def verify(args, root, test_binary):
@@ -162,7 +154,7 @@ def verify(args, root, test_binary):
             env=environment, check=True, timeout=120,
         )
     finally:
-        stop(daemon)
+        stop_process(daemon, label="corvid daemon")
 
 
 def main():

@@ -7,26 +7,18 @@ from pathlib import Path
 import pwd
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from x11_harness import stop_process
 
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
-
-
-def stop(process):
-    if process is None or process.poll() is not None:
-        return
-    os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=5)
 
 
 def verify(binary, root, cargo_options):
@@ -148,8 +140,14 @@ def verify(binary, root, cargo_options):
             },
         )
     finally:
-        stop(daemon)
-        stop(server)
+        errors = []
+        for process, label in ((daemon, "corvid daemon"), (server, "sshd")):
+            try:
+                stop_process(process, label=label)
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
 
 
 def main():
