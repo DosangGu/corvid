@@ -407,6 +407,8 @@ jobs:
           cargo test --locked -p corvid-tui --test windows_daemon
           if [[ "$CHECK_DESKTOP" == "true" ]]; then
             cargo test --locked -p corvid-desktop --test desktop_symbols
+            cargo test --locked -p corvid-desktop --bin corvid-desktop terminal::session::direct
+            cargo test --locked -p corvid-desktop --test windows_text
           fi
       - uses: ./.github/actions/rust-cache/save
         if: success()
