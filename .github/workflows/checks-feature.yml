@@ -1,0 +1,364 @@
+name: Checks / Feature
+
+on:
+  pull_request:
+    branches: ['feature/**']
+    paths-ignore:
+      - 'docs/**'
+      - 'AGENTS.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/CODEOWNERS'
+      - '.github/dependabot.yml'
+      - '.github/issue-labeler.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-feature-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  changes:
+    name: Detect changed components
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      daemon: ${{ steps.detect.outputs.daemon }}
+      tui: ${{ steps.detect.outputs.tui }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      agent_deck: ${{ steps.detect.outputs.agent_deck }}
+      plugins: ${{ steps.detect.outputs.plugins }}
+      any_linux: ${{ steps.detect.outputs.any_linux }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed paths
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: python3 {0}
+        run: |
+          import os
+          import subprocess
+          from pathlib import PurePosixPath
+
+          def write_outputs(flags):
+              flags["any_linux"] = any(flags.values())
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  for key, value in flags.items():
+                      fh.write(f"{key}={'true' if value else 'false'}\n")
+              enabled = [k for k, v in flags.items() if v and k != "any_linux"]
+              print("Enabled feature checks:", ", ".join(enabled) or "none")
+
+          if os.environ["EVENT_NAME"] == "workflow_dispatch":
+              write_outputs({
+                  "daemon": True,
+                  "tui": True,
+                  "desktop": True,
+                  "agent_deck": True,
+                  "plugins": True,
+              })
+              raise SystemExit(0)
+
+          diff = subprocess.check_output(
+              ["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+              text=True,
+          )
+          files = [line.strip() for line in diff.splitlines() if line.strip()]
+
+          def matches(path, prefixes):
+              for prefix in prefixes:
+                  if prefix.endswith("/"):
+                      if path.startswith(prefix):
+                          return True
+                  elif "*" in prefix:
+                      if PurePosixPath(path).match(prefix):
+                          return True
+                  elif path == prefix:
+                      return True
+              return False
+
+          shared = (
+              ".github/workflows/checks-feature.yml",
+              ".github/actions/apt-install/",
+              ".github/actions/install-zig/",
+              ".github/actions/rust-cache/",
+              ".cargo/",
+              "Cargo.toml",
+              "Cargo.lock",
+              "rust-toolchain.toml",
+              "LICENSE",
+              "crates/corvid-async/",
+              "crates/corvid-core/",
+              "crates/corvid-protocol/",
+          )
+
+          all_groups = any(matches(path, shared) for path in files)
+          flags = {
+              "daemon": all_groups or any(
+                  matches(path, (
+                      "crates/corvid-client/",
+                      "crates/corvid-daemon/",
+                      "crates/corvid-vt/",
+                      "crates/corvid-update/",
+                  ))
+                  for path in files
+              ),
+              "tui": all_groups or any(
+                  matches(path, (
+                      ".github/scripts/linux-routing-backtrace.sh",
+                      "crates/corvid-daemon/",
+                      "crates/corvid-update/",
+                      "crates/corvid-client/",
+                      "crates/corvid-tui/",
+                  ))
+                  for path in files
+              ),
+              "desktop": all_groups or any(
+                  (
+                      matches(path, (
+                          "assets/icons/",
+                          "assets/fonts/",
+                          "crates/corvid-daemon/",
+                          "crates/corvid-vt/",
+                          "crates/corvid-update/",
+                          "crates/corvid-client/",
+                          "crates/corvid-desktop/",
+                          "plugins/agent-deck/",
+                          "deploy/macos/relaunch.swift",
+                          "deploy/macos_package.py",
+                          "tests/ui/linux/test_desktop.py",
+                          "tests/ui/macos/macos_dock_fixture.swift",
+                          "tests/ui/macos/test_dock_update.py",
+                          "crates/corvid-tui/build.rs",
+                          "crates/corvid-tui/Cargo.toml",
+                          "crates/corvid-tui/assets/",
+                          "crates/corvid-tui/tests/control.rs",
+                          "crates/corvid-tui/tests/windows_daemon.rs",
+                      ))
+                      or (path.startswith("crates/corvid-tui/src/") and path != "crates/corvid-tui/src/main.rs")
+                  )
+                  for path in files
+              ),
+              "agent_deck": all_groups or any(
+                  matches(path, (
+                      "crates/corvid-client/",
+                      "crates/corvid-update/",
+                      "plugins/agent-deck/",
+                      "plugins/ai-agents/",
+                  ))
+                  for path in files
+              ),
+              "plugins": all_groups or any(
+                  matches(path, (
+                      "crates/corvid-hub/",
+                      "crates/corvid-extension-host/",
+                      "crates/corvid-plugin-sdk/",
+                      "crates/corvid-sandbox/",
+                  ))
+                  for path in files
+              ),
+          }
+          write_outputs(flags)
+
+  linux:
+    name: Linux
+    needs: changes
+    if: needs.changes.outputs.any_linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zig
+        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
+        timeout-minutes: 7
+      - name: Install Linux Desktop dependencies
+        if: needs.changes.outputs.desktop == 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool openbox fonts-dejavu-core fonts-noto-color-emoji
+      - name: Install Linux Agent Deck dependencies
+        if: needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck == 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb
+      - name: Install Linux runtime dependencies
+        if: needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck != 'true' && (needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true')
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ncurses-bin gdb
+      - name: Prepare private test directory
+        run: |
+          mkdir -m 700 "$HOME/.corvid-tests"
+          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &feature-linux-cache-paths |
+            target/debug
+          target-key: checks-feature-linux-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-feature-linux-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-feature.yml') }}-
+      - name: Reject Tokio in the Linux dependency graph
+        if: needs.changes.outputs.daemon == 'true'
+        shell: bash
+        run: |
+          cargo tree --locked --workspace --all-features --edges normal,build,dev \
+            --prefix none --format '{p}' > "$RUNNER_TEMP/corvid-native-deps.txt"
+          if grep -E '^tokio( |[-_])' "$RUNNER_TEMP/corvid-native-deps.txt"; then
+            echo "Tokio is present in the native dependency graph" >&2
+            exit 1
+          fi
+      - name: Compile the protocol library with only the Compio backend
+        if: needs.changes.outputs.daemon == 'true'
+        run: cargo check --locked -p corvid-protocol --no-default-features --features compio --lib
+      - name: Core and daemon clippy and tests
+        if: needs.changes.outputs.daemon == 'true'
+        run: |
+          cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update --all-targets -- -D warnings
+          cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-vt -p corvid-daemon -p corvid-update
+      - name: Plugin Platform clippy and tests
+        if: needs.changes.outputs.plugins == 'true'
+        run: |
+          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
+          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
+      - name: Agent Deck clippy and tests
+        if: needs.changes.outputs.agent_deck == 'true'
+        run: |
+          cargo clippy --locked -p corvid-agent-deck-ui -p corvid-ai-agents --features corvid-agent-deck-ui/ui-tests --all-targets -- -D warnings
+          cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents
+      - name: TUI clippy and unit tests
+        if: needs.changes.outputs.tui == 'true'
+        run: |
+          cargo clippy --locked -p corvid-tui -p corvid-client --all-targets -- -D warnings
+          cargo test --locked -p corvid-client
+          cargo test --locked -p corvid-tui --lib --bins
+      - name: Verify client dependency graphs
+        if: needs.changes.outputs.tui == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked -p corvid-tui --edges normal,build --prefix none > "$RUNNER_TEMP/corvid-tui-graph"
+          if grep -E '^(corvid-daemon|corvid-vt|ghostty-vt(-sys)?|vt100) ' "$RUNNER_TEMP/corvid-tui-graph"; then
+            echo "corvid-tui links the daemon or VT engine" >&2
+            exit 1
+          fi
+          cargo tree --locked -p corvid-desktop --edges normal,build --prefix none > "$RUNNER_TEMP/corvid-desktop-graph"
+          if grep -E '^(corvid-daemon|vt100) ' "$RUNNER_TEMP/corvid-desktop-graph"; then
+            echo "corvid-desktop links the daemon or vt100" >&2
+            exit 1
+          fi
+      - name: Build the standalone daemon and CLI
+        if: needs.changes.outputs.tui == 'true'
+        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid -p corvid-ai-agents --bin corvid-ai-agents
+      - name: TUI integration tests for IPC, PTY routing, and reconnect
+        if: needs.changes.outputs.tui == 'true'
+        env:
+          CORVID_TEST_ROUTING_DIAGNOSTICS: '1'
+          RUST_BACKTRACE: '1'
+        shell: bash
+        run: >
+          bash .github/scripts/linux-routing-backtrace.sh
+          cargo test --locked -p corvid-tui
+          --test command_history --test control --test routing --test scripted_attach
+          --test workspace_directory -- --test-threads=4
+      - name: Unix PTY qualification
+        if: needs.changes.outputs.tui == 'true'
+        timeout-minutes: 10
+        run: python3 crates/corvid-tui/tests/interactive.py --tty-only target/debug/corvid
+      - name: Desktop clippy
+        if: needs.changes.outputs.desktop == 'true'
+        run: cargo clippy --locked -p corvid-desktop --all-targets -- -D warnings
+      - name: Desktop unit and IPC fixture tests
+        # Real-daemon terminal, relaunch and recovery scenarios run in release qualification.
+        if: needs.changes.outputs.desktop == 'true'
+        run: >
+          cargo test --locked -p corvid-desktop --bin corvid-desktop --
+          --skip terminal::session::daemon::inventory_watch::terminal_tests
+          --skip terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal
+          --skip terminal::session::tests::restore::desktop_startup_attempts_recovery_and_leaves_failed_panes_empty
+      - name: Desktop font fallback and emoji presentation
+        if: needs.changes.outputs.desktop == 'true'
+        run: xvfb-run -a cargo test --locked -p corvid-desktop --test desktop_symbols
+      - name: Attach Desktop and TUI to the same standalone daemon
+        if: needs.changes.outputs.desktop == 'true'
+        run: |
+          cargo build --locked -p corvid-daemon -p corvid-tui -p corvid-desktop
+          xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/ui/linux/test_desktop.py --build target/debug --standalone-daemon
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *feature-linux-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          profile-dirs: target/debug
+
+  native:
+    name: Native (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zig
+        timeout-minutes: 7
+      - run: rustup toolchain install --no-self-update
+      - name: macOS build environment
+        if: runner.os == 'macOS'
+        run: bash deploy/macos/prepare-build.sh
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &feature-native-cache-paths |
+            target/debug
+          target-key: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
+      - name: Workspace lints
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build Desktop, TUI, and the standalone daemon
+        run: cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
+      - name: Desktop font fallback and emoji presentation
+        run: cargo test --locked -p corvid-desktop --test desktop_symbols
+      - name: Relaunch a pinned macOS Desktop through the installed bundle
+        if: runner.os == 'macOS'
+        run: python3 tests/ui/macos/test_dock_update.py --relaunch-binary target/debug/corvid-desktop
+      - name: macOS runtime fallback and control tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: cargo test --locked -p corvid-tui --test control
+      - name: Windows ConPTY and daemon lifecycle tests
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: cargo test --locked -p corvid-tui --test windows_daemon
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *feature-native-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          profile-dirs: target/debug

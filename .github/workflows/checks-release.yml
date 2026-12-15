@@ -12,6 +12,11 @@ on:
       - '.github/dependabot.yml'
       - '.github/issue-labeler.yml'
   workflow_dispatch:
+    inputs:
+      require_wsl:
+        description: Fail if WSL 2 cannot boot on the Windows qualification runner
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -22,6 +27,7 @@ on:
       - '.github/actions/rust-cache/**'
       - '.github/workflows/checks-release.yml'
       - '.github/workflows/native.yml'
+      - '.github/workflows/package.yml'
 
 permissions:
   contents: read
@@ -74,6 +80,8 @@ jobs:
     if: needs.check.outputs.should_run == 'true'
     name: Release package and UI qualification
     uses: ./.github/workflows/package.yml
+    with:
+      require_wsl: ${{ inputs.require_wsl || false }}
 
   source-packages:
     needs: check

@@ -45,3 +45,14 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
       - run: cargo fmt --all -- --check
+      - name: Check icons and package manifests
+        run: |
+          python3 deploy/test_icons.py
+          python3 deploy/test_package.py
+          python3 deploy/test_macos_package.py
+          python3 deploy/test_release.py
+      - name: Check installer shell syntax
+        run: |
+          for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh; do
+            bash -n "$script"
+          done
