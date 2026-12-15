@@ -25,10 +25,15 @@ pub(super) struct Snapshot {
     pub(super) active_screen_ready: bool,
     pub(super) meta: corvid_protocol::TerminalFrameMeta,
     pub(super) view_epoch: u64,
+    pub(super) resize_base_revision: u64,
     pub(super) revision: u64,
 }
 
 impl Snapshot {
+    pub(super) fn matches_revision(&self, revision: u64) -> bool {
+        (self.resize_base_revision..=self.revision).contains(&revision)
+    }
+
     pub(super) fn active_screen(&self) -> Option<&Arc<Screen>> {
         if !self.active_screen_ready {
             return None;
@@ -211,6 +216,7 @@ impl Shared {
             active_screen_ready: false,
             meta: corvid_protocol::TerminalFrameMeta::default(),
             view_epoch: 0,
+            resize_base_revision: 0,
             revision: 0,
         };
         let (snapshots, latest) = watch::channel(Arc::new(state.clone()));
@@ -614,8 +620,30 @@ impl Shared {
         }
         self.edit_releasing(release, move |state| {
             edit(state);
+            state.resize_base_revision = state.revision;
             state.view_epoch = state.view_epoch.wrapping_add(1);
             Changed::View
+        });
+    }
+
+    /// Publishes a pure same-pane viewport resize without bumping `view_epoch`,
+    /// resetting `resize_base_revision`, clearing `active_screen_ready`, or
+    /// discarding pending clipboard/DnD events.
+    pub(super) fn publish_resize_revision_releasing(
+        &self,
+        release: Option<ViewChange>,
+        pane_id: String,
+        changing: bool,
+        revision: u64,
+        cell_size: Option<(u32, u32)>,
+    ) {
+        self.edit_releasing(release, move |state| {
+            if let Some(size) = cell_size {
+                Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id, size);
+            }
+            Arc::make_mut(&mut state.ui).changing = changing;
+            state.revision = revision;
+            Changed::Ui
         });
     }
 

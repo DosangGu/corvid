@@ -146,7 +146,7 @@ impl Drop for AttachedSession {
 
 async fn wait_view(session: &Session, ready: impl Fn(&Ui) -> bool) -> Result<Ui> {
     let mut changes = session.changes();
-    timeout(Duration::from_secs(20), async {
+    match timeout(Duration::from_secs(20), async {
         loop {
             let ui = session.ui();
             if ui.connected && !ui.changing && ui.inventory_ready && ready(&ui) {
@@ -157,7 +157,21 @@ async fn wait_view(session: &Session, ready: impl Fn(&Ui) -> bool) -> Result<Ui>
         }
     })
     .await
-    .context("waiting for Desktop view")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => {
+            let (ui, revision) = session.ui_with_revision();
+            Err(anyhow::anyhow!(
+                "waiting for Desktop view ({elapsed}): connected={}, changing={}, inventory_ready={}, revision={revision}, view_epoch={}, selected={:?}, message={:?}",
+                ui.connected,
+                ui.changing,
+                ui.inventory_ready,
+                session.view_epoch(),
+                ui.selected,
+                ui.message,
+            ))
+        }
+    }
 }
 
 async fn wait_screen(session: &Session, pane: &str, marker: &str) -> Result<()> {
@@ -541,6 +555,90 @@ async fn verify_resize_and_queued_changes(runtime: &Path, state: &Path) -> Resul
     ensure!(
         attached.session.ui().connected && !attached.session.ui().changing,
         "expected session connected and settled after queued close"
+    );
+
+    // Deterministic post-resize close: capture revision and view_epoch BEFORE resize,
+    // wait for the resize to complete, verify view_epoch stayed unchanged, then close
+    // using the pre-resize revision.
+    attached.session.create(Target::SplitAxis(
+        corvid_protocol::wire::SplitAxis::Horizontal as i32,
+    ));
+    let third = wait_view(&attached.session, |ui| {
+        ui.selected
+            .as_ref()
+            .is_some_and(|view| view.pane_id != second.pane_id)
+    })
+    .await?
+    .selected
+    .unwrap();
+    let pre_resize_rev = attached.session.view_revision();
+    let pre_resize_epoch = attached.session.view_epoch();
+    let post_resize_grid = Grid::new(26, 84);
+    attached.session.resize(&third.pane_id, post_resize_grid);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if attached.session.view_revision() > pre_resize_rev
+                && attached
+                    .session
+                    .screen_snapshot(&third.pane_id)
+                    .is_some_and(|screen| {
+                        screen.size() == (post_resize_grid.rows, post_resize_grid.cols)
+                    })
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            corvid_async::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for deterministic post-resize revision advance")??;
+    ensure!(
+        attached.session.view_epoch() == pre_resize_epoch,
+        "pure same-pane resize unexpectedly bumped view_epoch"
+    );
+    attached.session.close(CloseView {
+        expected_view_revision: Some(pre_resize_rev),
+        workspace_id: third.workspace_id.clone(),
+        tab_id: Some(third.tab_id.clone()),
+        pane_id: Some(third.pane_id.clone()),
+    });
+    wait_view(&attached.session, |ui| {
+        ui.selected.as_ref().is_some_and(|view| view == &second)
+    })
+    .await?;
+
+    // Genuinely stale revision from before a pane switch must NOT be restamped.
+    attached.session.create(Target::SplitAxis(
+        corvid_protocol::wire::SplitAxis::Vertical as i32,
+    ));
+    let fourth = wait_view(&attached.session, |ui| {
+        ui.selected
+            .as_ref()
+            .is_some_and(|view| view.pane_id != second.pane_id)
+    })
+    .await?
+    .selected
+    .unwrap();
+    let pre_switch_rev = attached.session.view_revision();
+    attached.session.select(second.clone(), false);
+    wait_view(&attached.session, |ui| {
+        ui.selected.as_ref().is_some_and(|view| view == &second)
+    })
+    .await?;
+    attached.session.close(CloseView {
+        expected_view_revision: Some(pre_switch_rev),
+        workspace_id: fourth.workspace_id.clone(),
+        tab_id: Some(fourth.tab_id.clone()),
+        pane_id: Some(fourth.pane_id.clone()),
+    });
+    let stale_ui = wait_view(&attached.session, |ui| !ui.message.is_empty()).await?;
+    ensure!(
+        stale_ui.inventory.as_ref().is_some_and(|inv| inv
+            .terminals
+            .iter()
+            .any(|t| t.location.as_ref() == Some(&fourth))),
+        "stale expected_view_revision from before pane switch unexpectedly closed pane: {:?}",
+        stale_ui.message
     );
 
     attached.detach().await?;
