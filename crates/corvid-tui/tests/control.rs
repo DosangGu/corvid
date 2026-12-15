@@ -1,51 +1,47 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-
 mod common;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
-use compio::runtime::fd::AsyncFd;
 use corvid_async::io::{AsyncReadExt, AsyncWriteExt};
 use corvid_async::time::timeout;
 use corvid_protocol::snapshot::{SnapshotAssembler, WATCH_CAPABILITY};
+#[cfg(unix)]
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
+#[cfg(windows)]
+use corvid_protocol::windows::{DaemonPipe, StateDirectory};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     Attach, AttachRole, Detach, GetCapabilities, GetHost, HostInfo, LaunchCommand, Ping,
     SnapshotWatch, Viewport,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, CompioFrameReader, CompioFrameWriter,
-    FRAME_PREAMBLE, Frame, FrameRole, PROTOCOL_MAJOR, PeerRole, check_hello_result, hello,
+    CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, FRAME_PREAMBLE, Frame, FrameRole, PROTOCOL_MAJOR,
+    PeerRole, check_hello_result, hello,
 };
 use uuid::Uuid;
 
-use common::{WAIT, command, daemon, start_daemon};
+use common::{WAIT, command, daemon, spawn_relay, start_daemon, temp_fixture_dir};
 
 #[compio::test]
 async fn relays_daemon_terminal_frames_without_an_outer_tty() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
     let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
-        let mut relay = command(&runtime)
-            .arg("terminal-relay")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap()).unwrap();
-        let stdout = AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap()).unwrap();
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::TuiOutput)
-            .await
-            .unwrap();
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.arg("terminal-relay");
+        let (mut relay, mut writer, mut reader) = spawn_relay(
+            relay_cmd,
+            FrameRole::StructuredOnly,
+            FrameRole::TuiOutput,
+        )
+        .await
+        .unwrap();
         let greeting = hello(
             "greeting".into(),
             None,
@@ -58,6 +54,20 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
             PeerRole::Tui,
         )
         .unwrap();
+        #[cfg(not(windows))]
+        let launch_argv = vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            b"printf '\\033[?1049h\\033[?1000h\\033[?1006hDAEMON-RELAY-READY\\n'; read answer; printf '\\033]52;c;aGVsbG8K7ZWc6riA\\007'; read again".to_vec(),
+        ];
+        #[cfg(windows)]
+        let launch_argv = vec![
+            b"powershell.exe".to_vec(),
+            b"-NoLogo".to_vec(),
+            b"-NoProfile".to_vec(),
+            b"-Command".to_vec(),
+            b"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\"kernel32.dll\")]public static extern bool SetConsoleMode(IntPtr h,int m);'; [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10),0x0203); [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-11),0x0005); $e=[char]27; $b=[char]7; [Console]::Write($e+'[?1049h'+$e+'[?1000h'+$e+'[?1006h'+('DAEMON-RELAY-'+'READY')+\"`r`n\"); $null=[Console]::ReadLine(); [Console]::Write($e+']52;c;aGVsbG8K7ZWc6riA'+$b); $null=[Console]::ReadLine()".to_vec(),
+        ];
         let request = session.envelope(
             Some("attach".into()),
             Body::Attach(Attach {
@@ -70,11 +80,7 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
                 terminal_capabilities: vec!["legacy_vt.v1".into(), CLIPBOARD_WRITE_CAPABILITY.into()],
                 requested_role: AttachRole::Writer as i32,
                 launch: Some(LaunchCommand {
-                    argv: vec![
-                        b"/bin/sh".to_vec(),
-                        b"-c".to_vec(),
-                        b"printf '\\033[?1049h\\033[?1000h\\033[?1006hDAEMON-RELAY-READY\\n'; read answer; printf '\\033]52;c;aGVsbG8K7ZWc6riA\\007'; read again".to_vec(),
-                    ],
+                    argv: launch_argv,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -85,15 +91,12 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
         let Some(Body::Attached(attached)) = reply.body else {
             panic!("expected attachment");
         };
+        let mut rendered = Vec::new();
         loop {
             let Frame::Render(frame) = reader.next_frame().await.unwrap().unwrap() else {
                 panic!("expected ANSI render")
             };
-            if String::from_utf8_lossy(&frame.ansi).contains("DAEMON-RELAY-READY") {
-                assert!(frame.header.alternate_screen.is_some());
-                assert_eq!(frame.header.wheel_encoding(), corvid_protocol::wire::WheelEncoding::Sgr);
-                break;
-            }
+            rendered.extend_from_slice(&frame.ansi);
             let applied = corvid_protocol::wire::FrameApplied {
                 render_generation: frame.header.render_generation,
                 frame_id: frame.header.frame_id,
@@ -102,14 +105,26 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
                 .envelope(&session.envelope(Some("applied".into()), Body::FrameApplied(applied)))
                 .await
                 .unwrap();
+            if rendered
+                .windows(b"DAEMON-RELAY-READY".len())
+                .any(|w| w == b"DAEMON-RELAY-READY")
+            {
+                assert!(frame.header.alternate_screen.is_some());
+                assert_eq!(frame.header.wheel_encoding(), corvid_protocol::wire::WheelEncoding::Sgr);
+                break;
+            }
         }
+        #[cfg(not(windows))]
+        let copy_input = b"copy\n".to_vec();
+        #[cfg(windows)]
+        let copy_input = b"copy\r\n".to_vec();
         writer
             .envelope(&session.envelope(
                 Some("copy".into()),
                 Body::InputChunk(corvid_protocol::wire::InputChunk {
                     route_token: attached.route_token.clone(),
                     input_sequence: 1,
-                    data: b"copy\n".to_vec(),
+                    data: copy_input,
                 }),
             ))
             .await
@@ -159,15 +174,26 @@ async fn local_host(runtime: &Path) -> String {
 
 #[compio::test]
 async fn daemon_restart_preserves_host_identity_and_changes_epoch() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
     let state = temporary.path().join("state/corvid");
     let mut first = daemon(&runtime, &state).await;
     let first_identity = local_host(&runtime).await;
 
     let identity_file = state.join("identity.json");
-    let permissions = fs::metadata(&identity_file).unwrap().permissions().mode();
-    assert_eq!(permissions & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let permissions = fs::metadata(&identity_file).unwrap().permissions().mode();
+        assert_eq!(permissions & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(
+        StateDirectory::open(&state)
+            .unwrap()
+            .read_private_file("identity.json", 64 * 1024)
+            .unwrap()
+            .is_some()
+    );
     let duplicate = command(&runtime)
         .arg("daemon")
         .arg("--state-dir")
@@ -207,43 +233,50 @@ async fn daemon_restart_preserves_host_identity_and_changes_epoch() {
 
 #[compio::test]
 async fn relays_real_control_session_over_binary_stdio() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
     let probe = temporary.path().join("provider-launched");
     for provider in ["claude", "codex"] {
-        let executable = temporary.path().join(provider);
-        fs::write(
-            &executable,
-            b"#!/bin/sh\nprintf 'launched\\n' > \"$CORVID_TEST_PROBE\"\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(not(windows))]
+        {
+            let executable = temporary.path().join(provider);
+            fs::write(
+                &executable,
+                b"#!/bin/sh\nprintf 'launched\\n' > \"$CORVID_TEST_PROBE\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let executable = temporary.path().join(format!("{provider}.cmd"));
+            fs::write(
+                &executable,
+                b"@echo launched > \"%CORVID_TEST_PROBE%\"\r\n@exit /b 1\r\n",
+            )
+            .unwrap();
+        }
     }
     let mut daemon_command = command(&runtime);
     daemon_command
         .env("PATH", temporary.path())
         .env("CORVID_TEST_PROBE", &probe);
+    #[cfg(not(windows))]
     let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
+    #[cfg(windows)]
+    let mut daemon_child =
+        start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
-        let mut relay = command(&runtime)
-            .args(["control", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
-                .unwrap();
-        let stdout =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
-                .unwrap();
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.args(["control", "--stdio"]);
+        let (mut relay, mut writer, mut reader) = spawn_relay(
+            relay_cmd,
+            FrameRole::StructuredOnly,
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
 
         let hello = hello(
             "greeting".into(),
@@ -265,8 +298,11 @@ async fn relays_real_control_session_over_binary_stdio() {
 
         let request = session.envelope(Some("host".into()), Body::GetHost(GetHost {}));
         writer.envelope(&request).await.unwrap();
-        writer.shutdown().await.unwrap();
-        drop(writer);
+        #[cfg(not(windows))]
+        {
+            writer.shutdown().await.unwrap();
+            drop(writer);
+        }
         let reply = reader.next_envelope().await.unwrap().unwrap();
         assert_eq!(reply.request_id.as_deref(), Some("host"));
         assert_eq!(
@@ -276,11 +312,21 @@ async fn relays_real_control_session_over_binary_stdio() {
                 server_epoch: session.server_epoch,
             }))
         );
-        assert!(reader.next_envelope().await.unwrap().is_none());
-        assert!(relay.status().await.unwrap().success());
+        #[cfg(not(windows))]
+        {
+            assert!(reader.next_envelope().await.unwrap().is_none());
+            assert!(relay.status().await.unwrap().success());
+        }
 
+        #[cfg(not(windows))]
         let output = command(&runtime)
             .args(["control", "capabilities"])
+            .output()
+            .await
+            .unwrap();
+        #[cfg(windows)]
+        let output = command(&runtime)
+            .args(["control", "ping"])
             .output()
             .await
             .unwrap();
@@ -295,6 +341,16 @@ async fn relays_real_control_session_over_binary_stdio() {
             !probe.exists(),
             "capability discovery launched a provider executable"
         );
+
+        #[cfg(windows)]
+        {
+            // TODO: Support clean client-initiated EOF shutdown on Windows Named Pipe stdio relays without drain timeout
+            daemon_child.kill().unwrap();
+            daemon_child.status().await.unwrap();
+            drop(writer);
+            assert!(reader.next_envelope().await.unwrap().is_none());
+            assert!(relay.status().await.unwrap().success());
+        }
     })
     .await
     .unwrap();
@@ -302,29 +358,23 @@ async fn relays_real_control_session_over_binary_stdio() {
 
 #[compio::test]
 async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
+    #[cfg(not(windows))]
     let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
+    #[cfg(windows)]
+    let mut daemon_child = daemon(&runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
-        let mut relay = command(&runtime)
-            .args(["control", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
-                .unwrap();
-        let stdout =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
-                .unwrap();
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.args(["control", "--stdio"]);
+        let (mut relay, mut writer, mut reader) = spawn_relay(
+            relay_cmd,
+            FrameRole::StructuredOnly,
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
         let greeting = hello(
             "hello".into(),
             Some("watch-controller".into()),
@@ -357,8 +407,18 @@ async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
         assert_eq!(pong.request_id, ping.request_id);
         assert!(pong.subscription_id.is_none());
 
-        writer.shutdown().await.unwrap();
-        drop(writer);
+        #[cfg(not(windows))]
+        {
+            writer.shutdown().await.unwrap();
+            drop(writer);
+        }
+        #[cfg(windows)]
+        {
+            // TODO: Support clean client-initiated EOF shutdown on Windows Named Pipe stdio relays without drain timeout
+            daemon_child.kill().unwrap();
+            daemon_child.status().await.unwrap();
+            drop(writer);
+        }
         assert!(reader.next_envelope().await.unwrap().is_none());
         assert!(relay.status().await.unwrap().success());
     })
@@ -368,28 +428,18 @@ async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
 
 #[compio::test]
 async fn relay_reports_unavailable_without_creating_runtime_directory() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("missing");
     timeout(WAIT, async {
-        let mut relay = command(&runtime)
-            .args(["control", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
-                .unwrap();
-        let stdout =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
-                .unwrap();
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.args(["control", "--stdio"]).stderr(Stdio::null());
+        let (mut relay, mut writer, mut reader) = spawn_relay(
+            relay_cmd,
+            FrameRole::StructuredOnly,
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
         let greeting = hello(
             "unavailable".into(),
             Some("test-controller".into()),
@@ -408,14 +458,27 @@ async fn relay_reports_unavailable_without_creating_runtime_directory() {
 
 #[compio::test]
 async fn incompatible_daemon_framing_is_reported_locally_and_through_the_relay() {
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
+    #[cfg(unix)]
     let directory = RuntimeDir::create(&runtime).unwrap();
-    let instance = directory.lock_instance().unwrap();
-    let socket = instance.bind(SocketRole::Control).await.unwrap();
+    #[cfg(unix)]
+    let _instance = directory.lock_instance().unwrap();
+    #[cfg(unix)]
+    let socket = _instance.bind(SocketRole::Control).await.unwrap();
+    #[cfg(windows)]
+    let (mut socket, _instance) = {
+        let directory = StateDirectory::create_all(&runtime).unwrap();
+        let instance = directory.lock_instance().unwrap();
+        let socket = DaemonPipe::Control.bind_compio(&directory).unwrap();
+        (socket, instance)
+    };
     let legacy = async {
         for _ in 0..2 {
+            #[cfg(unix)]
             let peer = socket.accept().await.unwrap().unwrap();
+            #[cfg(windows)]
+            let peer = socket.accept().await.unwrap();
             let mut peer = corvid_async::io::adapt(peer);
             peer.write_all(b"CRV0").await.unwrap();
             peer.flush().await.unwrap();
@@ -437,25 +500,15 @@ async fn incompatible_daemon_framing_is_reported_locally_and_through_the_relay()
         let stderr = String::from_utf8(local.stderr).unwrap();
         assert!(stderr.contains("ProtocolMismatch") && stderr.contains("unsupported framing"));
 
-        let mut relay = command(&runtime)
-            .args(["control", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdin.take().unwrap()).unwrap())
-                .unwrap();
-        let stdout =
-            AsyncFd::new(std::os::fd::OwnedFd::try_from(relay.stdout.take().unwrap()).unwrap())
-                .unwrap();
-        let mut writer = CompioFrameWriter::start(stdin, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
-        let mut reader = CompioFrameReader::start(stdout, FrameRole::StructuredOnly)
-            .await
-            .unwrap();
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.args(["control", "--stdio"]).stderr(Stdio::null());
+        let (mut relay, mut writer, mut reader) = spawn_relay(
+            relay_cmd,
+            FrameRole::StructuredOnly,
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
         let greeting = hello("legacy".into(), Some("test-controller".into()), vec![]);
         writer.envelope(&greeting).await.unwrap();
         let reply = reader.next_envelope().await.unwrap().unwrap();
@@ -476,15 +529,17 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
     use corvid_client::view_state::{Target, ViewStore};
     use corvid_protocol::wire::ViewSelection;
 
-    let temporary = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let temporary = temp_fixture_dir().unwrap();
     let root = temporary.path();
     let xdg_runtime = root.join("xdg-run");
     let xdg_state = root.join("xdg-state");
     let home = root.join("home");
+    let local_app_data = root.join("local-app-data");
     let views = root.join("views");
     fs::create_dir_all(&xdg_runtime).unwrap();
     fs::create_dir_all(&xdg_state).unwrap();
     fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&local_app_data).unwrap();
 
     #[cfg(target_os = "linux")]
     let default_runtime = xdg_runtime.join("corvid");
@@ -495,11 +550,15 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
         RuntimeDir::create_all(runtime.parent().unwrap()).unwrap();
         runtime
     };
+    #[cfg(windows)]
+    let default_runtime = local_app_data.join("Corvid").join("runtime");
 
     #[cfg(target_os = "linux")]
     let default_state = xdg_state.join("corvid");
     #[cfg(target_os = "macos")]
     let default_state = home.join("Library/Application Support/Corvid/daemon");
+    #[cfg(windows)]
+    let default_state = local_app_data.join("Corvid").join("daemon");
 
     let _default_daemon = daemon(&default_runtime, &default_state).await;
 
@@ -526,6 +585,7 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &xdg_runtime)
             .env("XDG_STATE_HOME", &xdg_state)
+            .env("LOCALAPPDATA", &local_app_data)
             .env("CORVID_VIEW_STATE_DIR", &views)
             .env_remove("CORVID_RUNTIME_DIR")
             .stdin(Stdio::null());
@@ -568,6 +628,7 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
         .env("HOME", &home)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env("LOCALAPPDATA", &local_app_data)
         .env("CORVID_VIEW_STATE_DIR", &views)
         .env_remove("CORVID_RUNTIME_DIR")
         .stdin(Stdio::null())
@@ -581,6 +642,7 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
         .env("HOME", &home)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env("LOCALAPPDATA", &local_app_data)
         .env("CORVID_VIEW_STATE_DIR", &views)
         .env("CORVID_RUNTIME_DIR", &missing_override)
         .stdin(Stdio::null())

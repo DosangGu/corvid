@@ -245,7 +245,6 @@ mod tests {
         assert!(ui.closed_view);
     }
 
-    #[cfg(not(windows))]
     #[compio::test]
     async fn direct_output_preserves_view_epoch_and_mouse_drag_route() {
         use crate::terminal::session::{
@@ -273,7 +272,8 @@ mod tests {
         assert!(session.ui().connected);
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let prompt_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         while std::time::Instant::now() < prompt_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
                 && !screen.contents().trim().is_empty()
@@ -283,12 +283,13 @@ mod tests {
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        assert!(session.send(
-            &active_pane,
-            b"printf '\\033[?1002h\\033[?1006h'\n".to_vec(),
-            false,
-        ));
-        let tracking_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        #[cfg(not(windows))]
+        let mouse_cmd = b"printf '\\033[?1002h\\033[?1006h'\n".to_vec();
+        #[cfg(windows)]
+        let mouse_cmd = b"powershell -NoLogo -NoProfile -Command \"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\\\"kernel32.dll\\\")]public static extern bool SetConsoleMode(IntPtr h,int m);'; [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10),0x0203); [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-11),0x0005); $e=[char]27; [Console]::Write($e+'[?1002h'+$e+'[?1006h'); $null=[Console]::ReadLine(); [Console]::WriteLine(('DRAG-KEEP-'+'EPOCH')); Start-Sleep -Seconds 15\"\r".to_vec();
+        assert!(session.send(&active_pane, mouse_cmd, false));
+        let tracking_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 45 } else { 5 });
         let mut route = None;
         while std::time::Instant::now() < tracking_deadline {
             if let Some((epoch, MouseTrackingMode::Button)) = session.mouse_tracking(&active_pane)
@@ -303,12 +304,13 @@ mod tests {
         }
         let route = route.expect("expected button mouse tracking route");
 
-        assert!(session.send(
-            &active_pane,
-            b"printf 'DRAG-KEEP-EPOCH\\n'\n".to_vec(),
-            false,
-        ));
-        let output_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        #[cfg(not(windows))]
+        let marker_cmd = b"printf 'DRAG-KEEP-EPOCH\\n'\n".to_vec();
+        #[cfg(windows)]
+        let marker_cmd = b"go\r".to_vec();
+        assert!(session.send(&active_pane, marker_cmd, false));
+        let output_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         let mut saw_marker = false;
         while std::time::Instant::now() < output_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
@@ -361,7 +363,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[compio::test]
     async fn direct_session_forwards_clipboard_and_notifications() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
@@ -383,7 +384,8 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let prompt_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         while std::time::Instant::now() < prompt_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
                 && !screen.contents().trim().is_empty()
@@ -393,12 +395,14 @@ mod tests {
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        assert!(session.send(
-            &active_pane,
-            b"printf '\\033]52;c;aGVsbG8=\\007\\033]9;direct notify\\007'\n".to_vec(),
-            false,
-        ));
-        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        #[cfg(not(windows))]
+        let sideband_cmd =
+            b"printf '\\033]52;c;aGVsbG8=\\007\\033]9;direct notify\\007'\n".to_vec();
+        #[cfg(windows)]
+        let sideband_cmd = b"powershell -NoLogo -NoProfile -Command \"$e=[char]27; $b=[char]7; [Console]::Write($e+']52;c;aGVsbG8='+$b+$e+']9;direct notify'+$b)\"\r".to_vec();
+        assert!(session.send(&active_pane, sideband_cmd, false));
+        let wait_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
         let mut clipboard = None;
         let mut notification = None;
         while std::time::Instant::now() < wait_deadline {
@@ -486,7 +490,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[compio::test]
     async fn direct_session_wraps_bracketed_paste_and_checks_epoch() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
@@ -508,7 +511,8 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let prompt_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         while std::time::Instant::now() < prompt_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
                 && !screen.contents().trim().is_empty()
@@ -518,12 +522,13 @@ mod tests {
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        assert!(session.send(
-            &active_pane,
-            b"printf '\\033[?2004h'; sh -c 'stty -echo raw; printf \"PASTE-%s\\n\" READY; dd bs=1 count=17 2>/dev/null | od -An -tx1; stty sane'\n".to_vec(),
-            false,
-        ));
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        #[cfg(not(windows))]
+        let paste_cmd = b"printf '\\033[?2004h'; sh -c 'stty -echo raw; printf \"PASTE-%s\\n\" READY; dd bs=1 count=17 2>/dev/null | od -An -tx1; stty sane'\n".to_vec();
+        #[cfg(windows)]
+        let paste_cmd = b"powershell -NoLogo -NoProfile -Command \"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\\\"kernel32.dll\\\")]public static extern bool SetConsoleMode(IntPtr h,int m);[DllImport(\\\"kernel32.dll\\\")]public static extern bool ReadFile(IntPtr h,byte[] b,int n,out int r,IntPtr o);'; $h=[W.K]::GetStdHandle(-10); [void][W.K]::SetConsoleMode($h,0x0200); $e=[char]27; [Console]::Write($e+'[?2004h'+('PASTE-'+'READY')+[Environment]::NewLine); $buf=New-Object byte[] 17; $got=0; while($got -lt 17){ $r=0; $chunk=New-Object byte[] (17-$got); if(-not [W.K]::ReadFile($h,$chunk,$chunk.Length,[ref]$r,[IntPtr]::Zero) -or $r -le 0){break}; [Array]::Copy($chunk,0,$buf,$got,$r); $got+=$r }; [Console]::WriteLine((($buf[0..($got-1)]|%{$_.ToString('x2')})-join''))\"\r".to_vec();
+        assert!(session.send(&active_pane, paste_cmd, false));
+        let ready_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 45 } else { 5 });
         let mut ready = false;
         while std::time::Instant::now() < ready_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
@@ -537,7 +542,8 @@ mod tests {
         assert!(ready, "expected paste reader to become ready");
 
         assert!(session.send(&active_pane, b"hello".to_vec(), true));
-        let paste_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let paste_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         let mut saw_bracketed = false;
         while std::time::Instant::now() < paste_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane) {
@@ -555,7 +561,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[compio::test]
     async fn direct_session_flushes_stalled_synchronized_output_after_hold_timeout() {
         let (session, _job, _prompts, _activations) = crate::terminal::session::Session::start(
@@ -577,7 +582,8 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let prompt_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
         while std::time::Instant::now() < prompt_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
                 && !screen.contents().trim().is_empty()
@@ -587,12 +593,13 @@ mod tests {
             corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        assert!(session.send(
-            &active_pane,
-            b"printf '\\033[?2026hSTALLED-SYNC\\n'\n".to_vec(),
-            false,
-        ));
-        let flush_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        #[cfg(not(windows))]
+        let sync_cmd = b"printf '\\033[?2026hSTALLED-SYNC\\n'\n".to_vec();
+        #[cfg(windows)]
+        let sync_cmd = b"powershell -NoLogo -NoProfile -NoExit -Command \"$e=[char]27; [Console]::Write($e+'[?2026h'+('STALLED-'+'SYNC')+[Environment]::NewLine)\"\r".to_vec();
+        assert!(session.send(&active_pane, sync_cmd, false));
+        let flush_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 30 } else { 4 });
         let mut flushed = false;
         while std::time::Instant::now() < flush_deadline {
             if let Some(screen) = session.screen_snapshot(&active_pane)
