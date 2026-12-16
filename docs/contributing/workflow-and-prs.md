@@ -1,23 +1,15 @@
 # Workflow, PRs, and TODOs
 
+Always-on single-PR worktree, commit, PR handoff, and TODO formatting rules live in
+[`AGENTS.md`](../../AGENTS.md#core-workflow-prs-and-scope). This guide covers detailed
+`feature/*` and `release/*` branch procedures, TODO-to-issue automation details, and
+GitHub Release titles.
+
 ## Branch and Git Worktree Workflow
 
-Start each independent task in a dedicated branch and Git worktree based on the
-latest `origin/main`. Make and validate the task's changes in that worktree,
-preserving unrelated work in other worktrees.
-
-- Do not commit or push task changes directly to `main`, an existing
-  `feature/*` integration branch, or an existing `release/*` maintenance branch.
-- Push the task branch and open one PR per coherent unit of work against `main`
-  (or against `feature/<name>` for a multi-PR feature sub-task, or against
-  `release/<major>.<minor>` for a patch release task).
-- Follow the PR's CI checks through completion and fix failures before declaring
-  it ready for review. Report any checks that remain pending or blocked explicitly.
-- Hand off the PR URL with validation results and any limitations, and leave the
-  PR open for review unless the user requests a merge.
-- After completing a task, remove its local build artifacts, temporary files, and
-  dedicated worktree once any needed outputs and changes are safely preserved.
-  Leave shared build caches and worktrees for other tasks intact.
+Follow [`AGENTS.md`](../../AGENTS.md#core-workflow-prs-and-scope) for single-PR
+worktree, CI follow-through, PR handoff, and cleanup rules. Use the workflows below
+for multi-PR features and on-demand patch releases.
 
 ### Feature Integration Branches (`feature/<name>`)
 
@@ -108,22 +100,11 @@ requires PRs with at least one approving review, code owner review, resolved
 review threads, and a passing `PR basics` status check; and allows `merge` and
 `squash` merges.
 
-## Commit and Pull Request Conventions
+## TODO-to-Issue Automation
 
-- History uses `docs:`. Use concise, imperative subjects and appropriate prefixes
-  such as `feat:` or `fix:` for implementation.
-- Keep commits focused.
-- PRs should explain the problem, resulting behavior, validation, and
-  limitations. Link relevant issues and acceptance IDs; include screenshots for
-  visible UI changes.
-
-## Task Scope and TODO-to-Issue Format
-
-Keep changes focused on the current task's objective. When you discover problems
-or improvements outside that objective, leave an actionable TODO comment near
-the relevant code and defer implementation to a follow-up task. Complete any
-changes required for the current task to work correctly as part of the current
-task.
+Complete any changes required for the current task to work correctly as part of the
+current task, and follow [`AGENTS.md`](../../AGENTS.md#core-workflow-prs-and-scope)
+for TODO comment formatting.
 
 The [TODO to Issue workflow](../../.github/workflows/todo-to-issue.yml) uses
 [alstr/todo-to-issue-action](https://github.com/alstr/todo-to-issue-action) to
@@ -131,13 +112,8 @@ create GitHub issues from TODO comments added by pushes to `main` (including
 merged PRs; TODOs added across sub-PRs on a `feature/<name>` branch are synced
 when `feature/<name>` merges to `main`):
 
-- Use the file's comment syntax with `TODO: <unique, specific title>`.
-- Keep the complete title on the same physical line as `TODO:` (shorten a long
-  title instead of wrapping it).
-- Put the context and next steps in the comment lines immediately below the
-  title, with one physical line per paragraph. The workflow turns each
-  description line into a separate paragraph in the issue body.
-- TODO titles and descriptions are exempt from line-length limits.
+- The workflow turns each comment line immediately below the `TODO:` title into a
+  separate paragraph in the issue body.
 - Removing a TODO attempts to close its matching issue. Without an explicit
   `Issue URL:` comment, the action matches issues by title, so use unique
   titles and preserve any `Issue URL:` line when editing a tracked TODO.
