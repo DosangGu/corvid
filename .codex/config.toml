@@ -1,0 +1,3 @@
+[mcp_servers.corvid-rust-lsp]
+command = "mcpls"
+args = ["--config", "mcpls.toml"]

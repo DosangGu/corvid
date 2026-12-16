@@ -1,0 +1,6 @@
+{
+  "name": "corvid-rust-lsp",
+  "displayName": "Corvid Rust LSP",
+  "description": "On-demand rust-analyzer MCP bridge (mcpls) for semantic Rust hover, inlay hints, navigation, references, and diagnostics in the Corvid workspace.",
+  "version": "0.1.0"
+}
