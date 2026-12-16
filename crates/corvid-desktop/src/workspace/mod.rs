@@ -32,6 +32,7 @@ use gpui::{
 };
 
 use crate::config::appearance::{self, Appearance, ThemePalette, ui_px};
+use crate::config::command_history::CommandHistory;
 use crate::config::shortcuts;
 use crate::connection::ssh_hosts;
 use crate::terminal::session::{AttachTarget, Connection, Destination, Inventory, Session, Ui};
@@ -112,7 +113,6 @@ pub struct WorkspaceView {
     menu_open: bool,
     menu_create: bool,
     menu_index: usize,
-    recent_commands: Vec<String>,
     pending_rename_tab: Option<(String, String)>,
     pending_preview_tab: Option<(String, String)>,
 }
@@ -198,7 +198,6 @@ impl WorkspaceView {
             menu_open: false,
             menu_create: false,
             menu_index: 0,
-            recent_commands: Vec::new(),
             pending_rename_tab: None,
             pending_preview_tab: None,
         };

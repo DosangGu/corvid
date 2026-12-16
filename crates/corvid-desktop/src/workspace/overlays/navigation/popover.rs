@@ -3,7 +3,9 @@ use crate::workspace::*;
 use corvid_core::navigation::{KeyHint, launcher_hints, pane_mode_hints, tab_mode_hints};
 use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::TabStep;
-use gpui::{AnyElement, ElementId, MouseButton, ScrollHandle};
+use gpui::{
+    AnyElement, ElementId, FontWeight, HighlightStyle, MouseButton, ScrollHandle, StyledText,
+};
 
 const LEADER_FOOTER_HINTS: &[KeyHint] = &[
     KeyHint::new("←↓↑→", "Focus pane"),
@@ -521,15 +523,32 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = cx.global::<Appearance>().palette();
-        let items = self.commands(query);
-        let mut rows: Vec<AnyElement> = items
-            .into_iter()
-            .enumerate()
-            .map(|(row, command)| {
-                let shortcut = command.shortcut();
-                let category = command.category().to_owned();
-                let label = command.label().to_owned();
-                popover_row(("command-row", row), row == index, theme)
+        let items = self.commands(query, cx);
+        let recent_count = items
+            .iter()
+            .take_while(|entry| entry.matched.recent)
+            .count();
+        let show_sections = query.trim().is_empty() && recent_count > 0;
+        let selected = index.min(items.len().saturating_sub(1));
+        let match_highlight = HighlightStyle {
+            color: Some(rgb(theme.accent).into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let mut rows = Vec::with_capacity(items.len() + if show_sections { 2 } else { 0 });
+        if show_sections {
+            rows.push(command_section_header("Recently used", false, theme));
+        }
+        for (row, entry) in items.into_iter().enumerate() {
+            if show_sections && row == recent_count {
+                rows.push(command_section_header("Other commands", true, theme));
+            }
+            let command = entry.item;
+            let shortcut = command.shortcut();
+            let category = format!("{}:", command.category());
+            let label = command.label().to_owned();
+            rows.push(
+                popover_row(("command-row", row), row == selected, theme)
                     .child(
                         div()
                             .flex()
@@ -542,9 +561,17 @@ impl WorkspaceView {
                                     .flex_none()
                                     .text_size(ui_px(12.))
                                     .text_color(rgb(theme.muted))
-                                    .child(format!("{category}:")),
+                                    .child(highlighted_text(
+                                        category,
+                                        &entry.matched.category_matches,
+                                        match_highlight,
+                                    )),
                             )
-                            .child(div().flex_1().min_w_0().truncate().child(label)),
+                            .child(div().flex_1().min_w_0().truncate().child(highlighted_text(
+                                label,
+                                &entry.matched.label_matches,
+                                match_highlight,
+                            ))),
                     )
                     .when_some(shortcut, |row, shortcut| {
                         row.child(key_badge(shortcut, theme))
@@ -552,9 +579,9 @@ impl WorkspaceView {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.run_command(command.clone(), window, cx);
                     }))
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
         if rows.is_empty() {
             rows.push(
                 div()
@@ -687,6 +714,43 @@ fn popover_shell(
                 .children(rows),
         )
         .child(popover_footer(footer_hints, theme))
+}
+
+fn command_section_header(
+    title: &'static str,
+    top_divider: bool,
+    theme: ThemePalette,
+) -> AnyElement {
+    div()
+        .flex_none()
+        .px(ui_px(8.))
+        .pt(ui_px(if top_divider { 6. } else { 2. }))
+        .pb(ui_px(2.))
+        .when(top_divider, |header| {
+            header
+                .mt(ui_px(4.))
+                .border_t_1()
+                .border_color(rgb(theme.border))
+        })
+        .text_size(ui_px(11.))
+        .text_color(rgb(theme.muted))
+        .child(title)
+        .into_any_element()
+}
+
+fn highlighted_text(
+    text: impl Into<SharedString>,
+    ranges: &[std::ops::Range<usize>],
+    highlight: HighlightStyle,
+) -> AnyElement {
+    let text = text.into();
+    if ranges.is_empty() {
+        text.into_any_element()
+    } else {
+        StyledText::new(text)
+            .with_highlights(ranges.iter().cloned().map(|range| (range, highlight)))
+            .into_any_element()
+    }
 }
 
 fn popover_row(id: impl Into<ElementId>, selected: bool, theme: ThemePalette) -> Stateful<Div> {

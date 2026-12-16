@@ -1,11 +1,11 @@
+use std::borrow::Cow;
+
 use super::{Command, LeaderEntry, Overlay};
 use crate::workspace::*;
 use corvid_core::layout::Axis;
-use corvid_core::navigation::{Direction, Rect, WorkspaceCommand};
+use corvid_core::navigation::{Direction, RankedCommand, Rect, WorkspaceCommand, rank_commands};
 use corvid_core::shortcuts::dubeolsik_key;
 use corvid_extension_host::{ActionOrigin, PluginPermission, PluginScope};
-
-const MAX_RECENT_COMMANDS: usize = 32;
 
 impl WorkspaceView {
     pub(in crate::workspace) fn leader_entries(&self) -> Vec<LeaderEntry> {
@@ -44,7 +44,11 @@ impl WorkspaceView {
         items
     }
 
-    pub(in crate::workspace) fn commands(&self, query: &str) -> Vec<Command> {
+    pub(in crate::workspace) fn commands(
+        &self,
+        query: &str,
+        cx: &App,
+    ) -> Vec<RankedCommand<Command>> {
         use Command::*;
         let mut items = vec![
             Workspace(WorkspaceCommand::Workspaces),
@@ -124,7 +128,17 @@ impl WorkspaceView {
                 items.push(RenameTab);
             }
         }
-        rank_commands(items, query, &self.recent_commands)
+        let recent = cx
+            .try_global::<CommandHistory>()
+            .map_or(&[][..], CommandHistory::recent);
+        rank_commands(
+            items,
+            query,
+            recent,
+            |cmd| Cow::Owned(cmd.palette_id()),
+            Command::category,
+            Command::label,
+        )
     }
 
     pub(in crate::workspace) fn run_selected_command(
@@ -133,7 +147,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let command = if let Some(Overlay::Commands { query, index, .. }) = &self.navigation {
-            self.commands(query).get(*index).cloned()
+            let items = self.commands(query, cx);
+            items
+                .get((*index).min(items.len().saturating_sub(1)))
+                .map(|entry| entry.item.clone())
         } else {
             None
         };
@@ -149,11 +166,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         use Command::*;
-        if !matches!(command, Workspace(WorkspaceCommand::Commands)) {
-            let id = command.palette_id();
-            self.recent_commands.retain(|existing| existing != &id);
-            self.recent_commands.insert(0, id);
-            self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+        if !matches!(command, Workspace(WorkspaceCommand::Commands))
+            && cx.has_global::<CommandHistory>()
+        {
+            cx.global_mut::<CommandHistory>()
+                .record(&command.palette_id());
         }
         self.dismiss_overlay(window, cx);
         match command {
@@ -237,83 +254,19 @@ impl WorkspaceView {
     }
 }
 
-fn rank_commands(items: Vec<Command>, query: &str, recent: &[String]) -> Vec<Command> {
-    let query = query.trim();
-    let mut ranked: Vec<(i32, usize, usize, Command)> = items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(order, command)| {
-            let score = command_fuzzy_score(query, command.category(), command.label())?;
-            let recency = recent
-                .iter()
-                .position(|id| id == &command.palette_id())
-                .unwrap_or(usize::MAX);
-            Some((score, recency, order, command))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    ranked.into_iter().map(|(_, _, _, cmd)| cmd).collect()
-}
-
-fn command_fuzzy_score(query: &str, category: &str, label: &str) -> Option<i32> {
-    if query.is_empty() {
-        return Some(0);
+pub(super) fn command_row_dom_index(
+    command_index: usize,
+    query: &str,
+    recent_count: usize,
+) -> usize {
+    if !query.trim().is_empty() || recent_count == 0 {
+        return command_index;
     }
-    let query_lower = query.to_lowercase();
-    let full = format!("{category}: {label}");
-    let label_score = fuzzy_subsequence_score(&query_lower, label).map(|score| score + 100);
-    let full_score = fuzzy_subsequence_score(&query_lower, &full);
-    match (label_score, full_score) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+    if command_index < recent_count {
+        command_index + 1
+    } else {
+        command_index + 2
     }
-}
-
-fn fuzzy_subsequence_score(query_lower: &str, target: &str) -> Option<i32> {
-    let target_lower = target.to_lowercase();
-    if target_lower.starts_with(query_lower) {
-        return Some(1000 - (target_lower.len() as i32 - query_lower.len() as i32).min(200));
-    }
-    if let Some(pos) = target_lower.find(query_lower) {
-        let boundary = pos == 0
-            || target_lower[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| !ch.is_alphanumeric());
-        return Some(if boundary { 700 } else { 500 } - (pos as i32).min(150));
-    }
-    let query_chars: Vec<char> = query_lower
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    if query_chars.is_empty() {
-        return Some(0);
-    }
-    let mut qi = 0;
-    let mut score = 0i32;
-    let mut prev_match: Option<usize> = None;
-    let mut prev_alnum = false;
-    for (idx, ch) in target_lower.chars().enumerate() {
-        let is_alnum = ch.is_alphanumeric();
-        if qi < query_chars.len() && ch == query_chars[qi] {
-            if prev_match == Some(idx.saturating_sub(1)) {
-                score += 25;
-            } else if !prev_alnum {
-                score += 20;
-            }
-            if let Some(prev) = prev_match {
-                score -= ((idx - prev - 1) as i32 * 2).min(20);
-            } else {
-                score -= (idx as i32).min(30);
-            }
-            score += 10;
-            prev_match = Some(idx);
-            qi += 1;
-        }
-        prev_alnum = is_alnum;
-    }
-    (qi == query_chars.len()).then_some(score)
 }
 
 pub(in crate::workspace) fn leader_entry_from_text(
@@ -601,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_ranking_matches_category_subsequences_and_prioritizes_mru() {
+    fn fuzzy_ranking_matches_category_subsequences_sorts_alphabetically_and_prioritizes_mru() {
         let items = vec![
             Command::NewWorkspace,
             Command::RenameTab,
@@ -615,22 +568,60 @@ mod tests {
             Command::Settings,
         ];
 
-        // Empty query puts MRU commands first.
+        let rank = |items: Vec<Command>, query: &str, recent: &[String]| {
+            rank_commands(
+                items,
+                query,
+                recent,
+                |cmd| Cow::Owned(cmd.palette_id()),
+                Command::category,
+                Command::label,
+            )
+        };
+
+        // Empty query puts MRU commands first, then sorts remaining by (category, label).
         let recent = vec![
             Command::Settings.palette_id(),
             "plugin:corvid.agent-deck:open_surface".to_owned(),
         ];
-        let empty = rank_commands(items.clone(), "", &recent);
-        assert_eq!(empty[0].label(), "Settings");
-        assert_eq!(empty[1].label(), "Agents");
+        let empty = rank(items.clone(), "", &recent);
+        assert_eq!(empty[0].item.label(), "Settings");
+        assert!(empty[0].matched.recent);
+        assert_eq!(empty[1].item.label(), "Agents");
+        assert!(empty[1].matched.recent);
+        assert_eq!(empty[2].item.label(), "Rename tab");
+        assert!(!empty[2].matched.recent);
+        assert_eq!(empty[3].item.label(), "New workspace");
+        assert!(!empty[3].matched.recent);
 
-        // Subsequence and category+title matching.
-        let deck = rank_commands(items.clone(), "adag", &[]);
+        // No MRU: strictly alphabetical by category then label.
+        let alpha = rank(items.clone(), "", &[]);
+        let labels: Vec<_> = alpha.iter().map(|entry| entry.item.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["Agents", "Settings", "Rename tab", "New workspace"]
+        );
+
+        // Subsequence and category+title matching with highlight ranges.
+        let deck = rank(items.clone(), "adag", &[]);
         assert_eq!(deck.len(), 1);
-        assert_eq!(deck[0].label(), "Agents");
+        assert_eq!(deck[0].item.label(), "Agents");
+        assert_eq!(deck[0].matched.category_matches, vec![0..1, 6..7]);
+        assert_eq!(deck[0].matched.label_matches, vec![0..2]);
 
-        let tab_rename = rank_commands(items, "rtab", &[]);
+        let tab_rename = rank(items, "rtab", &[]);
         assert_eq!(tab_rename.len(), 1);
-        assert_eq!(tab_rename[0].label(), "Rename tab");
+        assert_eq!(tab_rename[0].item.label(), "Rename tab");
+    }
+
+    #[test]
+    fn command_row_dom_index_accounts_for_section_headers() {
+        assert_eq!(command_row_dom_index(0, "", 2), 1);
+        assert_eq!(command_row_dom_index(1, "", 2), 2);
+        assert_eq!(command_row_dom_index(2, "", 2), 4);
+        assert_eq!(command_row_dom_index(3, "", 2), 5);
+
+        assert_eq!(command_row_dom_index(0, "", 0), 0);
+        assert_eq!(command_row_dom_index(1, "set", 2), 1);
     }
 }

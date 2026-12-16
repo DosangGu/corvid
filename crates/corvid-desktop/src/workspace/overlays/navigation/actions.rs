@@ -52,22 +52,55 @@ impl WorkspaceView {
                 }
                 "up" if no_cmd_mods => {
                     cx.stop_propagation();
+                    let (query_text, recent_count) =
+                        if let Some(Overlay::Commands { query, .. }) = &self.navigation {
+                            let items = self.commands(query, cx);
+                            let recent_count = items
+                                .iter()
+                                .take_while(|entry| entry.matched.recent)
+                                .count();
+                            (query.clone(), recent_count)
+                        } else {
+                            (String::new(), 0)
+                        };
                     if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
                         *index = index.saturating_sub(1);
-                        scroll.scroll_to_item(*index);
+                        if *index == 0 {
+                            scroll.scroll_to_top_of_item(0);
+                        } else {
+                            scroll.scroll_to_item(super::palette::command_row_dom_index(
+                                *index,
+                                &query_text,
+                                recent_count,
+                            ));
+                        }
                     }
                     cx.notify();
                 }
                 "down" if no_cmd_mods => {
                     cx.stop_propagation();
-                    let len = if let Some(Overlay::Commands { query, .. }) = &self.navigation {
-                        self.commands(query).len()
-                    } else {
-                        0
-                    };
+                    let (query_text, len, recent_count) =
+                        if let Some(Overlay::Commands { query, .. }) = &self.navigation {
+                            let items = self.commands(query, cx);
+                            let recent_count = items
+                                .iter()
+                                .take_while(|entry| entry.matched.recent)
+                                .count();
+                            (query.clone(), items.len(), recent_count)
+                        } else {
+                            (String::new(), 0, 0)
+                        };
                     if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
                         *index = (*index + 1).min(len.saturating_sub(1));
-                        scroll.scroll_to_item(*index);
+                        if *index == 0 {
+                            scroll.scroll_to_top_of_item(0);
+                        } else {
+                            scroll.scroll_to_item(super::palette::command_row_dom_index(
+                                *index,
+                                &query_text,
+                                recent_count,
+                            ));
+                        }
                     }
                     cx.notify();
                 }

@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     use std::path::PathBuf;
 
     use clap::Parser;
-    use config::{appearance, desktop_font, terminal_fonts};
+    use config::{appearance, command_history, desktop_font, terminal_fonts};
     #[cfg(windows)]
     use platform::app_icon;
     #[cfg(target_os = "linux")]
@@ -171,6 +171,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         #[cfg(target_os = "linux")]
         cx.set_prompt_builder(linux_prompt::build);
         cx.set_global(appearance::Appearance::load(&preferences_state));
+        cx.set_global(command_history::CommandHistory::load(&preferences_state));
         cx.set_global(terminal_fonts::TerminalFonts::load(
             &preferences_state,
             cx.text_system(),

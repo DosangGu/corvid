@@ -1,13 +1,18 @@
+use std::borrow::Cow;
 use std::fmt::Write;
+use std::ops::Range;
 use std::sync::Arc;
 
 use corvid_core::Viewport;
 use corvid_core::layout::{Axis, CloseTarget, Layout, Location, Node, TabPlacement};
 use corvid_core::navigation::{
-    Direction, Rect, WorkspaceCommand, launcher_hint, pane_mode_hint, tab_mode_hint,
+    Direction, RankedCommand, Rect, WorkspaceCommand, launcher_hint, pane_mode_hint, rank_commands,
+    tab_mode_hint,
 };
 use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::WheelEncoding;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use super::keys::{KeyCommand, Keymap, TabCommand, shortcut_keys};
@@ -47,7 +52,6 @@ pub(in crate::terminal) enum ListKind {
 
 #[derive(Clone, Copy)]
 enum Choice {
-    Workspace(Uuid),
     Command(u8),
     PreviousTab,
     NextTab,
@@ -56,15 +60,6 @@ enum Choice {
     PreviousCommand,
     CopyLastOutput,
     EndWorkspace,
-}
-
-impl Choice {
-    fn id(self) -> Option<Uuid> {
-        match self {
-            Self::Workspace(id) => Some(id),
-            _ => None,
-        }
-    }
 }
 
 impl Overlay {
@@ -91,6 +86,7 @@ impl Overlay {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(in crate::terminal) fn key(
         self,
         bytes: &[u8],
@@ -98,6 +94,8 @@ impl Overlay {
         location: Location,
         keymap: Keymap,
         plugin_commands: &[PluginCommand],
+        recent_commands: &[String],
+        mut record_recent: impl FnMut(&str),
         reorder: impl FnMut(Uuid, TabPlacement) -> Option<Arc<Layout>>,
     ) -> (Option<Self>, Option<KeyCommand>) {
         if matches!(bytes, b"\x1b" | b"\x03") {
@@ -115,6 +113,7 @@ impl Overlay {
                 items,
             } => launcher_keys(bytes, keymap, title, index, items),
             Self::ConfirmWorkspace(workspace) if matches!(bytes, b"\r" | b"\n") => {
+                record_recent("core:end-workspace");
                 unfocused(KeyCommand::End(CloseTarget::Workspace(workspace)))
             }
             Self::ConfirmWorkspace(_) => (Some(self), None),
@@ -124,60 +123,85 @@ impl Overlay {
                 mut query,
                 mut selected,
             } => {
-                let items = choices(kind, &query, layout, keymap, plugin_commands);
+                let items = list_choices(
+                    kind,
+                    &query,
+                    layout,
+                    keymap,
+                    plugin_commands,
+                    recent_commands,
+                );
                 index = selected
-                    .and_then(|id| items.iter().position(|(_, choice)| choice.id() == Some(id)))
+                    .and_then(|id| items.iter().position(|item| item.id() == Some(id)))
                     .unwrap_or_else(|| index.min(items.len().saturating_sub(1)));
                 let original_query = query.clone();
                 let mut moved = false;
                 match bytes {
                     b"\r" | b"\n" => {
-                        if let Some((_, choice)) = items.get(index)
-                            && (choice.id().is_none() || choice.id() == selected)
+                        if let Some(item) = items.get(index)
+                            && (item.id().is_none() || item.id() == selected)
                         {
-                            match *choice {
-                                Choice::Workspace(id) => {
-                                    return unfocused(KeyCommand::Tab(TabCommand::Workspace(id)));
+                            match item {
+                                ListChoice::Workspace(id) => {
+                                    return unfocused(KeyCommand::Tab(TabCommand::Workspace(*id)));
                                 }
-                                Choice::Command(key) => {
-                                    return (None, keymap.command(&[key]));
-                                }
-                                Choice::PreviousTab => {
-                                    return (None, Some(KeyCommand::Tab(TabCommand::Previous)));
-                                }
-                                Choice::NextTab => {
-                                    return (None, Some(KeyCommand::Tab(TabCommand::Next)));
-                                }
-                                Choice::RenameTab => {
-                                    return (
-                                        None,
-                                        Some(KeyCommand::BeginRename(Some(location.tab))),
-                                    );
-                                }
-                                Choice::Plugin(idx) => {
-                                    if let Some(plugin) = plugin_commands.get(idx) {
-                                        return (
-                                            None,
-                                            Some(KeyCommand::InvokePlugin {
-                                                plugin_id: plugin.plugin_id.clone(),
-                                                action_id: plugin.action_id.clone(),
-                                                title: plugin.title.clone(),
-                                            }),
-                                        );
+                                ListChoice::Command(ranked) => {
+                                    let cmd = &ranked.item;
+                                    match cmd.choice {
+                                        Choice::Command(key) => {
+                                            if let Some(command) = keymap.command(&[key]) {
+                                                record_recent(&cmd.id);
+                                                return (None, Some(command));
+                                            }
+                                            return (None, None);
+                                        }
+                                        Choice::PreviousTab => {
+                                            record_recent(&cmd.id);
+                                            return (
+                                                None,
+                                                Some(KeyCommand::Tab(TabCommand::Previous)),
+                                            );
+                                        }
+                                        Choice::NextTab => {
+                                            record_recent(&cmd.id);
+                                            return (None, Some(KeyCommand::Tab(TabCommand::Next)));
+                                        }
+                                        Choice::RenameTab => {
+                                            record_recent(&cmd.id);
+                                            return (
+                                                None,
+                                                Some(KeyCommand::BeginRename(Some(location.tab))),
+                                            );
+                                        }
+                                        Choice::Plugin(idx) => {
+                                            if let Some(plugin) = plugin_commands.get(idx) {
+                                                record_recent(&cmd.id);
+                                                return (
+                                                    None,
+                                                    Some(KeyCommand::InvokePlugin {
+                                                        plugin_id: plugin.plugin_id.clone(),
+                                                        action_id: plugin.action_id.clone(),
+                                                        title: plugin.title.clone(),
+                                                    }),
+                                                );
+                                            }
+                                            return (None, None);
+                                        }
+                                        Choice::PreviousCommand => {
+                                            record_recent(&cmd.id);
+                                            return (None, Some(KeyCommand::PreviousCommand));
+                                        }
+                                        Choice::CopyLastOutput => {
+                                            record_recent(&cmd.id);
+                                            return (None, Some(KeyCommand::CopyLastOutput));
+                                        }
+                                        Choice::EndWorkspace => {
+                                            return (
+                                                Some(Self::ConfirmWorkspace(location.workspace)),
+                                                None,
+                                            );
+                                        }
                                     }
-                                    return (None, None);
-                                }
-                                Choice::PreviousCommand => {
-                                    return (None, Some(KeyCommand::PreviousCommand));
-                                }
-                                Choice::CopyLastOutput => {
-                                    return (None, Some(KeyCommand::CopyLastOutput));
-                                }
-                                Choice::EndWorkspace => {
-                                    return (
-                                        Some(Self::ConfirmWorkspace(location.workspace)),
-                                        None,
-                                    );
                                 }
                             }
                         }
@@ -206,11 +230,18 @@ impl Overlay {
                     }
                 }
                 if original_query != query {
-                    selected = choices(kind, &query, layout, keymap, plugin_commands)
-                        .first()
-                        .and_then(|(_, choice)| choice.id());
+                    selected = list_choices(
+                        kind,
+                        &query,
+                        layout,
+                        keymap,
+                        plugin_commands,
+                        recent_commands,
+                    )
+                    .first()
+                    .and_then(ListChoice::id);
                 } else if moved {
-                    selected = items.get(index).and_then(|(_, choice)| choice.id());
+                    selected = items.get(index).and_then(ListChoice::id);
                 }
                 (
                     Some(Self::List {
@@ -258,42 +289,87 @@ impl Overlay {
             ))
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(in crate::terminal) fn paint(
         &self,
         layout: &Layout,
         location: Location,
         keymap: Keymap,
         plugin_commands: &[PluginCommand],
+        recent_commands: &[String],
         outer: Viewport,
         motion: &TitleMotion,
     ) -> String {
         let mut lines = Vec::new();
         match self {
             Self::List {
-                kind,
+                kind: ListKind::Commands,
+                index,
+                query,
+                ..
+            } => {
+                let mut all_lines = vec![
+                    StyledLine::inverted("CORVID COMMANDS · ↑/↓ Choose · Enter Run · Esc Cancel"),
+                    StyledLine::plain(format!("Search: {query}")),
+                ];
+                let items =
+                    ranked_palette_commands(query, keymap, plugin_commands, recent_commands);
+                let recent_count = items
+                    .iter()
+                    .take_while(|entry| entry.matched.recent)
+                    .count();
+                let show_sections = query.trim().is_empty() && recent_count > 0;
+                let clamped_index = (*index).min(items.len().saturating_sub(1));
+                let mut body_lines = Vec::new();
+                let mut selected_visual_row = 0;
+                if items.is_empty() {
+                    body_lines.push(StyledLine::dim("  No matching commands"));
+                } else {
+                    if show_sections {
+                        body_lines.push(StyledLine::dim("  Recently used"));
+                    }
+                    for (row, entry) in items.iter().enumerate() {
+                        if show_sections && row == recent_count {
+                            body_lines.push(StyledLine::dim("  Other commands"));
+                        }
+                        if row == clamped_index {
+                            selected_visual_row = body_lines.len();
+                        }
+                        body_lines.push(command_styled_line(entry, row == clamped_index));
+                    }
+                }
+                let visible = usize::from(outer.rows.get()).saturating_sub(all_lines.len() + 1);
+                if visible > 0 && !body_lines.is_empty() {
+                    let start = if clamped_index == 0 && selected_visual_row < visible {
+                        0
+                    } else {
+                        selected_visual_row
+                            .saturating_sub(visible / 2)
+                            .min(body_lines.len().saturating_sub(visible))
+                    };
+                    all_lines.extend(body_lines.into_iter().skip(start).take(visible));
+                }
+                return paint_styled_lines(outer, &all_lines);
+            }
+            Self::List {
+                kind: ListKind::Workspaces,
                 index,
                 query,
                 selected,
             } => {
-                let (title, hints) = match kind {
-                    ListKind::Workspaces => ("Workspaces", "↑/↓ Choose · Enter Open · Esc Cancel"),
-                    ListKind::Commands => {
-                        ("CORVID COMMANDS", "↑/↓ Choose · Enter Run · Esc Cancel")
-                    }
-                };
-                lines.push(format!("{title} · {hints}"));
+                lines.push("Workspaces · ↑/↓ Choose · Enter Open · Esc Cancel".into());
                 lines.push(format!("Search: {query}"));
-                let items = choices(*kind, query, layout, keymap, plugin_commands);
+                let items = workspace_choices(query, layout);
                 let index = selected
-                    .and_then(|id| items.iter().position(|(_, choice)| choice.id() == Some(id)))
+                    .and_then(|id| items.iter().position(|(_, ws_id)| *ws_id == id))
                     .unwrap_or(*index);
                 let visible = usize::from(outer.rows.get()).saturating_sub(lines.len() + 1);
                 let start = index
                     .saturating_sub(visible / 2)
                     .min(items.len().saturating_sub(visible));
                 lines.extend(items.into_iter().enumerate().skip(start).take(visible).map(
-                    |(row, (label, choice))| {
-                        if row == index && choice.id().is_some() && choice.id() == *selected {
+                    |(row, (label, ws_id))| {
+                        if row == index && Some(ws_id) == *selected {
                             format!("> {}", motion.visible())
                         } else {
                             format!("{} {label}", if row == index { '>' } else { ' ' })
@@ -529,76 +605,362 @@ fn step_tab(layout: &Layout, location: Location, selected: Uuid, previous: bool)
     workspace.tabs[next].id
 }
 
-fn choices(
+struct PaletteCommand {
+    id: String,
+    category: String,
+    label: String,
+    shortcut: Option<char>,
+    choice: Choice,
+}
+
+enum ListChoice {
+    Workspace(Uuid),
+    Command(RankedCommand<PaletteCommand>),
+}
+
+impl ListChoice {
+    fn id(&self) -> Option<Uuid> {
+        match self {
+            Self::Workspace(id) => Some(*id),
+            Self::Command(_) => None,
+        }
+    }
+}
+
+fn list_choices(
     kind: ListKind,
     query: &str,
     layout: &Layout,
     keymap: Keymap,
     plugin_commands: &[PluginCommand],
-) -> Vec<(String, Choice)> {
-    let mut items = match kind {
-        ListKind::Workspaces => layout
-            .workspaces
-            .iter()
-            .map(|workspace| (workspace.label.clone(), Choice::Workspace(workspace.id)))
+    recent_commands: &[String],
+) -> Vec<ListChoice> {
+    match kind {
+        ListKind::Workspaces => workspace_choices(query, layout)
+            .into_iter()
+            .map(|(_, id)| ListChoice::Workspace(id))
             .collect(),
         ListKind::Commands => {
-            let mut commands: Vec<_> = WorkspaceCommand::ALL
+            ranked_palette_commands(query, keymap, plugin_commands, recent_commands)
                 .into_iter()
-                .filter_map(|action| {
-                    let key = action.key() as u8;
-                    keymap.command(&[key]).map(|_| {
-                        (
-                            format!("{}  {}", action.key(), action.label()),
-                            Choice::Command(key),
-                        )
-                    })
-                })
-                .collect();
-            if keymap.tabs {
-                commands.extend([
-                    ("Previous tab".into(), Choice::PreviousTab),
-                    ("Next tab".into(), Choice::NextTab),
-                ]);
-            }
-            if keymap.naming {
-                commands.push(("Rename tab".into(), Choice::RenameTab));
-            }
-            if keymap.workspace_ui {
-                for (index, cmd) in plugin_commands.iter().enumerate() {
-                    if cmd.can_launch && !keymap.tabs {
-                        continue;
-                    }
-                    let label = if let Some(key) = cmd.leader_key {
-                        format!("{key}  {}: {}", cmd.plugin_name, cmd.title)
-                    } else {
-                        format!("{}: {}", cmd.plugin_name, cmd.title)
-                    };
-                    commands.push((label, Choice::Plugin(index)));
-                }
-            }
-            if keymap.panes {
-                commands.extend([
-                    ("Split right".into(), Choice::Command(b'%')),
-                    ("Split down".into(), Choice::Command(b'"')),
-                ]);
-            }
-            if keymap.command_history {
-                commands.push(("Previous command".into(), Choice::PreviousCommand));
-                commands.push(("Copy last command output".into(), Choice::CopyLastOutput));
-            }
-            if keymap.close {
-                commands.push(("End workspace…".into(), Choice::EndWorkspace));
-            }
-            if keymap.disconnect {
-                commands.push(("Disconnect other clients".into(), Choice::Command(b'D')));
-            }
-            commands
+                .map(ListChoice::Command)
+                .collect()
         }
-    };
+    }
+}
+
+fn workspace_choices(query: &str, layout: &Layout) -> Vec<(String, Uuid)> {
     let query = query.to_lowercase();
-    items.retain(|(label, _)| label.to_lowercase().contains(&query));
-    items
+    layout
+        .workspaces
+        .iter()
+        .filter(|workspace| workspace.label.to_lowercase().contains(&query))
+        .map(|workspace| (workspace.label.clone(), workspace.id))
+        .collect()
+}
+
+fn palette_commands(keymap: Keymap, plugin_commands: &[PluginCommand]) -> Vec<PaletteCommand> {
+    let mut commands: Vec<_> = WorkspaceCommand::ALL
+        .into_iter()
+        .filter_map(|action| {
+            let key = action.key() as u8;
+            keymap.command(&[key]).map(|_| PaletteCommand {
+                id: format!("core:{}", action.key()),
+                category: match action {
+                    WorkspaceCommand::Workspaces | WorkspaceCommand::Detach => "Workspace",
+                    WorkspaceCommand::Tabs => "Tab",
+                    WorkspaceCommand::Panes => "Pane",
+                    WorkspaceCommand::Commands => "App",
+                }
+                .into(),
+                label: action.label().into(),
+                shortcut: Some(action.key()),
+                choice: Choice::Command(key),
+            })
+        })
+        .collect();
+    if keymap.tabs {
+        commands.extend([
+            PaletteCommand {
+                id: "core:previous-tab".into(),
+                category: "Tab".into(),
+                label: "Previous tab".into(),
+                shortcut: None,
+                choice: Choice::PreviousTab,
+            },
+            PaletteCommand {
+                id: "core:next-tab".into(),
+                category: "Tab".into(),
+                label: "Next tab".into(),
+                shortcut: None,
+                choice: Choice::NextTab,
+            },
+        ]);
+    }
+    if keymap.naming {
+        commands.push(PaletteCommand {
+            id: "core:rename-tab".into(),
+            category: "Tab".into(),
+            label: "Rename tab".into(),
+            shortcut: None,
+            choice: Choice::RenameTab,
+        });
+    }
+    if keymap.workspace_ui {
+        for (index, cmd) in plugin_commands.iter().enumerate() {
+            if cmd.can_launch && !keymap.tabs {
+                continue;
+            }
+            commands.push(PaletteCommand {
+                id: format!("plugin:{}:{}", cmd.plugin_id, cmd.action_id),
+                category: cmd.plugin_name.clone(),
+                label: cmd.title.clone(),
+                shortcut: cmd.leader_key,
+                choice: Choice::Plugin(index),
+            });
+        }
+    }
+    if keymap.panes {
+        commands.extend([
+            PaletteCommand {
+                id: "core:split-right".into(),
+                category: "Pane".into(),
+                label: "Split right".into(),
+                shortcut: Some('%'),
+                choice: Choice::Command(b'%'),
+            },
+            PaletteCommand {
+                id: "core:split-down".into(),
+                category: "Pane".into(),
+                label: "Split down".into(),
+                shortcut: Some('"'),
+                choice: Choice::Command(b'"'),
+            },
+        ]);
+    }
+    if keymap.command_history {
+        commands.extend([
+            PaletteCommand {
+                id: "core:previous-prompt".into(),
+                category: "Terminal".into(),
+                label: "Previous command".into(),
+                shortcut: None,
+                choice: Choice::PreviousCommand,
+            },
+            PaletteCommand {
+                id: "core:copy-last-output".into(),
+                category: "Terminal".into(),
+                label: "Copy last command output".into(),
+                shortcut: None,
+                choice: Choice::CopyLastOutput,
+            },
+        ]);
+    }
+    if keymap.close {
+        commands.push(PaletteCommand {
+            id: "core:end-workspace".into(),
+            category: "Workspace".into(),
+            label: "End workspace…".into(),
+            shortcut: None,
+            choice: Choice::EndWorkspace,
+        });
+    }
+    if keymap.disconnect {
+        commands.push(PaletteCommand {
+            id: "core:disconnect-other-clients".into(),
+            category: "Session".into(),
+            label: "Disconnect other clients".into(),
+            shortcut: Some('D'),
+            choice: Choice::Command(b'D'),
+        });
+    }
+    commands
+}
+
+fn ranked_palette_commands(
+    query: &str,
+    keymap: Keymap,
+    plugin_commands: &[PluginCommand],
+    recent_commands: &[String],
+) -> Vec<RankedCommand<PaletteCommand>> {
+    rank_commands(
+        palette_commands(keymap, plugin_commands),
+        query,
+        recent_commands,
+        |cmd| Cow::Borrowed(cmd.id.as_str()),
+        |cmd| cmd.category.as_str(),
+        |cmd| cmd.label.as_str(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanStyle {
+    Normal,
+    Dim,
+    Highlight,
+}
+
+impl SpanStyle {
+    fn sgr(self, invert_line: bool) -> &'static str {
+        match (invert_line, self) {
+            (false, Self::Normal) => "\x1b[0m",
+            (false, Self::Dim) => "\x1b[0;2m",
+            (false, Self::Highlight) => "\x1b[0;1;4m",
+            (true, Self::Normal) => "\x1b[0;7m",
+            (true, Self::Dim) => "\x1b[0;7;2m",
+            (true, Self::Highlight) => "\x1b[0;7;1;4m",
+        }
+    }
+}
+
+struct StyledSpan {
+    text: String,
+    style: SpanStyle,
+}
+
+struct StyledLine {
+    invert_line: bool,
+    spans: Vec<StyledSpan>,
+}
+
+impl StyledLine {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            invert_line: false,
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Normal,
+            }],
+        }
+    }
+
+    fn dim(text: impl Into<String>) -> Self {
+        Self {
+            invert_line: false,
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Dim,
+            }],
+        }
+    }
+
+    fn inverted(text: impl Into<String>) -> Self {
+        Self {
+            invert_line: true,
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Normal,
+            }],
+        }
+    }
+}
+
+fn push_highlighted_spans(
+    spans: &mut Vec<StyledSpan>,
+    text: &str,
+    ranges: &[Range<usize>],
+    base: SpanStyle,
+) {
+    let mut cursor = 0;
+    for range in ranges {
+        if range.start > cursor {
+            spans.push(StyledSpan {
+                text: text[cursor..range.start].to_owned(),
+                style: base,
+            });
+        }
+        spans.push(StyledSpan {
+            text: text[range.start..range.end].to_owned(),
+            style: SpanStyle::Highlight,
+        });
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        spans.push(StyledSpan {
+            text: text[cursor..].to_owned(),
+            style: base,
+        });
+    }
+}
+
+fn command_styled_line(entry: &RankedCommand<PaletteCommand>, selected: bool) -> StyledLine {
+    let cmd = &entry.item;
+    let mut spans = vec![StyledSpan {
+        text: if selected { "> " } else { "  " }.to_owned(),
+        style: SpanStyle::Normal,
+    }];
+    if !cmd.category.is_empty() {
+        push_highlighted_spans(
+            &mut spans,
+            &cmd.category,
+            &entry.matched.category_matches,
+            SpanStyle::Dim,
+        );
+        spans.push(StyledSpan {
+            text: ": ".to_owned(),
+            style: SpanStyle::Dim,
+        });
+    }
+    push_highlighted_spans(
+        &mut spans,
+        &cmd.label,
+        &entry.matched.label_matches,
+        SpanStyle::Normal,
+    );
+    if let Some(key) = cmd.shortcut {
+        spans.push(StyledSpan {
+            text: format!("  [{key}]"),
+            style: SpanStyle::Dim,
+        });
+    }
+    StyledLine {
+        invert_line: false,
+        spans,
+    }
+}
+
+fn paint_styled_lines(outer: Viewport, lines: &[StyledLine]) -> String {
+    let rows = usize::from(outer.rows.get());
+    let count = lines.len().min(rows);
+    let max_cols = usize::from(outer.cols.get());
+    let mut frame = String::from("\x1b[?25l\x1b[?7l\x1b[0m");
+    for (index, line) in lines.iter().take(count).enumerate() {
+        let row = rows - count + index + 1;
+        let base_sgr = SpanStyle::Normal.sgr(line.invert_line);
+        let _ = write!(frame, "\x1b[{row};1H{base_sgr}\x1b[2K");
+        let mut remaining = max_cols;
+        let mut current_style = SpanStyle::Normal;
+        for span in &line.spans {
+            if remaining == 0 {
+                break;
+            }
+            let mut clipped = String::new();
+            for grapheme in span.text.graphemes(true) {
+                if grapheme
+                    .chars()
+                    .any(|ch| ch.is_control() || super::super::screen::is_bidi_control(ch))
+                {
+                    continue;
+                }
+                let cells = grapheme.width();
+                if cells > remaining {
+                    remaining = 0;
+                    break;
+                }
+                clipped.push_str(grapheme);
+                remaining -= cells;
+            }
+            if !clipped.is_empty() {
+                if span.style != current_style {
+                    frame.push_str(span.style.sgr(line.invert_line));
+                    current_style = span.style;
+                }
+                frame.push_str(&clipped);
+            }
+        }
+    }
+    frame.push_str("\x1b[0m\x1b[?7h");
+    frame
 }
 
 pub(in crate::terminal) fn paint_lines(outer: Viewport, lines: &[String]) -> String {
@@ -821,8 +1183,16 @@ mod tests {
         };
         let reorder = |_, _| None;
 
-        let (next, cmd) =
-            Overlay::Tabs(location.tab).key(b"r", &layout, location, keymap, &[], reorder);
+        let (next, cmd) = Overlay::Tabs(location.tab).key(
+            b"r",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            reorder,
+        );
         assert!(next.is_none());
         assert!(matches!(
             cmd,
@@ -837,13 +1207,31 @@ mod tests {
             leader_key: None,
             can_launch: false,
         }];
+        let mut recorded = Vec::new();
         let palette = Overlay::open(Kind::Commands, &layout, location);
-        let (palette, cmd) = palette.key(b"Refresh", &layout, location, keymap, &plugins, reorder);
+        let (palette, cmd) = palette.key(
+            b"Refresh",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            reorder,
+        );
         assert!(cmd.is_none());
-        let (next, cmd) = palette
-            .unwrap()
-            .key(b"\r", &layout, location, keymap, &plugins, reorder);
+        let (next, cmd) = palette.unwrap().key(
+            b"\r",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            reorder,
+        );
         assert!(next.is_none());
+        assert_eq!(recorded, vec!["plugin:community.helper:refresh"]);
         assert!(matches!(
             cmd,
             Some(KeyCommand::InvokePlugin { ref plugin_id, ref action_id, ref title })
@@ -851,6 +1239,178 @@ mod tests {
                     && action_id == "refresh"
                     && title == "Refresh status"
         ));
+    }
+
+    #[test]
+    fn command_palette_sorts_alphabetically_records_mru_and_renders_sections_and_highlights() {
+        let (layout, location) = test_layout();
+        let keymap = Keymap {
+            naming: true,
+            command_history: true,
+            close: true,
+            ..workspace_keymap()
+        };
+        let plugins = vec![PluginCommand {
+            plugin_id: "corvid.agent-deck".into(),
+            plugin_name: "Agent Deck".into(),
+            action_id: "open_surface".into(),
+            title: "Agents".into(),
+            leader_key: None,
+            can_launch: false,
+        }];
+
+        // Empty query with no MRU sorts alphabetically by category then label.
+        let ranked = ranked_palette_commands("", keymap, &plugins, &[]);
+        let ordered: Vec<_> = ranked
+            .iter()
+            .map(|entry| format!("{}: {}", entry.item.category, entry.item.label))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "Agent Deck: Agents",
+                "Pane: Panes",
+                "Pane: Split down",
+                "Pane: Split right",
+                "Tab: Next tab",
+                "Tab: Previous tab",
+                "Tab: Rename tab",
+                "Tab: Tabs",
+                "Terminal: Copy last command output",
+                "Terminal: Previous command",
+                "Workspace: Detach (keep terminals running)",
+                "Workspace: End workspace…",
+                "Workspace: Switch workspace",
+            ]
+        );
+
+        // Fuzzy subsequence across category + label ("adag" -> Agent Deck: Agents).
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, cmd) = palette.key(
+            b"adag",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        assert!(cmd.is_none());
+        let palette = palette.unwrap();
+        let viewport = Viewport::new(80, 12).unwrap();
+        let ansi = palette.paint(
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            viewport,
+            &TitleMotion::default(),
+        );
+        // Must contain SGR highlight sequences and never leak raw "[1;4m" text without ESC.
+        assert!(ansi.contains("\x1b[0;1;4m"));
+        assert!(!ansi.contains("Recently used"));
+        let mut parser = vt100::Parser::new(viewport.rows, viewport.cols, 0);
+        parser.process(ansi.as_bytes());
+        let screen = parser.screen().contents();
+        assert!(screen.contains("Agent Deck: Agents"));
+        assert!(!screen.contains("[1;4m"));
+
+        // Empty query with MRU shows "Recently used" and "Other commands" sections.
+        let recent = vec!["core:previous-prompt".to_owned()];
+        let empty_palette = Overlay::open(Kind::Commands, &layout, location);
+        let empty_viewport = Viewport::new(80, 14).unwrap();
+        let empty_ansi = empty_palette.paint(
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &recent,
+            empty_viewport,
+            &TitleMotion::default(),
+        );
+        let mut parser = vt100::Parser::new(empty_viewport.rows, empty_viewport.cols, 0);
+        parser.process(empty_ansi.as_bytes());
+        let screen = parser.screen().contents();
+        assert!(screen.contains("Recently used"));
+        assert!(screen.contains("Other commands"));
+        assert!(screen.contains("> Terminal: Previous command"));
+
+        // End workspace records MRU only when confirmed, not when canceled.
+        let mut recorded = Vec::new();
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, _) = palette.key(
+            b"End workspace",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        let (confirm, cmd) = palette.unwrap().key(
+            b"\r",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        assert!(cmd.is_none());
+        assert!(recorded.is_empty());
+
+        let (closed, cmd) = confirm.unwrap().key(
+            b"\x1b",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        assert!(closed.is_none());
+        assert!(cmd.is_none());
+        assert!(recorded.is_empty());
+
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, _) = palette.key(
+            b"End workspace",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        let (confirm, _) = palette.unwrap().key(
+            b"\r",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        let (closed, cmd) = confirm.unwrap().key(
+            b"\r",
+            &layout,
+            location,
+            keymap,
+            &plugins,
+            &[],
+            |id| recorded.push(id.to_owned()),
+            |_, _| None,
+        );
+        assert!(closed.is_none());
+        assert!(matches!(cmd, Some(KeyCommand::End(_))));
+        assert_eq!(recorded, vec!["core:end-workspace"]);
     }
 
     #[test]
@@ -879,11 +1439,20 @@ mod tests {
             items: items.clone(),
         };
 
-        let (next, cmd) = make_overlay().key(b"\x1b[B", &layout, location, keymap, &[], reorder);
+        let (next, cmd) = make_overlay().key(
+            b"\x1b[B",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            reorder,
+        );
         assert!(cmd.is_none());
         let overlay = next.expect("overlay remains open");
 
-        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, &[], reorder);
+        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, &[], &[], |_| {}, reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
@@ -892,7 +1461,8 @@ mod tests {
                     && launch.use_shell_env
         ));
 
-        let (next, cmd) = make_overlay().key(b"r", &layout, location, keymap, &[], reorder);
+        let (next, cmd) =
+            make_overlay().key(b"r", &layout, location, keymap, &[], &[], |_| {}, reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
@@ -902,7 +1472,8 @@ mod tests {
             })) if launch.argv == vec![std::ffi::OsString::from("claude")]
         ));
 
-        let (next, cmd) = make_overlay().key(b"d", &layout, location, keymap, &[], reorder);
+        let (next, cmd) =
+            make_overlay().key(b"d", &layout, location, keymap, &[], &[], |_| {}, reorder);
         assert!(next.is_none());
         assert!(matches!(
             cmd,
@@ -912,7 +1483,16 @@ mod tests {
             })) if launch.argv == vec![std::ffi::OsString::from("claude")]
         ));
 
-        let (next, cmd) = make_overlay().key(b"\x1b", &layout, location, keymap, &[], reorder);
+        let (next, cmd) = make_overlay().key(
+            b"\x1b",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            reorder,
+        );
         assert!(next.is_none());
         assert!(cmd.is_none());
 
@@ -921,7 +1501,7 @@ mod tests {
             index: 0,
             items: Vec::new(),
         };
-        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, &[], reorder);
+        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, &[], &[], |_| {}, reorder);
         assert!(next.is_none());
         assert!(cmd.is_none());
     }
