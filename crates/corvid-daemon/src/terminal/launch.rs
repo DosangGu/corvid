@@ -214,11 +214,7 @@ impl Launch {
     pub(super) fn into_command(self) -> Result<CommandBuilder> {
         let mut argv = self.argv.into_iter();
         let program = if argv.as_slice().is_empty() {
-            let root = std::env::var_os("SystemRoot")
-                .ok_or_else(|| anyhow::anyhow!("SystemRoot is unavailable"))?;
-            PathBuf::from(root)
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe")
-                .into_os_string()
+            corvid_vt::shell::default_windows_shell().into_os_string()
         } else {
             let first = argv.next().expect("first argument");
             let path = std::path::Path::new(&first);
@@ -426,12 +422,20 @@ mod tests {
             Some(OsStr::new(".EXE"))
         );
 
-        // Empty argv defaults to SystemRoot PowerShell and sets terminal env.
+        // Empty argv defaults to the shared Windows PowerShell fallback and sets terminal env.
         let default_cmd = Launch::default().into_command().unwrap();
-        let sys_root = std::env::var_os("SystemRoot").unwrap();
-        let expected_ps =
-            PathBuf::from(sys_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let expected_ps = corvid_vt::shell::default_windows_shell();
         assert_eq!(default_cmd.get_argv()[0], expected_ps.as_os_str());
+        let default_shell_env_cmd = Launch {
+            use_shell_env: true,
+            ..Default::default()
+        }
+        .into_command()
+        .unwrap();
+        assert_eq!(
+            default_shell_env_cmd.get_env("PATHEXT"),
+            Some(OsStr::new(".EXE"))
+        );
         assert_eq!(
             default_cmd.get_env("TERM"),
             Some(OsStr::new("xterm-256color"))

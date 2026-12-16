@@ -1,10 +1,13 @@
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use corvid_core::Viewport;
 use portable_pty::{CommandBuilder, PtySize};
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -23,13 +26,83 @@ pub fn pty_size(viewport: Viewport, cell_width_px: u32, cell_height_px: u32) -> 
     }
 }
 
+/// Resolve the default interactive Windows shell executable (`pwsh.exe` ->
+/// `powershell.exe` -> `COMSPEC` -> `cmd.exe`).
+#[cfg(windows)]
+pub fn default_windows_shell() -> PathBuf {
+    resolve_windows_default_shell(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+        std::env::var_os("ProgramFiles(x86)").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("SystemRoot").as_deref(),
+        std::env::var_os("COMSPEC").as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn resolve_windows_default_shell(
+    path_env: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+    program_files_x86: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+    system_root: Option<&OsStr>,
+    comspec: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths).filter(|dir| dir.is_absolute()) {
+            let candidate = dir.join("pwsh.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    let install_candidates = [
+        (program_files, r"PowerShell\7\pwsh.exe"),
+        (program_files_x86, r"PowerShell\7\pwsh.exe"),
+        (local_app_data, r"Microsoft\WindowsApps\pwsh.exe"),
+        (
+            system_root,
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ),
+    ];
+    for (base, relative) in install_candidates {
+        if let Some(found) = join_existing_file(base, relative) {
+            return found;
+        }
+    }
+
+    if let Some(comspec_path) = comspec
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        return comspec_path;
+    }
+
+    if let Some(found) = join_existing_file(system_root, r"System32\cmd.exe") {
+        return found;
+    }
+
+    PathBuf::from("cmd.exe")
+}
+
+#[cfg(windows)]
+fn join_existing_file(base: Option<&OsStr>, relative: &str) -> Option<PathBuf> {
+    let base = base.filter(|value| !value.is_empty())?;
+    let base_path = Path::new(base);
+    if !base_path.is_absolute() {
+        return None;
+    }
+    let candidate = base_path.join(relative);
+    candidate.is_file().then_some(candidate)
+}
+
 /// Build the default interactive local shell command with UTF-8 locale and terminal env.
 pub fn default_shell_command(directory: Option<&Path>) -> CommandBuilder {
     #[cfg(windows)]
-    let mut command = {
-        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-        CommandBuilder::new(shell)
-    };
+    let mut command = CommandBuilder::new(default_windows_shell());
     #[cfg(not(windows))]
     let mut command = {
         let mut cmd = CommandBuilder::new_default_prog();
@@ -206,15 +279,48 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "corvid-vt-shell-{label}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, []).unwrap();
+    }
+
     #[test]
-    fn default_shell_command_uses_comspec_cwd_and_terminal_env() {
+    fn default_shell_command_uses_default_windows_shell_cwd_and_terminal_env() {
         let dir = std::env::temp_dir();
         let cmd = default_shell_command(Some(&dir));
-        let expected_shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-        assert_eq!(cmd.get_argv()[0], OsStr::new(&expected_shell));
+        let expected_shell = default_windows_shell();
+        assert_eq!(cmd.get_argv()[0], expected_shell.as_os_str());
         assert_eq!(cmd.get_cwd().map(|s| s.as_os_str()), Some(dir.as_os_str()));
         assert_eq!(cmd.get_env(crate::PROGRAM_RESUME_TOKEN_ENV), None);
         assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("xterm-256color")));
@@ -228,5 +334,149 @@ mod windows_tests {
         let missing = dir.join("corvid-vt-does-not-exist-909");
         assert_eq!(default_shell_command(None).get_cwd(), None);
         assert_eq!(default_shell_command(Some(&missing)).get_cwd(), None);
+    }
+
+    #[test]
+    fn resolve_windows_default_shell_prefers_pwsh_on_absolute_path_and_skips_invalid_entries() {
+        let root = TempDir::new("path-pwsh");
+        let dir_with_subdir = root.path().join("dir-entry");
+        std::fs::create_dir_all(dir_with_subdir.join("pwsh.exe")).unwrap();
+        let pwsh_dir = root.path().join("pwsh-bin");
+        let pwsh_path = pwsh_dir.join("pwsh.exe");
+        touch(&pwsh_path);
+
+        let pf = root.path().join("ProgramFiles");
+        touch(&pf.join(r"PowerShell\7\pwsh.exe"));
+        let sys_root = root.path().join("Windows");
+        touch(&sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+
+        let path_env =
+            std::env::join_paths([PathBuf::from("relative-bin"), dir_with_subdir, pwsh_dir])
+                .unwrap();
+        let resolved = resolve_windows_default_shell(
+            Some(path_env.as_os_str()),
+            Some(pf.as_os_str()),
+            None,
+            None,
+            Some(sys_root.as_os_str()),
+            None,
+        );
+        assert_eq!(resolved, pwsh_path);
+    }
+
+    #[test]
+    fn resolve_windows_default_shell_falls_back_through_powershell_comspec_and_cmd() {
+        let root = TempDir::new("fallbacks");
+        let pf = root.path().join("ProgramFiles");
+        let pf_x86 = root.path().join("ProgramFilesX86");
+        let local_app_data = root.path().join("LocalAppData");
+        let sys_root = root.path().join("Windows");
+        let comspec = root.path().join(r"custom\altcmd.exe");
+
+        let pf_pwsh = pf.join(r"PowerShell\7\pwsh.exe");
+        let pf86_pwsh = pf_x86.join(r"PowerShell\7\pwsh.exe");
+        let apps_pwsh = local_app_data.join(r"Microsoft\WindowsApps\pwsh.exe");
+        let win_ps = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let win_cmd = sys_root.join(r"System32\cmd.exe");
+
+        touch(&pf_pwsh);
+        touch(&pf86_pwsh);
+        touch(&apps_pwsh);
+        touch(&win_ps);
+        touch(&comspec);
+        touch(&win_cmd);
+
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                Some(pf.as_os_str()),
+                Some(pf_x86.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                Some(sys_root.as_os_str()),
+                Some(comspec.as_os_str()),
+            ),
+            pf_pwsh
+        );
+
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                Some(OsStr::new("relative-pf")),
+                Some(pf_x86.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                Some(sys_root.as_os_str()),
+                Some(comspec.as_os_str()),
+            ),
+            pf86_pwsh
+        );
+
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                None,
+                None,
+                Some(local_app_data.as_os_str()),
+                Some(sys_root.as_os_str()),
+                Some(comspec.as_os_str()),
+            ),
+            apps_pwsh
+        );
+
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                None,
+                None,
+                None,
+                Some(sys_root.as_os_str()),
+                Some(comspec.as_os_str()),
+            ),
+            win_ps
+        );
+
+        let missing_root = root.path().join("NoWindowsHere");
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                None,
+                None,
+                None,
+                Some(missing_root.as_os_str()),
+                Some(comspec.as_os_str()),
+            ),
+            comspec
+        );
+
+        let cmd_only_root = root.path().join("CmdOnlyWindows");
+        let cmd_only_exe = cmd_only_root.join(r"System32\cmd.exe");
+        touch(&cmd_only_exe);
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                None,
+                None,
+                None,
+                Some(cmd_only_root.as_os_str()),
+                Some(OsStr::new("relative-cmd.exe")),
+            ),
+            cmd_only_exe
+        );
+
+        assert_eq!(
+            resolve_windows_default_shell(
+                None,
+                None,
+                None,
+                None,
+                Some(cmd_only_root.as_os_str()),
+                Some(OsStr::new("")),
+            ),
+            cmd_only_exe
+        );
+
+        assert_eq!(
+            resolve_windows_default_shell(None, None, None, None, None, None),
+            PathBuf::from("cmd.exe")
+        );
     }
 }
