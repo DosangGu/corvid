@@ -22,10 +22,10 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
 
     print("CHECK Direct initial PowerShell & variable", flush=True)
     w, h = ui.window_size(window)
-    ui.click(window, w // 2, h // 2)
     p1_marker = root / "pid1"
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
+        assert desktop.poll() is None, f"Direct Desktop exited with status {desktop.returncode}"
         ui.submit(window, "$val='direct1'; " + mark("pid1"), clear=True)
         time.sleep(1.2)
         if p1_marker.is_file() and p1_marker.read_text().strip().isdigit():

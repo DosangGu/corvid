@@ -117,6 +117,8 @@ pub struct WorkspaceView {
     menu_index: usize,
     pending_rename_tab: Option<(String, String)>,
     pending_preview_tab: Option<(String, String)>,
+    pending_select: Option<(ViewSelection, bool)>,
+    _setup_focus_subscription: gpui::Subscription,
 }
 
 struct KnownSessions {
@@ -155,6 +157,11 @@ impl WorkspaceView {
         let plugin_commands = windows.current_command_entries();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
+        let setup_focus_subscription = cx.on_focus(&setup_focus, window, |view, window, cx| {
+            if view.should_focus_terminal() {
+                view.focus_terminal(window, cx);
+            }
+        });
         let mut view = Self {
             windows,
             store,
@@ -205,6 +212,8 @@ impl WorkspaceView {
             menu_index: 0,
             pending_rename_tab: None,
             pending_preview_tab: None,
+            pending_select: None,
+            _setup_focus_subscription: setup_focus_subscription,
         };
         cx.on_release(|view, cx| {
             if let Some(session) = &view.session {
@@ -337,6 +346,18 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn should_focus_terminal(&self) -> bool {
+        should_focus_terminal_state(
+            self.terminal.is_some(),
+            self.switcher_open,
+            self.menu_open,
+            self.navigation.is_some(),
+            self.creation.is_some(),
+            self.naming.is_some(),
+            self.leader,
+        )
+    }
+
     pub(crate) fn active_terminal_run(&self) -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
         let ui = self.session.as_ref()?.ui();
         if !ui.connected || ui.direct_mode {
@@ -391,4 +412,127 @@ pub(super) fn pending_preview_tab_active(
             .selected
             .as_ref()
             .is_some_and(|sel| sel.workspace_id == ws && sel.tab_id != tab)
+}
+
+pub(super) fn should_focus_terminal_state(
+    has_terminal: bool,
+    switcher_open: bool,
+    menu_open: bool,
+    has_navigation: bool,
+    has_creation: bool,
+    has_naming: bool,
+    leader: bool,
+) -> bool {
+    has_terminal
+        && !switcher_open
+        && !menu_open
+        && !has_navigation
+        && !has_creation
+        && !has_naming
+        && !leader
+}
+
+pub(super) fn should_flush_pending_select(target: &ViewSelection, ui: &Ui) -> bool {
+    if ui.selected.as_ref() == Some(target) {
+        return false;
+    }
+    if let Some(inventory) = &ui.inventory {
+        let exists = inventory.workspaces.iter().any(|workspace| {
+            workspace.workspace_id == target.workspace_id
+                && workspace.tabs.iter().any(|tab| {
+                    tab.tab_id == target.tab_id
+                        && tab.nodes.iter().any(|node| {
+                            matches!(
+                                &node.body,
+                                Some(Node::PaneId(pane_id)) if pane_id == &target.pane_id
+                            )
+                        })
+                })
+        });
+        if !exists {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_protocol::wire::LayoutNodeState;
+
+    #[test]
+    fn should_focus_terminal_requires_terminal_and_no_active_overlay_or_leader() {
+        assert!(should_focus_terminal_state(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            false, false, false, false, false, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, true, false, false, false, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, false, true, false, false, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, false, false, true, false, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, false, false, false, true, false, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, false, false, false, false, true, false
+        ));
+        assert!(!should_focus_terminal_state(
+            true, false, false, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn should_flush_pending_select_checks_selected_and_inventory_membership() {
+        let pane_1 = ViewSelection {
+            workspace_id: "ws-1".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-1".into(),
+        };
+        let pane_2 = ViewSelection {
+            workspace_id: "ws-1".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-2".into(),
+        };
+        let missing = ViewSelection {
+            workspace_id: "ws-1".into(),
+            tab_id: "tab-1".into(),
+            pane_id: "pane-missing".into(),
+        };
+
+        let mut ui = chrome::test_ui(true, false, "Attached");
+        ui.selected = Some(pane_2.clone());
+        ui.inventory = Some(Arc::new(Inventory {
+            workspaces: vec![WorkspaceState {
+                workspace_id: "ws-1".into(),
+                tabs: vec![TabState {
+                    tab_id: "tab-1".into(),
+                    nodes: vec![
+                        LayoutNodeState {
+                            body: Some(Node::PaneId("pane-1".into())),
+                            ..Default::default()
+                        },
+                        LayoutNodeState {
+                            body: Some(Node::PaneId("pane-2".into())),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        assert!(should_flush_pending_select(&pane_1, &ui));
+        assert!(!should_flush_pending_select(&pane_2, &ui));
+        assert!(!should_flush_pending_select(&missing, &ui));
+    }
 }

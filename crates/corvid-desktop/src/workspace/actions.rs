@@ -10,11 +10,13 @@ impl WorkspaceView {
     ) -> bool {
         self.pending_pane_pointer = None;
         self.pending_preview_tab = None;
+        self.pending_select = None;
         if let Some(session) = &self.session
             && session.ui().connected
         {
             let ui = session.ui();
             if ui.changing {
+                self.pending_select = Some((target, open));
                 return false;
             }
             if ui.selected.as_ref() != Some(&target)

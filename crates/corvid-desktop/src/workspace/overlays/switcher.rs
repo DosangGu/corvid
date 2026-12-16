@@ -127,6 +127,7 @@ impl WorkspaceView {
         self.switcher_open = false;
         self.menu_open = false;
         self.pending_rename_tab = None;
+        self.pending_select = None;
     }
 
     pub(in crate::workspace) fn dismiss_overlay(
