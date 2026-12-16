@@ -1,10 +1,19 @@
 use super::super::*;
+use super::toast::{toast_action_button, toast_card, toast_dismiss_button, toast_dot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConnectionBanner {
     message: String,
     reconnect: bool,
     attention: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::workspace) struct RestoreErrorKey {
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub pane_id: String,
+    pub message: String,
 }
 
 fn connection_banner_state(host_switching: bool, ui: Option<&Ui>) -> Option<ConnectionBanner> {
@@ -55,159 +64,221 @@ fn connection_banner_state(host_switching: bool, ui: Option<&Ui>) -> Option<Conn
     None
 }
 
+pub(super) fn restore_error_entries(
+    ui: &Ui,
+    zoom_pane: bool,
+    dismissed: &std::collections::HashSet<RestoreErrorKey>,
+) -> Vec<(RestoreErrorKey, ViewSelection, String)> {
+    let Some(inventory) = ui.inventory.as_ref() else {
+        return Vec::new();
+    };
+    ui.restore_results
+        .iter()
+        .filter_map(|result| {
+            let target = result.location.as_ref()?;
+            let error = result.error.as_ref()?;
+            let shown_in_pane = !(zoom_pane && ui.connected)
+                && ui.selected.as_ref().is_some_and(|view| {
+                    view.workspace_id == target.workspace_id && view.tab_id == target.tab_id
+                });
+            if inventory.live(target) || shown_in_pane {
+                return None;
+            }
+            let key = RestoreErrorKey {
+                workspace_id: target.workspace_id.clone(),
+                tab_id: target.tab_id.clone(),
+                pane_id: target.pane_id.clone(),
+                message: error.message.clone(),
+            };
+            if dismissed.contains(&key) {
+                return None;
+            }
+            let tab = inventory
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.workspace_id == target.workspace_id)?
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == target.tab_id)?;
+            let ordinal = tab
+                .nodes
+                .iter()
+                .filter_map(|node| match &node.body {
+                    Some(Node::PaneId(id)) => Some(id),
+                    _ => None,
+                })
+                .position(|id| id == &target.pane_id)?
+                + 1;
+            Some((
+                key,
+                target.clone(),
+                format!(
+                    "{} · Pane {ordinal}: {}",
+                    corvid_core::layout::clean_title(&tab.label),
+                    corvid_core::layout::clean_title(&error.message)
+                ),
+            ))
+        })
+        .collect()
+}
+
 impl WorkspaceView {
-    pub(super) fn connection_banner(
+    pub(super) fn connection_toast(
         &self,
         ui: Option<&Ui>,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let banner = connection_banner_state(self.host_switch.is_some(), ui)?;
         let theme = cx.global::<Appearance>().palette();
-        let dot_color = if banner.attention {
-            theme.attention
+        let (border_color, dot_color) = if banner.attention {
+            (theme.attention, theme.attention)
         } else {
-            theme.accent
+            (theme.active_border, theme.accent)
         };
         Some(
-            div()
-                .id("connection-banner")
+            toast_card("connection-banner", border_color, theme)
                 .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(ui_px(10.))
-                .px(ui_px(12.))
-                .py(ui_px(6.))
-                .bg(rgb(theme.panel))
-                .border_b_1()
-                .border_color(rgb(theme.border))
+                .flex_col()
+                .gap(ui_px(8.))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(ui_px(8.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .w(ui_px(7.))
-                                .h(ui_px(7.))
-                                .rounded_full()
-                                .flex_none()
-                                .bg(rgb(dot_color)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(rgb(theme.text))
-                                .truncate()
-                                .child(banner.message),
-                        ),
-                )
-                .when(banner.reconnect, |row| {
-                    row.child(button("reconnect-ssh", "Reconnect", true, theme).on_click(
-                        cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
-                    ))
-                }),
-        )
-    }
-
-    pub(super) fn restore_errors(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let inventory = ui.inventory.as_ref()?;
-        let errors: Vec<_> = ui
-            .restore_results
-            .iter()
-            .filter_map(|result| {
-                let target = result.location.as_ref()?;
-                let error = result.error.as_ref()?;
-                let shown_in_pane = !(self.zoom_pane && ui.connected)
-                    && ui.selected.as_ref().is_some_and(|view| {
-                        view.workspace_id == target.workspace_id && view.tab_id == target.tab_id
-                    });
-                if inventory.live(target) || shown_in_pane {
-                    return None;
-                }
-                let tab = inventory
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.workspace_id == target.workspace_id)?
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.tab_id == target.tab_id)?;
-                let ordinal = tab
-                    .nodes
-                    .iter()
-                    .filter_map(|node| match &node.body {
-                        Some(Node::PaneId(id)) => Some(id),
-                        _ => None,
-                    })
-                    .position(|id| id == &target.pane_id)?
-                    + 1;
-                Some((
-                    target.clone(),
-                    format!(
-                        "{} · Pane {ordinal}: {}",
-                        corvid_core::layout::clean_title(&tab.label),
-                        corvid_core::layout::clean_title(&error.message)
-                    ),
-                ))
-            })
-            .collect();
-        if errors.is_empty() {
-            return None;
-        }
-        let theme = cx.global::<Appearance>().palette();
-        Some(
-            div()
-                .id("restore-errors")
-                .flex()
-                .flex_col()
-                .flex_none()
-                .max_h(ui_px(160.))
-                .overflow_y_scroll()
-                .bg(rgb(theme.panel))
-                .p(ui_px(8.))
-                .gap(ui_px(6.))
-                .children(errors.into_iter().map(|(target, message)| {
-                    let retry = target.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_px(8.))
+                        .items_start()
+                        .gap(ui_px(10.))
+                        .child(toast_dot(dot_color))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(ui_px(12.))
-                                .text_color(rgb(theme.muted))
-                                .child(message),
-                        )
-                        .when(!ui.changing, |row| {
-                            row.child(
-                                button(format!("retry-{}", target.pane_id), "Retry", false, theme)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.restore_agents(retry.clone(), true, None, window, cx);
-                                    })),
-                            )
-                            .child(
-                                button(
-                                    format!("shell-{}", target.pane_id),
-                                    "Open shell",
-                                    false,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
-                                        view.select(target.clone(), true, window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                })),
+                                .text_color(rgb(theme.text))
+                                .child(banner.message),
+                        ),
+                )
+                .when(banner.reconnect, |card| {
+                    card.child(div().flex().justify_end().child(
+                        toast_action_button("reconnect-ssh", "Reconnect", true, theme).on_click(
+                            cx.listener(|view, _, window, cx| view.reconnect_ssh(window, cx)),
+                        ),
+                    ))
+                }),
         )
     }
 
-    pub(super) fn legacy_host_banner(
+    pub(super) fn restore_errors_toast(
+        &self,
+        ui: &Ui,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let entries = restore_error_entries(ui, self.zoom_pane, &self.dismissed_restore_errors);
+        if entries.is_empty() {
+            return None;
+        }
+        let dismiss_keys: Vec<_> = entries.iter().map(|(key, _, _)| key.clone()).collect();
+        let theme = cx.global::<Appearance>().palette();
+        Some(
+            toast_card("restore-errors", theme.attention, theme)
+                .flex()
+                .flex_col()
+                .gap(ui_px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(ui_px(10.))
+                        .child(toast_dot(theme.attention))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui_px(12.))
+                                .text_color(rgb(theme.text))
+                                .child("Session restore failed"),
+                        )
+                        .child(
+                            toast_dismiss_button("dismiss-restore-errors", theme).on_click(
+                                cx.listener(move |view, _, _, cx| {
+                                    view.dismissed_restore_errors
+                                        .extend(dismiss_keys.iter().cloned());
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("restore-errors-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(ui_px(160.))
+                        .overflow_y_scroll()
+                        .gap(ui_px(6.))
+                        .children(entries.into_iter().map(|(_, target, message)| {
+                            let retry = target.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(ui_px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(ui_px(12.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(message),
+                                )
+                                .when(!ui.changing, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(ui_px(6.))
+                                            .child(
+                                                toast_action_button(
+                                                    format!("retry-{}", target.pane_id),
+                                                    "Retry",
+                                                    false,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.restore_agents(
+                                                            retry.clone(),
+                                                            true,
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                toast_action_button(
+                                                    format!("shell-{}", target.pane_id),
+                                                    "Open shell",
+                                                    false,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.select(
+                                                            target.clone(),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                    )
+                                })
+                        })),
+                ),
+        )
+    }
+
+    pub(super) fn legacy_host_toast(
         &self,
         ui: &Ui,
         cx: &mut Context<Self>,
@@ -226,63 +297,48 @@ impl WorkspaceView {
         let dismiss_id = terminal_id;
         let theme = cx.global::<Appearance>().palette();
         Some(
-            div()
-                .id("legacy-host-banner")
+            toast_card("legacy-host-banner", theme.active_border, theme)
                 .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(ui_px(10.))
-                .px(ui_px(12.))
-                .py(ui_px(6.))
-                .bg(rgb(theme.panel))
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(rgb(theme.text))
-                        .truncate()
-                        .child(label),
-                )
+                .flex_col()
+                .gap(ui_px(8.))
                 .child(
                     div()
                         .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(ui_px(6.))
-                        .when(ui.can_restart(), |row| {
-                            row.child(
-                                button("restart-legacy-pane", "Restart pane", true, theme)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.confirm_restart_panes(
-                                            "Restart this pane with the updated terminal host?",
-                                            vec![location.clone()],
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
+                        .items_start()
+                        .gap(ui_px(10.))
+                        .child(toast_dot(theme.accent))
                         .child(
                             div()
-                                .id("dismiss-legacy-host-banner")
-                                .px(ui_px(6.))
-                                .rounded_md()
-                                .text_size(ui_px(15.))
-                                .text_color(rgb(theme.muted))
-                                .cursor_pointer()
-                                .hover(move |style| {
-                                    style.bg(rgb(theme.border)).text_color(rgb(theme.text))
-                                })
-                                .child("×")
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui_px(12.))
+                                .text_color(rgb(theme.text))
+                                .child(label),
+                        )
+                        .child(
+                            toast_dismiss_button("dismiss-legacy-host-banner", theme).on_click(
+                                cx.listener(move |view, _, _, cx| {
                                     view.dismissed_legacy_hosts.insert(dismiss_id.clone());
                                     cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .when(ui.can_restart(), |card| {
+                    card.child(
+                        div().flex().justify_end().child(
+                            toast_action_button("restart-legacy-pane", "Restart pane", true, theme)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.confirm_restart_panes(
+                                        "Restart this pane with the updated terminal host?",
+                                        vec![location.clone()],
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
-                ),
+                    )
+                }),
         )
     }
 }
@@ -499,5 +555,111 @@ mod tests {
 
         dismissed.insert("term-old-1".into());
         assert_eq!(active_outdated_terminal(&ui, &dismissed), None);
+    }
+
+    #[test]
+    fn restore_error_entries_respects_live_shown_and_dismissed_state() {
+        let sel1 = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t1".into(),
+            pane_id: "p1".into(),
+        };
+        let sel2 = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t2".into(),
+            pane_id: "p2".into(),
+        };
+        let sel2_live = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t2".into(),
+            pane_id: "p3".into(),
+        };
+        let mut ui = test_ui(true, false, "");
+        ui.selected = Some(sel1.clone());
+        ui.inventory = Some(Arc::new(Inventory {
+            workspaces: vec![corvid_protocol::wire::WorkspaceState {
+                workspace_id: "w1".into(),
+                label: "Work".into(),
+                tabs: vec![
+                    corvid_protocol::wire::TabState {
+                        tab_id: "t1".into(),
+                        label: "First".into(),
+                        nodes: vec![corvid_protocol::wire::LayoutNodeState {
+                            body: Some(Node::PaneId("p1".into())),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    corvid_protocol::wire::TabState {
+                        tab_id: "t2".into(),
+                        label: "Second".into(),
+                        nodes: vec![
+                            corvid_protocol::wire::LayoutNodeState {
+                                body: Some(Node::PaneId("p2".into())),
+                                ..Default::default()
+                            },
+                            corvid_protocol::wire::LayoutNodeState {
+                                body: Some(Node::PaneId("p3".into())),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+            }],
+            terminals: vec![corvid_protocol::wire::TerminalState {
+                terminal_id: "term-3".into(),
+                location: Some(sel2_live.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        ui.restore_results = vec![
+            corvid_protocol::wire::PaneRestoreResult {
+                location: Some(sel1.clone()),
+                error: Some(corvid_protocol::wire::RpcError {
+                    message: "exit 1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            corvid_protocol::wire::PaneRestoreResult {
+                location: Some(sel2.clone()),
+                error: Some(corvid_protocol::wire::RpcError {
+                    message: "exit 2".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            corvid_protocol::wire::PaneRestoreResult {
+                location: Some(sel2_live),
+                error: Some(corvid_protocol::wire::RpcError {
+                    message: "stale".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+
+        let mut dismissed = std::collections::HashSet::new();
+        // When not zoomed, `sel1` is shown in-pane, `sel2_live` is live, so only `sel2` surfaces.
+        let entries = restore_error_entries(&ui, false, &dismissed);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, sel2);
+        assert_eq!(entries[0].2, "Second · Pane 1: exit 2");
+
+        // When zoomed while connected, active pane error also surfaces.
+        let zoomed_entries = restore_error_entries(&ui, true, &dismissed);
+        assert_eq!(zoomed_entries.len(), 2);
+
+        // Dismissing excludes that exact error key...
+        dismissed.insert(entries[0].0.clone());
+        assert!(restore_error_entries(&ui, false, &dismissed).is_empty());
+
+        // ...but a changed error message for the same pane resurfaces it.
+        ui.restore_results[1].error.as_mut().unwrap().message = "exit 3".into();
+        let updated = restore_error_entries(&ui, false, &dismissed);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].2, "Second · Pane 1: exit 3");
     }
 }

@@ -1,4 +1,4 @@
-mod banners;
+pub(in crate::workspace) mod banners;
 pub(super) mod tab_bar;
 pub(super) mod title;
 mod title_bar;
@@ -134,20 +134,6 @@ impl Render for WorkspaceView {
                 window,
                 cx,
             ))
-            .when_some(
-                ui.as_ref().and_then(|ui| self.restore_errors(ui, cx)),
-                |root, errors| root.child(errors),
-            )
-            .when_some(
-                ui.as_ref().and_then(|ui| self.legacy_host_banner(ui, cx)),
-                |root, banner| root.child(banner),
-            )
-            .when_some(
-                (!showing_placeholder)
-                    .then(|| self.connection_banner(ui.as_ref(), cx))
-                    .flatten(),
-                |root, banner| root.child(banner),
-            )
             .child(
                 div()
                     .flex()
@@ -158,10 +144,8 @@ impl Render for WorkspaceView {
                     .child(content),
             )
             .when_some(
-                (!showing_placeholder && !self.switcher_open)
-                    .then(|| self.toast_view(cx))
-                    .flatten(),
-                |root, toast| root.child(toast),
+                self.toast_stack(ui.as_ref(), showing_placeholder, cx),
+                |root, stack| root.child(stack),
             )
             .when(
                 self.switcher_open
