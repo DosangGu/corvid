@@ -8,7 +8,7 @@ use corvid_ai_agents::intelligence::{
     AgentSnapshot, ResolvedPaneResume, ResumableSessionEntry, TOPIC_AGENTS_UPDATED,
 };
 use corvid_ai_agents::sessions::SavedSessionRecord;
-use corvid_ai_agents::{AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID, LAUNCH_AGENT_ACTION};
+use corvid_ai_agents::{AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID};
 use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, PluginPermission, PluginScope,
     PluginSupervisor,
@@ -294,35 +294,58 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
     assert!(resumable_sessions[0].resume.osc_7577);
     drop(sessions_consumer);
 
-    // 2. Verify Ctrl+] a (launch_agent) emits LauncherPresented with builtin providers.
-    ext_handle
-        .invoke_or_queue_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
-        .unwrap();
-    let launcher = loop {
+    // 2. Verify dynamic per-agent launch commands are registered and launch directly.
+    loop {
+        if ext_handle
+            .command_entries()
+            .iter()
+            .any(|cmd| cmd.plugin_id == "corvid.ai-agents")
+        {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for LauncherPresented"
+            "timed out waiting for dynamic ai-agents commands"
         );
-        if let Ok(ExtensionHostEvent::LauncherPresented(launcher)) = ext_events.recv_blocking() {
-            break launcher;
-        }
-    };
-    assert_eq!(launcher.leader_key.as_deref(), Some("a"));
-    let ids: Vec<&str> = launcher.items.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, vec!["claude", "codex", "antigravity"]);
-    let argvs: Vec<&[String]> = launcher
-        .items
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cmds = ext_handle.command_entries();
+    let ids: Vec<&str> = cmds
         .iter()
-        .map(|item| item.argv.as_slice())
+        .filter(|cmd| cmd.plugin_id == "corvid.ai-agents")
+        .map(|cmd| cmd.command_id.as_str())
         .collect();
     assert_eq!(
-        argvs,
-        vec![
-            ["claude".to_owned()].as_slice(),
-            ["codex".to_owned()].as_slice(),
-            ["agy".to_owned()].as_slice(),
-        ]
+        ids,
+        vec!["launch-claude", "launch-codex", "launch-antigravity"]
     );
+
+    for (action_id, expected_label, expected_argv) in [
+        ("launch-claude", "Claude Code", vec!["claude".to_owned()]),
+        ("launch-codex", "Codex", vec!["codex".to_owned()]),
+        ("launch-antigravity", "Antigravity", vec!["agy".to_owned()]),
+    ] {
+        ext_handle
+            .invoke_or_queue_action("corvid.ai-agents", action_id.into())
+            .unwrap();
+        let launch = loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PaneLaunchRequested"
+            );
+            if let Ok(corvid_extension_host::ExtensionHostEvent::PaneLaunchRequested(launch)) =
+                ext_events.recv_blocking()
+            {
+                break launch;
+            }
+        };
+        assert_eq!(launch.label, expected_label);
+        assert_eq!(launch.argv, expected_argv);
+        assert_eq!(
+            launch.target,
+            corvid_extension_host::PluginLaunchTarget::NewTab
+        );
+    }
 
     // 3. Verify live Hub update streams a Deck card snapshot over agents.updated.
     let host_b = Uuid::new_v4();

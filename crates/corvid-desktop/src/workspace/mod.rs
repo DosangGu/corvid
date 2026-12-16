@@ -103,6 +103,7 @@ pub struct WorkspaceView {
     toast_seq: u64,
     last_ui_message: Option<String>,
     extensions: corvid_extension_host::ExtensionRegistry,
+    plugin_commands: Vec<corvid_extension_host::CommandEntryState>,
     switcher_open: bool,
     switcher: switcher::Picker,
     dismissed_legacy_hosts: std::collections::HashSet<String>,
@@ -151,6 +152,7 @@ impl WorkspaceView {
                 .and_then(|saved| Destination::from_saved(saved.target).ok())
         });
         let extensions = windows.current_extensions();
+        let plugin_commands = windows.current_command_entries();
         let setup_focus = cx.focus_handle();
         window.focus(&setup_focus, cx);
         let mut view = Self {
@@ -189,6 +191,7 @@ impl WorkspaceView {
             toast_seq: 0,
             last_ui_message: None,
             extensions,
+            plugin_commands,
             switcher_open: false,
             switcher: switcher::Picker::default(),
             dismissed_legacy_hosts: std::collections::HashSet::new(),

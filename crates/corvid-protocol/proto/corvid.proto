@@ -3,8 +3,8 @@ syntax = "proto3";
 package corvid.protocol.v1;
 
 message Envelope {
-  reserved 20, 21, 22, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145, 204, 205, 208, 242, 243, 246, 247;
-  reserved "focus_agent", "list_agents", "agent_list", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "focus_view_agent", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed", "list_hub_agents", "hub_agent_list", "hub_focus_agent", "open_plugin_surface", "plugin_surface_opened", "upsert_toolbar_item", "remove_toolbar_item";
+  reserved 20, 21, 22, 25, 26, 27, 28, 42, 43, 44, 45, 52, 60, 61, 62, 63, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 116, 117, 118, 119, 120, 121, 124, 131, 135, 136, 137, 139, 140, 144, 145, 204, 205, 208, 242, 243, 246, 247, 259;
+  reserved "focus_agent", "list_agents", "agent_list", "register_client_binding", "client_binding_registered", "unregister_client_binding", "client_binding_unregistered", "claim_workspace_writer", "writer_claimed", "issue_pairing_code", "pairing_code", "focus_applied", "collect_hook", "hook_collected", "register_shell_agent", "shell_agent_registered", "get_presentation_slots", "presentation_slots", "pair_terminal", "unpair_terminal", "focus_slot", "slot_focused", "edit_slot_layout", "slot_layout_edited", "ack_presented_attention", "list_hosts", "host_list", "focus_view_agent", "agent_responded", "read_pane_preview", "focus_desktop_agent", "desktop_agent_focused", "get_presentation_attention", "presentation_attention", "open_agent_deck", "agent_deck_opened", "request_writer_handoff", "stop_agent_monitor", "retire_agent_deck", "agent_deck_retired", "reconnect_agent_monitor", "get_presentation_runs", "presentation_runs", "wait_presentation_change", "presentation_changed", "list_hub_agents", "hub_agent_list", "hub_focus_agent", "open_plugin_surface", "plugin_surface_opened", "upsert_toolbar_item", "remove_toolbar_item", "present_plugin_launcher";
   uint32 protocol_major = 1;
   uint32 protocol_minor = 2;
   optional string request_id = 3;
@@ -111,7 +111,6 @@ message Envelope {
     PublishServiceEvent publish_service_event = 256;
     ServiceEventBatch service_event_batch = 257;
     ServiceProviderChanged service_provider_changed = 258;
-    PresentPluginLauncher present_plugin_launcher = 259;
     RequestSessionRestore request_session_restore = 260;
 
     // Host-mediated workspace file/git and SCM PR queries (tags 261..=266, 273..=274)
@@ -134,6 +133,8 @@ message Envelope {
     ScmPrQueryResponse scm_pr_query_response = 274;
     SendPluginNotification send_plugin_notification = 275;
     DismissPluginNotification dismiss_plugin_notification = 276;
+    RegisterPluginCommands register_plugin_commands = 277;
+    LaunchPluginPane launch_plugin_pane = 278;
   }
 }
 
@@ -1207,21 +1208,29 @@ message ServiceProviderChanged {
   optional string provider_plugin_id = 3;
 }
 
-message PluginLauncherItem {
-  reserved 4;
-  reserved "provider_id";
+message PluginCommandContribution {
   string id = 1;
-  string label = 2;
-  optional string detail = 3;
-  repeated string argv = 5;
+  string title = 2;
+  optional string action_id = 3;
 }
 
-message PresentPluginLauncher {
+message RegisterPluginCommands {
   string plugin_id = 1;
-  string title = 2;
-  optional string subtitle = 3;
-  optional string leader_key = 4;
-  repeated PluginLauncherItem items = 5;
+  repeated PluginCommandContribution commands = 2;
+}
+
+enum PluginLaunchTarget {
+  PLUGIN_LAUNCH_TARGET_UNSPECIFIED = 0;
+  PLUGIN_LAUNCH_TARGET_NEW_TAB = 1;
+  PLUGIN_LAUNCH_TARGET_SPLIT_HORIZONTAL = 2;
+  PLUGIN_LAUNCH_TARGET_SPLIT_VERTICAL = 3;
+}
+
+message LaunchPluginPane {
+  string plugin_id = 1;
+  string label = 2;
+  repeated string argv = 3;
+  PluginLaunchTarget target = 4;
 }
 
 message RequestSessionRestore {

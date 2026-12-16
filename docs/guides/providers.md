@@ -92,11 +92,13 @@ ESC ] 7577 ; pid=<pid>:time=<unix>:argv=<b64_arg0>,<b64_arg1>:cwd=<b64_cwd>:mac=
 
 ## Direct Launchers
 
-`corvid attach -- <program>` and the `corvid.ai-agents` TUI/Desktop launcher
-(`Ctrl+] a`) start the requested binary in a new tab or pane:
+`corvid attach -- <program>` and the per-agent Command Palette commands provided by
+`corvid.ai-agents` (`AI Agents: Launch Claude Code`, `AI Agents: Launch Codex`,
+`AI Agents: Launch Antigravity`, plus any launchable custom providers defined under
+`~/.config/corvid/providers/*.json`) start the requested binary directly in a new tab:
 
 - Resolves the program from the daemon's `PATH`.
-- Opens a new tab/pane running that binary directly — without injecting
+- Opens a new tab running that binary directly — without injecting
   `--settings`, `hooks.json`, shell wrappers, or environment overrides.
 - When the launched process exits, the run retires cleanly while the pane/tab
   lifecycle follows normal terminal rules.

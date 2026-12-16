@@ -1,12 +1,11 @@
 use std::ops::Range;
 
 use super::palette::{
-    direction, leader_entry_for_key, leader_entry_from_text, pane_direction, pane_rects,
+    direction, leader_command_for_key, leader_command_from_text, pane_direction, pane_rects,
 };
-use super::{Command, LeaderEntry, Overlay};
+use super::{Command, Overlay};
 use crate::workspace::*;
 use corvid_core::navigation::{Direction, Rect};
-use corvid_extension_host::{PluginLauncherItemState, PluginPermission};
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{SplitPane, TabStep};
 use gpui::{Bounds, EntityInputHandler, Pixels, Point, UTF16Selection};
@@ -144,25 +143,8 @@ impl WorkspaceView {
                 {
                     self.select(target, false, window, cx);
                 }
-            } else if let Some(entry) = leader_entry_for_key(key, &self.extensions) {
-                match entry {
-                    LeaderEntry::Core(command) => {
-                        self.run_command(Command::Workspace(command), window, cx);
-                    }
-                    LeaderEntry::Plugin {
-                        plugin_id,
-                        action_id,
-                        ..
-                    } => {
-                        self.invoke_plugin_action(
-                            &plugin_id,
-                            &action_id,
-                            corvid_extension_host::ActionOrigin::Command,
-                            window,
-                            cx,
-                        );
-                    }
-                }
+            } else if let Some(command) = leader_command_for_key(key) {
+                self.run_command(Command::Workspace(command), window, cx);
             }
             cx.notify();
             return;
@@ -170,31 +152,13 @@ impl WorkspaceView {
         let Some(overlay) = self.navigation.take() else {
             return;
         };
-        if key.modifiers.modified()
-            && matches!(
-                overlay,
-                Overlay::Tabs { .. } | Overlay::Panes(_) | Overlay::PluginLauncher { .. }
-            )
-        {
+        if key.modifiers.modified() && matches!(overlay, Overlay::Tabs { .. } | Overlay::Panes(_)) {
             self.navigation = Some(overlay);
             return;
         }
         match overlay {
             Overlay::Commands { .. } => {
                 self.navigation = Some(overlay);
-                return;
-            }
-            Overlay::PluginLauncher {
-                plugin_id,
-                title,
-                subtitle,
-                leader_key,
-                items,
-                index,
-            } => {
-                self.plugin_launcher_mode_key(
-                    name, plugin_id, title, subtitle, leader_key, items, index, window, cx,
-                );
                 return;
             }
             Overlay::Tabs {
@@ -221,25 +185,8 @@ impl WorkspaceView {
             return;
         }
         self.set_leader(false, cx);
-        if let Some(entry) = leader_entry_from_text(text, &self.extensions) {
-            match entry {
-                LeaderEntry::Core(command) => {
-                    self.run_command(Command::Workspace(command), window, cx);
-                }
-                LeaderEntry::Plugin {
-                    plugin_id,
-                    action_id,
-                    ..
-                } => {
-                    self.invoke_plugin_action(
-                        &plugin_id,
-                        &action_id,
-                        corvid_extension_host::ActionOrigin::Command,
-                        window,
-                        cx,
-                    );
-                }
-            }
+        if let Some(command) = leader_command_from_text(text) {
+            self.run_command(Command::Workspace(command), window, cx);
         }
         cx.notify();
     }
@@ -274,129 +221,10 @@ impl WorkspaceView {
                 shortcuts::cancel_ime_composition(window, cx);
                 self.pane_mode_key(shortcuts::ime_key(text), target, window, cx);
             }
-            Overlay::PluginLauncher {
-                plugin_id,
-                title,
-                subtitle,
-                leader_key,
-                items,
-                index,
-            } => {
-                shortcuts::cancel_ime_composition(window, cx);
-                self.plugin_launcher_mode_key(
-                    shortcuts::ime_key(text),
-                    plugin_id,
-                    title,
-                    subtitle,
-                    leader_key,
-                    items,
-                    index,
-                    window,
-                    cx,
-                );
-            }
             Overlay::Commands { .. } => {
                 self.navigation = Some(overlay);
             }
         }
-    }
-
-    pub(in crate::workspace) fn launch_plugin_item(
-        &mut self,
-        plugin_id: &str,
-        item: &PluginLauncherItemState,
-        target: Target,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self
-            .extensions
-            .has_permission(plugin_id, PluginPermission::ActionLaunchPane)
-        {
-            self.set_error(
-                format!("Plugin '{plugin_id}' lacks action.launch_pane permission."),
-                cx,
-            );
-            return;
-        }
-        let valid_launch =
-            !item.argv.is_empty() && corvid_protocol::valid_launcher_argv(&item.argv);
-        if !valid_launch {
-            self.set_error(
-                format!("Plugin '{plugin_id}' provided an invalid launch command."),
-                cx,
-            );
-            return;
-        }
-        self.clear_error();
-        self.dismiss_overlay(window, cx);
-        self.create_with_launch(target, item.argv.clone());
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn plugin_launcher_mode_key(
-        &mut self,
-        name: &str,
-        plugin_id: String,
-        title: String,
-        subtitle: Option<String>,
-        leader_key: Option<String>,
-        items: Vec<PluginLauncherItemState>,
-        mut index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let count = items.len();
-        if count == 0 {
-            cx.notify();
-            return;
-        }
-        index = index.min(count - 1);
-        let selected = items[index].clone();
-        match name {
-            "up" | "k" => index = index.saturating_sub(1),
-            "down" | "j" => index = (index + 1).min(count - 1),
-            "enter" => {
-                self.launch_plugin_item(
-                    &plugin_id,
-                    &selected,
-                    Target::TabLabel(String::new()),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            "r" => {
-                self.launch_plugin_item(
-                    &plugin_id,
-                    &selected,
-                    Target::SplitAxis(SplitAxis::Horizontal as i32),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            "d" => {
-                self.launch_plugin_item(
-                    &plugin_id,
-                    &selected,
-                    Target::SplitAxis(SplitAxis::Vertical as i32),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            _ => {}
-        }
-        self.navigation = Some(Overlay::PluginLauncher {
-            plugin_id,
-            title,
-            subtitle,
-            leader_key,
-            items,
-            index,
-        });
-        cx.notify();
     }
 
     pub(in crate::workspace) fn focus_pane_target(
@@ -742,7 +570,7 @@ impl EntityInputHandler for WorkspaceView {
         self.leader
             || matches!(
                 self.navigation,
-                Some(Overlay::Tabs { .. } | Overlay::Panes(_) | Overlay::PluginLauncher { .. })
+                Some(Overlay::Tabs { .. } | Overlay::Panes(_))
             )
     }
 }

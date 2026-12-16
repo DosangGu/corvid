@@ -307,6 +307,13 @@ impl DesktopWindows {
         ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref())
     }
 
+    pub fn current_command_entries(&self) -> Vec<corvid_extension_host::CommandEntryState> {
+        if let Some(services) = self.0.plugins.borrow().as_ref() {
+            return services.extension_handle.command_entries();
+        }
+        self.current_extensions().command_entries().to_vec()
+    }
+
     pub fn invoke_external_plugin_action(
         &self,
         window_id: WindowId,
@@ -393,6 +400,7 @@ impl DesktopWindows {
                 .await;
             cx.update(|cx| {
                 let live = windows.current_extensions();
+                let commands = windows.current_command_entries();
                 let handles: Vec<_> = windows
                     .0
                     .entries
@@ -402,8 +410,9 @@ impl DesktopWindows {
                     .collect();
                 for handle in handles {
                     let registry = live.clone();
+                    let commands = commands.clone();
                     let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_registry_reload(registry, cx);
+                        view.apply_plugin_registry_reload(registry, commands, cx);
                     });
                 }
                 Ok(live)
@@ -422,7 +431,23 @@ impl DesktopWindows {
             } => {
                 self.route_plugin_focus(host_id, remote_epoch, terminal_id, peer_pid, cx);
             }
-            ExtensionHostEvent::LauncherPresented(launcher) => {
+            ExtensionHostEvent::CommandsUpdated { .. } => {
+                let commands = self.current_command_entries();
+                let handles: Vec<_> = self
+                    .0
+                    .entries
+                    .borrow()
+                    .values()
+                    .map(|entry| entry.handle)
+                    .collect();
+                for handle in handles {
+                    let commands = commands.clone();
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.apply_plugin_commands_update(commands, cx);
+                    });
+                }
+            }
+            ExtensionHostEvent::PaneLaunchRequested(req) => {
                 let target_id = self.0.last_action_window.get();
                 let handles: Vec<_> = self
                     .0
@@ -436,7 +461,7 @@ impl DesktopWindows {
                     .or_else(|| handles.into_iter().next());
                 if let Some(handle) = target {
                     let _ = handle.update(cx, |view, window, cx| {
-                        view.open_plugin_launcher(launcher, window, cx);
+                        view.launch_plugin_pane(req, window, cx);
                     });
                 }
             }

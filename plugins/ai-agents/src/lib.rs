@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use corvid_plugin_sdk::{
-    HostClient, HostEvent, HostEventReceiver, HubTopic, LauncherPresentation, PluginPermission,
-    ServiceCall,
+    HostClient, HostEvent, HostEventReceiver, HubTopic, PaneLaunchRequest, PaneLaunchTarget,
+    PluginPermission, ServiceCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +42,6 @@ struct PaneTargetRequest {
 pub const AI_AGENTS_PLUGIN_ID: &str = "corvid.ai-agents";
 pub const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
 pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
-pub const LAUNCH_AGENT_ACTION: &str = "launch_agent";
 
 pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadHosts,
@@ -73,6 +72,8 @@ pub fn run_with_client(
     }
 
     client.register_services(&[AI_AGENTS_SERVICE_ID, AI_SESSIONS_SERVICE_ID])?;
+    let startup_catalog = load_catalog(providers_dir.as_deref());
+    client.register_commands(&startup_catalog.launch_commands())?;
     let mut initial = None;
     for attempt in 0..3 {
         match client.subscribe_hub_events(
@@ -102,14 +103,17 @@ pub fn run_with_client(
     while let Some(event) = events.next() {
         match event {
             HostEvent::ActionInvoked { action_id } => {
-                if action_id == LAUNCH_AGENT_ACTION {
+                if let Some(raw_id) = action_id.strip_prefix(providers::LAUNCH_COMMAND_PREFIX)
+                    && let Some(provider_id) = ProviderId::parse(raw_id)
+                {
                     let catalog = load_catalog(providers_dir.as_deref());
-                    client.present_launcher(LauncherPresentation {
-                        title: "Launch agent".to_owned(),
-                        subtitle: None,
-                        leader_key: Some("a".to_owned()),
-                        items: catalog.launcher_items(),
-                    })?;
+                    if let Some(spec) = catalog.resolve_launch_spec(&provider_id) {
+                        client.launch_pane(PaneLaunchRequest {
+                            label: spec.display_name,
+                            argv: spec.argv,
+                            target: PaneLaunchTarget::NewTab,
+                        })?;
+                    }
                 }
             }
             HostEvent::ServiceCall(call) => {
@@ -432,12 +436,13 @@ fn handle_service_call(
 mod tests {
     use super::*;
     use corvid_extension_host::{
-        ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
+        ExtensionHostEvent, ExtensionRegistry, ExtensionServer, PluginLaunchTarget,
+        discover_in_dirs,
     };
     use uuid::Uuid;
 
     #[test]
-    fn ai_agents_presents_launcher_with_custom_provider_and_serves_catalog_rpc() {
+    fn ai_agents_registers_per_agent_commands_launches_directly_and_serves_catalog_rpc() {
         let dir = tempfile::tempdir().unwrap();
         let plugins_dir = dir.path().join("plugins");
         let pdir = plugins_dir.join("ai-agents");
@@ -503,45 +508,69 @@ mod tests {
             run_with_client(client, events, Some(providers_dir_clone)).unwrap();
         });
 
-        // Wait until PluginConnected is observed.
-        loop {
-            if matches!(
-                server_events.recv_blocking().unwrap(),
-                ExtensionHostEvent::PluginConnected { ref plugin_id, .. } if plugin_id == "corvid.ai-agents"
-            ) {
-                break;
+        // Wait until PluginConnected and dynamic CommandsUpdated are observed.
+        let mut connected = false;
+        let mut commands_updated = false;
+        while !(connected && commands_updated) {
+            match server_events.recv_blocking().unwrap() {
+                ExtensionHostEvent::PluginConnected { ref plugin_id, .. }
+                    if plugin_id == "corvid.ai-agents" =>
+                {
+                    connected = true;
+                }
+                ExtensionHostEvent::CommandsUpdated { ref plugin_id }
+                    if plugin_id == "corvid.ai-agents" =>
+                {
+                    commands_updated = true;
+                }
+                _ => {}
             }
         }
 
-        // Trigger launch_agent action and verify LauncherPresented contains builtin + custom provider.
-        handle
-            .invoke_or_queue_action("corvid.ai-agents", LAUNCH_AGENT_ACTION.into())
-            .unwrap();
-        let launcher = loop {
-            if let ExtensionHostEvent::LauncherPresented(launcher) =
-                server_events.recv_blocking().unwrap()
-            {
-                break launcher;
-            }
-        };
-        assert_eq!(launcher.title, "Launch agent");
-        assert_eq!(launcher.leader_key.as_deref(), Some("a"));
-        let ids: Vec<&str> = launcher.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "codex", "antigravity", "aider"]);
-        let argvs: Vec<&[String]> = launcher
-            .items
-            .iter()
-            .map(|item| item.argv.as_slice())
-            .collect();
+        let cmds = handle.command_entries();
+        let cmd_ids: Vec<&str> = cmds.iter().map(|c| c.command_id.as_str()).collect();
         assert_eq!(
-            argvs,
+            cmd_ids,
             vec![
-                ["claude".to_owned()].as_slice(),
-                ["codex".to_owned()].as_slice(),
-                ["agy".to_owned()].as_slice(),
-                ["aider".to_owned()].as_slice(),
+                "launch-claude",
+                "launch-codex",
+                "launch-antigravity",
+                "launch-aider"
             ]
         );
+        let titles: Vec<&str> = cmds.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Launch Claude Code",
+                "Launch Codex",
+                "Launch Antigravity",
+                "Launch Aider"
+            ]
+        );
+
+        // Trigger launch-claude, launch-antigravity, and launch-aider and verify PaneLaunchRequested.
+        for (action_id, expected_label, expected_argv) in [
+            ("launch-claude", "Claude Code", vec!["claude".to_owned()]),
+            ("launch-codex", "Codex", vec!["codex".to_owned()]),
+            ("launch-antigravity", "Antigravity", vec!["agy".to_owned()]),
+            ("launch-aider", "Aider", vec!["aider".to_owned()]),
+        ] {
+            handle
+                .invoke_or_queue_action("corvid.ai-agents", action_id.into())
+                .unwrap();
+            let launch = loop {
+                if let ExtensionHostEvent::PaneLaunchRequested(launch) =
+                    server_events.recv_blocking().unwrap()
+                {
+                    break launch;
+                }
+            };
+            assert_eq!(launch.plugin_id, "corvid.ai-agents");
+            assert_eq!(launch.label, expected_label);
+            assert_eq!(launch.argv, expected_argv);
+            assert_eq!(launch.target, PluginLaunchTarget::NewTab);
+        }
 
         // Consumer calls list_launchable_providers over Service Bus.
         let (consumer, _cons_events) = HostClient::connect(

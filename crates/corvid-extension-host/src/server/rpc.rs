@@ -12,25 +12,27 @@ use corvid_hub::{
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubActionResult, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList, HubTopic,
-    PluginStorageResult, Pong, ServiceCallRequest, ServiceEventBatch, ServiceEventItem,
-    ServiceProviderChanged, ServiceRegistered, SessionRestoreMode,
+    PluginLaunchTarget as WirePluginLaunchTarget, PluginStorageResult, Pong, ServiceCallRequest,
+    ServiceEventBatch, ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
+    SessionRestoreMode,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameWriter, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB,
-    MAX_SERVICES_PER_PLUGIN, ProtocolFault, Session, valid_plugin_launcher, valid_service_id,
-    valid_service_method, valid_service_topic,
+    MAX_SERVICES_PER_PLUGIN, ProtocolFault, Session, valid_launch_plugin_pane,
+    valid_register_plugin_commands, valid_service_id, valid_service_method, valid_service_topic,
 };
 use uuid::Uuid;
 
+use crate::host::CommandEntryState;
 use crate::permissions::PluginPermission;
 use crate::server::http_proxy::execute_http_proxy;
 
 use super::{
     ExtensionHostEvent, ExtensionHostMediator, ExtensionServerHandle,
     MAX_PENDING_SERVICE_CALLS_PER_PEER, MAX_SUBSCRIBERS_PER_SERVICE, OutboundCommand,
-    PendingServiceCall, PluginLauncherItemState, PluginLauncherState,
-    PluginNotificationDismissRequest, PluginNotificationFocus, PluginNotificationRequest,
-    ReplyCommand, ServiceSubscription, SessionRestoreRequest,
+    PendingServiceCall, PluginLaunchTarget, PluginNotificationDismissRequest,
+    PluginNotificationFocus, PluginNotificationRequest, PluginPaneLaunchState, ReplyCommand,
+    ServiceSubscription, SessionRestoreRequest,
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -817,7 +819,71 @@ pub(super) async fn handle_rpc(
             }
             Some(Body::Pong(Pong {}))
         }
-        Body::PresentPluginLauncher(launcher) => {
+        Body::RegisterPluginCommands(req) => {
+            if !granted.contains(&PluginPermission::UiCommands) {
+                return Some(Body::Error(
+                    ProtocolFault::new(
+                        "PermissionDenied",
+                        "session was not granted ui.commands permission",
+                    )
+                    .into_wire(),
+                ));
+            }
+            if req.plugin_id != plugin_id || !valid_register_plugin_commands(&req) {
+                return Some(Body::Error(
+                    ProtocolFault::new("InvalidArgument", "invalid plugin commands payload")
+                        .into_wire(),
+                ));
+            }
+            let mut inner = handle.inner.lock().unwrap();
+            if !inner
+                .registry
+                .has_permission(plugin_id, PluginPermission::UiCommands)
+            {
+                return Some(Body::Error(
+                    ProtocolFault::new("PermissionDenied", "plugin lacks ui.commands permission")
+                        .into_wire(),
+                ));
+            }
+            let is_current_peer = inner
+                .peers
+                .get(plugin_id)
+                .is_some_and(|peer| peer.generation == generation);
+            if !is_current_peer {
+                return Some(Body::Error(
+                    ProtocolFault::new("Unauthorized", "plugin session is no longer active")
+                        .into_wire(),
+                ));
+            }
+            let plugin_name = inner
+                .registry
+                .plugins()
+                .iter()
+                .find(|p| p.manifest.id == plugin_id)
+                .map(|p| p.manifest.name.clone())
+                .unwrap_or_else(|| plugin_id.to_owned());
+            let entries: Vec<CommandEntryState> = req
+                .commands
+                .into_iter()
+                .map(|cmd| CommandEntryState {
+                    plugin_id: plugin_id.to_owned(),
+                    plugin_name: plugin_name.clone(),
+                    action_id: cmd.action_id.unwrap_or_else(|| cmd.id.clone()),
+                    command_id: cmd.id,
+                    title: cmd.title,
+                })
+                .collect();
+            inner
+                .dynamic_commands
+                .insert(plugin_id.to_owned(), (generation, entries));
+            let _ = inner
+                .events_tx
+                .try_send(ExtensionHostEvent::CommandsUpdated {
+                    plugin_id: plugin_id.to_owned(),
+                });
+            Some(Body::Pong(Pong {}))
+        }
+        Body::LaunchPluginPane(req) => {
             if !granted.contains(&PluginPermission::ActionLaunchPane) {
                 return Some(Body::Error(
                     ProtocolFault::new(
@@ -827,9 +893,9 @@ pub(super) async fn handle_rpc(
                     .into_wire(),
                 ));
             }
-            if launcher.plugin_id != plugin_id || !valid_plugin_launcher(&launcher) {
+            if req.plugin_id != plugin_id || !valid_launch_plugin_pane(&req) {
                 return Some(Body::Error(
-                    ProtocolFault::new("InvalidArgument", "invalid plugin launcher payload")
+                    ProtocolFault::new("InvalidArgument", "invalid plugin pane launch payload")
                         .into_wire(),
                 ));
             }
@@ -846,25 +912,21 @@ pub(super) async fn handle_rpc(
                     .into_wire(),
                 ));
             }
-            let state = PluginLauncherState {
-                plugin_id: launcher.plugin_id,
-                title: launcher.title,
-                subtitle: launcher.subtitle,
-                leader_key: launcher.leader_key,
-                items: launcher
-                    .items
-                    .into_iter()
-                    .map(|item| PluginLauncherItemState {
-                        id: item.id,
-                        label: item.label,
-                        detail: item.detail,
-                        argv: item.argv,
-                    })
-                    .collect(),
+            let target = match WirePluginLaunchTarget::try_from(req.target) {
+                Ok(WirePluginLaunchTarget::SplitHorizontal) => PluginLaunchTarget::SplitHorizontal,
+                Ok(WirePluginLaunchTarget::SplitVertical) => PluginLaunchTarget::SplitVertical,
+                Ok(WirePluginLaunchTarget::NewTab | WirePluginLaunchTarget::Unspecified)
+                | Err(_) => PluginLaunchTarget::NewTab,
+            };
+            let state = PluginPaneLaunchState {
+                plugin_id: req.plugin_id,
+                label: req.label,
+                argv: req.argv,
+                target,
             };
             let _ = inner
                 .events_tx
-                .try_send(ExtensionHostEvent::LauncherPresented(state));
+                .try_send(ExtensionHostEvent::PaneLaunchRequested(state));
             Some(Body::Pong(Pong {}))
         }
         Body::RequestSessionRestore(req) => {

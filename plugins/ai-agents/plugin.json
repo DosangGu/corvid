@@ -30,15 +30,5 @@
     "service.provide",
     "action.launch_pane",
     "ui.commands"
-  ],
-  "contributions": {
-    "commands": [
-      {
-        "id": "launch-agent",
-        "title": "Launch agent",
-        "action": "launch_agent",
-        "leader_key": "a"
-      }
-    ]
-  }
+  ]
 }

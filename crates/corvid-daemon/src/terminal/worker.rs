@@ -829,42 +829,59 @@ impl Worker {
                         let display = display.expect("workspace navigation has a layout");
                         lease.overlay = Some(Overlay::open(kind, &display.layout, lease.location));
                     }
-                    Some(KeyCommand::InvokeLeaderPlugin {
-                        plugin_id,
-                        action_id,
-                    }) => {
-                        match self.scope.invoke_launcher(&plugin_id, &action_id) {
-                            Ok(launcher) if !launcher.items.is_empty() => {
-                                lease.overlay = Some(Overlay::Launcher {
-                                    title: launcher.title,
-                                    index: 0,
-                                    items: launcher.items,
-                                });
-                            }
-                            Ok(_) => lease.set_notice("Plugin launcher returned no items."),
-                            Err(message) => lease.set_notice(message),
-                        }
-                        lease.navigation_dirty = true;
-                    }
                     Some(KeyCommand::InvokePlugin {
                         plugin_id,
                         action_id,
                         title,
-                    }) => {
-                        match self.scope.invoke_plugin_command(&plugin_id, &action_id) {
-                            Ok(Some(launcher)) if !launcher.items.is_empty() => {
-                                lease.overlay = Some(Overlay::Launcher {
-                                    title: launcher.title,
-                                    index: 0,
-                                    items: launcher.items,
-                                });
+                    }) => match self.scope.invoke_plugin_command(&plugin_id, &action_id) {
+                        Ok(Some(req)) => {
+                            if !corvid_protocol::valid_launcher_argv(&req.argv) {
+                                lease.set_notice(format!(
+                                    "Plugin '{plugin_id}' provided an invalid launch command."
+                                ));
+                            } else {
+                                let axis = match req.target {
+                                    corvid_extension_host::PluginLaunchTarget::SplitHorizontal
+                                        if lease.keymap.panes =>
+                                    {
+                                        Some(corvid_core::layout::Axis::Horizontal)
+                                    }
+                                    corvid_extension_host::PluginLaunchTarget::SplitVertical
+                                        if lease.keymap.panes =>
+                                    {
+                                        Some(corvid_core::layout::Axis::Vertical)
+                                    }
+                                    _ => None,
+                                };
+                                let cmd = super::ui::keys::TabCommand::Launch {
+                                    launch: Launch {
+                                        argv: req
+                                            .argv
+                                            .into_iter()
+                                            .map(std::ffi::OsString::from)
+                                            .collect(),
+                                        display_label: Some(req.label),
+                                        use_shell_env: true,
+                                        ..Default::default()
+                                    },
+                                    axis,
+                                };
+                                lease.switch_pending = true;
+                                lease.navigation_dirty = true;
+                                if lease.events.try_send(Event::Tab(cmd)).is_err() {
+                                    self.revoke();
+                                }
                             }
-                            Ok(Some(_)) => lease.set_notice("Plugin launcher returned no items."),
-                            Ok(None) => lease.set_notice(format!("Ran {title}")),
-                            Err(message) => lease.set_notice(message),
                         }
-                        lease.navigation_dirty = true;
-                    }
+                        Ok(None) => {
+                            lease.set_notice(format!("Ran {title}"));
+                            lease.navigation_dirty = true;
+                        }
+                        Err(message) => {
+                            lease.set_notice(message);
+                            lease.navigation_dirty = true;
+                        }
+                    },
                     Some(KeyCommand::PreviousCommand) => {
                         let rows = lease.history_rows();
                         match terminal.session.history(false) {

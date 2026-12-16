@@ -443,20 +443,26 @@ pub struct ServiceEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LauncherItem {
+pub struct PluginCommand {
     pub id: String,
-    pub label: String,
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub argv: Vec<String>,
+    pub title: String,
+    pub action_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneLaunchTarget {
+    #[default]
+    NewTab,
+    SplitHorizontal,
+    SplitVertical,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LauncherPresentation {
-    pub title: String,
-    pub subtitle: Option<String>,
-    pub leader_key: Option<String>,
-    pub items: Vec<LauncherItem>,
+pub struct PaneLaunchRequest {
+    pub label: String,
+    pub argv: Vec<String>,
+    pub target: PaneLaunchTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

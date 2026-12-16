@@ -6,10 +6,8 @@ use std::sync::Arc;
 use corvid_core::Viewport;
 use corvid_core::layout::{Axis, CloseTarget, Layout, Location, Node, TabPlacement};
 use corvid_core::navigation::{
-    Direction, RankedCommand, Rect, WorkspaceCommand, launcher_hint, pane_mode_hint, rank_commands,
-    tab_mode_hint,
+    Direction, RankedCommand, Rect, WorkspaceCommand, pane_mode_hint, rank_commands, tab_mode_hint,
 };
-use corvid_extension_host::PluginLauncherItemState;
 use corvid_protocol::wire::WheelEncoding;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -36,11 +34,6 @@ pub(in crate::terminal) enum Overlay {
     },
     Tabs(Uuid),
     Panes(Uuid),
-    Launcher {
-        title: String,
-        index: usize,
-        items: Vec<PluginLauncherItemState>,
-    },
     ConfirmWorkspace(Uuid),
 }
 
@@ -107,11 +100,6 @@ impl Overlay {
                 tab_keys(shortcut_keys(bytes), layout, location, keymap, tab, reorder)
             }
             Self::Panes(pane) => pane_keys(shortcut_keys(bytes), layout, location, keymap, pane),
-            Self::Launcher {
-                title,
-                index,
-                items,
-            } => launcher_keys(bytes, keymap, title, index, items),
             Self::ConfirmWorkspace(workspace) if matches!(bytes, b"\r" | b"\n") => {
                 record_recent("core:end-workspace");
                 unfocused(KeyCommand::End(CloseTarget::Workspace(workspace)))
@@ -386,30 +374,6 @@ impl Overlay {
                     .map_or_else(|| "Panes".into(), |index| format!("Pane {}", index + 1));
                 lines.push(format!("{label} · {}", pane_mode_hint(keymap.close)));
             }
-            Self::Launcher {
-                title,
-                index,
-                items,
-            } => {
-                lines.push(format!("{title} · {}", launcher_hint(keymap.panes)));
-                if items.is_empty() {
-                    lines.push("  (No launchable items provided)".into());
-                } else {
-                    lines.extend(items.iter().enumerate().map(|(row, item)| {
-                        let preview = item
-                            .detail
-                            .clone()
-                            .or_else(|| (!item.argv.is_empty()).then(|| item.argv.join(" ")));
-                        let prefix = if row == *index { '>' } else { ' ' };
-                        match preview {
-                            Some(cmd) if cmd != item.label => {
-                                format!("{prefix} {} ({cmd})", item.label)
-                            }
-                            _ => format!("{prefix} {}", item.label),
-                        }
-                    }));
-                }
-            }
             Self::ConfirmWorkspace(_) => {
                 lines.push("End the current workspace and its terminals?".into());
                 lines.push("Enter End terminals · Esc Cancel".into());
@@ -417,65 +381,6 @@ impl Overlay {
         }
         paint_lines(outer, &lines)
     }
-}
-
-fn launcher_keys(
-    bytes: &[u8],
-    keymap: Keymap,
-    title: String,
-    mut index: usize,
-    items: Vec<PluginLauncherItemState>,
-) -> (Option<Overlay>, Option<KeyCommand>) {
-    let count = items.len();
-    if count == 0 {
-        return (None, None);
-    }
-    index = index.min(count - 1);
-    let selected = &items[index];
-    let make_command = |axis| {
-        if !corvid_protocol::valid_launcher_argv(&selected.argv) {
-            return None;
-        }
-        Some(KeyCommand::Tab(TabCommand::Launch {
-            launch: crate::terminal::Launch {
-                argv: selected.argv.iter().map(std::ffi::OsString::from).collect(),
-                display_label: Some(selected.label.clone()),
-                use_shell_env: true,
-                ..Default::default()
-            },
-            axis,
-        }))
-    };
-    if matches!(bytes, b"\r" | b"\n") {
-        return (None, make_command(None));
-    }
-    match bytes {
-        b"\x1b[A" | b"\x1bOA" => index = index.saturating_sub(1),
-        b"\x1b[B" | b"\x1bOB" => index = (index + 1).min(count - 1),
-        _ => {
-            for key in shortcut_keys(bytes) {
-                match key {
-                    b'k' => index = index.saturating_sub(1),
-                    b'j' => index = (index + 1).min(count - 1),
-                    b'r' if keymap.panes => {
-                        return (None, make_command(Some(Axis::Horizontal)));
-                    }
-                    b'd' if keymap.panes => {
-                        return (None, make_command(Some(Axis::Vertical)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    (
-        Some(Overlay::Launcher {
-            title,
-            index,
-            items,
-        }),
-        None,
-    )
 }
 
 fn pane_keys(
@@ -715,7 +620,7 @@ fn palette_commands(keymap: Keymap, plugin_commands: &[PluginCommand]) -> Vec<Pa
                 id: format!("plugin:{}:{}", cmd.plugin_id, cmd.action_id),
                 category: cmd.plugin_name.clone(),
                 label: cmd.title.clone(),
-                shortcut: cmd.leader_key,
+                shortcut: None,
                 choice: Choice::Plugin(index),
             });
         }
@@ -1130,48 +1035,15 @@ mod tests {
     }
 
     #[test]
-    fn keymap_dispatches_plugin_leader_for_ascii_and_dubeolsik_with_core_precedence() {
+    fn keymap_ignores_removed_plugin_and_tab_shortcuts_in_workspace_ui() {
         let keymap = workspace_keymap();
-        let plugin_commands = vec![crate::plugins::LeaderCommand {
-            plugin_id: "corvid.ai-agents".into(),
-            action_id: "launch_agent".into(),
-            title: "Launch agent".into(),
-            leader_key: 'a',
-        }];
-        let conflicting = vec![
-            crate::plugins::LeaderCommand {
-                plugin_id: "corvid.ai-agents".into(),
-                action_id: "launch_agent".into(),
-                title: "Launch agent".into(),
-                leader_key: 'a',
-            },
-            crate::plugins::LeaderCommand {
-                plugin_id: "corvid.conflict".into(),
-                action_id: "conflict".into(),
-                title: "Should not override core d".into(),
-                leader_key: 'd',
-            },
-        ];
-        let _ = &plugin_commands;
-        assert!(matches!(
-            keymap.command_with_plugins(b"a", &conflicting),
-            Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, ref action_id })
-                if plugin_id == "corvid.ai-agents" && action_id == "launch_agent"
-        ));
-        assert!(matches!(
-            keymap.command_with_plugins("ㅁ".as_bytes(), &conflicting),
-            Some(KeyCommand::InvokeLeaderPlugin { ref plugin_id, .. })
-                if plugin_id == "corvid.ai-agents"
-        ));
-        assert!(matches!(
-            keymap.command_with_plugins(b"d", &conflicting),
-            Some(KeyCommand::Detach)
-        ));
-        assert!(keymap.command_with_plugins(b"a", &[]).is_none());
+        assert!(matches!(keymap.command(b"d"), Some(KeyCommand::Detach)));
+        assert!(keymap.command(b"a").is_none());
+        assert!(keymap.command("ㅁ".as_bytes()).is_none());
         // Removed tab-level leader shortcuts no longer dispatch directly in workspace_ui mode.
-        assert!(keymap.command_with_plugins(b".", &[]).is_none());
-        assert!(keymap.command_with_plugins(b"[", &[]).is_none());
-        assert!(keymap.command_with_plugins(b"]", &[]).is_none());
+        assert!(keymap.command(b".").is_none());
+        assert!(keymap.command(b"[").is_none());
+        assert!(keymap.command(b"]").is_none());
     }
 
     #[test]
@@ -1204,7 +1076,6 @@ mod tests {
             plugin_name: "Helper".into(),
             action_id: "refresh".into(),
             title: "Refresh status".into(),
-            leader_key: None,
             can_launch: false,
         }];
         let mut recorded = Vec::new();
@@ -1255,7 +1126,6 @@ mod tests {
             plugin_name: "Agent Deck".into(),
             action_id: "open_surface".into(),
             title: "Agents".into(),
-            leader_key: None,
             can_launch: false,
         }];
 
@@ -1411,99 +1281,6 @@ mod tests {
         assert!(closed.is_none());
         assert!(matches!(cmd, Some(KeyCommand::End(_))));
         assert_eq!(recorded, vec!["core:end-workspace"]);
-    }
-
-    #[test]
-    fn plugin_launcher_overlay_navigates_and_launches() {
-        let (layout, location) = test_layout();
-        let keymap = workspace_keymap();
-        let reorder = |_, _| None;
-        let items = vec![
-            PluginLauncherItemState {
-                id: "claude".into(),
-                label: "Claude Code".into(),
-                detail: Some("claude".into()),
-                argv: vec!["claude".into()],
-            },
-            PluginLauncherItemState {
-                id: "aider".into(),
-                label: "Aider".into(),
-                detail: Some("aider --yes".into()),
-                argv: vec!["aider".into(), "--yes".into()],
-            },
-        ];
-
-        let make_overlay = || Overlay::Launcher {
-            title: "Launch agent".into(),
-            index: 0,
-            items: items.clone(),
-        };
-
-        let (next, cmd) = make_overlay().key(
-            b"\x1b[B",
-            &layout,
-            location,
-            keymap,
-            &[],
-            &[],
-            |_| {},
-            reorder,
-        );
-        assert!(cmd.is_none());
-        let overlay = next.expect("overlay remains open");
-
-        let (next, cmd) = overlay.key(b"\r", &layout, location, keymap, &[], &[], |_| {}, reorder);
-        assert!(next.is_none());
-        assert!(matches!(
-            cmd,
-            Some(KeyCommand::Tab(TabCommand::Launch { ref launch, axis: None }))
-                if launch.argv == vec![std::ffi::OsString::from("aider"), "--yes".into()]
-                    && launch.use_shell_env
-        ));
-
-        let (next, cmd) =
-            make_overlay().key(b"r", &layout, location, keymap, &[], &[], |_| {}, reorder);
-        assert!(next.is_none());
-        assert!(matches!(
-            cmd,
-            Some(KeyCommand::Tab(TabCommand::Launch {
-                ref launch,
-                axis: Some(Axis::Horizontal)
-            })) if launch.argv == vec![std::ffi::OsString::from("claude")]
-        ));
-
-        let (next, cmd) =
-            make_overlay().key(b"d", &layout, location, keymap, &[], &[], |_| {}, reorder);
-        assert!(next.is_none());
-        assert!(matches!(
-            cmd,
-            Some(KeyCommand::Tab(TabCommand::Launch {
-                ref launch,
-                axis: Some(Axis::Vertical)
-            })) if launch.argv == vec![std::ffi::OsString::from("claude")]
-        ));
-
-        let (next, cmd) = make_overlay().key(
-            b"\x1b",
-            &layout,
-            location,
-            keymap,
-            &[],
-            &[],
-            |_| {},
-            reorder,
-        );
-        assert!(next.is_none());
-        assert!(cmd.is_none());
-
-        let empty = Overlay::Launcher {
-            title: "Empty".into(),
-            index: 0,
-            items: Vec::new(),
-        };
-        let (next, cmd) = empty.key(b"\r", &layout, location, keymap, &[], &[], |_| {}, reorder);
-        assert!(next.is_none());
-        assert!(cmd.is_none());
     }
 
     #[test]

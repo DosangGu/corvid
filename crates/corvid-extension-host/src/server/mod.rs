@@ -24,7 +24,7 @@ use corvid_protocol::wire::{
 };
 use uuid::Uuid;
 
-use crate::host::ExtensionRegistry;
+use crate::host::{CommandEntryState, ExtensionRegistry};
 use crate::permissions::PluginPermission;
 use crate::server::storage::PluginStorageStore;
 
@@ -42,21 +42,20 @@ pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStre
     connect_runtime(runtime_dir, LocalRole::Extension).await
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginLauncherItemState {
-    pub id: String,
-    pub label: String,
-    pub detail: Option<String>,
-    pub argv: Vec<String>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginLaunchTarget {
+    #[default]
+    NewTab,
+    SplitHorizontal,
+    SplitVertical,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginLauncherState {
+pub struct PluginPaneLaunchState {
     pub plugin_id: String,
-    pub title: String,
-    pub subtitle: Option<String>,
-    pub leader_key: Option<String>,
-    pub items: Vec<PluginLauncherItemState>,
+    pub label: String,
+    pub argv: Vec<String>,
+    pub target: PluginLaunchTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +108,10 @@ pub enum ExtensionHostEvent {
         pane_id: Option<Uuid>,
         peer_pid: Option<u32>,
     },
-    LauncherPresented(PluginLauncherState),
+    CommandsUpdated {
+        plugin_id: String,
+    },
+    PaneLaunchRequested(PluginPaneLaunchState),
     SessionRestoreRequested(SessionRestoreRequest),
     NotificationRequested(PluginNotificationRequest),
     NotificationDismissRequested(PluginNotificationDismissRequest),
@@ -219,6 +221,7 @@ pub(super) struct ServerInner {
     pub(super) inflight_bg_rpcs_global: usize,
     pub(super) inflight_bg_rpcs_by_plugin: HashMap<String, usize>,
     pub(super) peers: HashMap<String, PeerEntry>,
+    pub(super) dynamic_commands: HashMap<String, (Uuid, Vec<CommandEntryState>)>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
     pub(super) notification_rates: HashMap<String, VecDeque<Instant>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -302,6 +305,7 @@ impl ExtensionServer {
                 inflight_bg_rpcs_global: 0,
                 inflight_bg_rpcs_by_plugin: HashMap::new(),
                 peers: HashMap::new(),
+                dynamic_commands: HashMap::new(),
                 pending_actions: HashMap::new(),
                 notification_rates: HashMap::new(),
                 service_providers: HashMap::new(),

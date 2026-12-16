@@ -8,11 +8,12 @@ use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     CallService, DismissPluginNotification, FocusDesktopTarget, HubAcknowledgeAttention,
-    ListHubAttention, ListHubHosts, ListHubTerminals, PluginHttpHeader, PluginHttpRequest,
-    PluginLauncherItem, PluginRetired, PluginStorageDelete, PluginStorageGet, PluginStorageSet,
-    PresentPluginLauncher, PublishServiceEvent, RegisterPlugin, RegisterService,
-    RequestSessionRestore, ScmPrQueryRequest as WireScmPrQueryRequest, SendPluginNotification,
-    ServiceResponse, SessionRestoreMode, SubscribeHubEvents, SubscribeService,
+    LaunchPluginPane, ListHubAttention, ListHubHosts, ListHubTerminals, PluginCommandContribution,
+    PluginHttpHeader, PluginHttpRequest, PluginLaunchTarget as WireLaunchTarget, PluginRetired,
+    PluginStorageDelete, PluginStorageGet, PluginStorageSet, PublishServiceEvent, RegisterPlugin,
+    RegisterPluginCommands, RegisterService, RequestSessionRestore,
+    ScmPrQueryRequest as WireScmPrQueryRequest, SendPluginNotification, ServiceResponse,
+    SessionRestoreMode, SubscribeHubEvents, SubscribeService,
     WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
@@ -28,11 +29,11 @@ use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
     AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
-    HttpResponse, HubEvent, HubTopic, LauncherPresentation, PluginNotification,
-    PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
-    ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, WorkspaceDirEntry,
-    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirResponse,
-    WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    HttpResponse, HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget, PluginCommand,
+    PluginNotification, PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest,
+    ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo,
+    WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -770,34 +771,52 @@ impl HostClient {
             .await
     }
 
-    fn present_launcher_body(&self, presentation: LauncherPresentation) -> Body {
-        Body::PresentPluginLauncher(PresentPluginLauncher {
+    fn register_commands_body(&self, commands: &[PluginCommand]) -> Body {
+        Body::RegisterPluginCommands(RegisterPluginCommands {
             plugin_id: self.plugin_id.clone(),
-            title: presentation.title,
-            subtitle: presentation.subtitle,
-            leader_key: presentation.leader_key,
-            items: presentation
-                .items
-                .into_iter()
-                .map(|i| PluginLauncherItem {
-                    id: i.id,
-                    label: i.label,
-                    detail: i.detail,
-                    argv: i.argv,
+            commands: commands
+                .iter()
+                .map(|cmd| PluginCommandContribution {
+                    id: cmd.id.clone(),
+                    title: cmd.title.clone(),
+                    action_id: cmd.action_id.clone(),
                 })
                 .collect(),
         })
     }
 
-    pub fn present_launcher(&self, presentation: LauncherPresentation) -> Result<(), SdkError> {
-        self.call_rpc_sync(self.present_launcher_body(presentation), decode_unit)
+    pub fn register_commands(&self, commands: &[PluginCommand]) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.register_commands_body(commands), decode_unit)
     }
 
-    pub async fn present_launcher_async(
+    pub async fn register_commands_async(
         &self,
-        presentation: LauncherPresentation,
+        commands: &[PluginCommand],
     ) -> Result<(), SdkError> {
-        self.call_rpc_async(self.present_launcher_body(presentation), decode_unit)
+        self.call_rpc_async(self.register_commands_body(commands), decode_unit)
+            .await
+    }
+
+    fn launch_pane_body(&self, request: PaneLaunchRequest) -> Body {
+        let target = match request.target {
+            PaneLaunchTarget::NewTab => WireLaunchTarget::NewTab as i32,
+            PaneLaunchTarget::SplitHorizontal => WireLaunchTarget::SplitHorizontal as i32,
+            PaneLaunchTarget::SplitVertical => WireLaunchTarget::SplitVertical as i32,
+        };
+        Body::LaunchPluginPane(LaunchPluginPane {
+            plugin_id: self.plugin_id.clone(),
+            label: request.label,
+            argv: request.argv,
+            target,
+        })
+    }
+
+    pub fn launch_pane(&self, request: PaneLaunchRequest) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.launch_pane_body(request), decode_unit)
+    }
+
+    pub async fn launch_pane_async(&self, request: PaneLaunchRequest) -> Result<(), SdkError> {
+        self.call_rpc_async(self.launch_pane_body(request), decode_unit)
             .await
     }
 

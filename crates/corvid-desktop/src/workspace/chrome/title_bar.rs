@@ -11,10 +11,6 @@ use crate::platform::macos::window_drag_region;
 pub(in crate::workspace) enum MenuAction {
     Commands,
     RestoreAgents,
-    Plugin {
-        plugin_id: String,
-        action_id: String,
-    },
     NewWindow,
     Quit,
     Rename,
@@ -63,7 +59,7 @@ impl WorkspaceView {
         let ui = self.session.as_ref().map(Session::ui);
         if self.menu_create {
             return if ui.as_ref().is_some_and(|ui| ui.can_write() && !ui.changing) {
-                let mut items = vec![
+                vec![
                     (MenuAction::NewTab, "New tab".into(), "Ctrl+] → t".into()),
                     (
                         MenuAction::SplitRight,
@@ -75,25 +71,7 @@ impl WorkspaceView {
                         "Split down".into(),
                         "Ctrl+] → p → d".into(),
                     ),
-                ];
-                if ui
-                    .as_ref()
-                    .is_some_and(|ui| !ui.direct_mode && ui.create_view_launch_supported)
-                {
-                    for entry in self.extensions.leader_commands() {
-                        if let Some(key) = &entry.leader_key {
-                            items.push((
-                                MenuAction::Plugin {
-                                    plugin_id: entry.plugin_id.clone(),
-                                    action_id: entry.action_id.clone(),
-                                },
-                                format!("{}…", entry.title).into(),
-                                format!("Ctrl+] → {key}").into(),
-                            ));
-                        }
-                    }
-                }
-                items
+                ]
             } else {
                 Vec::new()
             };
@@ -238,16 +216,6 @@ impl WorkspaceView {
                     self.restore_agents(selected, false, None, window, cx);
                 }
             }
-            MenuAction::Plugin {
-                plugin_id,
-                action_id,
-            } => self.invoke_plugin_action(
-                &plugin_id,
-                &action_id,
-                corvid_extension_host::ActionOrigin::Command,
-                window,
-                cx,
-            ),
             MenuAction::NewWindow => self.new_window(cx),
             MenuAction::Quit => self.windows.quit(cx),
             MenuAction::Rename => self.open_naming(window, cx),

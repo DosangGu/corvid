@@ -2631,6 +2631,43 @@ async fn assert_watch_disconnected(watch: &mut ControlWire) {
     }).await.unwrap();
 }
 
+async fn launch_from_command_palette(
+    tui: &mut Tui,
+    output: &mut Vec<u8>,
+    command_label: &str,
+) -> ViewSelection {
+    let mut seq = 1u64;
+    for attempt in 0..40 {
+        output.clear();
+        tui.input(tui.route.clone(), seq, &[corvid_core::KEY_LEADER])
+            .await;
+        seq += 1;
+        tui.input(tui.route.clone(), seq, b"?").await;
+        seq += 1;
+        wait_for_text(tui, output, "CORVID COMMANDS").await;
+        if String::from_utf8_lossy(output).contains(command_label) {
+            tui.input(tui.route.clone(), seq, command_label.as_bytes())
+                .await;
+            seq += 1;
+            tui.input(tui.route.clone(), seq, b"\r").await;
+            let Body::ViewChanged(view) = tui.next_body(output).await else {
+                panic!("expected ViewChanged from Command Palette '{command_label}'");
+            };
+            tui.selection = view.selection.unwrap();
+            tui.route = view.route_token.unwrap();
+            return tui.selection.clone();
+        }
+        tui.input(tui.route.clone(), seq, b"\x1b").await;
+        seq += 1;
+        assert!(
+            attempt < 39,
+            "timed out waiting for '{command_label}' in Command Palette"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    unreachable!()
+}
+
 #[compio::test]
 async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
     let fixture = fixture_directory().unwrap();
@@ -2700,18 +2737,9 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         .await;
         assert_eq!(launched.location, Some(tui.selection.clone()));
 
-        // 2. TUI Ctrl+] a + Enter path focuses a new agent tab through corvid.ai-agents.
+        // 2. TUI Command Palette ("Launch Claude Code") focuses a new agent tab through corvid.ai-agents.
         let after_create = tui.selection.clone();
-        output.clear();
-        tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER])
-            .await;
-        tui.input(tui.route.clone(), 2, b"a").await;
-        tui.input(tui.route.clone(), 3, b"\r").await;
-        let Body::ViewChanged(modal_view) = tui.next_body(&mut output).await else {
-            panic!("expected ViewChanged from TUI Ctrl+] a");
-        };
-        tui.selection = modal_view.selection.unwrap();
-        tui.route = modal_view.route_token.unwrap();
+        launch_from_command_palette(&mut tui, &mut output, "Launch Claude Code").await;
         assert_ne!(tui.selection.tab_id, after_create.tab_id);
         wait_for_text(&mut tui, &mut output, "READY-claude").await;
         let modal_launched = wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
@@ -2849,15 +2877,7 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
         .await;
         let original = tui.selection.clone();
         let mut output = Vec::new();
-        tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER])
-            .await;
-        tui.input(tui.route.clone(), 2, b"a").await;
-        tui.input(tui.route.clone(), 3, b"\r").await;
-        let Body::ViewChanged(modal_view) = tui.next_body(&mut output).await else {
-            panic!("expected ViewChanged from TUI Ctrl+] a");
-        };
-        tui.selection = modal_view.selection.unwrap();
-        tui.route = modal_view.route_token.unwrap();
+        launch_from_command_palette(&mut tui, &mut output, "Launch Claude Code").await;
         assert_ne!(tui.selection.tab_id, original.tab_id);
         wait_for_text(&mut tui, &mut output, "ENV=from-shell").await;
         wait_for_text(&mut tui, &mut output, "SHELL_PATH=yes").await;

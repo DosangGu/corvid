@@ -235,9 +235,11 @@ Window size, position, and monitor restoration remain deferred to #49.
 
 Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) or `⋯ → Commands…` to open the
 searchable Command Palette for workspace, tab, pane, terminal, and plugin
-commands, or press `Ctrl+]` to start a leader command (`w` for workspaces, `t`
-for tabs, `p` for panes, or `?` for the Command Palette). Click a tab
-to return to the pane you last used in it, or click inside a pane to focus it.
+commands (including per-agent launch commands such as `AI Agents: Launch Claude Code`,
+`AI Agents: Launch Codex`, and `AI Agents: Launch Antigravity`), or press `Ctrl+]` to
+start a leader command (`w` for workspaces, `t` for tabs, `p` for panes, or `?` for
+the Command Palette). Click a tab to return to the pane you last used in it, or
+click inside a pane to focus it.
 
 The keyboard modes match the TUI. Press `Ctrl+]` then `t` to highlight a tab in
 the tab bar. Browse with the arrow keys or `h`/`l` to preview each tab's live
