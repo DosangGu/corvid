@@ -136,17 +136,16 @@ impl Render for WorkspaceView {
             ))
             .child(
                 div()
-                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(content)
-                    .when_some(
-                        self.toast_stack(ui.as_ref(), showing_placeholder, cx),
-                        |pane, stack| pane.child(stack),
-                    ),
+                    .child(content),
+            )
+            .when_some(
+                self.toast_stack(ui.as_ref(), showing_placeholder, cx),
+                |root, stack| root.child(stack),
             )
             .when(
                 self.switcher_open

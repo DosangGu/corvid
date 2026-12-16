@@ -97,6 +97,16 @@ pub(super) fn visible_toast_slots(
     slots
 }
 
+fn toast_stack_top(rem: gpui::Pixels, macos: bool) -> gpui::Pixels {
+    let toolbar = rem * (40. / 16.);
+    let toolbar = if macos {
+        toolbar.max(gpui::px(40.))
+    } else {
+        toolbar
+    };
+    toolbar + rem * (10. / 16.)
+}
+
 pub(super) fn toast_card(
     id: &'static str,
     border_color: u32,
@@ -308,11 +318,15 @@ impl WorkspaceView {
             ToastSlot::LegacyHost => legacy.take(),
             ToastSlot::Transient => transient.take(),
         });
+        let top = toast_stack_top(
+            cx.global::<Appearance>().rem_size(),
+            cfg!(target_os = "macos"),
+        );
         Some(
             div()
                 .id("workspace-toast-stack")
                 .absolute()
-                .top(ui_px(10.))
+                .top(top)
                 .right(ui_px(14.))
                 .flex()
                 .flex_col()
@@ -402,5 +416,20 @@ mod tests {
             vec![ToastSlot::RestoreErrors, ToastSlot::LegacyHost]
         );
         assert!(visible_toast_slots(true, false, true, true, true, true).is_empty());
+    }
+
+    #[test]
+    fn toast_stack_top_tracks_toolbar_height_and_macos_minimum() {
+        let rem_80 = gpui::px(16. * 0.8);
+        let rem_100 = gpui::px(16.);
+        let rem_140 = gpui::px(16. * 1.4);
+
+        assert_eq!(toast_stack_top(rem_80, true), gpui::px(48.));
+        assert_eq!(toast_stack_top(rem_100, true), gpui::px(50.));
+        assert_eq!(toast_stack_top(rem_140, true), gpui::px(70.));
+
+        assert_eq!(toast_stack_top(rem_80, false), gpui::px(40.));
+        assert_eq!(toast_stack_top(rem_100, false), gpui::px(50.));
+        assert_eq!(toast_stack_top(rem_140, false), gpui::px(70.));
     }
 }
