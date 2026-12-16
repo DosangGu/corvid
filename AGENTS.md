@@ -37,7 +37,6 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 - `cargo test --workspace`: run unit and integration tests.
 - `cargo fmt --all -- --check`: verify Rust formatting.
 - `cargo clippy --workspace --all-targets -- -D warnings`: reject lint warnings.
-- `mcpls --config mcpls.toml doctor`: verify the optional project-scoped Rust LSP MCP bridge (requires `rustup component add rust-analyzer` for the pinned toolchain and `mcpls` `v0.11+`; see [.agents/plugins/corvid-rust-lsp/README.md](.agents/plugins/corvid-rust-lsp/README.md)).
 
 ## Coding Style and Testing
 

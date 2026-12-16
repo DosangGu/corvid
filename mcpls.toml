@@ -1,5 +1,6 @@
 [mcp]
 location_format = "relative"
+instructions = "Rust LSP bridge (rust-analyzer, started on demand). Prefer get_inlay_hints, get_hover, get_definition, go_to_type_definition, go_to_implementation, and get_references over grep when resolving non-obvious inferred types, trait implementations, or cross-crate references. Prefer symbol_name addressing over column counting, and use get_inlay_hints for a range instead of repeated per-line get_hover calls. Skip LSP for trivial text/doc edits or obvious types."
 tools = { enabled = [
     "get_hover",
     "get_inlay_hints",

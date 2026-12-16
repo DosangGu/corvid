@@ -26,6 +26,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — `feature/*` and `release/*` branch procedures, TODO-to-issue automation details, and GitHub Release titles
 - [Presentation UX](contributing/presentation-ux.md) — Desktop/TUI parity rules and shared TUI/GUI behavior contract
 - [Continuous Integration and Validation](contributing/ci-and-validation.md) — PR/release CI coverage, local UI/TTY/SSH reproduction, WSL 2 checks, and flaky CI tracking
+- [Corvid Rust LSP Plugin (`mcpls`)](../.agents/plugins/corvid-rust-lsp/README.md) — Optional local `rust-analyzer` and `mcpls` MCP setup for coding agents
 
 ## Qualification & Benchmarks
 
