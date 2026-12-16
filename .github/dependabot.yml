@@ -22,6 +22,17 @@ updates:
         patterns:
           - "prost*"
           - "protox"
+    ignore:
+      # TODO: Re-enable windows-sys 0.100+ Dependabot updates after upgrading to compio 0.20
+      # compio-driver 0.12.5 exposes windows-sys 0.61's OVERLAPPED in OpCode::operate without re-exporting it, blocking WaitForConsoleInput in crates/corvid-client/src/attach/tty/windows.rs from compiling against windows-sys 0.101.0.
+      # Remove this ignore rule once compio 0.20 (including compio-rs/compio#1173) is released and adopted.
+      - dependency-name: "windows-sys"
+        versions: [">= 0.100.0"]
+      # TODO: Re-enable windows 0.100+ Dependabot updates once gpui adopts windows 0.101+
+      # gpui 0.3.0 and its Windows crates still depend on windows 0.62.2, and windows-strings 0.101.0 removes Display/ToString from HSTRING in crates/corvid-desktop/src/platform/notifications/windows.rs.
+      # Remove this ignore rule and update the HSTRING assertions once gpui moves off windows 0.62.x.
+      - dependency-name: "windows"
+        versions: [">= 0.100.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
