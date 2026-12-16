@@ -1,31 +1,12 @@
 # Coding and Testing Guidelines
 
-## Coding Style and Naming Conventions
-
-Write documentation in English and distinguish proposals from implemented behavior.
+Always-on coding style, testing, and Protobuf guidelines live in
+[`AGENTS.md`](../../AGENTS.md#coding-style-and-testing) (and
+[Architecture and Security Invariants](../../AGENTS.md#architecture-and-security-invariants)).
 Follow the [documentation placement policy](../README.md#where-to-place-documentation)
-when deciding between root `docs/` and project-local docs.
-For Rust, use rustfmt defaults, four-space indentation, `snake_case` functions/modules,
-`UpperCamelCase` types, and `SCREAMING_SNAKE_CASE` constants.
-
-- Keep domain types independent of generated Protobuf messages.
-- Never hand-edit generated code or reuse removed Protobuf field numbers; reserve them instead.
-- Put statements on separate lines; separate logical stages with blank lines.
-- Wrap long signatures, calls, chains, and conditions using rustfmt. Name intermediate
-  values to clarify complex expressions.
-- Give each function one coherent responsibility. Extract descriptive helpers for
-  distinct stages, repeated logic, or complex branches; keep orchestration readable.
-- Prefer early returns over unnecessary nesting. Split by responsibility, not arbitrary
-  line counts; avoid helpers that merely rename trivial expressions.
-- Review readability beyond formatter checks.
-
-## Testing Guidelines
-
-Keep Rust unit tests beside modules and integration tests under each crate's `tests/`.
-Name tests after behavior, e.g. `rejects_stale_epoch`. Follow the design's acceptance
-matrix below: identity, reconnection, input fencing, and malformed frames. No coverage
-threshold is configured. Distinguish executed checks from planned tests and unverified
-runtime compatibility.
+when deciding between root `docs/` and project-local docs. No coverage threshold is
+configured; follow the acceptance matrix below for identity, reconnection, input fencing,
+and malformed frames.
 
 ## Acceptance Matrix
 

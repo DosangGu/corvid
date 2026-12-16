@@ -123,8 +123,8 @@ cargo run --locked -p corvid-desktop
 - [Provider hooks and observers](https://github.com/DosangGu/corvid/blob/main/docs/guides/providers.md) — Claude Code, Codex CLI, and Antigravity CLI setup
 - [Release distribution and updates](https://github.com/DosangGu/corvid/blob/main/docs/guides/release-and-install.md) — Installers, Cargo, and publishing
 - [CI and validation](https://github.com/DosangGu/corvid/blob/main/docs/contributing/ci-and-validation.md) — Platform coverage, local UI/TTY/SSH tests, and Dependabot policy
-- [Workflow, PRs, and TODOs](https://github.com/DosangGu/corvid/blob/main/docs/contributing/workflow-and-prs.md) — Worktree workflow, commit conventions, and TODO-to-issue format
-- [Repository guidelines (`AGENTS.md`)](https://github.com/DosangGu/corvid/blob/main/AGENTS.md) — Workspace crates, core invariants, and agent task router
+- [Workflow, PRs, and TODOs](https://github.com/DosangGu/corvid/blob/main/docs/contributing/workflow-and-prs.md) — `feature/*` and `release/*` branch procedures, TODO-to-issue automation details, and release titles
+- [Repository guidelines (`AGENTS.md`)](https://github.com/DosangGu/corvid/blob/main/AGENTS.md) — Always-on contributor/agent rules, workspace crates, core invariants, and task router
 
 ## License
 

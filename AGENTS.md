@@ -38,33 +38,23 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 - `cargo fmt --all -- --check`: verify Rust formatting.
 - `cargo clippy --workspace --all-targets -- -D warnings`: reject lint warnings.
 
-## Core Workflow and Scope
+## Coding Style and Testing
 
-- Start each single-PR task in a dedicated branch (for example `feat/...`,
-  `fix/...`, `docs/...`, or `ci/...`) and Git worktree based on the latest
-  `origin/main`, and open one PR against `main`.
-- For multi-PR features, use an integration branch `feature/<name>` based on
-  the latest `origin/main`: start sub-tasks from `origin/feature/<name>`,
-  squash-merge sub-PRs into `feature/<name>`, sync `main` via merge commits
-  (never rebase or force-push), and merge `feature/<name>` into `main` via a
-  merge commit before cleanup. See
-  [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
-- For on-demand patch releases after `main` has moved on, create a
-  `release/<major>.<minor>` maintenance branch from the released tag (only the
-  latest released minor line receives patches; minor and major releases continue
-  from `main`), land fix and release-prep PRs against `release/<major>.<minor>`,
-  and back-merge into `main` via a dedicated back-merge PR using a merge commit.
-  See [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
-- Never commit or push directly to `main`, an existing `feature/*` branch, or an
-  existing `release/*` branch. Leave PRs open for review unless the user requests
-  a merge, and clean up local build artifacts, temporary files, and dedicated
-  worktrees after completion.
-- Keep changes focused on the current task's objective; defer out-of-scope
-  discoveries with `TODO: <unique, specific title>` comments.
-- When encountering an intermittent or flaky CI failure, track it in a GitHub
-  issue (open a new `ci` issue or comment on the existing tracking issue with
-  the failed workflow run/job link) before or alongside rerunning the job; see
-  [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md#intermittent-ci-failures).
+- Write documentation in English and distinguish proposals from implemented behavior.
+- Put statements on separate lines and separate distinct logical stages or blocks with blank lines.
+- Keep closely related declarations, statements, and steps grouped together as cohesive blocks rather than fragmenting them with unnecessary blank lines or interleaving unrelated logic.
+- Name intermediate values to clarify complex expressions; give each function one coherent responsibility, prefer early returns over unnecessary nesting, split by responsibility rather than arbitrary line counts, and avoid helpers that merely rename trivial expressions. Review readability beyond formatter checks.
+- Keep Rust unit tests beside modules and integration tests under each crate's `tests/`, named after behavior (for example `rejects_stale_epoch`). Distinguish executed checks from planned tests and unverified runtime compatibility; see [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md#acceptance-matrix) for the Acceptance Matrix.
+
+## Core Workflow, PRs, and Scope
+
+- Start each single-PR task in a dedicated branch (`feat/...`, `fix/...`, `docs/...`, `ci/...`) and Git worktree based on the latest `origin/main`, and open one PR per coherent unit of work against `main`.
+- For multi-PR features (`feature/<name>`) or on-demand patch releases (`release/<major>.<minor>`), base sub-tasks on that branch, never rebase or force-push it, and follow the merge/back-merge workflow in [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md).
+- Never commit or push directly to `main`, an existing `feature/*` branch, or an existing `release/*` branch.
+- Keep commits focused with concise, imperative subjects and prefixes (`feat:`, `fix:`, `docs:`, `ci:`, etc.).
+- Follow PR CI checks through completion and fix failures before handoff; report any pending or blocked checks explicitly. Explain the problem, resulting behavior, validation, limitations, and linked issues (plus screenshots for visible UI changes), and leave PRs open for review unless the user requests a merge. Clean up local build artifacts, temporary files, and dedicated worktrees after completion.
+- Keep changes focused on the current task's objective; defer out-of-scope discoveries with `TODO: <unique, specific title>` comments. Keep the complete title on the same physical line as `TODO:` (exempt from line-length limits), put context and next steps immediately below with one physical line per paragraph, preserve any `Issue URL:` line when editing a tracked TODO, and note that Markdown files are ignored by the TODO-to-issue workflow.
+- When encountering an intermittent or flaky CI failure, track it in a GitHub issue (open a new `ci` issue or comment on the existing tracking issue with the failed workflow run/job link) before or alongside rerunning the job; see [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md#intermittent-ci-failures).
 
 ## Architecture and Security Invariants
 
@@ -87,10 +77,10 @@ Read the relevant guide before making changes in that area:
 | IPC, Protobuf schema, SSH transport, or snapshot/watch sync | [docs/architecture/protocol.md](docs/architecture/protocol.md) |
 | PTYs, terminal emulation, rendering, input, or overload | [docs/architecture/terminal-runtime.md](docs/architecture/terminal-runtime.md) |
 | Terminal OSC trust tiers, native-vs-plugin OSC policy, or OSC 7577 resume | [docs/architecture/osc-policy.md](docs/architecture/osc-policy.md) |
-| Provider adapters, hooks, AgentMonitor, or WezTerm focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
+| Terminal OSC observation (`OSC 7501`, `OSC 9;4`) and exact focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
 | Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/guides/plugins.md](docs/guides/plugins.md) |
-| Rust style, naming, testing conventions, or acceptance matrix | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
-| Commits, PRs, TODO-to-issue format, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
-| Desktop or TUI user-facing workflows and UX parity | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |
-| CI workflows, local UI/TTY/SSH checks, or flaky CI tracking | [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md) |
+| Acceptance matrix (A1–A32) | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
+| Multi-PR feature branches, release branches, TODO automation details, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
+| Desktop/TUI UX parity and shared workspace behavior | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |
+| CI workflows, local UI/TTY/SSH checks, or macOS runner cancellations | [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md) |
 | User setup, Desktop, Daemon, Agent Deck, or releases | [docs/README.md](docs/README.md) |

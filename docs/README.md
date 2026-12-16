@@ -21,9 +21,9 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 
 ## Contributors & AI Agents
 
-- [Repository Guidelines (`AGENTS.md`)](../AGENTS.md) — Always-on core rules, workspace map, build/lint commands, and task router
-- [Coding and Testing Guidelines](contributing/coding-and-testing.md) — Rust style, Protobuf rules, test conventions, and the Acceptance Matrix
-- [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — Worktree, feature-branch, and release-branch workflow, commit/PR conventions, TODO-to-issue format, and release titles
+- [Repository Guidelines (`AGENTS.md`)](../AGENTS.md) — Always-on contributor/agent rules (coding style, testing, workflow/PR/TODO rules, architecture/security invariants), workspace map, build/lint commands, and task router
+- [Coding and Testing Guidelines](contributing/coding-and-testing.md) — Acceptance Matrix (A1–A32) and pointer to `AGENTS.md` style/testing rules
+- [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — `feature/*` and `release/*` branch procedures, TODO-to-issue automation details, and GitHub Release titles
 - [Presentation UX](contributing/presentation-ux.md) — Desktop/TUI parity rules and shared TUI/GUI behavior contract
 - [Continuous Integration and Validation](contributing/ci-and-validation.md) — PR/release CI coverage, local UI/TTY/SSH reproduction, WSL 2 checks, and flaky CI tracking
 
