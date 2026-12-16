@@ -833,11 +833,13 @@ impl super::super::lease::Lease {
             };
             if picker_changed && let Some(overlay) = picker {
                 let plugin_commands = scope.plugin_commands();
+                let recent_commands = scope.metadata.recent_commands();
                 ansi.push_str(&overlay.paint(
                     &display.layout,
                     self.location,
                     self.keymap,
                     &plugin_commands,
+                    &recent_commands,
                     self.viewport.outer,
                     &cache.picker_motion,
                 ));
@@ -878,11 +880,13 @@ impl super::super::lease::Lease {
             editor.dirty = false;
         } else if let Some(overlay) = &self.overlay {
             let plugin_commands = scope.plugin_commands();
+            let recent_commands = scope.metadata.recent_commands();
             ansi.push_str(&overlay.paint(
                 &display.layout,
                 self.location,
                 self.keymap,
                 &plugin_commands,
+                &recent_commands,
                 self.viewport.outer,
                 &cache.picker_motion,
             ));

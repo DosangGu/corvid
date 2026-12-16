@@ -243,12 +243,15 @@ impl Lease {
                 let workspace = self.location.workspace;
                 let mut result = Ok(());
                 let plugin_commands = scope.plugin_commands();
+                let recent_commands = scope.metadata.recent_commands();
                 let (next, command) = overlay.key(
                     &bytes,
                     layout,
                     self.location,
                     self.keymap,
                     &plugin_commands,
+                    &recent_commands,
+                    |id| scope.metadata.record_recent_command(id),
                     |tab, placement| {
                         result = scope
                             .registry

@@ -39,6 +39,8 @@ struct Stored {
     program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
     #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
     auto_restore_guards: Arc<BTreeMap<Uuid, AutoRestoreGuard>>,
+    #[serde(default, skip_serializing_if = "is_empty_recent_commands")]
+    recent_commands: Arc<Vec<String>>,
 }
 
 fn is_empty_program_resumes(map: &Arc<BTreeMap<Uuid, SavedProgramResume>>) -> bool {
@@ -47,6 +49,10 @@ fn is_empty_program_resumes(map: &Arc<BTreeMap<Uuid, SavedProgramResume>>) -> bo
 
 fn is_empty_auto_restore_guards(map: &Arc<BTreeMap<Uuid, AutoRestoreGuard>>) -> bool {
     map.is_empty()
+}
+
+fn is_empty_recent_commands(list: &Arc<Vec<String>>) -> bool {
+    list.is_empty()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -127,6 +133,7 @@ impl Stored {
             layout: Arc::new(layout),
             program_resumes: Arc::default(),
             auto_restore_guards: Arc::default(),
+            recent_commands: Arc::default(),
         }
     }
 
@@ -134,6 +141,7 @@ impl Stored {
         Arc::ptr_eq(&self.layout, &other.layout)
             && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
             && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
+            && Arc::ptr_eq(&self.recent_commands, &other.recent_commands)
     }
 }
 
@@ -221,6 +229,26 @@ impl MetadataUpdates {
 
     pub(crate) fn auto_restore_guard(&self, pane: Uuid) -> Option<AutoRestoreGuard> {
         self.0.borrow().auto_restore_guards.get(&pane).cloned()
+    }
+
+    pub(crate) fn recent_commands(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.0.borrow().recent_commands)
+    }
+
+    pub(crate) fn record_recent_command(&self, id: &str) {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            let mut next = (*stored.recent_commands).clone();
+            if !corvid_core::navigation::record_recent_command(&mut next, id) {
+                return false;
+            }
+            stored.recent_commands = Arc::new(next);
+            changed = true;
+            true
+        });
+        if changed {
+            let _ = self.2.try_send(());
+        }
     }
 
     pub(crate) fn record_auto_restore_attempts(&self, attempts: &[(Uuid, AutoRestoreGuard)]) {
@@ -648,7 +676,13 @@ fn read(directory: &StateDirectory, name: &str) -> Result<Candidate> {
         ),
     };
     match stored {
-        Ok(stored) if stored.layout.validate().is_ok() && valid_program_resumes(&stored) => {
+        Ok(mut stored) if stored.layout.validate().is_ok() && valid_program_resumes(&stored) => {
+            let cleaned = corvid_core::navigation::sanitize_recent_commands(
+                (*stored.recent_commands).clone(),
+            );
+            if cleaned != *stored.recent_commands {
+                stored.recent_commands = Arc::new(cleaned);
+            }
             Ok(Candidate::Valid(stored, bytes))
         }
         _ => Ok(Candidate::Damaged(bytes)),
@@ -803,5 +837,38 @@ mod tests {
                 bytes
             );
         }
+    }
+
+    #[test]
+    fn recent_commands_persist_and_sanitize_across_state_reload() {
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
+        let metadata = MetadataUpdates::in_memory(Layout::empty_terminal());
+        metadata.record_recent_command("core:previous-command");
+        metadata.record_recent_command("core:w");
+        metadata.record_recent_command("core:previous-command");
+        assert_eq!(
+            *metadata.recent_commands(),
+            vec!["core:previous-command".to_owned(), "core:w".to_owned(),]
+        );
+
+        let mut stored = Stored::from_layout(Layout::empty_terminal());
+        stored.recent_commands = Arc::new(vec![
+            String::new(),
+            "core:previous-command".to_owned(),
+            "bad\nkey".to_owned(),
+            "core:w".to_owned(),
+            "core:previous-command".to_owned(),
+        ]);
+        let bytes = encode(&stored).unwrap();
+        directory.replace_private_file(STATE, &bytes).unwrap();
+
+        let Candidate::Valid(reloaded, _) = read(&directory, STATE).unwrap() else {
+            panic!("state with recent_commands should load cleanly")
+        };
+        assert_eq!(
+            *reloaded.recent_commands,
+            vec!["core:previous-command".to_owned(), "core:w".to_owned(),]
+        );
     }
 }
