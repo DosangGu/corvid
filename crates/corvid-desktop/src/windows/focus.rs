@@ -48,13 +48,17 @@ impl DesktopWindows {
             }
             let allocation = self.0.storage.request(WindowRegistry::create);
             let windows = self.clone();
-            self.complete_open(allocation, cx, move |state, cx| {
-                if let Err(error) = state.and_then(|state| windows.open(state, None, true, cx)) {
+            self.complete_open(allocation, cx, move |state, mut cx| async move {
+                let result = match state {
+                    Ok(state) => windows.open(state, None, true, &mut cx).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
                     request.result.finish();
                     eprintln!("Could not open a Desktop window: {error:#}");
                     return;
                 }
-                windows.route_deck_focus(endpoint, request, cx);
+                cx.update(|cx| windows.route_deck_focus(endpoint, request, cx));
             });
             return;
         }
