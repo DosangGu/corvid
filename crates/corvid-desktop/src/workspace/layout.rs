@@ -118,8 +118,8 @@ impl WorkspaceView {
                             .flex_none()
                             .flex()
                             .items_center()
+                            .h(ui_px(28.))
                             .px(ui_px(9.))
-                            .py(ui_px(4.))
                             .bg(rgb(if active {
                                 theme.active_surface
                             } else {
@@ -449,7 +449,6 @@ fn program_status_line(
             .min_w_0()
             .truncate()
             .px(ui_px(8.))
-            .py(ui_px(3.))
             .text_color(rgb(theme.muted))
             .text_size(ui_px(12.))
             .child(text),

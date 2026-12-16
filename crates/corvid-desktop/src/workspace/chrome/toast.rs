@@ -62,6 +62,101 @@ fn toast_duration(kind: ToastKind) -> Option<Duration> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastSlot {
+    Connection,
+    RestoreErrors,
+    LegacyHost,
+    Transient,
+}
+
+pub(super) fn visible_toast_slots(
+    switcher_open: bool,
+    showing_placeholder: bool,
+    has_connection: bool,
+    has_restore_errors: bool,
+    has_legacy_host: bool,
+    has_transient: bool,
+) -> Vec<ToastSlot> {
+    if switcher_open {
+        return Vec::new();
+    }
+    let mut slots = Vec::with_capacity(4);
+    if !showing_placeholder && has_connection {
+        slots.push(ToastSlot::Connection);
+    }
+    if has_restore_errors {
+        slots.push(ToastSlot::RestoreErrors);
+    }
+    if has_legacy_host {
+        slots.push(ToastSlot::LegacyHost);
+    }
+    if !showing_placeholder && has_transient {
+        slots.push(ToastSlot::Transient);
+    }
+    slots
+}
+
+pub(super) fn toast_card(
+    id: &'static str,
+    border_color: u32,
+    theme: ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .max_w(ui_px(420.))
+        .px(ui_px(12.))
+        .py(ui_px(9.))
+        .rounded_md()
+        .bg(rgb(theme.active_surface))
+        .border_1()
+        .border_color(rgb(border_color))
+        .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(super) fn toast_dot(color: u32) -> Div {
+    div()
+        .w(ui_px(7.))
+        .h(ui_px(7.))
+        .mt(ui_px(5.))
+        .rounded_full()
+        .flex_none()
+        .bg(rgb(color))
+}
+
+pub(super) fn toast_dismiss_button(id: &'static str, theme: ThemePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(ui_px(5.))
+        .rounded_md()
+        .text_size(ui_px(14.))
+        .text_color(rgb(theme.muted))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+        .child("×")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(super) fn toast_action_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    emphasize: bool,
+    theme: ThemePalette,
+) -> Stateful<Div> {
+    button(id, label, emphasize, theme)
+        .bg(rgb(theme.panel))
+        .text_color(rgb(if emphasize { theme.text } else { theme.muted }))
+        .border_1()
+        .border_color(rgb(if emphasize {
+            theme.active_border
+        } else {
+            theme.border
+        }))
+}
+
 impl WorkspaceView {
     pub(in crate::workspace) fn set_error(
         &mut self,
@@ -159,33 +254,11 @@ impl WorkspaceView {
             ToastKind::Info | ToastKind::Progress => (theme.active_border, theme.accent),
         };
         Some(
-            div()
-                .id("workspace-toast")
-                .occlude()
-                .absolute()
-                .bottom(ui_px(14.))
-                .right(ui_px(14.))
-                .max_w(ui_px(420.))
+            toast_card("workspace-toast", border_color, theme)
                 .flex()
                 .items_start()
                 .gap(ui_px(10.))
-                .px(ui_px(12.))
-                .py(ui_px(9.))
-                .rounded_md()
-                .bg(rgb(theme.active_surface))
-                .border_1()
-                .border_color(rgb(border_color))
-                .shadow_md()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .w(ui_px(7.))
-                        .h(ui_px(7.))
-                        .mt(ui_px(5.))
-                        .rounded_full()
-                        .flex_none()
-                        .bg(rgb(dot_color)),
-                )
+                .child(toast_dot(dot_color))
                 .child(
                     div()
                         .flex_1()
@@ -195,19 +268,57 @@ impl WorkspaceView {
                         .child(toast.message.clone()),
                 )
                 .child(
-                    div()
-                        .id("dismiss-workspace-toast")
-                        .flex_none()
-                        .px(ui_px(5.))
-                        .rounded_md()
-                        .text_size(ui_px(14.))
-                        .text_color(rgb(theme.muted))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
-                        .child("×")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    toast_dismiss_button("dismiss-workspace-toast", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.dismiss_toast(cx))),
                 ),
+        )
+    }
+
+    pub(super) fn toast_stack(
+        &self,
+        ui: Option<&Ui>,
+        showing_placeholder: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if self.switcher_open {
+            return None;
+        }
+        let mut connection = (!showing_placeholder)
+            .then(|| self.connection_toast(ui, cx))
+            .flatten();
+        let mut restore = ui.and_then(|ui| self.restore_errors_toast(ui, cx));
+        let mut legacy = ui.and_then(|ui| self.legacy_host_toast(ui, cx));
+        let mut transient = (!showing_placeholder)
+            .then(|| self.toast_view(cx))
+            .flatten();
+        let slots = visible_toast_slots(
+            self.switcher_open,
+            showing_placeholder,
+            connection.is_some(),
+            restore.is_some(),
+            legacy.is_some(),
+            transient.is_some(),
+        );
+        if slots.is_empty() {
+            return None;
+        }
+        let cards = slots.into_iter().filter_map(|slot| match slot {
+            ToastSlot::Connection => connection.take(),
+            ToastSlot::RestoreErrors => restore.take(),
+            ToastSlot::LegacyHost => legacy.take(),
+            ToastSlot::Transient => transient.take(),
+        });
+        Some(
+            div()
+                .id("workspace-toast-stack")
+                .absolute()
+                .top(ui_px(10.))
+                .right(ui_px(14.))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(ui_px(8.))
+                .children(cards),
         )
     }
 }
@@ -273,5 +384,23 @@ mod tests {
             classify_session_toast("Failed to rename tab"),
             ToastKind::Error
         );
+    }
+
+    #[test]
+    fn visible_toast_slots_enforces_priority_placeholder_and_switcher_rules() {
+        assert_eq!(
+            visible_toast_slots(false, false, true, true, true, true),
+            vec![
+                ToastSlot::Connection,
+                ToastSlot::RestoreErrors,
+                ToastSlot::LegacyHost,
+                ToastSlot::Transient,
+            ]
+        );
+        assert_eq!(
+            visible_toast_slots(false, true, true, true, true, true),
+            vec![ToastSlot::RestoreErrors, ToastSlot::LegacyHost]
+        );
+        assert!(visible_toast_slots(true, false, true, true, true, true).is_empty());
     }
 }

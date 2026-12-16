@@ -232,6 +232,7 @@ impl WorkspaceView {
         let Some(destination) = self.destination.clone() else {
             return;
         };
+        self.dismissed_restore_errors.clear();
         self.switch_to(
             destination,
             AttachTarget::ResumeAgents {
@@ -492,6 +493,7 @@ impl WorkspaceView {
         self.clear_error();
         self.last_ui_message = None;
         self.toast = None;
+        self.dismissed_restore_errors.clear();
         self.terminal = None;
         self.selected = None;
         self.synced_ui = None;
