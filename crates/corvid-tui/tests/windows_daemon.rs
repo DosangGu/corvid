@@ -126,7 +126,7 @@ async fn tui_reopens_its_last_workspace_tab_and_pane_without_restarting_the_shel
             corvid_async::time::sleep(Duration::from_millis(25)).await;
         }
     }).await??;
-    first.wait_for("Windows PowerShell")?;
+    first.wait_for("PowerShell")?;
     first.send(b"$restoreValue=('RESTORE_' + 'ALIVE'); [Console]::WriteLine($restoreValue)\r")?;
     first.wait_for("RESTORE_ALIVE")?;
     first.send(b"\x1dd")?;

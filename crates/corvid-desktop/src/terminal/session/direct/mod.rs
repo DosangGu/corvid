@@ -9,13 +9,35 @@ mod tests {
     use super::driver::DirectWorkspace;
     #[cfg(windows)]
     use super::pty::build_command;
-    use crate::terminal::session::{AttachTarget, Destination, Grid};
+    use crate::terminal::session::{AttachTarget, Destination, Grid, Session};
     use corvid_async::mpsc;
     use corvid_client::SshAlias;
     use corvid_core::Viewport;
     use corvid_protocol::wire::reorder_tab::Placement;
     use corvid_protocol::wire::{SplitAxis, TabStep, create_view::Target};
     use corvid_vt::TerminalScreen;
+
+    async fn wait_for_shell_prompt(session: &Session, pane_id: &str) {
+        let timeout_secs = if cfg!(windows) { 15 } else { 5 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        while std::time::Instant::now() < deadline {
+            if let Some(screen) = session.screen_snapshot(pane_id) {
+                let contents = screen.contents();
+                let ready = if cfg!(windows) {
+                    contents.lines().any(|line| {
+                        let trimmed = line.trim_end();
+                        trimmed.ends_with('>') || trimmed.ends_with('\u{276f}')
+                    })
+                } else {
+                    !contents.trim().is_empty()
+                };
+                if ready {
+                    return;
+                }
+            }
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 
     #[test]
     fn destination_direct_mode_helpers_round_trip() {
@@ -144,17 +166,9 @@ mod tests {
         assert_eq!(session.ui().inventory.as_ref().unwrap().terminals.len(), 3);
 
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
-        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < prompt_deadline {
-            if let Some(screen) = session.screen_snapshot(&active_pane)
-                && !screen.contents().trim().is_empty()
-            {
-                break;
-            }
-            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_shell_prompt(&session, &active_pane).await;
         #[cfg(windows)]
-        let marker_cmd = b"echo DIRECT-OK-123\r\n".to_vec();
+        let marker_cmd = b"echo ('DIRECT-' + 'OK-123')\r".to_vec();
         #[cfg(not(windows))]
         let marker_cmd = b"printf 'DIRECT-OK-123\\n'\n".to_vec();
         assert!(session.send(&active_pane, marker_cmd.clone(), false));
@@ -272,21 +286,12 @@ mod tests {
         assert!(session.ui().connected);
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
-        while std::time::Instant::now() < prompt_deadline {
-            if let Some(screen) = session.screen_snapshot(&active_pane)
-                && !screen.contents().trim().is_empty()
-            {
-                break;
-            }
-            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_shell_prompt(&session, &active_pane).await;
 
         #[cfg(not(windows))]
         let mouse_cmd = b"printf '\\033[?1002h\\033[?1006h'\n".to_vec();
         #[cfg(windows)]
-        let mouse_cmd = b"powershell -NoLogo -NoProfile -Command \"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\\\"kernel32.dll\\\")]public static extern bool SetConsoleMode(IntPtr h,int m);'; [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10),0x0203); [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-11),0x0005); $e=[char]27; [Console]::Write($e+'[?1002h'+$e+'[?1006h'); $null=[Console]::ReadLine(); [Console]::WriteLine(('DRAG-KEEP-'+'EPOCH')); Start-Sleep -Seconds 15\"\r".to_vec();
+        let mouse_cmd = b"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\"kernel32.dll\")]public static extern bool SetConsoleMode(IntPtr h,int m);'; [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10),0x0203); [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-11),0x0005); $e=[char]27; [Console]::Write($e+'[?1002h'+$e+'[?1006h'); $null=[Console]::ReadLine(); [Console]::WriteLine(('DRAG-KEEP-'+'EPOCH')); Start-Sleep -Seconds 15\r".to_vec();
         assert!(session.send(&active_pane, mouse_cmd, false));
         let tracking_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(if cfg!(windows) { 45 } else { 5 });
@@ -384,22 +389,14 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
-        while std::time::Instant::now() < prompt_deadline {
-            if let Some(screen) = session.screen_snapshot(&active_pane)
-                && !screen.contents().trim().is_empty()
-            {
-                break;
-            }
-            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_shell_prompt(&session, &active_pane).await;
 
         #[cfg(not(windows))]
         let sideband_cmd =
             b"printf '\\033]52;c;aGVsbG8=\\007\\033]9;direct notify\\007'\n".to_vec();
         #[cfg(windows)]
-        let sideband_cmd = b"powershell -NoLogo -NoProfile -Command \"$e=[char]27; $b=[char]7; [Console]::Write($e+']52;c;aGVsbG8='+$b+$e+']9;direct notify'+$b)\"\r".to_vec();
+        let sideband_cmd =
+            b"$e=[char]27; $b=[char]7; [Console]::Write($e+']52;c;aGVsbG8='+$b+$e+']9;direct notify'+$b)\r".to_vec();
         assert!(session.send(&active_pane, sideband_cmd, false));
         let wait_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
@@ -511,21 +508,12 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
-        while std::time::Instant::now() < prompt_deadline {
-            if let Some(screen) = session.screen_snapshot(&active_pane)
-                && !screen.contents().trim().is_empty()
-            {
-                break;
-            }
-            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_shell_prompt(&session, &active_pane).await;
 
         #[cfg(not(windows))]
         let paste_cmd = b"printf '\\033[?2004h'; sh -c 'stty -echo raw; printf \"PASTE-%s\\n\" READY; dd bs=1 count=17 2>/dev/null | od -An -tx1; stty sane'\n".to_vec();
         #[cfg(windows)]
-        let paste_cmd = b"powershell -NoLogo -NoProfile -Command \"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\\\"kernel32.dll\\\")]public static extern bool SetConsoleMode(IntPtr h,int m);[DllImport(\\\"kernel32.dll\\\")]public static extern bool ReadFile(IntPtr h,byte[] b,int n,out int r,IntPtr o);'; $h=[W.K]::GetStdHandle(-10); [void][W.K]::SetConsoleMode($h,0x0200); $e=[char]27; [Console]::Write($e+'[?2004h'+('PASTE-'+'READY')+[Environment]::NewLine); $buf=New-Object byte[] 17; $got=0; while($got -lt 17){ $r=0; $chunk=New-Object byte[] (17-$got); if(-not [W.K]::ReadFile($h,$chunk,$chunk.Length,[ref]$r,[IntPtr]::Zero) -or $r -le 0){break}; [Array]::Copy($chunk,0,$buf,$got,$r); $got+=$r }; [Console]::WriteLine((($buf[0..($got-1)]|%{$_.ToString('x2')})-join''))\"\r".to_vec();
+        let paste_cmd = b"Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")]public static extern IntPtr GetStdHandle(int h);[DllImport(\"kernel32.dll\")]public static extern bool SetConsoleMode(IntPtr h,int m);[DllImport(\"kernel32.dll\")]public static extern bool ReadFile(IntPtr h,byte[] b,int n,out int r,IntPtr o);'; $h=[W.K]::GetStdHandle(-10); [void][W.K]::SetConsoleMode($h,0x0200); $e=[char]27; [Console]::Write($e+'[?2004h'+('PASTE-'+'READY')+[Environment]::NewLine); $buf=New-Object byte[] 17; $got=0; while($got -lt 17){ $r=0; $chunk=New-Object byte[] (17-$got); if(-not [W.K]::ReadFile($h,$chunk,$chunk.Length,[ref]$r,[IntPtr]::Zero) -or $r -le 0){break}; [Array]::Copy($chunk,0,$buf,$got,$r); $got+=$r }; [Console]::WriteLine((($buf[0..($got-1)]|%{$_.ToString('x2')})-join''))\r".to_vec();
         assert!(session.send(&active_pane, paste_cmd, false));
         let ready_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(if cfg!(windows) { 45 } else { 5 });
@@ -582,21 +570,12 @@ mod tests {
         }
         let active_pane = session.ui().selected.as_ref().unwrap().pane_id.clone();
 
-        let prompt_deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
-        while std::time::Instant::now() < prompt_deadline {
-            if let Some(screen) = session.screen_snapshot(&active_pane)
-                && !screen.contents().trim().is_empty()
-            {
-                break;
-            }
-            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_shell_prompt(&session, &active_pane).await;
 
         #[cfg(not(windows))]
         let sync_cmd = b"printf '\\033[?2026hSTALLED-SYNC\\n'\n".to_vec();
         #[cfg(windows)]
-        let sync_cmd = b"powershell -NoLogo -NoProfile -NoExit -Command \"$e=[char]27; [Console]::Write($e+'[?2026h'+('STALLED-'+'SYNC')+[Environment]::NewLine)\"\r".to_vec();
+        let sync_cmd = b"$e=[char]27; [Console]::Write($e+'[?2026h'+('STALLED-'+'SYNC')+[Environment]::NewLine); Start-Sleep -Seconds 5\r".to_vec();
         assert!(session.send(&active_pane, sync_cmd, false));
         let flush_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(if cfg!(windows) { 30 } else { 4 });
