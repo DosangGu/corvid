@@ -92,7 +92,22 @@ pub(crate) struct Inner {
     pub(super) last_action_window: Cell<Option<WindowId>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
     plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
+    plugins_opening: RefCell<Option<Option<WorkspaceOrigin>>>,
     settings_window: RefCell<Option<WindowHandle<crate::windows::settings::SettingsView>>>,
+    settings_opening: RefCell<
+        Option<(
+            crate::windows::settings::SettingsPage,
+            Option<WorkspaceOrigin>,
+        )>,
+    >,
+}
+
+struct OpeningGuard(DesktopWindows);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        self.0.0.opening.set(self.0.0.opening.get() - 1);
+    }
 }
 
 impl DesktopWindows {
@@ -115,7 +130,9 @@ impl DesktopWindows {
             last_action_window: Cell::new(None),
             update: RefCell::new(None),
             plugins_window: RefCell::new(None),
+            plugins_opening: RefCell::new(None),
             settings_window: RefCell::new(None),
+            settings_opening: RefCell::new(None),
         })))
     }
 
@@ -130,6 +147,14 @@ impl DesktopWindows {
         {
             return Ok(());
         }
+        if self.0.quitting.get() {
+            return Ok(());
+        }
+        if self.0.plugins_opening.borrow().is_some() {
+            *self.0.plugins_opening.borrow_mut() = Some(origin);
+            return Ok(());
+        }
+        *self.0.plugins_opening.borrow_mut() = Some(origin.clone());
         let options = WindowOptions {
             app_id: Some(crate::platform::app_icon::APP_ID.into()),
             titlebar: Some(TitlebarOptions {
@@ -145,14 +170,39 @@ impl DesktopWindows {
             ..Default::default()
         };
         let windows = self.clone();
-        let handle = cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Plugins icon: {error}");
             }
             cx.new(|cx| crate::windows::plugins::PluginsView::new(windows, origin, window, cx))
-        })?;
-        *self.0.plugins_window.borrow_mut() = Some(handle);
+        });
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            cx.update(|cx| {
+                let pending = windows.0.plugins_opening.borrow_mut().take();
+                match opened {
+                    Ok(handle) => {
+                        if windows.0.quitting.get() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            return;
+                        }
+                        if let Some(latest_origin) = pending {
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.set_origin(latest_origin, cx);
+                                window.activate_window();
+                            });
+                        }
+                        *windows.0.plugins_window.borrow_mut() = Some(handle);
+                    }
+                    Err(error) => {
+                        eprintln!("Could not open Corvid Plugins: {error:#}");
+                    }
+                }
+            });
+        })
+        .detach();
         Ok(())
     }
 
@@ -172,6 +222,14 @@ impl DesktopWindows {
         {
             return Ok(());
         }
+        if self.0.quitting.get() {
+            return Ok(());
+        }
+        if self.0.settings_opening.borrow().is_some() {
+            *self.0.settings_opening.borrow_mut() = Some((page, origin));
+            return Ok(());
+        }
+        *self.0.settings_opening.borrow_mut() = Some((page, origin.clone()));
         let options = WindowOptions {
             app_id: Some(crate::platform::app_icon::APP_ID.into()),
             titlebar: Some(TitlebarOptions {
@@ -188,7 +246,7 @@ impl DesktopWindows {
         };
         let windows = self.clone();
         let update = self.update_entity(cx);
-        let handle = cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Settings icon: {error}");
@@ -198,8 +256,33 @@ impl DesktopWindows {
                     page, windows, update, origin, window, cx,
                 )
             })
-        })?;
-        *self.0.settings_window.borrow_mut() = Some(handle);
+        });
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            cx.update(|cx| {
+                let pending = windows.0.settings_opening.borrow_mut().take();
+                match opened {
+                    Ok(handle) => {
+                        if windows.0.quitting.get() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            return;
+                        }
+                        if let Some((latest_page, latest_origin)) = pending {
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.set_target(latest_page, latest_origin, cx);
+                                window.activate_window();
+                            });
+                        }
+                        *windows.0.settings_window.borrow_mut() = Some(handle);
+                    }
+                    Err(error) => {
+                        eprintln!("Could not open Corvid Settings: {error:#}");
+                    }
+                }
+            });
+        })
+        .detach();
         Ok(())
     }
 
@@ -302,34 +385,52 @@ impl DesktopWindows {
                 .collect())
         });
         let windows = self.clone();
-        self.complete_open(restored, cx, move |states, cx| {
-            let result = states.and_then(|states| {
-                for (state, destination, picker) in states {
-                    windows.open(state, destination, picker, cx)?;
-                }
-                if let Some(path) = ready_dir {
-                    anyhow::ensure!(
-                        path.parent() == Some(std::env::temp_dir().as_path())
-                            && path.file_name().is_some_and(|n| n
-                                .to_string_lossy()
-                                .starts_with("corvid-desktop-ready-")),
-                        "invalid Desktop startup acknowledgment directory"
-                    );
-                    if let Err(error) = std::fs::File::create_new(path.join("ready")) {
-                        // A slow macOS launch can finish after the relaunch helper
-                        // reports its timeout and disposes of the receipt directory.
-                        if !cfg!(target_os = "macos")
-                            || error.kind() != std::io::ErrorKind::NotFound
+        self.complete_open(restored, cx, move |states, mut cx| async move {
+            let result = match states {
+                Ok(states) => {
+                    let mut open_result = Ok(());
+                    for (state, destination, picker) in states {
+                        if windows.0.quitting.get() {
+                            break;
+                        }
+                        if let Err(error) = windows.open(state, destination, picker, &mut cx).await
                         {
-                            return Err(error.into());
+                            open_result = Err(error);
+                            break;
                         }
                     }
+                    open_result.and_then(|()| {
+                        if windows.0.quitting.get() {
+                            return Ok(());
+                        }
+                        if let Some(path) = ready_dir {
+                            anyhow::ensure!(
+                                path.parent() == Some(std::env::temp_dir().as_path())
+                                    && path.file_name().is_some_and(|n| n
+                                        .to_string_lossy()
+                                        .starts_with("corvid-desktop-ready-")),
+                                "invalid Desktop startup acknowledgment directory"
+                            );
+                            if let Err(error) = std::fs::File::create_new(path.join("ready")) {
+                                // A slow macOS launch can finish after the relaunch helper
+                                // reports its timeout and disposes of the receipt directory.
+                                if !cfg!(target_os = "macos")
+                                    || error.kind() != std::io::ErrorKind::NotFound
+                                {
+                                    return Err(error.into());
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
                 }
-                Ok(())
-            });
-            if let Err(error) = result {
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result
+                && !windows.0.quitting.get()
+            {
                 eprintln!("Could not restore Desktop windows: {error:#}");
-                windows.quit(cx);
+                cx.update(|cx| windows.quit(cx));
             }
         });
     }
@@ -341,51 +442,57 @@ impl DesktopWindows {
         let (destination, picker) = plan_new_window(daemon_startup_env());
         let created = self.0.storage.request(WindowRegistry::create);
         let windows = self.clone();
-        self.complete_open(created, cx, move |state, cx| {
-            if let Err(error) = state.and_then(|state| windows.open(state, destination, picker, cx))
+        self.complete_open(created, cx, move |state, mut cx| async move {
+            let result = match state {
+                Ok(state) => windows.open(state, destination, picker, &mut cx).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result
+                && !windows.0.quitting.get()
             {
-                failed(error, cx);
+                cx.update(|cx| failed(error, cx));
             }
         });
     }
 
-    fn complete_open<T: 'static>(
+    pub(super) fn complete_open<T, F, Fut>(
         &self,
         request: Result<oneshot::Receiver<Result<T>>>,
         cx: &mut App,
-        complete: impl FnOnce(Result<T>, &mut App) + 'static,
-    ) {
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                complete(Err(error), cx);
-                return;
-            }
-        };
+        complete: F,
+    ) where
+        T: 'static,
+        F: FnOnce(Result<T>, gpui::AsyncApp) -> Fut + 'static,
+        Fut: std::future::Future<Output = ()> + 'static,
+    {
         self.0.opening.set(self.0.opening.get() + 1);
         let windows = self.clone();
         cx.spawn(async move |cx| {
-            let result = request
-                .await
-                .context("Desktop window storage stopped")
-                .and_then(|result| result);
-            cx.update(|cx| {
-                windows.0.opening.set(windows.0.opening.get() - 1);
-                if !windows.0.quitting.get() {
-                    complete(result, cx);
-                }
-            });
+            let _guard = OpeningGuard(windows.clone());
+            let result = match request {
+                Ok(request) => request
+                    .await
+                    .context("Desktop window storage stopped")
+                    .and_then(|result| result),
+                Err(error) => Err(error),
+            };
+            if !windows.0.quitting.get() {
+                complete(result, cx.clone()).await;
+            }
         })
         .detach();
     }
 
-    fn open(
+    pub(super) async fn open(
         &self,
         state: WindowState,
         destination: Option<Destination>,
         picker: bool,
-        cx: &mut App,
+        cx: &mut gpui::AsyncApp,
     ) -> Result<()> {
+        if self.0.quitting.get() {
+            return Ok(());
+        }
         let id = state.id;
         let lifetime = Lifetime::default();
         let launch = WindowLaunch {
@@ -394,43 +501,52 @@ impl DesktopWindows {
             destination,
             picker,
         };
-        // TODO: Restore Desktop window placement
-        // Persist bounds separately from workspace navigation and validate them against the current monitor layout before applying them.
-        // Issue URL: https://github.com/DosangGu/corvid/issues/49
-        let bounds = Bounds::centered(None, size(px(1080.), px(680.)), cx);
-        let options = WindowOptions {
-            app_id: Some(crate::platform::app_icon::APP_ID.into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Corvid Desktop".into()),
-                appears_transparent: cfg!(any(windows, target_os = "macos")),
-                traffic_light_position: cfg!(target_os = "macos")
-                    .then(|| gpui::point(px(12.), px(13.))),
-            }),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(900.), px(620.))),
-            ..Default::default()
-        };
-        let manager = self.clone();
-        let handle = cx.open_window(options, move |window, cx| {
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::platform::app_icon::set_window_icons() {
-                eprintln!("Could not set Corvid Desktop icon: {error}");
+        let open_task = cx.update(|cx| {
+            // TODO: Restore Desktop window placement
+            // Persist bounds separately from workspace navigation and validate them against the current monitor layout before applying them.
+            // Issue URL: https://github.com/DosangGu/corvid/issues/49
+            let bounds = Bounds::centered(None, size(px(1080.), px(680.)), cx);
+            let options = WindowOptions {
+                app_id: Some(crate::platform::app_icon::APP_ID.into()),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Corvid Desktop".into()),
+                    appears_transparent: cfg!(any(windows, target_os = "macos")),
+                    traffic_light_position: cfg!(target_os = "macos")
+                        .then(|| gpui::point(px(12.), px(13.))),
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(900.), px(620.))),
+                ..Default::default()
+            };
+            let manager = self.clone();
+            cx.open_window(options, move |window, cx| {
+                #[cfg(target_os = "linux")]
+                if let Err(error) = crate::platform::app_icon::set_window_icons() {
+                    eprintln!("Could not set Corvid Desktop icon: {error}");
+                }
+                let closing = manager.clone();
+                window.on_window_should_close(cx, move |_, cx| closing.close(id, cx));
+                cx.new(|cx| WorkspaceView::new(launch, manager, window, cx))
+            })
+        });
+        let handle = open_task.await?;
+        cx.update(|cx| {
+            if self.0.quitting.get() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return Ok(());
             }
-            let closing = manager.clone();
-            window.on_window_should_close(cx, move |_, cx| closing.close(id, cx));
-            cx.new(|cx| WorkspaceView::new(launch, manager, window, cx))
-        })?;
-        let view = handle.update(cx, |_, _, cx| cx.entity().downgrade())?;
-        self.0.entries.borrow_mut().insert(
-            id,
-            Entry {
-                state: Some(state),
-                lifetime,
-                handle,
-                view,
-            },
-        );
-        Ok(())
+            let view = handle.update(cx, |_, _, cx| cx.entity().downgrade())?;
+            self.0.entries.borrow_mut().insert(
+                id,
+                Entry {
+                    state: Some(state),
+                    lifetime,
+                    handle,
+                    view,
+                },
+            );
+            Ok(())
+        })
     }
 
     pub(crate) fn fallback_workspace_origin(&self) -> Option<WorkspaceOrigin> {

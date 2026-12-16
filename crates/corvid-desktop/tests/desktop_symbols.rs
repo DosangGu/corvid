@@ -195,6 +195,7 @@ mod fixture {
                 },
             );
             cx.spawn(async move |cx| {
+                let opened = opened.await;
                 let checked = window_result.replace(Ok(()));
                 let painted = cx.update(|cx| {
                     let result = opened.and_then(|handle| {

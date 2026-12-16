@@ -37,15 +37,14 @@ pub(crate) fn run(session: Session, preferences: shell::Window) {
         let mut updates = session.signal.subscribe();
         let options = shell::options(&preferences, cx);
         let view_session = session.clone();
-        let window = cx
-            .open_window(options, move |window, cx| {
-                cx.new(|cx| DeckView::new(view_session, preferences, window, cx))
-            })
-            .expect("could not open Corvid Agent Deck");
+        let open_window = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| DeckView::new(view_session, preferences, window, cx))
+        });
 
         // The application owns the connection and worker. Hiding a surface
         // leaves both running and keeps the desktop registration alive.
         cx.spawn(async move |cx| {
+            let window = open_window.await.expect("could not open Corvid Agent Deck");
             loop {
                 let tick = cx.background_executor().timer(Duration::from_secs(1));
                 corvid_async::select! {
