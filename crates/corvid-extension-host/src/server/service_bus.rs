@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use super::ExtensionHostEvent;
 
-use crate::host::ExtensionRegistry;
+use crate::host::{CommandEntryState, ExtensionRegistry};
+use crate::permissions::PluginPermission;
 
 use super::{
     ExtensionHostMediator, ExtensionServerHandle, MAX_PENDING_ACTIONS_PER_PLUGIN, OutboundCommand,
@@ -47,6 +48,35 @@ impl ExtensionServerHandle {
 
     pub fn registry_clone(&self) -> ExtensionRegistry {
         self.inner.lock().unwrap().registry.clone()
+    }
+
+    pub fn command_entries(&self) -> Vec<CommandEntryState> {
+        let inner = self.inner.lock().unwrap();
+        let mut entries = inner.registry.command_entries().to_vec();
+        let mut dynamic_plugins: Vec<(&String, &Vec<CommandEntryState>)> = inner
+            .dynamic_commands
+            .iter()
+            .filter(|(plugin_id, _)| {
+                inner
+                    .registry
+                    .has_permission(plugin_id, PluginPermission::UiCommands)
+            })
+            .map(|(plugin_id, (_, cmds))| (plugin_id, cmds))
+            .collect();
+        dynamic_plugins.sort_by_key(|(a, _)| *a);
+        for (_, cmds) in dynamic_plugins {
+            for cmd in cmds {
+                if let Some(existing) = entries
+                    .iter_mut()
+                    .find(|e| e.plugin_id == cmd.plugin_id && e.command_id == cmd.command_id)
+                {
+                    *existing = cmd.clone();
+                } else {
+                    entries.push(cmd.clone());
+                }
+            }
+        }
+        entries
     }
 
     pub fn replace_registry(&self, registry: ExtensionRegistry) -> HashSet<String> {
@@ -93,6 +123,20 @@ impl ExtensionServerHandle {
             inner
                 .pending_actions
                 .retain(|plugin_id, _| registry.is_enabled(plugin_id));
+            let removed_dynamic_ids: Vec<String> = inner
+                .dynamic_commands
+                .keys()
+                .filter(|plugin_id| {
+                    !registry.has_permission(plugin_id, PluginPermission::UiCommands)
+                })
+                .cloned()
+                .collect();
+            for id in removed_dynamic_ids {
+                inner.dynamic_commands.remove(&id);
+                let _ = inner
+                    .events_tx
+                    .try_send(ExtensionHostEvent::CommandsUpdated { plugin_id: id });
+            }
             inner.registry = registry;
             let mut retire_txs = Vec::new();
             let mut outbound = Vec::new();
@@ -377,6 +421,19 @@ pub(super) fn cleanup_peer_services(
     inner
         .service_subscriptions
         .retain(|_, subs| !subs.is_empty());
+
+    let removed_commands = inner
+        .dynamic_commands
+        .get(plugin_id)
+        .is_some_and(|(cmd_gen, _)| *cmd_gen == generation);
+    if removed_commands {
+        inner.dynamic_commands.remove(plugin_id);
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::CommandsUpdated {
+                plugin_id: plugin_id.to_owned(),
+            });
+    }
 
     (outbound, replies)
 }

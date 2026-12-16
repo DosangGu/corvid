@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::{Command, LeaderEntry, Overlay};
+use super::{Command, Overlay};
 use crate::workspace::*;
 use corvid_core::layout::Axis;
 use corvid_core::navigation::{Direction, RankedCommand, Rect, WorkspaceCommand, rank_commands};
@@ -8,38 +8,19 @@ use corvid_core::shortcuts::dubeolsik_key;
 use corvid_extension_host::{ActionOrigin, PluginPermission, PluginScope};
 
 impl WorkspaceView {
-    pub(in crate::workspace) fn leader_entries(&self) -> Vec<LeaderEntry> {
-        let mut items = vec![LeaderEntry::Core(WorkspaceCommand::Workspaces)];
+    pub(in crate::workspace) fn leader_entries(&self) -> Vec<WorkspaceCommand> {
+        let mut items = vec![WorkspaceCommand::Workspaces];
         if self.navigation_target().is_some() {
-            items.extend([
-                LeaderEntry::Core(WorkspaceCommand::Tabs),
-                LeaderEntry::Core(WorkspaceCommand::Panes),
-            ]);
-            if self.session.as_ref().is_some_and(|session| {
-                !session.ui().direct_mode
-                    && session.ui().connected
-                    && session.ui().create_view_launch_supported
-            }) {
-                for entry in self.extensions.leader_commands() {
-                    if let Some(key) = &entry.leader_key {
-                        items.push(LeaderEntry::Plugin {
-                            plugin_id: entry.plugin_id.clone(),
-                            action_id: entry.action_id.clone(),
-                            title: entry.title.clone(),
-                            key: key.clone(),
-                        });
-                    }
-                }
-            }
+            items.extend([WorkspaceCommand::Tabs, WorkspaceCommand::Panes]);
         }
-        items.push(LeaderEntry::Core(WorkspaceCommand::Commands));
+        items.push(WorkspaceCommand::Commands);
         if self.terminal.is_some()
             && self
                 .session
                 .as_ref()
                 .is_none_or(|session| !session.ui().direct_mode)
         {
-            items.push(LeaderEntry::Core(WorkspaceCommand::Detach));
+            items.push(WorkspaceCommand::Detach);
         }
         items
     }
@@ -68,7 +49,7 @@ impl WorkspaceView {
             && self.session.as_ref().is_some_and(|s| {
                 s.ui().connected && !s.ui().direct_mode && s.ui().create_view_launch_supported
             });
-        for entry in self.extensions.command_entries() {
+        for entry in &self.plugin_commands {
             let local_supported = self
                 .extensions
                 .plugins()
@@ -94,7 +75,6 @@ impl WorkspaceView {
                 plugin_name: entry.plugin_name.clone(),
                 action_id: entry.action_id.clone(),
                 title: entry.title.clone(),
-                leader_key: entry.leader_key.clone(),
             });
         }
         if self.terminal.is_some() {
@@ -269,20 +249,16 @@ pub(super) fn command_row_dom_index(
     }
 }
 
-pub(in crate::workspace) fn leader_entry_from_text(
-    text: &str,
-    extensions: &corvid_extension_host::ExtensionRegistry,
-) -> Option<LeaderEntry> {
+pub(in crate::workspace) fn leader_command_from_text(text: &str) -> Option<WorkspaceCommand> {
     let [suffix] = shortcuts::ime_key(text).as_bytes() else {
         return None;
     };
-    leader_entry_for_char(char::from(*suffix), extensions)
+    WorkspaceCommand::from_key(char::from(*suffix))
 }
 
-pub(in crate::workspace) fn leader_entry_for_key(
+pub(in crate::workspace) fn leader_command_for_key(
     key: &gpui::Keystroke,
-    extensions: &corvid_extension_host::ExtensionRegistry,
-) -> Option<LeaderEntry> {
+) -> Option<WorkspaceCommand> {
     let text = key_text(key)?;
     let name = match (dubeolsik_key(text), key.key.as_bytes()) {
         (Some(_), _) if key.modifiers.shift => return None,
@@ -293,28 +269,7 @@ pub(in crate::workspace) fn leader_entry_for_key(
     let [suffix] = name.as_bytes() else {
         return None;
     };
-    leader_entry_for_char(char::from(*suffix), extensions)
-}
-
-fn leader_entry_for_char(
-    ch: char,
-    extensions: &corvid_extension_host::ExtensionRegistry,
-) -> Option<LeaderEntry> {
-    if let Some(cmd) = WorkspaceCommand::from_key(ch) {
-        return Some(LeaderEntry::Core(cmd));
-    }
-    let mut key_buf = [0u8; 4];
-    let key_str = ch.encode_utf8(&mut key_buf);
-    extensions
-        .leader_commands()
-        .into_iter()
-        .find(|entry| entry.leader_key.as_deref() == Some(key_str))
-        .map(|entry| LeaderEntry::Plugin {
-            plugin_id: entry.plugin_id.clone(),
-            action_id: entry.action_id.clone(),
-            title: entry.title.clone(),
-            key: key_str.to_owned(),
-        })
+    WorkspaceCommand::from_key(char::from(*suffix))
 }
 
 fn key_text(key: &gpui::Keystroke) -> Option<&str> {
@@ -380,46 +335,8 @@ mod tests {
     use crate::ui::text_input::{InputFilter, TextBuffer};
     use gpui::Keystroke;
 
-    fn sample_launcher_plugin() -> corvid_extension_host::DiscoveredPlugin {
-        let manifest: corvid_extension_host::manifest::PluginManifest = serde_json::from_str(
-            r#"{
-                "schema_version": 1,
-                "id": "corvid.ai-agents",
-                "name": "AI Agents",
-                "version": "0.17.0",
-                "publisher": "corvid",
-                "trust": "bundled",
-                "kind": ["background-service"],
-                "scope": ["local", "remote"],
-                "min_corvid_version": "0.15.0",
-                "entrypoint": { "unix": "corvid-ai-agents" },
-                "permissions": ["ui.commands"],
-                "contributions": {
-                    "commands": [
-                        {
-                            "id": "launch-agent",
-                            "title": "Launch agent",
-                            "action": "launch_agent",
-                            "leader_key": "a"
-                        }
-                    ]
-                }
-            }"#,
-        )
-        .expect("valid test plugin manifest");
-        corvid_extension_host::DiscoveredPlugin {
-            manifest,
-            root_dir: std::path::PathBuf::new(),
-            executable: None,
-        }
-    }
-
     #[test]
     fn leader_commands_match_korean_key_positions() {
-        let empty_ext = corvid_extension_host::ExtensionRegistry::from_discovered(Vec::new());
-        let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
-            sample_launcher_plugin(),
-        ]);
         for (stroke, command) in [
             ("w->ㅈ", WorkspaceCommand::Workspaces),
             ("ㅅ", WorkspaceCommand::Tabs),
@@ -427,35 +344,21 @@ mod tests {
             ("ㅇ", WorkspaceCommand::Detach),
             ("shift-/->?", WorkspaceCommand::Commands),
         ] {
-            assert!(matches!(
-                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &empty_ext),
-                Some(LeaderEntry::Core(c)) if c == command
-            ));
-        }
-        // Without a launcher plugin, 'a' / 'ㅁ' do not match.
-        assert!(leader_entry_for_key(&Keystroke::parse("a").unwrap(), &empty_ext).is_none());
-        assert!(leader_entry_for_key(&Keystroke::parse("ㅁ").unwrap(), &empty_ext).is_none());
-
-        // With a launcher plugin enabled, 'a' and Korean 'ㅁ' dynamically route to launch_agent.
-        for stroke in ["a", "ㅁ"] {
-            assert!(matches!(
-                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &with_ai_agents),
-                Some(LeaderEntry::Plugin { plugin_id, action_id, .. })
-                    if plugin_id == "corvid.ai-agents" && action_id == "launch_agent"
-            ));
-        }
-        for stroke in ["k->ㅏ", "c->ㅊ", "shift-t->ㅆ", "ctrl-ㅅ", "t->한글"] {
-            assert!(
-                leader_entry_for_key(&Keystroke::parse(stroke).unwrap(), &with_ai_agents).is_none()
+            assert_eq!(
+                leader_command_for_key(&Keystroke::parse(stroke).unwrap()),
+                Some(command)
             );
+        }
+        // 'a' / 'ㅁ' are no longer bound to a leader plugin shortcut.
+        assert!(leader_command_for_key(&Keystroke::parse("a").unwrap()).is_none());
+        assert!(leader_command_for_key(&Keystroke::parse("ㅁ").unwrap()).is_none());
+        for stroke in ["k->ㅏ", "c->ㅊ", "shift-t->ㅆ", "ctrl-ㅅ", "t->한글"] {
+            assert!(leader_command_for_key(&Keystroke::parse(stroke).unwrap()).is_none());
         }
     }
 
     #[test]
     fn leader_text_maps_korean_ime_jamo_to_commands() {
-        let with_ai_agents = corvid_extension_host::ExtensionRegistry::from_discovered(vec![
-            sample_launcher_plugin(),
-        ]);
         for (text, command) in [
             ("ㅈ", WorkspaceCommand::Workspaces),
             ("ㅅ", WorkspaceCommand::Tabs),
@@ -463,17 +366,10 @@ mod tests {
             ("ㅇ", WorkspaceCommand::Detach),
             ("?", WorkspaceCommand::Commands),
         ] {
-            assert!(matches!(
-                leader_entry_from_text(text, &with_ai_agents),
-                Some(LeaderEntry::Core(c)) if c == command
-            ));
+            assert_eq!(leader_command_from_text(text), Some(command));
         }
-        assert!(matches!(
-            leader_entry_from_text("ㅁ", &with_ai_agents),
-            Some(LeaderEntry::Plugin { plugin_id, .. }) if plugin_id == "corvid.ai-agents"
-        ));
-        for text in ["ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", "", ".", "[", "]"] {
-            assert!(leader_entry_from_text(text, &with_ai_agents).is_none());
+        for text in ["ㅁ", "ㅆ", "ㄱ", "ㅏ", "ㅊ", "한글", "", ".", "[", "]"] {
+            assert!(leader_command_from_text(text).is_none());
         }
     }
 
@@ -563,7 +459,12 @@ mod tests {
                 plugin_name: "Agent Deck".into(),
                 action_id: "open_surface".into(),
                 title: "Agents".into(),
-                leader_key: None,
+            },
+            Command::Plugin {
+                plugin_id: "corvid.ai-agents".into(),
+                plugin_name: "AI Agents".into(),
+                action_id: "launch-claude".into(),
+                title: "Launch Claude Code".into(),
             },
             Command::Settings,
         ];
@@ -582,27 +483,39 @@ mod tests {
         // Empty query puts MRU commands first, then sorts remaining by (category, label).
         let recent = vec![
             Command::Settings.palette_id(),
-            "plugin:corvid.agent-deck:open_surface".to_owned(),
+            "plugin:corvid.ai-agents:launch-claude".to_owned(),
         ];
         let empty = rank(items.clone(), "", &recent);
         assert_eq!(empty[0].item.label(), "Settings");
         assert!(empty[0].matched.recent);
-        assert_eq!(empty[1].item.label(), "Agents");
+        assert_eq!(empty[1].item.label(), "Launch Claude Code");
         assert!(empty[1].matched.recent);
-        assert_eq!(empty[2].item.label(), "Rename tab");
+        assert_eq!(empty[2].item.label(), "Agents");
         assert!(!empty[2].matched.recent);
-        assert_eq!(empty[3].item.label(), "New workspace");
+        assert_eq!(empty[3].item.label(), "Rename tab");
         assert!(!empty[3].matched.recent);
+        assert_eq!(empty[4].item.label(), "New workspace");
+        assert!(!empty[4].matched.recent);
 
         // No MRU: strictly alphabetical by category then label.
         let alpha = rank(items.clone(), "", &[]);
         let labels: Vec<_> = alpha.iter().map(|entry| entry.item.label()).collect();
         assert_eq!(
             labels,
-            vec!["Agents", "Settings", "Rename tab", "New workspace"]
+            vec![
+                "Agents",
+                "Launch Claude Code",
+                "Settings",
+                "Rename tab",
+                "New workspace",
+            ]
         );
 
         // Subsequence and category+title matching with highlight ranges.
+        let claude = rank(items.clone(), "clau", &[]);
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].item.label(), "Launch Claude Code");
+
         let deck = rank(items.clone(), "adag", &[]);
         assert_eq!(deck.len(), 1);
         assert_eq!(deck[0].item.label(), "Agents");

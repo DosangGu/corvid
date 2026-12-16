@@ -134,20 +134,6 @@ const PANE_HINTS_BASIC: &[KeyHint] = &[
     KeyHint::new("Esc", "Cancel"),
 ];
 
-const LAUNCHER_HINTS_SPLIT: &[KeyHint] = &[
-    KeyHint::new("↑/↓", "Choose"),
-    KeyHint::new("Enter", "New tab"),
-    KeyHint::new("r", "Split right"),
-    KeyHint::new("d", "Split down"),
-    KeyHint::new("Esc", "Cancel"),
-];
-
-const LAUNCHER_HINTS_BASIC: &[KeyHint] = &[
-    KeyHint::new("↑/↓", "Choose"),
-    KeyHint::new("Enter", "New tab"),
-    KeyHint::new("Esc", "Cancel"),
-];
-
 pub const fn leader_summary_hints() -> &'static [KeyHint] {
     LEADER_HINTS
 }
@@ -174,14 +160,6 @@ pub const fn pane_mode_hints(can_close: bool) -> &'static [KeyHint] {
         PANE_HINTS_CLOSE
     } else {
         PANE_HINTS_BASIC
-    }
-}
-
-pub const fn launcher_hints(can_split: bool) -> &'static [KeyHint] {
-    if can_split {
-        LAUNCHER_HINTS_SPLIT
-    } else {
-        LAUNCHER_HINTS_BASIC
     }
 }
 
@@ -225,14 +203,6 @@ pub const fn pane_mode_hint(can_close: bool) -> &'static str {
         "←↓↑→ h/j/k/l · Enter Focus · r Right · d Down · x Close · Esc Cancel"
     } else {
         "←↓↑→ h/j/k/l · Enter Focus · r Right · d Down · Esc Cancel"
-    }
-}
-
-pub const fn launcher_hint(can_split: bool) -> &'static str {
-    if can_split {
-        "↑/↓ Choose · Enter New tab · r Split right · d Split down · Esc Cancel"
-    } else {
-        "↑/↓ Choose · Enter New tab · Esc Cancel"
     }
 }
 
@@ -693,14 +663,6 @@ mod tests {
         assert_eq!(
             format_hints(pane_mode_hints(false)),
             "←↓↑→ h/j/k/l Select · Enter Focus · r Right · d Down · Esc Cancel"
-        );
-        assert_eq!(
-            format_hints(launcher_hints(true)),
-            "↑/↓ Choose · Enter New tab · r Split right · d Split down · Esc Cancel"
-        );
-        assert_eq!(
-            format_hints(launcher_hints(false)),
-            "↑/↓ Choose · Enter New tab · Esc Cancel"
         );
     }
 

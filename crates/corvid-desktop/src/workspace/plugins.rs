@@ -4,9 +4,20 @@ impl WorkspaceView {
     pub(crate) fn apply_plugin_registry_reload(
         &mut self,
         registry: corvid_extension_host::ExtensionRegistry,
+        commands: Vec<corvid_extension_host::CommandEntryState>,
         cx: &mut Context<Self>,
     ) {
         self.extensions = registry;
+        self.plugin_commands = commands;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_plugin_commands_update(
+        &mut self,
+        commands: Vec<corvid_extension_host::CommandEntryState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugin_commands = commands;
         cx.notify();
     }
 

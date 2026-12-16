@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use corvid_extension_host::{
     ActionOrigin, BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,
     ExtensionHostEvent, ExtensionHostMediator, ExtensionRegistry, ExtensionServer,
-    ExtensionServerHandle, PluginKind, PluginLauncherState, PluginPermission, PluginScope,
+    ExtensionServerHandle, PluginKind, PluginPaneLaunchState, PluginPermission, PluginScope,
     PluginSupervisor, PluginTrust, ReconcileMode, default_plugin_dirs, primary_user_plugins_dir,
     retire_and_shutdown, run_reconcile_loop, store_fingerprint,
 };
@@ -26,34 +26,25 @@ use crate::sync::metadata::MetadataView;
 use crate::workspaces::Workspaces;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LeaderCommand {
-    pub(crate) plugin_id: String,
-    pub(crate) action_id: String,
-    pub(crate) title: String,
-    pub(crate) leader_key: char,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PluginCommand {
     pub(crate) plugin_id: String,
     pub(crate) plugin_name: String,
     pub(crate) action_id: String,
     pub(crate) title: String,
-    pub(crate) leader_key: Option<char>,
     pub(crate) can_launch: bool,
 }
 
 struct PendingWaiter {
     id: u64,
-    tx: std::sync::mpsc::Sender<PluginLauncherState>,
+    tx: std::sync::mpsc::Sender<PluginPaneLaunchState>,
 }
 
-type LauncherWaiters = Mutex<HashMap<String, VecDeque<PendingWaiter>>>;
+type LaunchWaiters = Mutex<HashMap<String, VecDeque<PendingWaiter>>>;
 
 pub(crate) struct PluginBridgeInner {
     ext_handle: ExtensionServerHandle,
     spawn_tx: async_channel::Sender<String>,
-    pending_launchers: LauncherWaiters,
+    pending_launches: LaunchWaiters,
     next_waiter_id: AtomicU64,
 }
 
@@ -69,7 +60,7 @@ impl PluginBridge {
 
     pub(crate) fn detach(&self) {
         if let Some(inner) = self.inner.lock().unwrap().take() {
-            inner.pending_launchers.lock().unwrap().clear();
+            inner.pending_launches.lock().unwrap().clear();
         }
     }
 
@@ -78,9 +69,10 @@ impl PluginBridge {
             return Vec::new();
         };
         let registry = inner.ext_handle.registry_clone();
-        let mut commands: Vec<_> = registry
+        let mut commands: Vec<_> = inner
+            .ext_handle
             .command_entries()
-            .iter()
+            .into_iter()
             .filter_map(|cmd| {
                 if registry
                     .authorize_action(&cmd.plugin_id, ActionOrigin::Command)
@@ -102,27 +94,13 @@ impl PluginBridge {
                 if !runnable {
                     return None;
                 }
-                let leader_key = cmd.leader_key.as_deref().and_then(|key| {
-                    let mut chars = key.chars();
-                    match (chars.next(), chars.next()) {
-                        (Some(ch), None)
-                            if ch.is_ascii()
-                                && corvid_core::navigation::WorkspaceCommand::from_key(ch)
-                                    .is_none() =>
-                        {
-                            Some(ch)
-                        }
-                        _ => None,
-                    }
-                });
                 let can_launch =
                     registry.has_permission(&cmd.plugin_id, PluginPermission::ActionLaunchPane);
                 Some(PluginCommand {
-                    plugin_id: cmd.plugin_id.clone(),
-                    plugin_name: cmd.plugin_name.clone(),
-                    action_id: cmd.action_id.clone(),
-                    title: cmd.title.clone(),
-                    leader_key,
+                    plugin_id: cmd.plugin_id,
+                    plugin_name: cmd.plugin_name,
+                    action_id: cmd.action_id,
+                    title: cmd.title,
                     can_launch,
                 })
             })
@@ -143,7 +121,7 @@ impl PluginBridge {
         plugin_id: &str,
         action_id: &str,
         timeout: Duration,
-    ) -> std::result::Result<Option<PluginLauncherState>, String> {
+    ) -> std::result::Result<Option<PluginPaneLaunchState>, String> {
         let Some(inner) = self.inner.lock().unwrap().clone() else {
             return Err("Plugin host is unavailable.".to_owned());
         };
@@ -151,11 +129,6 @@ impl PluginBridge {
         registry
             .authorize_action(plugin_id, ActionOrigin::Command)
             .map_err(|err| err.to_string())?;
-        if registry.has_permission(plugin_id, PluginPermission::ActionLaunchPane) {
-            return self
-                .invoke_launcher(plugin_id, action_id, timeout)
-                .map(Some);
-        }
         let plugin = registry
             .plugins()
             .iter()
@@ -172,98 +145,24 @@ impl PluginBridge {
         if !runnable {
             return Err(format!("Plugin '{plugin_id}' executable is unavailable."));
         }
-        match inner
-            .ext_handle
-            .invoke_or_queue_action(plugin_id, action_id.to_owned())
-        {
-            Ok(true) => Ok(None),
-            Ok(false) => {
-                let _ = inner.spawn_tx.try_send(plugin_id.to_owned());
-                Ok(None)
-            }
-            Err(err) => Err(format!("Could not invoke plugin '{plugin_id}': {err}")),
-        }
-    }
-
-    pub(crate) fn leader_commands(&self) -> Vec<LeaderCommand> {
-        let Some(inner) = self.inner.lock().unwrap().clone() else {
-            return Vec::new();
-        };
-        let registry = inner.ext_handle.registry_clone();
-        let mut commands: Vec<_> = registry
-            .leader_commands()
-            .into_iter()
-            .filter_map(|cmd| {
-                let mut chars = cmd.leader_key.as_deref()?.chars();
-                let ch = match (chars.next(), chars.next()) {
-                    (Some(ch), None) if ch.is_ascii() => ch,
-                    _ => return None,
-                };
-                if corvid_core::navigation::WorkspaceCommand::from_key(ch).is_some() {
-                    return None;
-                }
-                if registry
-                    .authorize_action(&cmd.plugin_id, ActionOrigin::Command)
-                    .is_err()
-                    || !registry.has_permission(&cmd.plugin_id, PluginPermission::ActionLaunchPane)
-                {
-                    return None;
-                }
-                let runnable = registry.plugins().iter().any(|plugin| {
-                    plugin.manifest.id == cmd.plugin_id && plugin.executable.is_some()
-                }) || inner.ext_handle.is_connected(&cmd.plugin_id);
-                if !runnable {
-                    return None;
-                }
-                Some(LeaderCommand {
-                    plugin_id: cmd.plugin_id.clone(),
-                    action_id: cmd.action_id.clone(),
-                    title: cmd.title.clone(),
-                    leader_key: ch,
-                })
-            })
-            .collect();
-        commands.sort_by(|a, b| {
-            (a.leader_key, &a.plugin_id, &a.action_id).cmp(&(
-                b.leader_key,
-                &b.plugin_id,
-                &b.action_id,
-            ))
-        });
-        commands
-    }
-
-    pub(crate) fn invoke_launcher(
-        &self,
-        plugin_id: &str,
-        action_id: &str,
-        timeout: Duration,
-    ) -> std::result::Result<PluginLauncherState, String> {
-        let Some(inner) = self.inner.lock().unwrap().clone() else {
-            return Err("Plugin host is unavailable.".to_owned());
-        };
-        let registry = inner.ext_handle.registry_clone();
-        registry
-            .authorize_action(plugin_id, ActionOrigin::Command)
-            .map_err(|err| err.to_string())?;
         if !registry.has_permission(plugin_id, PluginPermission::ActionLaunchPane) {
-            return Err(format!(
-                "Plugin '{plugin_id}' lacks action.launch_pane permission."
-            ));
-        }
-        let runnable = registry
-            .plugins()
-            .iter()
-            .any(|plugin| plugin.manifest.id == plugin_id && plugin.executable.is_some())
-            || inner.ext_handle.is_connected(plugin_id);
-        if !runnable {
-            return Err(format!("Plugin '{plugin_id}' executable is unavailable."));
+            match inner
+                .ext_handle
+                .invoke_or_queue_action(plugin_id, action_id.to_owned())
+            {
+                Ok(true) => return Ok(None),
+                Ok(false) => {
+                    let _ = inner.spawn_tx.try_send(plugin_id.to_owned());
+                    return Ok(None);
+                }
+                Err(err) => return Err(format!("Could not invoke plugin '{plugin_id}': {err}")),
+            }
         }
 
         let waiter_id = inner.next_waiter_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         inner
-            .pending_launchers
+            .pending_launches
             .lock()
             .unwrap()
             .entry(plugin_id.to_owned())
@@ -279,7 +178,7 @@ impl PluginBridge {
                 let _ = inner.spawn_tx.try_send(plugin_id.to_owned());
             }
             Err(err) => {
-                if let Some(queue) = inner.pending_launchers.lock().unwrap().get_mut(plugin_id) {
+                if let Some(queue) = inner.pending_launches.lock().unwrap().get_mut(plugin_id) {
                     queue.retain(|waiter| waiter.id != waiter_id);
                 }
                 return Err(format!("Could not invoke plugin '{plugin_id}': {err}"));
@@ -288,18 +187,18 @@ impl PluginBridge {
 
         let result = rx.recv_timeout(timeout).map_err(|err| match err {
             std::sync::mpsc::RecvTimeoutError::Timeout => {
-                format!("Plugin '{plugin_id}' did not open a launcher in time.")
+                format!("Plugin '{plugin_id}' did not launch a pane in time.")
             }
             std::sync::mpsc::RecvTimeoutError::Disconnected => {
                 "Daemon is shutting down.".to_owned()
             }
         });
         if result.is_err()
-            && let Some(queue) = inner.pending_launchers.lock().unwrap().get_mut(plugin_id)
+            && let Some(queue) = inner.pending_launches.lock().unwrap().get_mut(plugin_id)
         {
             queue.retain(|waiter| waiter.id != waiter_id);
         }
-        result
+        result.map(Some)
     }
 }
 
@@ -465,7 +364,7 @@ impl DaemonPlugins {
         let bridge_inner = Arc::new(PluginBridgeInner {
             ext_handle: ext_handle.clone(),
             spawn_tx,
-            pending_launchers: Mutex::new(HashMap::new()),
+            pending_launches: Mutex::new(HashMap::new()),
             next_waiter_id: AtomicU64::new(1),
         });
         let bridge = workspaces.plugins().clone();
@@ -577,15 +476,15 @@ impl DaemonPlugins {
                                 })
                                 .detach();
                             }
-                            Ok(ExtensionHostEvent::LauncherPresented(launcher)) => {
+                            Ok(ExtensionHostEvent::PaneLaunchRequested(launch)) => {
                                 if let Some(waiters) = bridge_inner
-                                    .pending_launchers
+                                    .pending_launches
                                     .lock()
                                     .unwrap()
-                                    .remove(&launcher.plugin_id)
+                                    .remove(&launch.plugin_id)
                                 {
                                     for waiter in waiters {
-                                        let _ = waiter.tx.send(launcher.clone());
+                                        let _ = waiter.tx.send(launch.clone());
                                     }
                                 }
                             }
@@ -595,7 +494,7 @@ impl DaemonPlugins {
                     }
                 }
             }
-            bridge_inner.pending_launchers.lock().unwrap().clear();
+            bridge_inner.pending_launches.lock().unwrap().clear();
             drop(reconcile_stop_tx);
             let _ = reconcile_task.await;
             let _ = crate::runtime::executor::blocking(move || {
@@ -981,7 +880,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn plugin_bridge_lists_invokes_and_detaches_launchers() -> Result<()> {
+    async fn plugin_bridge_lists_dynamic_commands_and_launches_panes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let runtime_path = dir.path().join("runtime");
         let state_path = dir.path().join("state");
@@ -1019,17 +918,7 @@ mod tests {
                 "scope": ["remote"],
                 "min_corvid_version": "0.14.0",
                 "entrypoint": { "unix": "run.sh" },
-                "permissions": ["ui.commands", "action.launch_pane"],
-                "contributions": {
-                    "commands": [
-                        {
-                            "id": "open_launcher",
-                            "title": "Launch custom",
-                            "action": "launch_custom",
-                            "leader_key": "l"
-                        }
-                    ]
-                }
+                "permissions": ["ui.commands", "action.launch_pane"]
             }"#,
         )?;
 
@@ -1052,12 +941,6 @@ mod tests {
         )
         .await?;
 
-        let commands = workspaces.plugins().leader_commands();
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].plugin_id, "community.launcher");
-        assert_eq!(commands[0].action_id, "launch_custom");
-        assert_eq!(commands[0].leader_key, 'l');
-
         let mut auth_token = None;
         for _ in 0..80 {
             if let Ok(token) = std::fs::read_to_string(&token_file)
@@ -1070,10 +953,11 @@ mod tests {
         }
         let auth_token = auth_token.expect("background launcher plugin should write auth token");
 
-        // Connect a test extension client representing community.launcher and handle InvokePluginAction.
+        // Connect a test extension client representing community.launcher, register dynamic commands, and handle InvokePluginAction.
         use corvid_protocol::wire::envelope::Body;
         use corvid_protocol::wire::{
-            PluginLauncherItem, Pong, PresentPluginLauncher, RegisterPlugin,
+            LaunchPluginPane, PluginCommandContribution, PluginLaunchTarget as WireLaunchTarget,
+            Pong, RegisterPlugin, RegisterPluginCommands,
         };
         use corvid_protocol::{
             CompioFrameReader, CompioFrameWriter, EXTENSION_HOST_CAPABILITY, FrameRole, PeerRole,
@@ -1119,6 +1003,24 @@ mod tests {
                 reader.next_envelope().await.unwrap().and_then(|e| e.body),
                 Some(Body::PluginRegistered(_))
             ));
+            writer
+                .envelope(&session.envelope(
+                    Some("reg-cmds".into()),
+                    Body::RegisterPluginCommands(RegisterPluginCommands {
+                        plugin_id: "community.launcher".into(),
+                        commands: vec![PluginCommandContribution {
+                            id: "launch-custom".into(),
+                            title: "Launch custom".into(),
+                            action_id: Some("launch_custom".into()),
+                        }],
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                reader.next_envelope().await.unwrap().and_then(|e| e.body),
+                Some(Body::Pong(_))
+            ));
             let _ = reg_tx.send(());
 
             while let Ok(Some(env)) = reader.next_envelope().await {
@@ -1131,18 +1033,12 @@ mod tests {
                             .unwrap();
                         writer
                             .envelope(&session.envelope(
-                                Some("present-1".into()),
-                                Body::PresentPluginLauncher(PresentPluginLauncher {
+                                Some("launch-1".into()),
+                                Body::LaunchPluginPane(LaunchPluginPane {
                                     plugin_id: "community.launcher".into(),
-                                    title: "Launch custom".into(),
-                                    subtitle: None,
-                                    leader_key: Some("l".into()),
-                                    items: vec![PluginLauncherItem {
-                                        id: "tool".into(),
-                                        label: "Custom Tool".into(),
-                                        detail: Some("custom-tool --flag".into()),
-                                        argv: vec!["custom-tool".into(), "--flag".into()],
-                                    }],
+                                    label: "Custom Tool".into(),
+                                    argv: vec!["custom-tool".into(), "--flag".into()],
+                                    target: WireLaunchTarget::NewTab as i32,
                                 }),
                             ))
                             .await
@@ -1161,7 +1057,7 @@ mod tests {
                                 }
                                 Some(_) => {}
                                 None => panic!(
-                                    "extension connection closed before PresentPluginLauncher Pong"
+                                    "extension connection closed before LaunchPluginPane Pong"
                                 ),
                             }
                         }
@@ -1179,27 +1075,37 @@ mod tests {
         });
         reg_rx.await?;
 
+        let commands = workspaces.plugins().commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].plugin_id, "community.launcher");
+        assert_eq!(commands[0].action_id, "launch_custom");
+        assert_eq!(commands[0].title, "Launch custom");
+        assert!(commands[0].can_launch);
+
         let bridge = workspaces.plugins().clone();
-        let launcher = crate::runtime::executor::blocking(move || {
-            bridge.invoke_launcher(
+        let launch = crate::runtime::executor::blocking(move || {
+            bridge.invoke_command(
                 "community.launcher",
                 "launch_custom",
                 Duration::from_secs(2),
             )
         })
         .await?
-        .map_err(anyhow::Error::msg)?;
-        assert_eq!(launcher.title, "Launch custom");
-        assert_eq!(launcher.items.len(), 1);
+        .map_err(anyhow::Error::msg)?
+        .expect("pane launch outcome");
+        assert_eq!(launch.label, "Custom Tool");
         assert_eq!(
-            launcher.items[0].argv,
+            launch.argv,
             vec!["custom-tool".to_owned(), "--flag".to_owned()]
+        );
+        assert_eq!(
+            launch.target,
+            corvid_extension_host::PluginLaunchTarget::NewTab
         );
 
         let _ = responder.await;
         plugins.shutdown().await;
-        assert!(workspaces.plugins().leader_commands().is_empty());
-        let _ = workspaces.plugins().invoke_launcher(
+        let _ = workspaces.plugins().invoke_command(
             "community.launcher",
             "launch_custom",
             Duration::from_millis(50),
@@ -1282,14 +1188,12 @@ mod tests {
         )
         .await?;
 
-        assert!(workspaces.plugins().leader_commands().is_empty());
         let commands = workspaces.plugins().commands();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].plugin_id, "community.helper");
         assert_eq!(commands[0].plugin_name, "Helper");
         assert_eq!(commands[0].action_id, "refresh_cache");
         assert_eq!(commands[0].title, "Refresh cache");
-        assert_eq!(commands[0].leader_key, None);
         assert!(!commands[0].can_launch);
 
         let mut auth_token = None;

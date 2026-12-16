@@ -891,22 +891,10 @@ impl super::super::lease::Lease {
                 &cache.picker_motion,
             ));
         } else if self.leader.is_some() {
-            let mut parts: Vec<String> = corvid_core::navigation::leader_summary_hints()
+            let parts: Vec<String> = corvid_core::navigation::leader_summary_hints()
                 .iter()
                 .map(|hint| format!("{} {}", hint.keys, hint.label))
                 .collect();
-            if self.keymap.tabs {
-                let plugin_hints: Vec<String> = scope
-                    .leader_commands()
-                    .into_iter()
-                    .map(|cmd| format!("{} {}", cmd.leader_key, cmd.title))
-                    .collect();
-                if !plugin_hints.is_empty()
-                    && let Some(pos) = parts.iter().position(|part| part.starts_with("? "))
-                {
-                    parts.splice(pos..pos, plugin_hints);
-                }
-            }
             ansi.push_str(&super::navigation::paint_lines(
                 self.viewport.outer,
                 &[parts.join(" · ")],

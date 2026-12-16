@@ -7,7 +7,7 @@ Corvid supports out-of-process plugins that extend Desktop and the daemon TUI wi
 Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
 
 1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
-2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, receive `InvokePluginAction` / `RetirePlugin`, and request `FocusDesktopTarget`, `RequestSessionRestore`, `SendPluginNotification`, or `DismissPluginNotification`.
+2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, receive `InvokePluginAction` / `RetirePlugin`, dynamically register Command Palette commands (`RegisterPluginCommands`), and request `LaunchPluginPane`, `FocusDesktopTarget`, `RequestSessionRestore`, `SendPluginNotification`, or `DismissPluginNotification`.
 
 Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
@@ -40,7 +40,8 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 - High-trust permissions such as `read.workspace_files`, `read.workspace_git`, `scm.pr.read`, `scm.pr.write`, and `net.http` are authorized when the user installs or enables the plugin; `scm.pr.write` lets an enabled plugin execute `gh pr comment` when `ScmPrQueryRequest.confirmed` is set as a plugin-side safety latch (no per-call host confirmation popup is shown).
 - **UI and notification permissions**:
   - `ui.settings`: Registers a category card under Desktop **Settings**.
-  - `ui.commands`: Registers command-palette entries (`Ctrl+]` / `Cmd+]`).
+  - `ui.commands`: Registers static (`contributions.commands`) or dynamic (`HostClient::register_commands` / `HostClient::register_commands_async`) Command Palette entries (`Ctrl+Shift+P` / `Cmd+Shift+P` on Desktop, `Ctrl+] ?` in TUI).
+  - `action.launch_pane`: Allows a plugin to request launching a validated command directly into a new tab or split pane (`HostClient::launch_pane` / `HostClient::launch_pane_async`).
   - `ui.surface`: Allows a plugin to open an independent surface window and focus Desktop targets.
   - `ui.notifications`: Allows a plugin to request host-mediated native OS notifications (`HostClient::notify`, `HostClient::notify_async`) and dismissals (`HostClient::dismiss_notification`, `HostClient::dismiss_notification_async`) via `PluginNotification` and `PluginNotificationAction` (`FocusTerminal` or `InvokeAction`). Corvid Desktop namespaces notification IDs per plugin (`plugin:<plugin_id>:<id>`), enforces permission, validation, and rate limits (10 notifications per 10 seconds) in `ExtensionServer`, and gates delivery through **Settings → Notifications → Plugin notifications**.
 - **Native OSC terminal state permissions**:
@@ -85,6 +86,8 @@ Plugins access Hub queries and event streams through `ExtensionHost` RPCs (`Exte
 `crates/corvid-plugin-sdk` hides internal `prost` / `compio` details behind `serde`-serializable domain DTOs and an internal I/O worker + `async-channel`, exposing **both synchronous methods and runtime-agnostic `*_async` methods** (safe inside `tokio`, `compio`, `smol`, or `gpui`):
 
 - `HostClient::connect_from_env(&[...])`
+- `HostClient::register_commands(&[...])` / `register_commands_async(&[...])`
+- `HostClient::launch_pane(...)` / `launch_pane_async(...)`
 - `HubClient::connect_default("my-plugin")`
 
 ## Language-Agnostic CLI Bridge (`corvid hub`)

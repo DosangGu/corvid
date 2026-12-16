@@ -387,8 +387,7 @@ impl Lease {
         }
         if self.command_help {
             self.input_sequence = sequence;
-            let plugin_commands = scope.leader_commands();
-            if let Some(command) = self.keymap.command_with_plugins(&bytes, &plugin_commands) {
+            if let Some(command) = self.keymap.command(&bytes) {
                 if queue.paste_pending() {
                     return Err(input_busy());
                 }
@@ -404,8 +403,7 @@ impl Lease {
             return Ok(None);
         }
         if self.leader.take().is_some() {
-            let plugin_commands = scope.leader_commands();
-            if let Some(command) = self.keymap.command_with_plugins(&bytes, &plugin_commands) {
+            if let Some(command) = self.keymap.command(&bytes) {
                 if queue.paste_pending() {
                     return Err(input_busy());
                 }

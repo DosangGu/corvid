@@ -207,10 +207,13 @@ The reliable launch path is an explicit Corvid launch action/helper around the r
 provider CLI. It registers a process incarnation and random launch association, then
 launches the ordinary interactive CLI in the existing PTY. It does not replace the CLI
 with an SDK. Names such as `corvid agent launch` are provisional. Interactive TUI and
-Desktop clients also provide an **Agent Launcher** (`Ctrl+] a`) that starts a supported
-provider directly as a managed PTY in a new tab, split pane, or empty pane, while
-preserving the ordinary shell/CLI launch path (`claude`, `codex`, `agy`,
-`corvid attach -- <program>`) as a separate workflow.
+Desktop clients also expose per-agent launch commands in the **Command Palette**
+(for example, `AI Agents: Launch Claude Code`, `AI Agents: Launch Codex`,
+`AI Agents: Launch Antigravity`, and custom providers from
+`~/.config/corvid/providers/*.json`) via the `corvid.ai-agents` plugin, starting
+the selected provider directly as a managed PTY in a new tab while preserving the
+ordinary shell/CLI launch path (`claude`, `codex`, `agy`, `corvid attach -- <program>`)
+as a separate workflow.
 
 An inherited launch token associates events with a terminal/process family, **not with
 whichever run currently occupies the pane**. The adapter resolves provider session,

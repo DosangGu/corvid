@@ -2,8 +2,6 @@ use corvid_core::layout::{Axis, CloseTarget};
 use corvid_core::shortcuts::dubeolsik_key;
 use uuid::Uuid;
 
-use crate::plugins::LeaderCommand;
-
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Keymap {
     pub(crate) workspace_ui: bool,
@@ -54,10 +52,6 @@ pub(in crate::terminal) enum KeyCommand {
     RequestRestartPane,
     ConfirmRestartPane,
     Browse(super::navigation::Kind),
-    InvokeLeaderPlugin {
-        plugin_id: String,
-        action_id: String,
-    },
     InvokePlugin {
         plugin_id: String,
         action_id: String,
@@ -72,38 +66,20 @@ pub(in crate::terminal) enum KeyCommand {
 
 impl Keymap {
     pub(in crate::terminal) fn command(self, bytes: &[u8]) -> Option<KeyCommand> {
-        self.command_with_plugins(bytes, &[])
-    }
-
-    pub(in crate::terminal) fn command_with_plugins(
-        self,
-        bytes: &[u8],
-        plugin_commands: &[LeaderCommand],
-    ) -> Option<KeyCommand> {
         let bytes = shortcut_keys(bytes);
         if self.workspace_ui {
             use super::navigation::Kind;
             use corvid_core::navigation::WorkspaceCommand as Cmd;
-            if let [key] = bytes {
-                if let Some(command) = Cmd::from_key(char::from(*key)) {
-                    return match command {
-                        Cmd::Workspaces => Some(KeyCommand::Browse(Kind::Workspaces)),
-                        Cmd::Tabs if self.tabs => Some(KeyCommand::Browse(Kind::Tabs)),
-                        Cmd::Panes if self.panes => Some(KeyCommand::Browse(Kind::Panes)),
-                        Cmd::Detach => Some(KeyCommand::Detach),
-                        _ => None,
-                    };
-                }
-                if self.tabs
-                    && let Some(plugin) = plugin_commands
-                        .iter()
-                        .find(|cmd| cmd.leader_key == char::from(*key))
-                {
-                    return Some(KeyCommand::InvokeLeaderPlugin {
-                        plugin_id: plugin.plugin_id.clone(),
-                        action_id: plugin.action_id.clone(),
-                    });
-                }
+            if let [key] = bytes
+                && let Some(command) = Cmd::from_key(char::from(*key))
+            {
+                return match command {
+                    Cmd::Workspaces => Some(KeyCommand::Browse(Kind::Workspaces)),
+                    Cmd::Tabs if self.tabs => Some(KeyCommand::Browse(Kind::Tabs)),
+                    Cmd::Panes if self.panes => Some(KeyCommand::Browse(Kind::Panes)),
+                    Cmd::Detach => Some(KeyCommand::Detach),
+                    _ => None,
+                };
             }
         }
         match bytes {

@@ -3,8 +3,8 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{
-    MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_SERVICES_PER_PLUGIN, valid_http_domain, valid_item_id,
-    valid_leader_key, valid_plugin_id, valid_service_id,
+    MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_SERVICES_PER_PLUGIN, valid_command_id, valid_command_title,
+    valid_http_domain, valid_item_id, valid_plugin_id, valid_service_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,8 +63,6 @@ pub struct CommandContribution {
     pub title: String,
     #[serde(default)]
     pub action: Option<String>,
-    #[serde(default)]
-    pub leader_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,24 +361,11 @@ impl PluginManifest {
                 "command contributions require ui.commands permission"
             );
         }
-        let mut seen_leader_keys = BTreeSet::new();
         for cmd in &self.contributions.commands {
-            ensure!(valid_item_id(&cmd.id), "invalid command id");
-            ensure!(valid_bounded_text(&cmd.title, 64), "invalid command title");
+            ensure!(valid_command_id(&cmd.id), "invalid command id");
+            ensure!(valid_command_title(&cmd.title), "invalid command title");
             if let Some(action) = &cmd.action {
-                ensure!(valid_item_id(action), "invalid command action id");
-            }
-            if let Some(leader_key) = &cmd.leader_key {
-                ensure!(
-                    valid_leader_key(leader_key),
-                    "invalid or reserved command leader_key '{}'",
-                    leader_key
-                );
-                ensure!(
-                    seen_leader_keys.insert(leader_key.as_str()),
-                    "duplicate command leader_key '{}'",
-                    leader_key
-                );
+                ensure!(valid_command_id(action), "invalid command action id");
             }
         }
         Ok(())
@@ -517,7 +502,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn validates_provides_requires_leader_keys_and_phase4a_permissions() {
+    fn validates_provides_requires_commands_and_phase4a_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, body: &str| {
             let p = dir.path().join(name);
@@ -539,16 +524,13 @@ pub(crate) mod tests {
             "permissions": ["service.provide", "action.launch_pane", "action.restore_session", "ui.commands"],
             "contributions": {
                 "commands": [
-                    { "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" }
+                    { "id": "launch-claude", "title": "Launch Claude Code", "action": "launch-claude" }
                 ]
             }
         }"#;
         let parsed = write("valid-provider.json", valid_provider).unwrap();
         assert!(parsed.provides.contains("ai.agents.v1"));
-        assert_eq!(
-            parsed.contributions.commands[0].leader_key.as_deref(),
-            Some("a")
-        );
+        assert_eq!(parsed.contributions.commands[0].id, "launch-claude");
 
         // Missing service.provide permission.
         assert!(
@@ -598,23 +580,6 @@ pub(crate) mod tests {
             "permissions": ["service.provide", "service.consume"]
         }"#;
         assert!(write("self-dep.json", self_dep).is_err());
-
-        // Reserved leader_key rejected.
-        assert!(
-            write(
-                "reserved-leader.json",
-                &valid_provider.replace(r#""leader_key": "a""#, r#""leader_key": "w""#),
-            )
-            .is_err()
-        );
-
-        // Duplicate leader_key in same manifest rejected.
-        let dup_leader = valid_provider.replace(
-            r#"{ "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" }"#,
-            r#"{ "id": "launch-agent", "title": "Launch Agent", "action": "launch_agent", "leader_key": "a" },
-                    { "id": "other", "title": "Other", "action": "other", "leader_key": "a" }"#,
-        );
-        assert!(write("dup-leader.json", &dup_leader).is_err());
 
         // Forbidden permissions remain rejected.
         for forbidden in ["pty.write", "approve", "shell.exec"] {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -38,7 +38,6 @@ pub struct CommandEntryState {
     pub command_id: String,
     pub title: String,
     pub action_id: String,
-    pub leader_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,7 +110,6 @@ impl ExtensionRegistry {
     ) -> Self {
         let mut settings_entries = Vec::new();
         let mut command_entries = Vec::new();
-        let mut claimed_leader_keys = HashSet::new();
 
         for plugin in &plugins {
             let manifest = &plugin.manifest;
@@ -133,18 +131,12 @@ impl ExtensionRegistry {
                 });
             }
             for cmd in &manifest.contributions.commands {
-                let leader_key = cmd
-                    .leader_key
-                    .as_ref()
-                    .filter(|key| claimed_leader_keys.insert((*key).clone()))
-                    .cloned();
                 command_entries.push(CommandEntryState {
                     plugin_id: manifest.id.clone(),
                     plugin_name: manifest.name.clone(),
                     command_id: cmd.id.clone(),
                     title: cmd.title.clone(),
                     action_id: cmd.action.clone().unwrap_or_else(|| cmd.id.clone()),
-                    leader_key,
                 });
             }
         }
@@ -201,13 +193,6 @@ impl ExtensionRegistry {
 
     pub fn command_entries(&self) -> &[CommandEntryState] {
         &self.command_entries
-    }
-
-    pub fn leader_commands(&self) -> Vec<&CommandEntryState> {
-        self.command_entries
-            .iter()
-            .filter(|cmd| cmd.leader_key.is_some())
-            .collect()
     }
 
     pub fn can_provide_service(&self, plugin_id: &str, service_id: &str) -> bool {
@@ -598,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_order_resolves_dependencies_blocks_missing_or_cycles_and_dedups_leader_keys() {
+    fn startup_order_resolves_dependencies_and_blocks_missing_or_cycles() {
         let dir = tempfile::tempdir().unwrap();
         let write_plugin = |folder: &str, json: &str| {
             let pdir = dir.path().join(folder);
@@ -623,7 +608,7 @@ mod tests {
                 "permissions": ["service.consume", "ui.commands"],
                 "contributions": {
                     "commands": [
-                        { "id": "cmd-a", "title": "Cmd A", "leader_key": "a" }
+                        { "id": "cmd-a", "title": "Cmd A" }
                     ]
                 }
             }"#,
@@ -644,7 +629,7 @@ mod tests {
                 "permissions": ["service.provide", "ui.commands"],
                 "contributions": {
                     "commands": [
-                        { "id": "cmd-b", "title": "Cmd B", "leader_key": "a" }
+                        { "id": "cmd-b", "title": "Cmd B" }
                     ]
                 }
             }"#,
@@ -719,12 +704,7 @@ mod tests {
 
         let reg =
             ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[dir.path().to_path_buf()]));
-
-        // Only the first plugin claiming leader_key "a" keeps it.
-        let leaders = reg.leader_commands();
-        assert_eq!(leaders.len(), 1);
-        assert_eq!(leaders[0].plugin_id, "corvid.a-consumer");
-        assert_eq!(leaders[0].leader_key.as_deref(), Some("a"));
+        assert_eq!(reg.command_entries().len(), 2);
 
         let plan = reg.startup_order_for_scope(None);
         assert_eq!(

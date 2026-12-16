@@ -5,7 +5,7 @@ mod popover;
 use super::super::*;
 use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 use corvid_core::navigation::WorkspaceCommand;
-use corvid_extension_host::{PluginLauncherItemState, PluginLauncherState, PluginPermission};
+use corvid_extension_host::{PluginLaunchTarget, PluginPaneLaunchState, PluginPermission};
 use gpui::{ScrollHandle, Subscription};
 
 pub(in crate::workspace) enum Overlay {
@@ -15,14 +15,6 @@ pub(in crate::workspace) enum Overlay {
         index: usize,
         scroll: ScrollHandle,
         _sub: Subscription,
-    },
-    PluginLauncher {
-        plugin_id: String,
-        title: String,
-        subtitle: Option<String>,
-        leader_key: Option<String>,
-        items: Vec<PluginLauncherItemState>,
-        index: usize,
     },
     Tabs {
         workspace_id: String,
@@ -60,7 +52,6 @@ pub(in crate::workspace) enum Command {
         plugin_name: String,
         action_id: String,
         title: String,
-        leader_key: Option<String>,
     },
     Reconnect,
     OpenTerminal,
@@ -68,17 +59,6 @@ pub(in crate::workspace) enum Command {
     PreviousPrompt,
     CopyLastOutput,
     Zoom,
-}
-
-#[derive(Clone)]
-pub(in crate::workspace) enum LeaderEntry {
-    Core(WorkspaceCommand),
-    Plugin {
-        plugin_id: String,
-        action_id: String,
-        title: String,
-        key: String,
-    },
 }
 
 impl Command {
@@ -158,10 +138,6 @@ impl Command {
         match self {
             Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
             Self::RenameTab => Some("Ctrl+] t r".into()),
-            Self::Plugin {
-                leader_key: Some(key),
-                ..
-            } => Some(format!("Ctrl+] {key}")),
             _ => None,
         }
     }
@@ -282,9 +258,9 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn open_plugin_launcher(
+    pub(crate) fn launch_plugin_pane(
         &mut self,
-        launcher: PluginLauncherState,
+        request: PluginPaneLaunchState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -293,33 +269,35 @@ impl WorkspaceView {
         }
         if !self
             .extensions
-            .has_permission(&launcher.plugin_id, PluginPermission::ActionLaunchPane)
+            .has_permission(&request.plugin_id, PluginPermission::ActionLaunchPane)
         {
             self.set_error(
                 format!(
                     "Plugin '{}' lacks action.launch_pane permission.",
-                    launcher.plugin_id
+                    request.plugin_id
                 ),
                 cx,
             );
             return;
         }
-        if launcher.items.is_empty() {
-            self.set_error(format!("{} has no launchable items.", launcher.title), cx);
+        if !corvid_protocol::valid_launcher_argv(&request.argv) {
+            self.set_error(
+                format!(
+                    "Plugin '{}' provided an invalid launch command.",
+                    request.plugin_id
+                ),
+                cx,
+            );
             return;
         }
-        self.show_navigation(
-            Overlay::PluginLauncher {
-                plugin_id: launcher.plugin_id,
-                title: launcher.title,
-                subtitle: launcher.subtitle,
-                leader_key: launcher.leader_key,
-                items: launcher.items,
-                index: 0,
-            },
-            window,
-            cx,
-        );
+        let target = match request.target {
+            PluginLaunchTarget::NewTab => Target::TabLabel(String::new()),
+            PluginLaunchTarget::SplitHorizontal => Target::SplitAxis(SplitAxis::Horizontal as i32),
+            PluginLaunchTarget::SplitVertical => Target::SplitAxis(SplitAxis::Vertical as i32),
+        };
+        self.clear_error();
+        self.dismiss_overlay(window, cx);
+        self.create_with_launch(target, request.argv);
     }
 
     pub(in crate::workspace) fn set_leader(&mut self, active: bool, cx: &mut Context<Self>) {

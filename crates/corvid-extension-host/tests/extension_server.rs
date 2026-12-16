@@ -650,8 +650,12 @@ async fn service_bus_routes_calls_events_permissions_and_hot_reload_notification
 }
 
 #[compio::test]
-async fn present_plugin_launcher_enforces_permission_and_validates_items() {
-    use corvid_protocol::wire::{PluginLauncherItem, PresentPluginLauncher};
+async fn register_commands_and_launch_plugin_pane_enforce_permissions_and_lifecycle() {
+    use corvid_extension_host::PluginLaunchTarget;
+    use corvid_protocol::wire::{
+        LaunchPluginPane, PluginCommandContribution, PluginLaunchTarget as WireLaunchTarget,
+        RegisterPluginCommands,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("ext");
@@ -670,13 +674,13 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
             "kind": ["background-service"],
             "min_corvid_version": "0.15.0",
             "entrypoint": { "unix": "bin" },
-            "permissions": ["action.launch_pane"]
+            "permissions": ["action.launch_pane", "ui.commands"]
         }"#,
     )
     .unwrap();
 
     let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
-    let (server, _handle, events) =
+    let (server, handle, events) =
         ExtensionServer::new(&runtime, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
     let (stop_tx, stop_rx) = async_channel::bounded(1);
     let (ready_tx, ready_rx) = async_channel::bounded(1);
@@ -705,7 +709,7 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
             Body::RegisterPlugin(RegisterPlugin {
                 plugin_id: "corvid.ai-agents".into(),
                 plugin_version: "0.1.0".into(),
-                requested_permissions: vec!["action.launch_pane".into()],
+                requested_permissions: vec!["action.launch_pane".into(), "ui.commands".into()],
                 auth_token: None,
             }),
         ))
@@ -716,17 +720,13 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
 
     writer
         .envelope(&session.envelope(
-            Some("launch-1".into()),
-            Body::PresentPluginLauncher(PresentPluginLauncher {
+            Some("cmds-1".into()),
+            Body::RegisterPluginCommands(RegisterPluginCommands {
                 plugin_id: "corvid.ai-agents".into(),
-                title: "Launch agent".into(),
-                subtitle: None,
-                leader_key: Some("a".into()),
-                items: vec![PluginLauncherItem {
-                    id: "claude".into(),
-                    label: "Claude Code".into(),
-                    detail: Some("claude".into()),
-                    argv: vec!["claude".into()],
+                commands: vec![PluginCommandContribution {
+                    id: "launch-claude".into(),
+                    title: "Launch Claude Code".into(),
+                    action_id: None,
                 }],
             }),
         ))
@@ -738,27 +738,48 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
     ));
     assert!(matches!(
         events.recv().await.unwrap(),
-        ExtensionHostEvent::LauncherPresented(l)
-            if l.items.len() == 1
-                && l.items[0].id == "claude"
-                && l.items[0].argv == vec!["claude".to_owned()]
+        ExtensionHostEvent::CommandsUpdated { ref plugin_id } if plugin_id == "corvid.ai-agents"
+    ));
+    let registered_cmds = handle.command_entries();
+    assert_eq!(registered_cmds.len(), 1);
+    assert_eq!(registered_cmds[0].command_id, "launch-claude");
+    assert_eq!(registered_cmds[0].title, "Launch Claude Code");
+    assert_eq!(registered_cmds[0].action_id, "launch-claude");
+
+    writer
+        .envelope(&session.envelope(
+            Some("launch-1".into()),
+            Body::LaunchPluginPane(LaunchPluginPane {
+                plugin_id: "corvid.ai-agents".into(),
+                label: "Claude Code".into(),
+                argv: vec!["claude".into()],
+                target: WireLaunchTarget::NewTab as i32,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        ExtensionHostEvent::PaneLaunchRequested(req)
+            if req.plugin_id == "corvid.ai-agents"
+                && req.label == "Claude Code"
+                && req.argv == vec!["claude".to_owned()]
+                && req.target == PluginLaunchTarget::NewTab
     ));
 
     // Shell wrapper argv must be rejected with InvalidArgument.
     writer
         .envelope(&session.envelope(
             Some("launch-shell-bad".into()),
-            Body::PresentPluginLauncher(PresentPluginLauncher {
+            Body::LaunchPluginPane(LaunchPluginPane {
                 plugin_id: "corvid.ai-agents".into(),
-                title: "Launch".into(),
-                subtitle: None,
-                leader_key: Some("a".into()),
-                items: vec![PluginLauncherItem {
-                    id: "shell".into(),
-                    label: "Shell".into(),
-                    detail: Some("bash -c id".into()),
-                    argv: vec!["bash".into(), "-c".into(), "id".into()],
-                }],
+                label: "Shell".into(),
+                argv: vec!["bash".into(), "-c".into(), "id".into()],
+                target: WireLaunchTarget::NewTab as i32,
             }),
         ))
         .await
@@ -772,17 +793,11 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
     writer
         .envelope(&session.envelope(
             Some("launch-bad".into()),
-            Body::PresentPluginLauncher(PresentPluginLauncher {
+            Body::LaunchPluginPane(LaunchPluginPane {
                 plugin_id: "corvid.ai-agents".into(),
-                title: "Launch agent".into(),
-                subtitle: None,
-                leader_key: Some("a".into()),
-                items: vec![PluginLauncherItem {
-                    id: "bad".into(),
-                    label: "Bad".into(),
-                    detail: None,
-                    argv: Vec::new(),
-                }],
+                label: "Bad".into(),
+                argv: Vec::new(),
+                target: WireLaunchTarget::NewTab as i32,
             }),
         ))
         .await
@@ -814,6 +829,23 @@ async fn present_plugin_launcher_enforces_permission_and_validates_items() {
 
     drop(writer);
     drop(reader);
+    // Disconnecting cleans up dynamic commands and emits CommandsUpdated.
+    let mut saw_cleared = false;
+    for _ in 0..4 {
+        match events.recv().await {
+            Ok(ExtensionHostEvent::CommandsUpdated { plugin_id })
+                if plugin_id == "corvid.ai-agents" =>
+            {
+                saw_cleared = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_cleared);
+    assert!(handle.command_entries().is_empty());
+
     drop(stop_tx);
     task.await.unwrap().unwrap();
 }

@@ -93,11 +93,12 @@ pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
 pub use extension::{
-    MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_LAUNCHER_ARGV_BYTES,
-    MAX_LAUNCHER_ARGV_ITEMS, MAX_LAUNCHER_ITEMS, MAX_SCM_OUTPUT_BYTES, MAX_SERVICE_PAYLOAD_BYTES,
-    MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, MAX_WORKSPACE_DIR_ENTRIES,
-    MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message, valid_http_domain,
-    valid_item_id, valid_launcher_argv, valid_leader_key, valid_plugin_id, valid_plugin_launcher,
+    MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
+    MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_SCM_OUTPUT_BYTES,
+    MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN,
+    MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message,
+    valid_command_id, valid_command_title, valid_http_domain, valid_item_id,
+    valid_launch_plugin_pane, valid_launcher_argv, valid_plugin_id, valid_register_plugin_commands,
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
     valid_workspace_relative_path,
 };

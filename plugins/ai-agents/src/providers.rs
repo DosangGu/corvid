@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use corvid_plugin_sdk::LauncherItem;
+use corvid_plugin_sdk::PluginCommand;
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn valid_session_id(id: &str) -> bool {
@@ -90,6 +90,15 @@ pub struct ProviderDescriptor {
 }
 
 pub type ProviderCatalogEntry = ProviderDescriptor;
+
+pub const LAUNCH_COMMAND_PREFIX: &str = "launch-";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLaunchSpec {
+    pub provider_id: ProviderId,
+    pub display_name: String,
+    pub argv: Vec<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedResumeSpec {
@@ -195,23 +204,31 @@ impl ProviderCatalog {
             .collect()
     }
 
-    pub fn launcher_items(&self) -> Vec<LauncherItem> {
+    pub fn launch_commands(&self) -> Vec<PluginCommand> {
         self.launchable()
             .into_iter()
-            .filter_map(|entry| {
-                let program = entry.command_names.first()?.clone();
-                let mut argv = Vec::with_capacity(1 + entry.launch_args.len());
-                argv.push(program);
-                argv.extend(entry.launch_args.iter().cloned());
-                let detail = Some(argv.join(" "));
-                Some(LauncherItem {
-                    id: entry.id.as_str().to_owned(),
-                    label: entry.display_name.clone(),
-                    detail,
-                    argv,
-                })
+            .map(|entry| PluginCommand {
+                id: format!("{LAUNCH_COMMAND_PREFIX}{}", entry.id.as_str()),
+                title: format!("Launch {}", entry.display_name),
+                action_id: None,
             })
             .collect()
+    }
+
+    pub fn resolve_launch_spec(&self, id: &ProviderId) -> Option<ResolvedLaunchSpec> {
+        let entry = self
+            .providers
+            .iter()
+            .find(|entry| &entry.id == id && entry.launchable)?;
+        let program = entry.command_names.first()?.clone();
+        let mut argv = Vec::with_capacity(1 + entry.launch_args.len());
+        argv.push(program);
+        argv.extend(entry.launch_args.iter().cloned());
+        Some(ResolvedLaunchSpec {
+            provider_id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            argv,
+        })
     }
 
     pub fn resumable(&self) -> Vec<&ProviderCatalogEntry> {

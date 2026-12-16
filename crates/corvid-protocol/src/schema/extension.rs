@@ -1,9 +1,11 @@
-use crate::wire::PresentPluginLauncher;
+use std::collections::BTreeSet;
+
+use crate::wire::{LaunchPluginPane, PluginLaunchTarget, RegisterPluginCommands};
 
 pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
 pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
-pub const MAX_LAUNCHER_ITEMS: usize = 32;
+pub const MAX_DYNAMIC_COMMANDS_PER_PLUGIN: usize = 64;
 pub const MAX_LAUNCHER_ARGV_ITEMS: usize = 32;
 pub const MAX_LAUNCHER_ARGV_BYTES: usize = 4096;
 
@@ -92,16 +94,16 @@ pub fn valid_service_topic(topic: &str) -> bool {
     valid_plugin_id(topic)
 }
 
-pub fn valid_leader_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    if bytes.len() != 1 {
-        return false;
-    }
-    let byte = bytes[0];
-    if !(byte.is_ascii_lowercase() || byte.is_ascii_digit()) {
-        return false;
-    }
-    !matches!(byte, b'w' | b't' | b'p')
+pub fn valid_command_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub fn valid_command_title(title: &str) -> bool {
+    !title.is_empty() && title.len() <= 96 && !title.chars().any(char::is_control)
 }
 
 pub fn valid_storage_key(key: &str) -> bool {
@@ -178,27 +180,26 @@ pub fn valid_launcher_argv(argv: &[String]) -> bool {
         && !is_shell_wrapper(program)
 }
 
-pub fn valid_plugin_launcher(launcher: &PresentPluginLauncher) -> bool {
-    let valid_text = |s: &str, max_len: usize| {
-        !s.is_empty() && s.len() <= max_len && !s.chars().any(char::is_control)
-    };
-    valid_plugin_id(&launcher.plugin_id)
-        && valid_text(&launcher.title, 64)
-        && launcher
-            .subtitle
-            .as_deref()
-            .is_none_or(|sub| valid_text(sub, 128))
-        && launcher.leader_key.as_deref().is_none_or(valid_leader_key)
-        && launcher.items.len() <= MAX_LAUNCHER_ITEMS
-        && launcher.items.iter().all(|item| {
-            valid_item_id(&item.id)
-                && valid_text(&item.label, 64)
-                && item
-                    .detail
-                    .as_deref()
-                    .is_none_or(|detail| valid_text(detail, 128))
-                && valid_launcher_argv(&item.argv)
-        })
+pub fn valid_register_plugin_commands(req: &RegisterPluginCommands) -> bool {
+    if !valid_plugin_id(&req.plugin_id) || req.commands.len() > MAX_DYNAMIC_COMMANDS_PER_PLUGIN {
+        return false;
+    }
+    let mut seen_ids = BTreeSet::new();
+    req.commands.iter().all(|cmd| {
+        valid_command_id(&cmd.id)
+            && valid_command_title(&cmd.title)
+            && cmd.action_id.as_deref().is_none_or(valid_command_id)
+            && seen_ids.insert(cmd.id.as_str())
+    })
+}
+
+pub fn valid_launch_plugin_pane(req: &LaunchPluginPane) -> bool {
+    valid_plugin_id(&req.plugin_id)
+        && !req.label.is_empty()
+        && req.label.len() <= 64
+        && !req.label.chars().any(char::is_control)
+        && valid_launcher_argv(&req.argv)
+        && PluginLaunchTarget::try_from(req.target).is_ok()
 }
 
 #[cfg(test)]
@@ -219,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_service_ids_methods_topics_and_leader_keys() {
+    fn validates_service_ids_methods_topics_and_commands() {
         assert!(valid_service_id("ai.agents.v1"));
         assert!(valid_service_id("corvid.sessions_v2"));
         assert!(!valid_service_id(""));
@@ -235,52 +236,49 @@ mod tests {
         assert!(valid_service_topic("agents.updated"));
         assert!(!valid_service_topic(""));
 
-        assert!(valid_leader_key("a"));
-        assert!(valid_leader_key("1"));
-        assert!(valid_leader_key("z"));
-        assert!(!valid_leader_key("w"));
-        assert!(!valid_leader_key("t"));
-        assert!(!valid_leader_key("p"));
-        assert!(!valid_leader_key("?"));
-        assert!(!valid_leader_key("A"));
-        assert!(!valid_leader_key("ab"));
-        assert!(!valid_leader_key(""));
+        let max_provider_id = "a".repeat(64);
+        assert!(valid_command_id(&format!("launch-{max_provider_id}")));
+        assert!(valid_command_title(&format!("Launch {max_provider_id}")));
+        assert!(!valid_command_id(""));
+        assert!(!valid_command_id("UpperCase"));
+        assert!(!valid_command_title(""));
+        assert!(!valid_command_title("bad\ntitle"));
 
-        let valid_launcher = PresentPluginLauncher {
+        let valid_commands = RegisterPluginCommands {
             plugin_id: "corvid.ai-agents".into(),
-            title: "Launch agent".into(),
-            subtitle: None,
-            leader_key: Some("a".into()),
-            items: vec![crate::wire::PluginLauncherItem {
-                id: "claude".into(),
-                label: "Claude Code".into(),
-                detail: Some("claude".into()),
-                argv: vec!["claude".into()],
+            commands: vec![crate::wire::PluginCommandContribution {
+                id: "launch-claude".into(),
+                title: "Launch Claude Code".into(),
+                action_id: None,
             }],
         };
-        assert!(valid_plugin_launcher(&valid_launcher));
+        assert!(valid_register_plugin_commands(&valid_commands));
 
-        let argv_only = PresentPluginLauncher {
-            plugin_id: "corvid.tools".into(),
-            title: "Tools".into(),
-            subtitle: None,
-            leader_key: Some("o".into()),
-            items: vec![crate::wire::PluginLauncherItem {
-                id: "lazygit".into(),
-                label: "Lazygit".into(),
-                detail: Some("lazygit".into()),
-                argv: vec!["lazygit".into(), "--filter".into(), "status".into()],
-            }],
+        let mut dup_commands = valid_commands.clone();
+        dup_commands
+            .commands
+            .push(crate::wire::PluginCommandContribution {
+                id: "launch-claude".into(),
+                title: "Duplicate".into(),
+                action_id: None,
+            });
+        assert!(!valid_register_plugin_commands(&dup_commands));
+
+        let valid_launch = LaunchPluginPane {
+            plugin_id: "corvid.ai-agents".into(),
+            label: "Claude Code".into(),
+            argv: vec!["claude".into()],
+            target: PluginLaunchTarget::NewTab as i32,
         };
-        assert!(valid_plugin_launcher(&argv_only));
+        assert!(valid_launch_plugin_pane(&valid_launch));
 
-        let mut shell_argv = argv_only;
-        shell_argv.items[0].argv = vec!["bash".into(), "-c".into(), "id".into()];
-        assert!(!valid_plugin_launcher(&shell_argv));
+        let mut shell_launch = valid_launch.clone();
+        shell_launch.argv = vec!["bash".into(), "-c".into(), "id".into()];
+        assert!(!valid_launch_plugin_pane(&shell_launch));
 
-        let mut empty_argv = valid_launcher;
-        empty_argv.items[0].argv.clear();
-        assert!(!valid_plugin_launcher(&empty_argv));
+        let mut empty_launch = valid_launch;
+        empty_launch.argv.clear();
+        assert!(!valid_launch_plugin_pane(&empty_launch));
 
         assert!(valid_launcher_argv(&[
             "claude".into(),
