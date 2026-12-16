@@ -44,6 +44,7 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 - Put statements on separate lines and separate distinct logical stages or blocks with blank lines.
 - Keep closely related declarations, statements, and steps grouped together as cohesive blocks rather than fragmenting them with unnecessary blank lines or interleaving unrelated logic.
 - Name intermediate values to clarify complex expressions; give each function one coherent responsibility, prefer early returns over unnecessary nesting, split by responsibility rather than arbitrary line counts, and avoid helpers that merely rename trivial expressions. Review readability beyond formatter checks.
+- Make non-obvious Rust types visible locally without annotating every `let`: keep type inference when the right-hand side already reveals the type (constructors, struct literals, or typed helpers), but make hidden target types explicit—prefer `Target::from(x)` over ambiguous `.into()`, `Target::default()` over `Default::default()`, turbofish or a binding type on `.collect()`/`.parse()`, and a binding type on opaque cross-module returns or multi-step chains.
 - Keep Rust unit tests beside modules and integration tests under each crate's `tests/`, named after behavior (for example `rejects_stale_epoch`). Distinguish executed checks from planned tests and unverified runtime compatibility; see [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md#acceptance-matrix) for the Acceptance Matrix.
 
 ## Core Workflow, PRs, and Scope
