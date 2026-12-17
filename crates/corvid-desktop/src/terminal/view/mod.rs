@@ -1048,9 +1048,13 @@ impl Render for TerminalView {
                 this.child(
                     div()
                         .flex_shrink_0()
+                        .px(ui_px(8.))
+                        .py(ui_px(4.))
+                        .bg(rgb(palette.panel))
+                        .border_b_1()
+                        .border_color(rgb(palette.border))
                         .text_sm()
-                        .text_color(rgb(0xa1a1aa))
-                        .pb(ui_px(6.))
+                        .text_color(rgb(palette.muted))
                         .overflow_hidden()
                         .child(history.title(&self.marked)),
                 )
@@ -1119,7 +1123,6 @@ fn terminal_surface(background: u32) -> Div {
         .flex()
         .flex_col()
         .min_h_0()
-        .p(ui_px(10.))
         .overflow_hidden()
         .bg(rgb(background))
 }
@@ -1128,19 +1131,41 @@ pub(crate) fn preview(
     session: Session,
     pane: String,
     surface: Option<Rc<Cell<Option<SurfaceGeometry>>>>,
+    dimmed: bool,
+    cx: &App,
 ) -> impl IntoElement {
+    let palette = cx.global::<Appearance>().palette();
+    let effective_bg = session
+        .terminal_colors(&pane)
+        .and_then(|colors| colors.background_rgb)
+        .unwrap_or(palette.terminal_bg);
+    let surface_bg = if dimmed {
+        paint::dim_pane_background(effective_bg)
+    } else {
+        effective_bg
+    };
     let canvas = canvas(
         move |bounds, window, cx| {
             let family = cx.global::<TerminalFonts>().current().clone();
-            let font_size = cx.global::<Appearance>().terminal_size();
+            let appearance = cx.global::<Appearance>();
+            let font_size = appearance.terminal_size();
+            let palette = appearance.palette();
             let metrics = Metrics::measure(window, &family, font_size);
             if let Some(surface) = &surface {
                 surface.set(Some((bounds, metrics)));
             }
             let grid = metrics.grid(bounds);
+            let mut paint_colors = PaintColors::from_effective(
+                palette.terminal_bg,
+                palette.terminal_fg,
+                session.terminal_colors(&pane).as_ref(),
+            );
+            paint_colors.dimmed = dimmed;
             session.resize_preview(&pane, grid);
             let frame = session
-                .preview(&pane, |screen| Frame::new(screen, grid))
+                .preview(&pane, |screen| {
+                    Frame::with_colors(screen, grid, None, paint_colors)
+                })
                 .unwrap_or_default();
             (metrics, frame, family)
         },
@@ -1149,7 +1174,7 @@ pub(crate) fn preview(
         },
     )
     .size_full();
-    terminal_surface(paint::BACKGROUND).child(div().flex_1().min_h_0().child(canvas))
+    terminal_surface(surface_bg).child(div().flex_1().min_h_0().child(canvas))
 }
 
 fn notification_scope_and_target(

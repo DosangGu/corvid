@@ -818,16 +818,10 @@ pub(super) fn route_unfocused_pane_mouse(
     body: corvid_core::navigation::Rect,
     mouse: Mouse,
 ) -> Option<KeyCommand> {
-    let relative = mouse.relative(body);
-    if let Some(relative) = relative
-        && mouse.is_button_press()
-    {
-        return Some(KeyCommand::Click(pane, relative));
-    }
-    if relative.is_none() && mouse.is_primary() {
-        return Some(KeyCommand::Tab(TabCommand::Pane(pane)));
-    }
-    None
+    let relative = mouse.relative(body)?;
+    mouse
+        .is_button_press()
+        .then_some(KeyCommand::Click(pane, relative))
 }
 
 #[cfg(test)]
@@ -867,14 +861,14 @@ mod mouse_routing_tests {
     }
 
     #[test]
-    fn route_unfocused_pane_mouse_handles_buttons_modifiers_and_header() {
+    fn route_unfocused_pane_mouse_handles_buttons_modifiers_and_dividers() {
         let pane = Uuid::new_v4();
-        // Split pane body starts below the 1-row pane header (header is y=2, body is y=3..12).
+        // Split pane body starts directly on row y=1; column x=9 is the shared left divider.
         let body = corvid_core::navigation::Rect {
             x: 10,
-            y: 3,
+            y: 1,
             width: 20,
-            height: 9,
+            height: 11,
         };
 
         // Body clicks: Left, Middle, Right, and Shift/Alt/Ctrl-modified all forward Click.
@@ -883,7 +877,7 @@ mod mouse_routing_tests {
             match route_unfocused_pane_mouse(pane, body, mouse) {
                 Some(KeyCommand::Click(target, rel)) => {
                     assert_eq!(target, pane);
-                    assert_eq!((rel.x, rel.y), (4, 2));
+                    assert_eq!((rel.x, rel.y), (4, 4));
                 }
                 _ => panic!("expected Click for code {code}"),
             }
@@ -893,13 +887,10 @@ mod mouse_routing_tests {
         let wheel = Mouse::parse(b"\x1b[<64;15;6M").unwrap();
         assert!(route_unfocused_pane_mouse(pane, body, wheel).is_none());
 
-        // Header left click focuses pane without forwarding click; right click on header is ignored.
-        let header_left = Mouse::parse(b"\x1b[<0;15;3M").unwrap();
-        assert!(matches!(
-            route_unfocused_pane_mouse(pane, body, header_left),
-            Some(KeyCommand::Tab(TabCommand::Pane(id))) if id == pane
-        ));
-        let header_right = Mouse::parse(b"\x1b[<2;15;3M").unwrap();
-        assert!(route_unfocused_pane_mouse(pane, body, header_right).is_none());
+        // Clicks on divider cells outside the pane body are ignored.
+        let divider_left = Mouse::parse(b"\x1b[<0;10;6M").unwrap();
+        assert!(route_unfocused_pane_mouse(pane, body, divider_left).is_none());
+        let divider_bottom = Mouse::parse(b"\x1b[<0;15;13M").unwrap();
+        assert!(route_unfocused_pane_mouse(pane, body, divider_bottom).is_none());
     }
 }

@@ -160,9 +160,8 @@ impl Composition {
             return region;
         }
         Rect {
-            y: region.y + 1,
-            height: region.height - 1,
             width: region.width - u16::from(region.x + region.width < self.outer.cols.get()),
+            height: region.height - u16::from(region.y + region.height < self.outer.rows.get()),
             ..region
         }
     }
@@ -258,71 +257,18 @@ impl Composition {
         if self.panes[0].1.y != 0 {
             self.paint_header(&mut ansi, header);
         }
+        let focused_pane = selected.or_else(|| {
+            self.panes
+                .iter()
+                .any(|(id, _)| *id == location.pane)
+                .then_some(location.pane)
+        });
         let mut input = None;
-        for (ordinal, &(id, region)) in self.panes.iter().enumerate() {
+        for &(id, region) in &self.panes {
             let body = self.body(region);
-            if self.split {
-                let active = id == location.pane;
-                let (marker, color) = if Some(id) == selected {
-                    ("› ", "\x1b[0;1;7m")
-                } else if active {
-                    ("● ", "\x1b[0;1;36m")
-                } else {
-                    ("  ", "\x1b[0;2m")
-                };
-                let fallback = format!("Pane {}", ordinal + 1);
-                let title = display
-                    .titles
-                    .get(&id)
-                    .map_or(fallback.as_str(), String::as_str);
-                let status = pane_status(display, id);
-                let dir = corvid_protocol::execution_context::format_execution_context(
-                    display.execution_contexts.get(&id),
-                    display.reported_directories.get(&id),
-                    host_name(),
-                    28,
-                )
-                .filter(|formatted| !title.contains(formatted.as_str()));
-                let vars = display
-                    .user_vars
-                    .get(&id)
-                    .and_then(|vars| corvid_protocol::user_vars::format_user_vars(vars));
-                let mut label_parts = Vec::new();
-                if let Some(status) = status {
-                    label_parts.push(status);
-                }
-                label_parts.push(title.to_owned());
-                if let Some(dir) = dir {
-                    label_parts.push(dir);
-                }
-                if let Some(vars) = vars {
-                    label_parts.push(vars);
-                }
-                let label = format!("{marker}{}", label_parts.join(" · "));
-                let label = clip(&label, usize::from(region.width));
-                let _ = write!(
-                    ansi,
-                    "\x1b[{};{}H{color}{label}",
-                    region.y + 1,
-                    region.x + 1
-                );
-                let remaining = usize::from(region.width).saturating_sub(label.width());
-                if remaining > 0 {
-                    let _ = write!(ansi, "\x1b[0m\x1b[{remaining}X");
-                }
-                if body.width < region.width {
-                    for row in body.y..body.y + body.height {
-                        let _ = write!(
-                            ansi,
-                            "\x1b[{};{}H\x1b[0;2m│",
-                            row + 1,
-                            body.x + body.width + 1
-                        );
-                    }
-                }
-            }
+            let dimmed = self.split && focused_pane.is_some_and(|focused| focused != id);
             if let Some(screen) = screen(id) {
-                draw(&mut ansi, &screen, body);
+                draw(&mut ansi, &screen, body, dimmed);
                 if id == location.pane {
                     let (row, col) = screen.cursor_position();
                     let cursor = if screen.application_cursor() {
@@ -358,6 +304,12 @@ impl Composition {
                 }
             }
         }
+        if self.split {
+            self.paint_dividers(&mut ansi, selected);
+            if let Some(target_id) = selected {
+                self.paint_pane_mode_badge(&mut ansi, target_id, display);
+            }
+        }
         if self.panes[0].1.y == 0 && self.tab_mode {
             self.paint_header(&mut ansi, header);
         }
@@ -366,6 +318,111 @@ impl Composition {
             ansi.push_str(&input);
         }
         ansi
+    }
+
+    fn paint_dividers(&self, ansi: &mut String, selected: Option<Uuid>) {
+        let cols = usize::from(self.outer.cols.get());
+        let rows = usize::from(self.outer.rows.get());
+        let mut divider = vec![false; cols * rows];
+        for &(_, region) in &self.panes {
+            let body = self.body(region);
+            if body.width < region.width {
+                let x = usize::from(body.x + body.width);
+                for y in usize::from(region.y)..usize::from(region.y + region.height) {
+                    divider[y * cols + x] = true;
+                }
+            }
+            if body.height < region.height {
+                let y = usize::from(body.y + body.height);
+                for x in usize::from(region.x)..usize::from(region.x + region.width) {
+                    divider[y * cols + x] = true;
+                }
+            }
+        }
+        let selected_body = selected.and_then(|target| {
+            self.panes
+                .iter()
+                .find(|(id, _)| *id == target)
+                .map(|(_, region)| self.body(*region))
+        });
+        let has_divider = |x: usize, y: usize| divider[y * cols + x];
+        let mut current_color = "";
+        for y in 0..rows {
+            for x in 0..cols {
+                if !has_divider(x, y) {
+                    continue;
+                }
+                let up = y > 0 && has_divider(x, y - 1);
+                let down = y + 1 < rows && has_divider(x, y + 1);
+                let left = x > 0 && has_divider(x - 1, y);
+                let right = x + 1 < cols && has_divider(x + 1, y);
+                let glyph = box_drawing_glyph(up, down, left, right);
+                let touches_selected = selected_body.is_some_and(|body| {
+                    let min_x = usize::from(body.x).saturating_sub(1);
+                    let max_x = usize::from(body.x + body.width);
+                    let min_y = usize::from(body.y).saturating_sub(1);
+                    let max_y = usize::from(body.y + body.height);
+                    (min_x..=max_x).contains(&x) && (min_y..=max_y).contains(&y)
+                });
+                let color = if touches_selected {
+                    "\x1b[0;1;36m"
+                } else {
+                    "\x1b[0;2m"
+                };
+                let style = if color == current_color {
+                    ""
+                } else {
+                    current_color = color;
+                    color
+                };
+                let _ = write!(ansi, "\x1b[{};{}H{style}{glyph}", y + 1, x + 1);
+            }
+        }
+    }
+
+    fn paint_pane_mode_badge(&self, ansi: &mut String, target_id: Uuid, display: &DisplayLayout) {
+        let Some((ordinal, &(_, region))) = self
+            .panes
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _))| *id == target_id)
+        else {
+            return;
+        };
+        let body = self.body(region);
+        let title = display
+            .titles
+            .get(&target_id)
+            .map(|raw| corvid_core::layout::clean_title(raw))
+            .filter(|title| !title.is_empty());
+        let label = match title {
+            Some(title) => format!(" › Pane {} · {title} ", ordinal + 1),
+            None => format!(" › Pane {} ", ordinal + 1),
+        };
+        let badge = clip(&label, usize::from(body.width));
+        let _ = write!(
+            ansi,
+            "\x1b[{};{}H\x1b[0;1;7m{badge}\x1b[0m",
+            body.y + 1,
+            body.x + 1
+        );
+    }
+}
+
+fn box_drawing_glyph(up: bool, down: bool, left: bool, right: bool) -> char {
+    match (up, down, left, right) {
+        (true, true, true, true) => '┼',
+        (true, true, true, false) => '┤',
+        (true, true, false, true) => '├',
+        (true, false, true, true) => '┴',
+        (false, true, true, true) => '┬',
+        (true, false, true, false) => '┘',
+        (true, false, false, true) => '└',
+        (false, true, true, false) => '┐',
+        (false, true, false, true) => '┌',
+        (true, _, false, false) | (false, true, false, false) => '│',
+        (false, false, true, _) | (false, false, false, true) => '─',
+        (false, false, false, false) => '│',
     }
 }
 
@@ -568,7 +625,7 @@ fn host_name() -> Option<&'static str> {
     .as_deref()
 }
 
-fn draw(ansi: &mut String, screen: &ScreenSnapshot, body: Rect) {
+fn draw(ansi: &mut String, screen: &ScreenSnapshot, body: Rect, dimmed: bool) {
     let (rows, cols) = screen.size();
     let width = cols.get().min(body.width);
     for row in 0..rows.get().min(body.height) {
@@ -587,7 +644,11 @@ fn draw(ansi: &mut String, screen: &ScreenSnapshot, body: Rect) {
                 write_osc8(ansi, next_link);
                 active_link = next_link;
             }
-            let attrs = cell.style;
+            let mut attrs = cell.style;
+            if dimmed {
+                attrs.dim = true;
+                attrs.bold = false;
+            }
             if style != Some(attrs) {
                 attrs.paint(ansi);
                 style = Some(attrs);
@@ -819,10 +880,9 @@ impl super::super::lease::Lease {
             !Arc::ptr_eq(&old.layout, &display.layout)
                 || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
                 || !Arc::ptr_eq(&old.exit_statuses, &display.exit_statuses)
-                || !Arc::ptr_eq(&old.reported_directories, &display.reported_directories)
-                || !Arc::ptr_eq(&old.execution_contexts, &display.execution_contexts)
-                || !Arc::ptr_eq(&old.user_vars, &display.user_vars)
                 || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
+                || (matches!(self.overlay, Some(super::navigation::Overlay::Panes(_)))
+                    && !Arc::ptr_eq(&old.titles, &display.titles))
         });
         if cache.size != Some(size) && !terminal.session.paste_pending() && self.paste.is_none() {
             terminal.resize(size)?;
@@ -1043,6 +1103,7 @@ mod tests {
                 width: 6,
                 height: 2,
             },
+            false,
         );
         assert!(
             ansi.contains("\x1b]8;id=p1;https://example.test\x1b\\\x1b[0mlinkte\x1b]8;;\x1b\\")
@@ -1074,5 +1135,225 @@ mod tests {
         assert!(!ansi.contains("\x1b[2J"));
         terminal.process(ansi.as_bytes());
         assert!(!terminal.screen().contents().contains("stale"));
+    }
+
+    #[test]
+    fn split_composition_draws_dividers_without_pane_headers_and_dims_inactive_panes() {
+        let outer = Viewport::new(40, 9).unwrap();
+        let mut layout = Layout::empty_terminal();
+        let first = layout.primary().unwrap();
+        let second = layout
+            .split_pane(first, corvid_core::layout::Axis::Horizontal)
+            .unwrap();
+        let third = layout
+            .split_pane(second, corvid_core::layout::Axis::Vertical)
+            .unwrap();
+        let mut titles = std::collections::HashMap::new();
+        titles.insert(first.pane, "Editor".to_owned());
+        titles.insert(second.pane, "Server".to_owned());
+        titles.insert(third.pane, "Logs".to_owned());
+        let display = DisplayLayout {
+            layout: std::sync::Arc::new(layout.clone()),
+            titles: std::sync::Arc::new(titles),
+            program_statuses: Default::default(),
+            exit_statuses: Default::default(),
+            program_resumes: Default::default(),
+            reported_directories: Default::default(),
+            execution_contexts: Default::default(),
+            user_vars: Default::default(),
+            pending_input_panes: Default::default(),
+        };
+        let motion = HeaderMotion::default();
+        let view = Composition::new(outer, &layout, second, None, Some(&display));
+
+        assert_eq!(
+            view.panes,
+            vec![
+                (
+                    first.pane,
+                    Rect {
+                        x: 0,
+                        y: 1,
+                        width: 20,
+                        height: 8,
+                    },
+                ),
+                (
+                    second.pane,
+                    Rect {
+                        x: 20,
+                        y: 1,
+                        width: 20,
+                        height: 4,
+                    },
+                ),
+                (
+                    third.pane,
+                    Rect {
+                        x: 20,
+                        y: 5,
+                        width: 20,
+                        height: 4,
+                    },
+                ),
+            ]
+        );
+        // Bodies reserve only internal divider columns/rows, with no top header row or outer borders.
+        assert_eq!(
+            view.body(view.panes[0].1),
+            Rect {
+                x: 0,
+                y: 1,
+                width: 19,
+                height: 8,
+            }
+        );
+        assert_eq!(
+            view.body(view.panes[1].1),
+            Rect {
+                x: 20,
+                y: 1,
+                width: 20,
+                height: 3,
+            }
+        );
+        assert_eq!(
+            view.body(view.panes[2].1),
+            Rect {
+                x: 20,
+                y: 5,
+                width: 20,
+                height: 4,
+            }
+        );
+
+        let left_screen = Arc::new(ScreenSnapshot::from_ansi(
+            Viewport::new(19, 8).unwrap(),
+            b"\x1b[1mLEFT\x1b[0m",
+            None,
+        ));
+        let top_right_screen = Arc::new(ScreenSnapshot::from_ansi(
+            Viewport::new(20, 3).unwrap(),
+            b"\x1b[1mTOP\x1b[0m",
+            None,
+        ));
+        let bottom_right_screen = Arc::new(ScreenSnapshot::from_ansi(
+            Viewport::new(20, 4).unwrap(),
+            b"BOT",
+            None,
+        ));
+
+        let ansi = view.paint(second, None, &display, &motion, |id| {
+            if id == first.pane {
+                Some(Arc::clone(&left_screen))
+            } else if id == second.pane {
+                Some(Arc::clone(&top_right_screen))
+            } else {
+                Some(Arc::clone(&bottom_right_screen))
+            }
+        });
+        assert!(!ansi.contains("Editor"));
+        assert!(!ansi.contains("Server"));
+        assert!(!ansi.contains("Logs"));
+        // Inactive panes emit SGR dim without bold; active pane preserves bold without dim.
+        assert!(ansi.contains("\x1b[2;1H\x1b[0m\x1b[0;2mL"));
+        assert!(ansi.contains("\x1b[2;21H\x1b[0m\x1b[0;1mT"));
+        assert!(ansi.contains("\x1b[6;21H\x1b[0m\x1b[0;2mB"));
+
+        let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
+        terminal.process(ansi.as_bytes());
+        let rows: Vec<String> = terminal
+            .screen()
+            .contents()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Divider col 19 has │, and junction at (col 19, row 4) has ├ connecting to ─ across cols 20..39.
+        assert_eq!(rows[1].chars().nth(19), Some('│'));
+        assert_eq!(rows[4].chars().nth(19), Some('├'));
+        assert_eq!(rows[4].chars().nth(20), Some('─'));
+        assert_eq!(rows[4].chars().nth(39), Some('─'));
+        assert_eq!(rows[5].chars().nth(19), Some('│'));
+
+        // Pane mode highlights adjacent dividers around the selected pane and paints its badge.
+        let pane_mode_ansi = view.paint(second, Some(third.pane), &display, &motion, |id| {
+            if id == first.pane {
+                Some(Arc::clone(&left_screen))
+            } else if id == second.pane {
+                Some(Arc::clone(&top_right_screen))
+            } else {
+                Some(Arc::clone(&bottom_right_screen))
+            }
+        });
+        assert!(pane_mode_ansi.contains("\x1b[0;1;36m"));
+        assert!(pane_mode_ansi.contains("\x1b[6;21H\x1b[0;1;7m › Pane 3 · Logs \x1b[0m"));
+        // Selected pane becomes undimmed while active-but-unselected pane is dimmed.
+        assert!(pane_mode_ansi.contains("\x1b[2;21H\x1b[0m\x1b[0;2mT"));
+        assert!(!pane_mode_ansi.contains("\x1b[6;21H\x1b[0m\x1b[0;2mB"));
+
+        // Previewing another split tab keeps all panes in that tab undimmed.
+        let mut preview_layout = layout;
+        let other = preview_layout
+            .add_tab(first.workspace, "Other".into())
+            .unwrap();
+        let other_view = Composition::new(
+            outer,
+            &preview_layout,
+            first,
+            Some(other.tab),
+            Some(&display),
+        );
+        let preview_ansi = other_view.paint(other, None, &display, &motion, |id| {
+            if id == first.pane {
+                Some(Arc::clone(&left_screen))
+            } else {
+                None
+            }
+        });
+        assert!(preview_ansi.contains("\x1b[2;1H\x1b[0m\x1b[0;1mL"));
+    }
+
+    #[test]
+    fn split_composition_renders_cross_junction_for_2x2_grid() {
+        let outer = Viewport::new(20, 9).unwrap();
+        let mut layout = Layout::empty_terminal();
+        let top_left = layout.primary().unwrap();
+        let bottom_left = layout
+            .split_pane(top_left, corvid_core::layout::Axis::Vertical)
+            .unwrap();
+        let top_right = layout
+            .split_pane(top_left, corvid_core::layout::Axis::Horizontal)
+            .unwrap();
+        let _bottom_right = layout
+            .split_pane(bottom_left, corvid_core::layout::Axis::Horizontal)
+            .unwrap();
+        let display = DisplayLayout {
+            layout: std::sync::Arc::new(layout.clone()),
+            titles: Default::default(),
+            program_statuses: Default::default(),
+            exit_statuses: Default::default(),
+            program_resumes: Default::default(),
+            reported_directories: Default::default(),
+            execution_contexts: Default::default(),
+            user_vars: Default::default(),
+            pending_input_panes: Default::default(),
+        };
+        let view = Composition::new(outer, &layout, top_right, None, Some(&display));
+        let ansi = view.paint(top_right, None, &display, &HeaderMotion::default(), |_| {
+            None
+        });
+        let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
+        terminal.process(ansi.as_bytes());
+        let rows: Vec<String> = terminal
+            .screen()
+            .contents()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(rows[4].chars().nth(9), Some('┼'));
+        assert_eq!(rows[1].chars().nth(9), Some('│'));
+        assert_eq!(rows[4].chars().next(), Some('─'));
+        assert_eq!(rows[4].chars().nth(19), Some('─'));
+        assert_eq!(rows[8].chars().nth(9), Some('│'));
     }
 }

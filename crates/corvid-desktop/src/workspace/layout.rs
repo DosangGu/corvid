@@ -1,5 +1,44 @@
 use super::*;
 
+#[derive(Default)]
+pub(in crate::workspace) struct PaneHoverState {
+    pane: Option<String>,
+    close: Option<String>,
+}
+
+impl PaneHoverState {
+    pub(super) fn is_hovered(&self, pane_id: &str) -> bool {
+        self.pane.as_deref() == Some(pane_id) || self.close.as_deref() == Some(pane_id)
+    }
+
+    pub(super) fn set_pane(&mut self, pane_id: &str, hovered: bool) -> bool {
+        let before = self.is_hovered(pane_id);
+        if hovered {
+            self.pane = Some(pane_id.to_owned());
+        } else if self.pane.as_deref() == Some(pane_id) {
+            self.pane = None;
+        }
+        before != self.is_hovered(pane_id)
+    }
+
+    pub(super) fn set_close(&mut self, pane_id: &str, hovered: bool) -> bool {
+        let before = self.is_hovered(pane_id);
+        if hovered {
+            self.close = Some(pane_id.to_owned());
+        } else if self.close.as_deref() == Some(pane_id) {
+            self.close = None;
+        }
+        before != self.is_hovered(pane_id)
+    }
+
+    pub(in crate::workspace) fn clear(&mut self) -> bool {
+        let had = self.pane.is_some() || self.close.is_some();
+        self.pane = None;
+        self.close = None;
+        had
+    }
+}
+
 impl WorkspaceView {
     pub(super) fn terminal_placeholder(&self, ui: Option<&Ui>, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Appearance>().palette();
@@ -64,25 +103,35 @@ impl WorkspaceView {
         index: usize,
         ui: &Ui,
         inventory: &Inventory,
-        ordinal: &mut usize,
         cx: &mut Context<Self>,
     ) -> Div {
         let region = div().flex().flex_1().min_w_0().min_h_0().overflow_hidden();
         match tab.nodes.get(index).and_then(|node| node.body.as_ref()) {
-            Some(Node::Split(split)) => region
-                .gap(ui_px(1.))
-                .when(split.axis == SplitAxis::Vertical as i32, |region| {
-                    region.flex_col()
-                })
-                .children(
-                    split
-                        .children
-                        .iter()
-                        .map(|&child| self.panes(tab, child as usize, ui, inventory, ordinal, cx)),
-                ),
+            Some(Node::Split(split)) => {
+                let vertical = split.axis == SplitAxis::Vertical as i32;
+                let theme = cx.global::<Appearance>().palette();
+                let mut children = Vec::with_capacity(split.children.len().saturating_mul(2));
+                for (position, &child) in split.children.iter().enumerate() {
+                    if position > 0 {
+                        let divider = div().flex_none().bg(rgb(theme.border));
+                        let divider = if vertical {
+                            divider.h(gpui::px(1.)).w_full()
+                        } else {
+                            divider.w(gpui::px(1.)).h_full()
+                        };
+                        children.push(divider.into_any_element());
+                    }
+                    children.push(
+                        self.panes(tab, child as usize, ui, inventory, cx)
+                            .into_any_element(),
+                    );
+                }
+                region
+                    .when(vertical, |region| region.flex_col())
+                    .children(children)
+            }
             Some(Node::PaneId(pane)) => {
                 let selected = ui.selected.as_ref().expect("pane tree has a selected tab");
-                *ordinal += 1;
                 let target = ViewSelection {
                     tab_id: tab.tab_id.clone(),
                     pane_id: pane.clone(),
@@ -92,110 +141,68 @@ impl WorkspaceView {
                 let preview_only = target.tab_id != selected.tab_id;
                 let active = pane_shows_live_terminal(show_terminal, selected, &target);
                 let live = inventory.live(&target);
-                let title = corvid_core::layout::clean_title(&tab.nodes[index].title);
-                let title = if title.is_empty() {
-                    format!("Pane {}", *ordinal)
-                } else {
-                    title
-                };
+                let highlighted = self.pane_highlight(pane);
                 let preview_session = self
                     .session
                     .clone()
                     .filter(|_| show_terminal && live && !active);
                 let theme = cx.global::<Appearance>().palette();
-                let region = region
+                let pane_id_for_hover = pane.clone();
+                let leaf = div()
+                    .id(SharedString::from(format!("pane-{pane}")))
+                    .relative()
+                    .flex()
                     .flex_col()
-                    .border_1()
-                    .border_color(rgb(if self.pane_highlight(pane) {
-                        theme.accent
-                    } else if active {
-                        theme.active_border
-                    } else {
-                        theme.border
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .h(ui_px(28.))
-                            .px(ui_px(9.))
-                            .bg(rgb(if active {
-                                theme.active_surface
-                            } else {
-                                theme.panel
-                            }))
-                            .text_color(rgb(if active { theme.text } else { theme.muted }))
-                            .text_size(ui_px(12.))
-                            .child({
-                                let header_target = target.clone();
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .when(!preview_only && ui.connected && !active, |header| {
-                                        header.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |view, _, window, cx| {
-                                                view.select(
-                                                    header_target.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                    })
-                                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                                    .when(ui.connected && ui.inventory_ready, |header| {
-                                        header.children(program_status_line(
-                                            inventory.program_status(&target),
-                                            inventory.pending_input_at(&target),
-                                            theme,
-                                        ))
-                                    })
-                            })
-                            .when(!preview_only && ui.connected, |header| {
-                                header.child(
-                                    div()
-                                        .id(SharedString::from(format!("pane-header-{pane}")))
-                                        .child(Self::close_button(
-                                            "close-pane",
-                                            "Close this pane?",
-                                            CloseView {
-                                                workspace_id: target.workspace_id.clone(),
-                                                tab_id: Some(target.tab_id.clone()),
-                                                pane_id: Some(target.pane_id.clone()),
-                                                ..Default::default()
-                                            },
-                                            cx,
-                                        )),
-                                )
-                            }),
-                    );
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when(!preview_only && ui.connected, |leaf| {
+                        leaf.on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                            if view.pane_hover.set_pane(&pane_id_for_hover, *hovered) {
+                                cx.notify();
+                            }
+                        }))
+                    });
                 if preview_only {
-                    return region
-                        .when_some(inventory.exit_status(&target), |region, status| {
-                            region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
+                    let leaf = leaf
+                        .when_some(inventory.exit_status(&target), |leaf, status| {
+                            leaf.child(self.exited_pane_bar(&target, status, ui, theme, cx))
                         })
-                        .child(self.read_only_pane(pane, ui, live, theme));
+                        .child(self.read_only_pane(pane, ui, live, theme, cx));
+                    return region.child(leaf);
                 }
-                region
-                    .when(active || preview_session.is_some(), |region| {
-                        region.when_some(inventory.exit_status(&target), |region, status| {
-                            region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
+                let show_hover_close = ui.connected
+                    && ui.can_close()
+                    && inventory.exit_status(&target).is_none()
+                    && self.navigation.is_none()
+                    && !self.leader
+                    && !self.menu_open
+                    && !self.switcher_open
+                    && self.naming.is_none()
+                    && self.creation.is_none()
+                    && self.pane_hover.is_hovered(pane);
+                let close_target = CloseView {
+                    workspace_id: target.workspace_id.clone(),
+                    tab_id: Some(target.tab_id.clone()),
+                    pane_id: Some(target.pane_id.clone()),
+                    ..CloseView::default()
+                };
+                let leaf = leaf
+                    .when(active || preview_session.is_some(), |leaf| {
+                        leaf.when_some(inventory.exit_status(&target), |leaf, status| {
+                            leaf.child(self.exited_pane_bar(&target, status, ui, theme, cx))
                         })
                     })
-                    .when(active, |region| {
-                        region.child(
+                    .when(active, |leaf| {
+                        leaf.child(
                             div()
                                 .flex_1()
                                 .min_h_0()
                                 .children(self.terminal.iter().cloned()),
                         )
                     })
-                    .when_some(preview_session.clone(), |region, session| {
+                    .when_some(preview_session.clone(), |leaf, session| {
                         let target = target.clone();
                         let surface = Rc::new(std::cell::Cell::new(None));
                         let mut panel = div()
@@ -203,7 +210,13 @@ impl WorkspaceView {
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(preview(session, pane.clone(), Some(Rc::clone(&surface))));
+                            .child(preview(
+                                session,
+                                pane.clone(),
+                                Some(Rc::clone(&surface)),
+                                !highlighted,
+                                cx,
+                            ));
                         if ui.connected {
                             for button in
                                 [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
@@ -237,9 +250,9 @@ impl WorkspaceView {
                                 );
                             }
                         }
-                        region.child(panel)
+                        leaf.child(panel)
                     })
-                    .when(!active && preview_session.is_none(), |region| {
+                    .when(!active && preview_session.is_none(), |leaf| {
                         let restore_target = target.clone();
                         let restore_result = ui
                             .restore_results
@@ -267,7 +280,7 @@ impl WorkspaceView {
                                     }
                                 },
                             );
-                        region.child(
+                        leaf.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -290,8 +303,7 @@ impl WorkspaceView {
                                             SharedString::from(format!("resume-{pane}")),
                                             restore_label,
                                             false,
-                                            cx.global::<crate::config::appearance::Appearance>()
-                                                .palette(),
+                                            theme,
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, window, cx| {
@@ -311,8 +323,7 @@ impl WorkspaceView {
                                         SharedString::from(pane.clone()),
                                         if live { "Focus pane" } else { "Open shell" },
                                         false,
-                                        cx.global::<crate::config::appearance::Appearance>()
-                                            .palette(),
+                                        theme,
                                     )
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
@@ -322,9 +333,74 @@ impl WorkspaceView {
                                 ),
                         )
                     })
+                    .when(highlighted, |leaf| {
+                        leaf.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_2()
+                                .border_color(rgb(theme.accent)),
+                        )
+                    })
+                    .when(show_hover_close, |leaf| {
+                        leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
+                    });
+                region.child(leaf)
             }
             None => region,
         }
+    }
+
+    fn pane_hover_close_button(
+        &self,
+        pane: &str,
+        target: CloseView,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let close_hover_pane = pane.to_owned();
+        let mut close_button = div()
+            .id(SharedString::from(format!("close-pane-{pane}")))
+            .occlude()
+            .absolute()
+            .top(ui_px(4.))
+            .right(ui_px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(ui_px(20.))
+            .h(ui_px(20.))
+            .rounded_sm()
+            .bg(rgb(theme.panel))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .shadow_sm()
+            .text_size(ui_px(13.))
+            .line_height(ui_px(13.))
+            .text_color(rgb(theme.muted))
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(rgb(theme.active_surface))
+                    .border_color(rgb(theme.active_border))
+                    .text_color(rgb(theme.text))
+            })
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                if view.pane_hover.set_close(&close_hover_pane, *hovered) {
+                    cx.notify();
+                }
+            }));
+        for mouse_button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            close_button =
+                close_button.on_mouse_down(mouse_button, |_, _, cx| cx.stop_propagation());
+        }
+        close_button
+            .on_click(cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                view.pane_hover.clear();
+                view.confirm_close("Close this pane?", target.clone(), window, cx);
+            }))
+            .child("×")
     }
 
     fn preview_status(&self, message: &'static str, theme: ThemePalette) -> Div {
@@ -337,12 +413,21 @@ impl WorkspaceView {
             .child(message)
     }
 
-    fn read_only_pane(&self, pane: &str, ui: &Ui, live: bool, theme: ThemePalette) -> Div {
+    fn read_only_pane(
+        &self,
+        pane: &str,
+        ui: &Ui,
+        live: bool,
+        theme: ThemePalette,
+        cx: &App,
+    ) -> Div {
         if let Some(session) = self.session.clone().filter(|_| ui.connected && live) {
             div().flex_1().min_h_0().overflow_hidden().child(preview(
                 session,
                 pane.to_owned(),
                 None,
+                false,
+                cx,
             ))
         } else {
             self.preview_status("No running terminal", theme)
@@ -466,9 +551,9 @@ impl WorkspaceView {
                     .when_some(inventory.exit_status(&target), |region, status| {
                         region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
                     })
-                    .child(self.read_only_pane(pane, ui, inventory.live(&target), theme));
+                    .child(self.read_only_pane(pane, ui, inventory.live(&target), theme, cx));
             }
-            return self.panes(tab, 0, ui, inventory, &mut 0, cx);
+            return self.panes(tab, 0, ui, inventory, cx);
         }
         let tab = workspace.and_then(|workspace| {
             workspace
@@ -497,7 +582,7 @@ impl WorkspaceView {
         }
         let body = match tab {
             Some(tab) if tab.nodes.iter().any(|node| matches!(&node.body, Some(Node::PaneId(pane)) if *pane == selected.pane_id)) =>
-                self.panes(tab, 0, ui, inventory, &mut 0, cx),
+                self.panes(tab, 0, ui, inventory, cx),
             _ => div().flex_1().children(self.terminal.iter().cloned()),
         };
         div()
@@ -515,30 +600,6 @@ fn pane_shows_live_terminal(
     target: &ViewSelection,
 ) -> bool {
     show_terminal && target == selected
-}
-
-fn program_status_line(
-    status: Option<&corvid_protocol::wire::ProgramStatus>,
-    pending_input: bool,
-    theme: ThemePalette,
-) -> Option<Div> {
-    let status = status?;
-    let detail = corvid_core::layout::clean_title(&status.detail());
-    let text = if pending_input {
-        format!("Needs input · {detail}")
-    } else {
-        detail
-    };
-    Some(
-        div()
-            .flex_none()
-            .min_w_0()
-            .truncate()
-            .px(ui_px(8.))
-            .text_color(rgb(theme.muted))
-            .text_size(ui_px(12.))
-            .child(text),
-    )
 }
 
 #[cfg(test)]
@@ -689,5 +750,47 @@ mod tests {
             &stale_synced_ui,
             false
         ));
+    }
+
+    #[test]
+    fn pane_hover_state_handoffs_between_pane_and_close_button_without_flicker() {
+        let mut hover = PaneHoverState::default();
+        assert!(!hover.is_hovered("pane-a"));
+
+        // Enter pane A.
+        assert!(hover.set_pane("pane-a", true));
+        assert!(hover.is_hovered("pane-a"));
+
+        // Move onto occluded close button: close enters then pane leaves -> stays hovered without gap.
+        assert!(!hover.set_close("pane-a", true));
+        assert!(!hover.set_pane("pane-a", false));
+        assert!(hover.is_hovered("pane-a"));
+
+        // Move back from close button onto pane A: pane enters then close leaves -> stays hovered.
+        assert!(!hover.set_pane("pane-a", true));
+        assert!(!hover.set_close("pane-a", false));
+        assert!(hover.is_hovered("pane-a"));
+
+        // Reversed handoff order (pane leaves before close enters) still resolves to hovered.
+        assert!(hover.set_pane("pane-a", false));
+        assert!(hover.set_close("pane-a", true));
+        assert!(hover.is_hovered("pane-a"));
+
+        // Leaving close button clears pane A.
+        assert!(hover.set_close("pane-a", false));
+        assert!(!hover.is_hovered("pane-a"));
+
+        // Sibling transition where B enters before A leaves never clobbers B.
+        assert!(hover.set_pane("pane-a", true));
+        assert!(hover.set_pane("pane-b", true));
+        assert!(!hover.set_pane("pane-a", false));
+        assert!(!hover.is_hovered("pane-a"));
+        assert!(hover.is_hovered("pane-b"));
+
+        // Explicit clear resets both fields.
+        assert!(!hover.set_close("pane-b", true));
+        assert!(hover.clear());
+        assert!(!hover.is_hovered("pane-b"));
+        assert!(!hover.clear());
     }
 }

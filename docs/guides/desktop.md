@@ -289,8 +289,11 @@ tests covered typed Korean and emoji, pasted newlines, title overrides, splittin
 and closing, and manual-name/title recovery through daemon replacement. Native
 Windows Desktop GUI and IME composition were not exercised in these checks.
 
-Desktop keeps navigation in one compact row. A single pane has no extra title
-bar or border, and normal attachment does not add a bottom status bar.
+Desktop keeps navigation in one compact row. Terminals render edge-to-edge
+without extra pane title bars, outer borders, or padding, and normal attachment
+does not add a bottom status bar. Split panes are separated only by 1px dividers;
+inactive panes are subtly dimmed, hovering a split pane reveals a top-right
+close button, and pane mode highlights the selected target pane.
 Reconnection, synchronization, and error states remain visible. The workspace
 picker and action menus overlay the terminal without resizing its PTY; Escape
 returns focus to the terminal. Type to filter by machine and workspace name.

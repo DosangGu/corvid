@@ -243,26 +243,6 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    pub fn program_status(
-        &self,
-        selection: &ViewSelection,
-    ) -> Option<&corvid_protocol::wire::ProgramStatus> {
-        self.terminals
-            .iter()
-            .find(|terminal| terminal.location.as_ref() == Some(selection))?
-            .program_status
-            .as_ref()
-    }
-
-    pub fn pending_input_at(&self, selection: &ViewSelection) -> bool {
-        self.terminals.iter().any(|terminal| {
-            terminal.location.as_ref() == Some(selection)
-                && terminal.program_status.as_ref().is_some_and(|status| {
-                    status.phase == corvid_protocol::wire::ProgramPhase::Blocked as i32
-                })
-        })
-    }
-
     pub(crate) fn read(state: &SynchronizedSnapshot) -> Self {
         let mut inventory = Self::default();
         for entity in state.snapshot().entities() {
