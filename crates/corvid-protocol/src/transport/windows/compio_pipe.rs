@@ -52,15 +52,19 @@ impl CompioPipeListener {
                 compio::runtime::submit(ConnectNamedPipe::new(self.waiting.to_shared_fd()))
                     .await
                     .0;
-            let next = listen(&self.name, &self.user, false)?;
-            let accepted = std::mem::replace(&mut self.waiting, next);
             match result {
-                Ok(_) => return Ok(accepted),
+                Ok(_) => {
+                    let next = listen(&self.name, &self.user, false)?;
+                    return Ok(std::mem::replace(&mut self.waiting, next));
+                }
                 Err(error)
                     if matches!(
                         error.raw_os_error().map(|code| code as u32),
                         Some(ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
-                    ) => {}
+                    ) =>
+                {
+                    self.waiting = listen(&self.name, &self.user, false)?;
+                }
                 Err(error) => return Err(error.into()),
             }
         }

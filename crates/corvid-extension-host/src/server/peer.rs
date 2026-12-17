@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use compio::runtime::{CancelToken, FutureExt as _};
 use compio::time::timeout;
 use corvid_hub::HubHandle;
 use corvid_protocol::local::{AcceptOptions, accept_session};
@@ -28,6 +29,7 @@ pub(super) async fn serve_peer(
     host_id: &str,
     epoch: &str,
     handle: ExtensionServerHandle,
+    cancel: CancelToken,
 ) -> Result<()> {
     let peer_pid = corvid_protocol::local::server_peer_pid(&stream).ok();
     let accepted = match accept_session(
@@ -269,8 +271,14 @@ pub(super) async fn serve_peer(
     }
 
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(8);
-    let reader_task = corvid_async::task::spawn(async move {
-        while let Ok(Some(env)) = reader.next_envelope().await {
+    let reader_cancel = CancelToken::new();
+    let reader_task_cancel = reader_cancel.clone();
+    let mut reader_task = corvid_async::task::spawn(async move {
+        while let Ok(Some(env)) = reader
+            .next_envelope()
+            .with_cancel(reader_task_cancel.clone())
+            .await
+        {
             if in_tx.send(Some(env)).await.is_err() {
                 return;
             }
@@ -287,6 +295,9 @@ pub(super) async fn serve_peer(
     loop {
         corvid_async::select! {
             biased;
+            _ = cancel.clone().wait() => {
+                break;
+            }
             retire = retire_rx.recv() => {
                 let close_session = retire.unwrap_or(true);
                 let req_id = format!("ext-host-{next_server_req}");
@@ -304,11 +315,15 @@ pub(super) async fn serve_peer(
                     break;
                 };
                 if matches!(envelope.body, Some(Body::PluginRetired(_))) {
-                    session.validate_scope(&envelope)?;
+                    if session.validate_scope(&envelope).is_err() {
+                        break;
+                    }
                     continue;
                 }
                 if matches!(envelope.body, Some(Body::ServiceResponse(_))) {
-                    session.validate_scope(&envelope)?;
+                    if session.validate_scope(&envelope).is_err() {
+                        break;
+                    }
                     if let Some(Body::ServiceResponse(resp)) = envelope.body {
                         handle.complete_service_call(&plugin_id, generation, resp);
                     }
@@ -318,7 +333,12 @@ pub(super) async fn serve_peer(
                 let body = match session.validate_request(&envelope) {
                     Ok(body) => body,
                     Err(fault) => {
-                        send_reply(&session, &mut writer, request_id, Body::Error(fault.into_wire())).await?;
+                        if send_reply(&session, &mut writer, request_id, Body::Error(fault.into_wire()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -335,15 +355,20 @@ pub(super) async fn serve_peer(
                     body.clone(),
                 )
                 .await
+                    && send_reply(&session, &mut writer, request_id, reply_body)
+                        .await
+                        .is_err()
                 {
-                    send_reply(&session, &mut writer, request_id, reply_body).await?;
+                    break;
                 }
             }
             reply = reply_rx.recv() => {
                 let Ok(ReplyCommand { request_id, body }) = reply else {
                     break;
                 };
-                send_reply(&session, &mut writer, request_id, *body).await?;
+                if send_reply(&session, &mut writer, request_id, *body).await.is_err() {
+                    break;
+                }
             }
             outbound = cmd_rx.recv() => {
                 let Ok(cmd) = outbound else {
@@ -365,7 +390,12 @@ pub(super) async fn serve_peer(
                         Body::ServiceProviderChanged(changed)
                     }
                 };
-                send_reply(&session, &mut writer, Some(req_id), body).await?;
+                if send_reply(&session, &mut writer, Some(req_id), body)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
     }
@@ -375,8 +405,14 @@ pub(super) async fn serve_peer(
         let _ = task.await;
     }
     drop(in_rx);
-    reader_task.abort();
-    let _ = reader_task.await;
+    reader_cancel.cancel();
+    if timeout(std::time::Duration::from_millis(200), &mut reader_task)
+        .await
+        .is_err()
+    {
+        reader_task.abort();
+        let _ = reader_task.await;
+    }
     drop(writer);
 
     let (disconnect_outbound, disconnect_replies) = {

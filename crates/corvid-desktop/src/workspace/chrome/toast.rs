@@ -168,11 +168,7 @@ pub(super) fn toast_action_button(
 }
 
 impl WorkspaceView {
-    pub(in crate::workspace) fn set_error(
-        &mut self,
-        message: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.error = Some(message.clone());
         self.show_toast(message, ToastKind::Error, ToastSource::LocalError, cx);

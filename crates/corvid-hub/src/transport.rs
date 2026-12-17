@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use compio::runtime::{CancelToken, FutureExt as _};
 use corvid_protocol::local::{
     LocalClientStream, LocalListener, LocalRole, LocalServerStream, connect_runtime,
 };
@@ -18,19 +19,17 @@ pub async fn bind(runtime_dir: &Path) -> Result<LocalListener> {
 
 pub async fn accept_loop(
     listener: &LocalListener,
-    stop: async_channel::Receiver<()>,
-    ready: Option<async_channel::Sender<()>>,
+    cancel: &CancelToken,
     mut on_accept: impl FnMut(ServerStream),
 ) -> Result<()> {
-    if let Some(tx) = ready {
-        let _ = tx.try_send(());
-    }
     loop {
-        let stream = corvid_async::select! {
-            _ = stop.recv() => break,
-            accepted = listener.accept() => accepted?,
-        };
-        on_accept(stream);
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        match listener.accept().with_cancel(cancel.clone()).await {
+            Ok(stream) => on_accept(stream),
+            Err(_) if cancel.is_cancelled() => return Ok(()),
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
 }

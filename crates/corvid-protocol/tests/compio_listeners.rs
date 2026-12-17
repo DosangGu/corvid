@@ -128,3 +128,70 @@ async fn accepts_compio_codec_clients_on_a_private_named_pipe() -> Result<()> {
     runner.await??;
     Ok(())
 }
+
+#[cfg(windows)]
+#[compio::test]
+async fn rebinds_local_listener_immediately_after_cancelled_accept() -> Result<()> {
+    use compio::runtime::{CancelToken, FutureExt as _};
+    use corvid_protocol::local::{LocalListener, LocalRole};
+
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("runtime");
+    let (listening, ready) = oneshot::channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let server_path = path.clone();
+    let runner = corvid_async::task::spawn_blocking(move || -> Result<()> {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let listener = LocalListener::bind_runtime(&server_path, LocalRole::Hub).await?;
+            let cancel = CancelToken::new();
+            let stop_cancel = cancel.clone();
+            let stopper = corvid_async::task::spawn(async move {
+                let _ = cancel_rx.await;
+                stop_cancel.cancel();
+            });
+            listening.send(()).ok();
+            let accepted = listener.accept().with_cancel(cancel.clone()).await;
+            assert!(accepted.is_err());
+            stopper.abort();
+            let _ = stopper.await;
+            drop(listener);
+            Ok::<_, anyhow::Error>(())
+        })
+    });
+
+    corvid_async::time::timeout(COMMAND_TIMEOUT, ready).await??;
+    drop(cancel_tx);
+    corvid_async::time::timeout(COMMAND_TIMEOUT, runner).await???;
+
+    let rebound = LocalListener::bind_runtime(&path, LocalRole::Hub).await?;
+    drop(rebound);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[compio::test]
+async fn retries_local_listener_bind_until_previous_owner_releases() -> Result<()> {
+    use corvid_protocol::local::{LocalListener, LocalRole};
+
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("runtime");
+    let (listening, ready) = oneshot::channel();
+    let server_path = path.clone();
+    let holder = std::thread::spawn(move || -> Result<()> {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let listener = LocalListener::bind_runtime(&server_path, LocalRole::Extension).await?;
+            listening.send(()).ok();
+            compio::time::sleep(std::time::Duration::from_millis(150)).await;
+            drop(listener);
+            Ok::<_, anyhow::Error>(())
+        })
+    });
+
+    corvid_async::time::timeout(COMMAND_TIMEOUT, ready).await??;
+    let rebound = LocalListener::bind_runtime(&path, LocalRole::Extension).await?;
+    drop(rebound);
+    holder
+        .join()
+        .map_err(|_| anyhow::anyhow!("holder thread panicked"))??;
+    Ok(())
+}

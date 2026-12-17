@@ -86,6 +86,63 @@ pub mod local {
         }
     }
 
+    #[cfg(windows)]
+    const LOCAL_BIND_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    #[cfg(windows)]
+    const LOCAL_BIND_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+    #[cfg(windows)]
+    fn is_retryable_os_error(error: &anyhow::Error, code: u32) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(code as i32)
+        })
+    }
+
+    #[cfg(windows)]
+    async fn bind_windows_runtime(
+        dir: &Path,
+        role: LocalRole,
+        timeout: std::time::Duration,
+    ) -> Result<LocalListener> {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+        let runtime = crate::windows::StateDirectory::create_all(dir)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let lock = match runtime.lock_instance() {
+                Ok(lock) => lock,
+                Err(error)
+                    if is_retryable_os_error(&error, ERROR_SHARING_VIOLATION)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    compio::time::sleep(LOCAL_BIND_RETRY_INTERVAL).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match role.into_windows().bind_compio(&runtime) {
+                Ok(listener) => {
+                    return Ok(LocalListener {
+                        inner: corvid_async::Mutex::new(listener),
+                        _lock: Some(lock),
+                        _runtime: Some(runtime),
+                    });
+                }
+                Err(error)
+                    if is_retryable_os_error(&error, ERROR_ACCESS_DENIED)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    drop(lock);
+                    compio::time::sleep(LOCAL_BIND_RETRY_INTERVAL).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub struct LocalListener {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         inner: crate::unix::OwnedCompioSocket,
@@ -107,14 +164,7 @@ pub mod local {
             }
             #[cfg(windows)]
             {
-                let runtime = crate::windows::StateDirectory::create_all(dir)?;
-                let lock = runtime.lock_instance()?;
-                let listener = role.into_windows().bind_compio(&runtime)?;
-                Ok(Self {
-                    inner: corvid_async::Mutex::new(listener),
-                    _lock: Some(lock),
-                    _runtime: Some(runtime),
-                })
+                bind_windows_runtime(dir, role, LOCAL_BIND_RETRY_TIMEOUT).await
             }
         }
 
