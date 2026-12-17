@@ -20,7 +20,7 @@ use corvid_protocol::local::{
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubEventBatch, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest, ServiceEventBatch,
-    ServiceProviderChanged, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    ServiceProviderChanged, ServiceResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
     WorkspaceReadFileResponse,
 };
@@ -58,6 +58,8 @@ pub struct PluginPaneLaunchState {
     pub label: String,
     pub argv: Vec<String>,
     pub target: PluginLaunchTarget,
+    pub host_id: Option<String>,
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub struct SessionRestoreRequest {
     pub workspace_id: String,
     pub pane_id: Option<String>,
     pub mode: i32,
+    pub host_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,15 +151,42 @@ pub(super) struct ServiceSubscription {
     pub(super) topics: BTreeSet<String>,
 }
 
+pub(super) enum ServiceCallOrigin {
+    Plugin {
+        caller_plugin_id: String,
+        caller_generation: Uuid,
+        caller_request_id: Option<String>,
+    },
+    Host {
+        reply_tx: async_channel::Sender<std::result::Result<ServiceResponse, ProtocolFault>>,
+    },
+}
+
 pub(super) struct PendingServiceCall {
-    pub(super) caller_plugin_id: String,
-    caller_generation: Uuid,
-    caller_request_id: Option<String>,
+    pub(super) origin: ServiceCallOrigin,
     provider_plugin_id: String,
     provider_generation: Uuid,
 }
 
 pub trait ExtensionHostMediator: Send + Sync {
+    fn workspace_host(&self, _workspace_id: &str) -> Option<Uuid> {
+        None
+    }
+
+    fn call_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        _host_id: Uuid,
+        _service_id: &str,
+        _method: &str,
+        _payload_json: Vec<u8>,
+    ) -> std::result::Result<ServiceResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "remote service bus is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         req: WorkspaceReadFileRequest,
@@ -214,6 +244,7 @@ impl ExtensionHostMediator for UnavailableMediator {
 }
 
 pub(super) struct ServerInner {
+    pub(super) host_id: Uuid,
     pub(super) registry: ExtensionRegistry,
     pub(super) storage: Arc<PluginStorageStore>,
     pub(super) mediator: Arc<dyn ExtensionHostMediator>,
@@ -298,6 +329,7 @@ impl ExtensionServer {
         let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_LIMIT);
         let handle = ExtensionServerHandle {
             inner: Arc::new(Mutex::new(ServerInner {
+                host_id,
                 registry,
                 storage,
                 mediator: Arc::new(UnavailableMediator),

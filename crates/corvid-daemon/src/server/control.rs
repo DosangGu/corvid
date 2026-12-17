@@ -19,8 +19,8 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, COMMAND_TIMEOUT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, WORKSPACE_MEDIATION_CAPABILITY,
-    accept_hello_with_compatibility,
+    PROTOCOL_MINOR, PeerRole, ProtocolFault, REMOTE_SERVICE_BUS_CAPABILITY, Session,
+    WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,9 +35,16 @@ const CAPABILITIES: &[&str] = &[
     WATCH_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
+    REMOTE_SERVICE_BUS_CAPABILITY,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ACK_CAPABILITY,
 ];
+
+#[derive(Clone, Copy)]
+struct ControlNegotiated {
+    mediation: bool,
+    remote_service_bus: bool,
+}
 
 pub(crate) async fn serve(
     stream: Stream,
@@ -45,7 +52,7 @@ pub(crate) async fn serve(
     metadata: &MetadataView,
     workspaces: &Workspaces,
 ) -> Result<()> {
-    let Some((session, reader, writer, mediation_negotiated)) = timeout(
+    let Some((session, reader, writer, negotiated)) = timeout(
         COMMAND_TIMEOUT,
         handshake_control(stream, identity, CAPABILITIES),
     )
@@ -59,7 +66,7 @@ pub(crate) async fn serve(
         writer,
         metadata,
         workspaces,
-        mediation_negotiated,
+        negotiated,
     }
     .run(reader)
     .await
@@ -70,7 +77,7 @@ struct Control<'a> {
     writer: FrameWriter<WriteHalf>,
     metadata: &'a MetadataView,
     workspaces: &'a Workspaces,
-    mediation_negotiated: bool,
+    negotiated: ControlNegotiated,
 }
 
 impl Control<'_> {
@@ -129,7 +136,7 @@ impl Control<'_> {
                 }
             }
             Ok(Body::WorkspaceReadFileRequest(req)) => {
-                if !self.mediation_negotiated {
+                if !self.negotiated.mediation {
                     Body::Error(
                         ProtocolFault::new(
                             "UnsupportedCapability",
@@ -137,6 +144,10 @@ impl Control<'_> {
                         )
                         .into_wire(),
                     )
+                } else if let Err(fault) =
+                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
                 } else {
                     let req = req.clone();
                     let metadata = self.metadata.clone();
@@ -152,7 +163,7 @@ impl Control<'_> {
                 }
             }
             Ok(Body::WorkspaceListDirRequest(req)) => {
-                if !self.mediation_negotiated {
+                if !self.negotiated.mediation {
                     Body::Error(
                         ProtocolFault::new(
                             "UnsupportedCapability",
@@ -160,6 +171,10 @@ impl Control<'_> {
                         )
                         .into_wire(),
                     )
+                } else if let Err(fault) =
+                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
                 } else {
                     let req = req.clone();
                     let metadata = self.metadata.clone();
@@ -175,7 +190,7 @@ impl Control<'_> {
                 }
             }
             Ok(Body::WorkspaceGitQueryRequest(req)) => {
-                if !self.mediation_negotiated {
+                if !self.negotiated.mediation {
                     Body::Error(
                         ProtocolFault::new(
                             "UnsupportedCapability",
@@ -183,6 +198,10 @@ impl Control<'_> {
                         )
                         .into_wire(),
                     )
+                } else if let Err(fault) =
+                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
                 } else {
                     let req = req.clone();
                     let metadata = self.metadata.clone();
@@ -198,7 +217,7 @@ impl Control<'_> {
                 }
             }
             Ok(Body::ScmPrQueryRequest(req)) => {
-                if !self.mediation_negotiated {
+                if !self.negotiated.mediation {
                     Body::Error(
                         ProtocolFault::new(
                             "UnsupportedCapability",
@@ -206,6 +225,10 @@ impl Control<'_> {
                         )
                         .into_wire(),
                     )
+                } else if let Err(fault) =
+                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
                 } else {
                     let req = req.clone();
                     let metadata = self.metadata.clone();
@@ -218,6 +241,41 @@ impl Control<'_> {
                             .map(Body::ScmPrQueryResponse)
                     })
                     .await
+                }
+            }
+            Ok(Body::CallService(call)) => {
+                if !self.negotiated.remote_service_bus {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "remote service bus was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else if let Err(fault) =
+                    validate_optional_host_id(call.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
+                } else {
+                    let caller = self
+                        .session
+                        .controller_id
+                        .as_deref()
+                        .unwrap_or("corvid.remote");
+                    match self
+                        .workspaces
+                        .plugins()
+                        .call_service(
+                            caller,
+                            &call.service_id,
+                            &call.method,
+                            call.payload_json.clone(),
+                        )
+                        .await
+                    {
+                        Ok(resp) => Body::ServiceResponse(resp),
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    }
                 }
             }
             Ok(_) => Body::Error(
@@ -403,7 +461,14 @@ async fn handshake_control(
     stream: Stream,
     identity: &Identity,
     capabilities: &[&str],
-) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
+) -> Result<
+    Option<(
+        Session,
+        FrameReader<ReadHalf>,
+        FrameWriter<WriteHalf>,
+        ControlNegotiated,
+    )>,
+> {
     handshake_inner(stream, identity, PeerRole::Control, capabilities).await
 }
 
@@ -412,7 +477,14 @@ async fn handshake_inner(
     identity: &Identity,
     role: PeerRole,
     capabilities: &[&str],
-) -> Result<Option<(Session, FrameReader<ReadHalf>, FrameWriter<WriteHalf>, bool)>> {
+) -> Result<
+    Option<(
+        Session,
+        FrameReader<ReadHalf>,
+        FrameWriter<WriteHalf>,
+        ControlNegotiated,
+    )>,
+> {
     let (read, write) = crate::runtime::platform::split(stream);
     let (input, output) = match role {
         PeerRole::Control | PeerRole::Upgrade | PeerRole::Hub | PeerRole::Extension => {
@@ -426,7 +498,7 @@ async fn handshake_inner(
         .next_envelope()
         .await?
         .context("missing control Hello")?;
-    let mediation_requested = requests_workspace_mediation(&request);
+    let negotiated = negotiated_capabilities(&request);
     match accept_hello_with_compatibility(
         &request,
         role,
@@ -438,7 +510,7 @@ async fn handshake_inner(
     ) {
         Ok((session, reply)) => {
             writer.envelope(&reply).await?;
-            Ok(Some((session, reader, writer, mediation_requested)))
+            Ok(Some((session, reader, writer, negotiated)))
         }
         Err(error) => {
             writer
@@ -449,15 +521,39 @@ async fn handshake_inner(
     }
 }
 
-fn requests_workspace_mediation(request: &Envelope) -> bool {
+fn requests_capability(request: &Envelope, cap: &str) -> bool {
     matches!(
         &request.body,
         Some(Body::Hello(hello))
             if hello
                 .required_capabilities
                 .iter()
-                .any(|cap| cap == WORKSPACE_MEDIATION_CAPABILITY)
+                .any(|item| item == cap)
     )
+}
+
+fn negotiated_capabilities(request: &Envelope) -> ControlNegotiated {
+    ControlNegotiated {
+        mediation: requests_capability(request, WORKSPACE_MEDIATION_CAPABILITY),
+        remote_service_bus: requests_capability(request, REMOTE_SERVICE_BUS_CAPABILITY),
+    }
+}
+
+fn validate_optional_host_id(raw: Option<&str>, daemon_host_id: &str) -> Result<(), ProtocolFault> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let requested = uuid::Uuid::parse_str(raw)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+    let expected = uuid::Uuid::parse_str(daemon_host_id)
+        .map_err(|_| ProtocolFault::new("Internal", "invalid daemon host_id"))?;
+    if requested != expected {
+        return Err(ProtocolFault::new(
+            "HostMismatch",
+            &format!("target host '{requested}' does not match daemon host '{expected}'"),
+        ));
+    }
+    Ok(())
 }
 
 fn bootstrap_error(request_id: Option<String>, error: ProtocolFault) -> Envelope {
@@ -478,13 +574,19 @@ mod tests {
     #[test]
     fn mediation_capability_requires_explicit_hello_negotiation() {
         let without_cap = hello("h1".into(), None, vec!["snapshot.v1".into()]);
-        assert!(!requests_workspace_mediation(&without_cap));
+        assert!(!negotiated_capabilities(&without_cap).mediation);
+        assert!(!negotiated_capabilities(&without_cap).remote_service_bus);
 
         let with_cap = hello(
             "h2".into(),
             None,
-            vec!["snapshot.v1".into(), WORKSPACE_MEDIATION_CAPABILITY.into()],
+            vec![
+                "snapshot.v1".into(),
+                WORKSPACE_MEDIATION_CAPABILITY.into(),
+                REMOTE_SERVICE_BUS_CAPABILITY.into(),
+            ],
         );
-        assert!(requests_workspace_mediation(&with_cap));
+        assert!(negotiated_capabilities(&with_cap).mediation);
+        assert!(negotiated_capabilities(&with_cap).remote_service_bus);
     }
 }

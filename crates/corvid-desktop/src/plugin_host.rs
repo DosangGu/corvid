@@ -105,6 +105,7 @@ impl DesktopWindows {
             (Uuid, ControlEndpoint),
         >::new()));
         extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
+            host_endpoints: std::sync::Arc::clone(&host_endpoints),
             workspace_endpoints: std::sync::Arc::clone(&workspace_endpoints),
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
@@ -611,9 +612,30 @@ impl DesktopWindows {
                     .values()
                     .map(|entry| entry.handle)
                     .collect();
-                let target = target_id
-                    .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
-                    .or_else(|| handles.into_iter().next());
+                let targeted = req.host_id.is_some() || req.workspace_id.is_some();
+                let matches = |handle: &gpui::WindowHandle<crate::workspace::WorkspaceView>| {
+                    let host_id = req.host_id.as_deref();
+                    let workspace_id = req.workspace_id.as_deref();
+                    handle
+                        .read_with(cx, |view, _| {
+                            view.matches_plugin_target(host_id, workspace_id)
+                        })
+                        .unwrap_or(false)
+                };
+                let target = if targeted {
+                    target_id
+                        .and_then(|id| {
+                            handles
+                                .iter()
+                                .copied()
+                                .find(|h| h.window_id() == id && matches(h))
+                        })
+                        .or_else(|| handles.into_iter().find(|h| matches(h)))
+                } else {
+                    target_id
+                        .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
+                        .or_else(|| handles.into_iter().next())
+                };
                 if let Some(handle) = target {
                     let _ = handle.update(cx, |view, window, cx| {
                         view.launch_plugin_pane(req, window, cx);
@@ -623,6 +645,17 @@ impl DesktopWindows {
             ExtensionHostEvent::SessionRestoreRequested(req) => {
                 let mode = corvid_protocol::wire::SessionRestoreMode::try_from(req.mode)
                     .unwrap_or(corvid_protocol::wire::SessionRestoreMode::Resume);
+                let expected_host = req
+                    .host_id
+                    .as_deref()
+                    .and_then(|raw| Uuid::parse_str(raw).ok());
+                let window_hosts = self
+                    .0
+                    .plugins
+                    .borrow()
+                    .as_ref()
+                    .map(|services| services.window_hosts.clone())
+                    .unwrap_or_default();
                 let handles: Vec<_> = self
                     .0
                     .entries
@@ -631,6 +664,11 @@ impl DesktopWindows {
                     .map(|entry| entry.handle)
                     .collect();
                 for handle in handles {
+                    if let Some(expected) = expected_host
+                        && window_hosts.get(&handle.window_id()).copied() != Some(expected)
+                    {
+                        continue;
+                    }
                     let workspace_id = req.workspace_id.clone();
                     let pane_id = req.pane_id.clone();
                     let handled = handle
@@ -753,25 +791,60 @@ fn prune_hub_host(services: &mut PluginServices, host_id: Uuid) {
 }
 
 struct DesktopMediator {
+    host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
     workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
 
 impl DesktopMediator {
+    fn parse_expected_host(
+        host_id: Option<&str>,
+    ) -> Result<Option<Uuid>, corvid_protocol::ProtocolFault> {
+        host_id
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| corvid_protocol::ProtocolFault::new("InvalidArgument", "invalid host_id"))
+    }
+
     fn endpoint_for_workspace(
         &self,
         workspace_id: &str,
+        expected_host_id: Option<Uuid>,
     ) -> Result<ControlEndpoint, corvid_protocol::ProtocolFault> {
         let ws_uuid = Uuid::parse_str(workspace_id).map_err(|_| {
             corvid_protocol::ProtocolFault::new("InvalidArgument", "invalid workspace_id")
         })?;
-        self.workspace_endpoints
+        let (owner_host, endpoint) = self
+            .workspace_endpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&ws_uuid)
-            .map(|(_, endpoint)| endpoint.clone())
+            .cloned()
             .ok_or_else(|| {
                 corvid_protocol::ProtocolFault::new("NotFound", "workspace host is not connected")
-            })
+            })?;
+        if let Some(expected) = expected_host_id
+            && owner_host != expected
+        {
+            return Err(corvid_protocol::ProtocolFault::new(
+                "HostMismatch",
+                &format!(
+                    "workspace '{workspace_id}' belongs to host '{owner_host}', not '{expected}'"
+                ),
+            ));
+        }
+        Ok(endpoint)
+    }
+
+    fn endpoint_for_host(
+        &self,
+        host_id: Uuid,
+    ) -> Result<ControlEndpoint, corvid_protocol::ProtocolFault> {
+        self.host_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host_id)
+            .cloned()
+            .ok_or_else(|| corvid_protocol::ProtocolFault::new("NotFound", "host is not connected"))
     }
 
     fn map_err(err: anyhow::Error) -> corvid_protocol::ProtocolFault {
@@ -786,14 +859,12 @@ impl DesktopMediator {
 
     fn run_on_endpoint<T, Fut>(
         &self,
-        workspace_id: &str,
         make_fut: impl FnOnce() -> Fut + Send + 'static,
     ) -> Result<T, corvid_protocol::ProtocolFault>
     where
         T: Send + 'static,
         Fut: std::future::Future<Output = Result<T>> + 'static,
     {
-        let _ = workspace_id;
         let runtime = crate::terminal::session::session_runtime().map_err(|err| {
             corvid_protocol::ProtocolFault::new("Internal", &format!("runtime init failed: {err}"))
         })?;
@@ -813,16 +884,48 @@ impl DesktopMediator {
 }
 
 impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
+    fn workspace_host(&self, workspace_id: &str) -> Option<Uuid> {
+        let ws_uuid = Uuid::parse_str(workspace_id).ok()?;
+        self.workspace_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ws_uuid)
+            .map(|(owner_host, _)| *owner_host)
+    }
+
+    fn call_remote_service(
+        &self,
+        caller_plugin_id: &str,
+        host_id: Uuid,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> Result<corvid_protocol::wire::ServiceResponse, corvid_protocol::ProtocolFault> {
+        let endpoint = self.endpoint_for_host(host_id)?;
+        let caller = caller_plugin_id.to_owned();
+        let service_id = service_id.to_owned();
+        let method = method.to_owned();
+        self.run_on_endpoint(move || async move {
+            endpoint
+                .call_remote_service(
+                    Some(&caller),
+                    Some(host_id),
+                    &service_id,
+                    &method,
+                    payload_json,
+                )
+                .await
+        })
+    }
+
     fn workspace_read_file(
         &self,
         req: corvid_protocol::wire::WorkspaceReadFileRequest,
     ) -> Result<corvid_protocol::wire::WorkspaceReadFileResponse, corvid_protocol::ProtocolFault>
     {
-        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
-        let ws_id = req.workspace_id.clone();
-        self.run_on_endpoint(&ws_id, move || async move {
-            endpoint.workspace_read_file(req).await
-        })
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.workspace_read_file(req).await })
     }
 
     fn workspace_list_dir(
@@ -830,11 +933,9 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         req: corvid_protocol::wire::WorkspaceListDirRequest,
     ) -> Result<corvid_protocol::wire::WorkspaceListDirResponse, corvid_protocol::ProtocolFault>
     {
-        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
-        let ws_id = req.workspace_id.clone();
-        self.run_on_endpoint(&ws_id, move || async move {
-            endpoint.workspace_list_dir(req).await
-        })
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.workspace_list_dir(req).await })
     }
 
     fn workspace_git_query(
@@ -842,23 +943,18 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         req: corvid_protocol::wire::WorkspaceGitQueryRequest,
     ) -> Result<corvid_protocol::wire::WorkspaceGitQueryResponse, corvid_protocol::ProtocolFault>
     {
-        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
-        let ws_id = req.workspace_id.clone();
-        self.run_on_endpoint(&ws_id, move || async move {
-            endpoint.workspace_git_query(req).await
-        })
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.workspace_git_query(req).await })
     }
 
     fn scm_pr_query(
         &self,
         req: corvid_protocol::wire::ScmPrQueryRequest,
     ) -> Result<corvid_protocol::wire::ScmPrQueryResponse, corvid_protocol::ProtocolFault> {
-        let endpoint = self.endpoint_for_workspace(&req.workspace_id)?;
-        let ws_id = req.workspace_id.clone();
-        self.run_on_endpoint(
-            &ws_id,
-            move || async move { endpoint.scm_pr_query(req).await },
-        )
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.scm_pr_query(req).await })
     }
 }
 

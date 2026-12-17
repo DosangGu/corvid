@@ -285,11 +285,17 @@ impl HostClient {
             .await
     }
 
-    fn call_service_body(service_id: &str, method: &str, payload_json: &[u8]) -> Body {
+    fn call_service_body(
+        host_id: Option<Uuid>,
+        service_id: &str,
+        method: &str,
+        payload_json: &[u8],
+    ) -> Body {
         Body::CallService(CallService {
             service_id: service_id.to_owned(),
             method: method.to_owned(),
             payload_json: payload_json.to_vec(),
+            host_id: host_id.map(|id| id.to_string()),
         })
     }
 
@@ -300,7 +306,20 @@ impl HostClient {
         payload_json: &[u8],
     ) -> Result<Vec<u8>, SdkError> {
         self.call_rpc_sync(
-            Self::call_service_body(service_id, method, payload_json),
+            Self::call_service_body(None, service_id, method, payload_json),
+            decode_service_bytes,
+        )
+    }
+
+    pub fn call_service_on_host(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        method: &str,
+        payload_json: &[u8],
+    ) -> Result<Vec<u8>, SdkError> {
+        self.call_rpc_sync(
+            Self::call_service_body(Some(host_id), service_id, method, payload_json),
             decode_service_bytes,
         )
     }
@@ -312,7 +331,21 @@ impl HostClient {
         payload_json: &[u8],
     ) -> Result<Vec<u8>, SdkError> {
         self.call_rpc_async(
-            Self::call_service_body(service_id, method, payload_json),
+            Self::call_service_body(None, service_id, method, payload_json),
+            decode_service_bytes,
+        )
+        .await
+    }
+
+    pub async fn call_service_on_host_async(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        method: &str,
+        payload_json: &[u8],
+    ) -> Result<Vec<u8>, SdkError> {
+        self.call_rpc_async(
+            Self::call_service_body(Some(host_id), service_id, method, payload_json),
             decode_service_bytes,
         )
         .await
@@ -333,6 +366,22 @@ impl HostClient {
         })
     }
 
+    pub fn call_service_json_on_host<Req: serde::Serialize, Res: serde::de::DeserializeOwned>(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        method: &str,
+        request: &Req,
+    ) -> Result<Res, SdkError> {
+        let payload =
+            serde_json::to_vec(request).map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
+        let bytes = self.call_service_on_host(host_id, service_id, method, &payload)?;
+        serde_json::from_slice(&bytes).map_err(|e| SdkError::Protocol {
+            code: "InvalidPayload".into(),
+            message: e.to_string(),
+        })
+    }
+
     pub async fn call_service_json_async<
         Req: serde::Serialize,
         Res: serde::de::DeserializeOwned,
@@ -346,6 +395,27 @@ impl HostClient {
             serde_json::to_vec(request).map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
         let bytes = self
             .call_service_async(service_id, method, &payload)
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| SdkError::Protocol {
+            code: "InvalidPayload".into(),
+            message: e.to_string(),
+        })
+    }
+
+    pub async fn call_service_json_on_host_async<
+        Req: serde::Serialize,
+        Res: serde::de::DeserializeOwned,
+    >(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        method: &str,
+        request: &Req,
+    ) -> Result<Res, SdkError> {
+        let payload =
+            serde_json::to_vec(request).map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
+        let bytes = self
+            .call_service_on_host_async(host_id, service_id, method, &payload)
             .await?;
         serde_json::from_slice(&bytes).map_err(|e| SdkError::Protocol {
             code: "InvalidPayload".into(),
@@ -517,6 +587,7 @@ impl HostClient {
                 RestoreSessionMode::Resume => SessionRestoreMode::Resume as i32,
                 RestoreSessionMode::Retry => SessionRestoreMode::Retry as i32,
             },
+            host_id: request.host_id.map(|id| id.to_string()),
         })
     }
 
@@ -664,6 +735,7 @@ impl HostClient {
             relative_path: request.relative_path,
             max_bytes: request.max_bytes,
             offset: request.offset,
+            host_id: request.host_id.map(|id| id.to_string()),
         })
     }
 
@@ -688,10 +760,15 @@ impl HostClient {
         .await
     }
 
-    fn workspace_list_dir_body(workspace_id: Uuid, relative_path: &str) -> Body {
+    fn workspace_list_dir_body(
+        host_id: Option<Uuid>,
+        workspace_id: Uuid,
+        relative_path: &str,
+    ) -> Body {
         Body::WorkspaceListDirRequest(WireWorkspaceListDirRequest {
             workspace_id: workspace_id.to_string(),
             relative_path: relative_path.to_owned(),
+            host_id: host_id.map(|id| id.to_string()),
         })
     }
 
@@ -701,7 +778,19 @@ impl HostClient {
         relative_path: &str,
     ) -> Result<WorkspaceListDirResponse, SdkError> {
         self.call_rpc_sync(
-            Self::workspace_list_dir_body(workspace_id, relative_path),
+            Self::workspace_list_dir_body(None, workspace_id, relative_path),
+            decode_workspace_list_dir,
+        )
+    }
+
+    pub fn workspace_list_dir_on_host(
+        &self,
+        host_id: Uuid,
+        workspace_id: Uuid,
+        relative_path: &str,
+    ) -> Result<WorkspaceListDirResponse, SdkError> {
+        self.call_rpc_sync(
+            Self::workspace_list_dir_body(Some(host_id), workspace_id, relative_path),
             decode_workspace_list_dir,
         )
     }
@@ -712,7 +801,20 @@ impl HostClient {
         relative_path: &str,
     ) -> Result<WorkspaceListDirResponse, SdkError> {
         self.call_rpc_async(
-            Self::workspace_list_dir_body(workspace_id, relative_path),
+            Self::workspace_list_dir_body(None, workspace_id, relative_path),
+            decode_workspace_list_dir,
+        )
+        .await
+    }
+
+    pub async fn workspace_list_dir_on_host_async(
+        &self,
+        host_id: Uuid,
+        workspace_id: Uuid,
+        relative_path: &str,
+    ) -> Result<WorkspaceListDirResponse, SdkError> {
+        self.call_rpc_async(
+            Self::workspace_list_dir_body(Some(host_id), workspace_id, relative_path),
             decode_workspace_list_dir,
         )
         .await
@@ -724,6 +826,7 @@ impl HostClient {
             op: request.op,
             args: request.args,
             max_bytes: request.max_bytes,
+            host_id: request.host_id.map(|id| id.to_string()),
         })
     }
 
@@ -756,6 +859,7 @@ impl HostClient {
             args: request.args,
             body_text: request.body_text,
             confirmed: request.confirmed,
+            host_id: request.host_id.map(|id| id.to_string()),
         })
     }
 
@@ -808,6 +912,8 @@ impl HostClient {
             label: request.label,
             argv: request.argv,
             target,
+            host_id: request.host_id.map(|id| id.to_string()),
+            workspace_id: request.workspace_id.map(|id| id.to_string()),
         })
     }
 

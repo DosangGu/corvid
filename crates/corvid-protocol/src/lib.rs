@@ -92,6 +92,7 @@ pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
+pub const REMOTE_SERVICE_BUS_CAPABILITY: &str = "corvid.remote_service_bus.v1";
 pub use extension::{
     MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
     MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_SCM_OUTPUT_BYTES,

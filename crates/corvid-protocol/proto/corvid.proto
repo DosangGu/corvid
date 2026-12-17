@@ -1172,6 +1172,7 @@ message CallService {
   string service_id = 1;
   string method = 2;
   bytes payload_json = 3;
+  optional string host_id = 4;
 }
 
 message ServiceCallRequest {
@@ -1241,6 +1242,8 @@ message LaunchPluginPane {
   string label = 2;
   repeated string argv = 3;
   PluginLaunchTarget target = 4;
+  optional string host_id = 5;
+  optional string workspace_id = 6;
 }
 
 message RequestSessionRestore {
@@ -1248,6 +1251,7 @@ message RequestSessionRestore {
   string workspace_id = 2;
   optional string pane_id = 3;
   SessionRestoreMode mode = 4;
+  optional string host_id = 5;
 }
 
 message PluginStorageGet {
@@ -1296,6 +1300,7 @@ message WorkspaceReadFileRequest {
   string relative_path = 2;
   optional uint32 max_bytes = 3;
   optional uint64 offset = 4;
+  optional string host_id = 5;
 }
 
 message WorkspaceReadFileResponse {
@@ -1314,6 +1319,7 @@ message WorkspaceDirEntry {
 message WorkspaceListDirRequest {
   string workspace_id = 1;
   string relative_path = 2;
+  optional string host_id = 3;
 }
 
 message WorkspaceListDirResponse {
@@ -1326,6 +1332,7 @@ message WorkspaceGitQueryRequest {
   string op = 2;
   repeated string args = 3;
   optional uint32 max_bytes = 4;
+  optional string host_id = 5;
 }
 
 message WorkspaceGitQueryResponse {
@@ -1341,6 +1348,7 @@ message ScmPrQueryRequest {
   repeated string args = 4;
   optional string body_text = 5;
   bool confirmed = 6;
+  optional string host_id = 7;
 }
 
 message ScmPrQueryResponse {

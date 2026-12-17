@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use corvid_extension_host::{PluginManifest, PluginPermission, PluginTrust};
+pub use corvid_extension_host::{
+    CapabilityBoundary, PermissionTargetScope, PluginManifest, PluginPermission, PluginTrust,
+};
 pub use corvid_hub::dto::{
     AttentionInfo, AttentionKey, AttentionReason, ExecutionContextEntrySummary, HostConnection,
     HostInfo, HubEvent, HubTopic, ProgramPhase, ProgramResumeSummary, ProgramStatusSummary,
@@ -55,6 +57,10 @@ pub struct PaneLaunchRequest {
     pub label: String,
     pub argv: Vec<String>,
     pub target: PaneLaunchTarget,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +77,8 @@ pub struct RestoreSessionRequest {
     #[serde(default)]
     pub pane_id: Option<String>,
     pub mode: RestoreSessionMode,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +112,8 @@ pub struct WorkspaceReadFileRequest {
     pub relative_path: String,
     pub max_bytes: Option<u32>,
     pub offset: Option<u64>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +143,8 @@ pub struct WorkspaceGitQueryRequest {
     pub op: String,
     pub args: Vec<String>,
     pub max_bytes: Option<u32>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +162,8 @@ pub struct ScmPrQueryRequest {
     pub args: Vec<String>,
     pub body_text: Option<String>,
     pub confirmed: bool,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

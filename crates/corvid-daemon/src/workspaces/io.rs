@@ -963,6 +963,7 @@ mod tests {
                 relative_path: "src.rs".to_owned(),
                 max_bytes: Some(5),
                 offset: None,
+                host_id: None,
             },
         )
         .unwrap();
@@ -975,6 +976,7 @@ mod tests {
             &WorkspaceListDirRequest {
                 workspace_id: Uuid::new_v4().to_string(),
                 relative_path: String::new(),
+                host_id: None,
             },
         )
         .unwrap();
@@ -1069,6 +1071,7 @@ mod tests {
                 op: "log".into(),
                 args: vec!["-p".into()],
                 max_bytes: None,
+                host_id: None,
             },
         )
         .unwrap();
@@ -1083,6 +1086,7 @@ mod tests {
                 op: "show".into(),
                 args: vec!["HEAD".into()],
                 max_bytes: None,
+                host_id: None,
             },
         )
         .unwrap();
@@ -1101,6 +1105,7 @@ mod tests {
                     op: "diff".into(),
                     args: vec!["--stat".into()],
                     max_bytes: None,
+                    host_id: None,
                 },
             )
             .is_err()
