@@ -11,6 +11,13 @@ Plugins **never** connect directly to `client.sock` or `control.sock`. Instead t
 
 Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
+## License and Open-Source Philosophy
+
+`corvid-plugin-sdk` and Corvid's bundled first-party plugins (`corvid.agent-deck` in `plugins/agent-deck` and `corvid.ai-agents` in `plugins/ai-agents`) are licensed under **`GPL-3.0-or-later`** ([GNU General Public License v3.0 or later](../../LICENSE-GPL-3.0)). Corvid's philosophy is that **plugin users must be able to inspect how the plugins running on their machine work**.
+
+- **SDK-linked plugins**: Plugins that link `corvid-plugin-sdk` and are distributed to users must provide their corresponding source code under GPLv3-compatible terms. Permissive open-source licenses such as `MIT` and `Apache-2.0` are GPLv3-compatible when distributing source; closed-source plugin binaries are not permitted.
+- **Core and CLI boundary**: Core Corvid crates and binaries remain licensed under [`Apache-2.0`](../../LICENSE). External out-of-process tools that interact solely through the language-agnostic CLI bridge (`corvid hub`) without linking `corvid-plugin-sdk` remain separate programs under GPLv3; technical provenance and distribution checks for third-party plugins are tracked separately.
+
 ## Plugin Manifest (`plugin.json`)
 
 Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.json` (or `%APPDATA%\corvid\plugins\<plugin-name>\plugin.json` on Windows):

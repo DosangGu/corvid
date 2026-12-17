@@ -24,6 +24,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 corvid-protocol = { workspace = true, features = ["compio"] }
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

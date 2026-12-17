@@ -1,9 +1,10 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use corvid_plugin_sdk::{AttentionKey, HubClient, HubEvent, HubTopic, TerminalTarget};
+use corvid_hub::dto::{AttentionInfo, HostInfo, HubEvent, HubTopic, TerminalInfo};
+use corvid_hub::{HubAttentionKey, HubClient, HubTerminalTarget};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -70,23 +71,36 @@ enum HubCommand {
 }
 
 pub(crate) fn run(options: Options) -> Result<u32> {
-    let client = match options.hub_runtime_dir.as_deref() {
-        Some(dir) => HubClient::connect(dir, "corvid-cli")?,
-        None => {
-            if let Ok(desktop_dir) = corvid_protocol::paths::desktop_hub_runtime(None)
-                && let Ok(client) = HubClient::connect(desktop_dir.path(), "corvid-cli")
-            {
-                client
-            } else {
-                HubClient::connect_default("corvid-cli")?
-            }
-        }
-    };
+    corvid_async::task::block_on(run_async(options))?
+}
+
+async fn connect_hub(hub_runtime_dir: Option<&Path>) -> Result<HubClient> {
+    if let Some(dir) = hub_runtime_dir {
+        return HubClient::connect(dir, "corvid-cli").await;
+    }
+
+    if let Ok(desktop_dir) = corvid_protocol::paths::desktop_hub_runtime(None)
+        && let Ok(client) = HubClient::connect(desktop_dir.path(), "corvid-cli").await
+    {
+        return Ok(client);
+    }
+
+    let runtime = corvid_protocol::paths::hub_runtime(None)?.prepare()?;
+    HubClient::connect(&runtime, "corvid-cli").await
+}
+
+async fn run_async(options: Options) -> Result<u32> {
+    let mut client = connect_hub(options.hub_runtime_dir.as_deref()).await?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
 
     match options.command {
         HubCommand::Hosts { json } => {
-            let hosts = client.list_hosts()?;
+            let hosts: Vec<HostInfo> = client
+                .list_hosts()
+                .await?
+                .into_iter()
+                .map(HostInfo::from)
+                .collect();
             if json {
                 serde_json::to_writer(&mut stdout, &hosts)?;
                 writeln!(stdout)?;
@@ -104,7 +118,12 @@ pub(crate) fn run(options: Options) -> Result<u32> {
             }
         }
         HubCommand::Attention { host, json } => {
-            let records = client.list_attention(host)?;
+            let records: Vec<AttentionInfo> = client
+                .list_attention(host)
+                .await?
+                .into_iter()
+                .map(AttentionInfo::from)
+                .collect();
             if json {
                 serde_json::to_writer(&mut stdout, &records)?;
                 writeln!(stdout)?;
@@ -128,7 +147,12 @@ pub(crate) fn run(options: Options) -> Result<u32> {
             }
         }
         HubCommand::Terminals { host, json } => {
-            let terminals = client.list_terminals(host)?;
+            let terminals: Vec<TerminalInfo> = client
+                .list_terminals(host)
+                .await?
+                .into_iter()
+                .map(TerminalInfo::from)
+                .collect();
             if json {
                 serde_json::to_writer(&mut stdout, &terminals)?;
                 writeln!(stdout)?;
@@ -166,14 +190,20 @@ pub(crate) fn run(options: Options) -> Result<u32> {
             json,
         } => {
             let parsed_topics = parse_topics(&topics)?;
-            let mut sub = client.subscribe(&parsed_topics, !no_replay)?;
-            for event in sub.initial_events() {
-                write_event(&mut stdout, event, json)?;
+            let wire_topics: Vec<corvid_protocol::wire::HubTopic> = parsed_topics
+                .into_iter()
+                .map(corvid_protocol::wire::HubTopic::from)
+                .collect();
+            let (initial, mut stream) = client.subscribe_events(wire_topics, !no_replay).await?;
+            for event in initial {
+                let dto = HubEvent::from(event);
+                write_event(&mut stdout, &dto, json)?;
             }
             stdout.flush()?;
-            while let Some(batch) = sub.next_batch()? {
-                for event in &batch {
-                    write_event(&mut stdout, event, json)?;
+            while let Some(batch) = stream.next_batch().await? {
+                for event in batch {
+                    let dto = HubEvent::from(event);
+                    write_event(&mut stdout, &dto, json)?;
                 }
                 stdout.flush()?;
             }
@@ -183,11 +213,13 @@ pub(crate) fn run(options: Options) -> Result<u32> {
             epoch,
             terminal,
         } => {
-            client.focus_terminal(TerminalTarget {
-                host_id: host,
-                epoch,
-                terminal_id: terminal,
-            })?;
+            client
+                .focus_terminal(HubTerminalTarget {
+                    host_id: host,
+                    epoch,
+                    terminal_id: terminal,
+                })
+                .await?;
         }
         HubCommand::Ack {
             host,
@@ -195,12 +227,14 @@ pub(crate) fn run(options: Options) -> Result<u32> {
             terminal,
             attention,
         } => {
-            client.acknowledge_attention(AttentionKey {
-                host_id: host,
-                epoch,
-                terminal_id: terminal,
-                attention_id: attention,
-            })?;
+            client
+                .acknowledge_attention(HubAttentionKey {
+                    host_id: host,
+                    epoch,
+                    terminal_id: terminal,
+                    attention_id: attention,
+                })
+                .await?;
         }
     }
     stdout.flush()?;
@@ -242,7 +276,7 @@ fn write_event(out: &mut impl Write, event: &HubEvent, json: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_plugin_sdk::{HostConnection, HostInfo};
+    use corvid_hub::dto::{HostConnection, HostInfo};
 
     #[test]
     fn parses_hub_topics_and_rejects_unknown() {

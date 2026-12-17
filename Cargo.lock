@@ -1414,6 +1414,7 @@ dependencies = [
  "corvid-protocol",
  "prost",
  "serde",
+ "serde_json",
  "tempfile",
  "uuid",
 ]
@@ -1488,7 +1489,7 @@ dependencies = [
  "corvid-core",
  "corvid-daemon",
  "corvid-extension-host",
- "corvid-plugin-sdk",
+ "corvid-hub",
  "corvid-protocol",
  "corvid-update",
  "crossterm",

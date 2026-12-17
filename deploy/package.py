@@ -111,13 +111,14 @@ def build_plugin_archive(plugin_dir, binary, target, destination):
     plugin_id = manifest["id"]
     entrypoint = manifest["entrypoint"]
     bin_name = entrypoint["windows"] if target in WINDOWS_TARGETS else entrypoint["unix"]
-    members = sorted(
-        [
-            (bin_name, binary, 0o755),
-            ("plugin.json", manifest_path, 0o644),
-        ],
-        key=lambda item: item[0],
-    )
+    entries = [
+        (bin_name, binary, 0o755),
+        ("plugin.json", manifest_path, 0o644),
+    ]
+    license_path = plugin_dir / "LICENSE"
+    if license_path.is_file():
+        entries.append(("LICENSE", license_path, 0o644))
+    members = sorted(entries, key=lambda item: item[0])
     destination.parent.mkdir(parents=True, exist_ok=True)
     with gzip.GzipFile(destination, mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w") as archive:
@@ -195,7 +196,10 @@ def package(args):
                                                 native_target, version, revision)
                 copy(ai_binary, stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
                 copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
+                copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
+                copy(ROOT / "plugins/ai-agents/LICENSE", stage / "plugins" / "ai-agents" / "LICENSE")
         if args.product == "desktop":
+            copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
             copy(ROOT / "assets/fonts/STIX-OFL.txt", stage / "STIX-OFL.txt")
             for icon_extension in ["svg", "png"]:
                 copy(ROOT / f"assets/icons/corvid.{icon_extension}", stage / f"icons/corvid.{icon_extension}")
@@ -204,8 +208,10 @@ def package(args):
             copy(args.build / f"corvid-desktop{suffix}", stage / f"corvid-desktop{suffix}", True)
             copy(args.build / f"corvid-ai-agents{suffix}", stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
             copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
+            copy(ROOT / "plugins/ai-agents/LICENSE", stage / "plugins" / "ai-agents" / "LICENSE")
             copy(args.build / f"corvid-agent-deck{suffix}", stage / "plugins" / "agent-deck" / f"corvid-agent-deck{suffix}", True)
             copy(ROOT / "plugins/agent-deck/plugin.json", stage / "plugins" / "agent-deck" / "plugin.json")
+            copy(ROOT / "plugins/agent-deck/LICENSE", stage / "plugins" / "agent-deck" / "LICENSE")
             if windows:
                 copy(args.build / "corvid-desktop-launch.exe", stage / "corvid-desktop-launch.exe", True)
             for target, directory in [
