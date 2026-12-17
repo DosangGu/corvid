@@ -192,8 +192,8 @@ impl WorkspaceView {
                     .as_ref()
                     .is_some_and(|active| active.with_daemon_mode(true) == *destination)
                     || self
-                        .known_sessions
-                        .get(destination)
+                        .windows
+                        .tracked_host(destination)
                         .is_some_and(|known| known.inventory.is_some())
                     || self.has_live_direct_session(&destination.with_daemon_mode(false))
             })
@@ -216,13 +216,13 @@ impl WorkspaceView {
             let current_direct = self.destination.as_ref() == Some(&direct_destination);
             let current_ui = ui.as_ref().filter(|_| current);
             let current_direct_ui = ui.as_ref().filter(|_| current_direct);
-            let known = self.known_sessions.get(&destination);
-            let inventory = known.and_then(|known| known.inventory.as_deref());
+            let known = self.windows.tracked_host(&destination);
+            let inventory = known.as_ref().and_then(|known| known.inventory.as_deref());
             let error = self.lookup_errors.get(&destination).copied();
             let loading = self.host_lookups.contains_key(&destination)
                 || current_ui.is_some_and(|ui| ui.changing && !ui.connected)
                 || current_direct_ui.is_some_and(|ui| ui.changing && !ui.connected);
-            let live = known.is_some_and(|known| known.live);
+            let live = known.as_ref().is_some_and(|known| known.live);
             let mut workspaces: Vec<_> = inventory
                 .into_iter()
                 .flat_map(|inventory| &inventory.workspaces)
@@ -286,7 +286,7 @@ impl WorkspaceView {
                     expanded: false,
                 });
             }
-            if let Some(known) = known {
+            if let Some(known) = &known {
                 for workspace in workspaces {
                     let selected = current
                         && current_ui.is_some_and(|ui| {
@@ -328,7 +328,7 @@ impl WorkspaceView {
         if destination.is_direct() {
             return;
         }
-        let known = self.known_sessions.get(&destination);
+        let known = self.windows.tracked_host(&destination);
         let busy = self.destination.as_ref() == Some(&destination)
             && self
                 .session
@@ -336,7 +336,7 @@ impl WorkspaceView {
                 .map(Session::ui)
                 .is_some_and(|ui| ui.connected || ui.changing);
         if busy
-            || known.is_some_and(|known| known.live)
+            || known.as_ref().is_some_and(|known| known.live)
             || self.host_lookups.contains_key(&destination)
         {
             return;
@@ -347,7 +347,7 @@ impl WorkspaceView {
             return;
         }
 
-        let hint = known.map(|known| (known.endpoint.clone(), known.host_id.clone()));
+        let hint = known.map(|known| (known.endpoint, known.host_id));
         let Ok(result) = host_watch::lookup(destination.clone(), hint) else {
             self.lookup_errors
                 .insert(destination, "Could not load workspaces");
@@ -359,17 +359,23 @@ impl WorkspaceView {
         let terminal = self.terminal_window;
         let task = cx.spawn(async move |_, cx| {
             let result = result.await.unwrap_or(Err("Could not load workspaces"));
-            let _ = terminal.update(cx, |view, window, cx| {
+            let _ = terminal.update(cx, |view, _, cx| {
                 view.host_lookups.remove(&machine);
                 if !view
-                    .known_sessions
-                    .get(&machine)
+                    .windows
+                    .tracked_host(&machine)
                     .is_some_and(|known| known.live)
                 {
                     match result {
-                        Ok(known) => {
-                            view.known_sessions.insert(machine.clone(), known);
-                            view.watch_host(machine, window, cx);
+                        Ok(discovered) => {
+                            view.windows.register_discovered_host(
+                                machine,
+                                discovered.host_id,
+                                discovered.epoch,
+                                discovered.endpoint,
+                                Some(discovered.inventory),
+                                cx,
+                            );
                         }
                         Err(error) => {
                             view.lookup_errors.insert(machine, error);
@@ -719,8 +725,8 @@ impl WorkspaceView {
             workspace_id,
         }) = row.map(|row| &row.key)
             && self
-                .known_sessions
-                .get(destination)
+                .windows
+                .tracked_host(destination)
                 .is_some_and(|known| known.live)
         {
             let (destination, host_id, workspace_id) =
@@ -732,15 +738,16 @@ impl WorkspaceView {
                 button("picker-new-tab", "Open in new tab", false, theme).on_click(cx.listener(
                     move |view, _, window, cx| {
                         let Some(workspace) = view
-                            .known_sessions
-                            .get(&destination)
+                            .windows
+                            .tracked_host(&destination)
                             .filter(|known| known.live && known.host_id == host_id)
-                            .and_then(|known| known.inventory.as_ref())
+                            .and_then(|known| known.inventory)
                             .and_then(|inventory| {
                                 inventory
                                     .workspaces
                                     .iter()
                                     .find(|workspace| workspace.workspace_id == workspace_id)
+                                    .cloned()
                             })
                         else {
                             return;

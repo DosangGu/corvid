@@ -26,11 +26,12 @@ impl WorkspaceView {
     }
 
     fn destinations(&self, matches: impl Fn(&Destination) -> bool) -> HashSet<Destination> {
-        self.known_sessions
-            .keys()
-            .chain(self.destination.iter())
-            .chain(self.direct_sessions.keys())
-            .filter(|destination| matches(destination))
+        self.windows
+            .tracked_destinations()
+            .into_iter()
+            .chain(self.destination.iter().cloned())
+            .chain(self.direct_sessions.keys().cloned())
+            .filter(matches)
             .map(|destination| destination.with_daemon_mode(true))
             .collect()
     }
@@ -266,12 +267,12 @@ impl WorkspaceView {
         };
         let current = ui.filter(|_| self.destination.as_ref() == Some(destination));
         let connected = current.is_some_and(|ui| ui.connected);
-        let known = self.known_sessions.get(destination);
+        let known = self.windows.tracked_host(destination);
         let status = if connected {
             "Connected"
         } else if current.is_some_and(|ui| ui.changing) {
             "Connecting…"
-        } else if known.is_some_and(|known| known.live) {
+        } else if known.as_ref().is_some_and(|known| known.live) {
             "Live · detached"
         } else if known.is_some() {
             "Cached · reconnect ›"
@@ -305,6 +306,7 @@ impl WorkspaceView {
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when_some(
                         known
+                            .as_ref()
                             .filter(|known| known.live)
                             .and_then(|known| known.inventory.as_ref()),
                         |row, inventory| {

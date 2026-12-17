@@ -409,9 +409,9 @@ impl WorkspaceView {
             .filter(|_| self.destination.as_ref() == Some(&destination))
             .and_then(|ui| ui.inventory)
             .or_else(|| {
-                self.known_sessions
-                    .get(&destination)
-                    .and_then(|known| known.inventory.clone())
+                self.windows
+                    .tracked_host(&destination)
+                    .and_then(|known| known.inventory)
             })
             .map_or(0, |inventory| inventory.workspaces.len());
         let return_to_picker = std::mem::take(&mut self.switcher_open);
@@ -462,9 +462,9 @@ impl WorkspaceView {
             .filter(|ui| ui.connected && self.destination.as_ref() == Some(&destination));
         let known_endpoint = current.as_ref().and_then(|ui| ui.endpoint.clone());
         let expected_host = current.and_then(|ui| ui.host_id).or_else(|| {
-            self.known_sessions
-                .get(&destination)
-                .map(|known| known.host_id.clone())
+            self.windows
+                .tracked_host(&destination)
+                .map(|known| known.host_id)
         });
         draft.prepared = None;
         draft.browser = None;

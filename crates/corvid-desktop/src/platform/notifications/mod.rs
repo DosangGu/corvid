@@ -29,7 +29,7 @@ mod windows;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 240;
 const MAX_TARGETS: usize = 128;
-const MAX_BASELINES: usize = 16;
+const MAX_BASELINES: usize = 32;
 const MAX_SEEN_ATTENTION: usize = 4096;
 const MAX_ACTIVE_ATTENTION: usize = 256;
 const MAX_RECENT_OSC_TERMINALS: usize = 128;
@@ -877,6 +877,52 @@ fn format_attention_copy(
         (None, None) => "Needs attention in Corvid".to_owned(),
     };
     normalize_notification(&title, &body)
+}
+
+#[cfg(test)]
+pub(crate) fn test_service() -> (NotificationService, Arc<Mutex<Vec<NotificationRequest>>>) {
+    struct RecordingBackend {
+        callbacks: BackendCallbacks,
+        caps: NotificationCapabilities,
+        sent: Arc<Mutex<Vec<NotificationRequest>>>,
+    }
+    impl NotificationBackend for RecordingBackend {
+        fn capabilities(&self) -> NotificationCapabilities {
+            self.caps
+        }
+        fn send(&self, request: NotificationRequest) -> Result<(), NotificationError> {
+            self.callbacks
+                .register_target(request.id.clone(), request.target.clone());
+            self.sent.lock().unwrap().push(request);
+            Ok(())
+        }
+        fn dismiss(&self, _id: &NotificationId) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        fn dismiss_all(&self) -> Result<(), NotificationError> {
+            Ok(())
+        }
+    }
+    let (tx, _rx) = async_channel::bounded(32);
+    let callbacks = BackendCallbacks::new(tx);
+    let caps = NotificationCapabilities {
+        delivery: Availability::Ready,
+        activation: Availability::Ready,
+        dismissal: Availability::Ready,
+        sound: Availability::Ready,
+    };
+    callbacks.set_capabilities(caps);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let service = NotificationService::with_backend(
+        Box::new(RecordingBackend {
+            callbacks,
+            caps,
+            sent: Arc::clone(&sent),
+        }),
+        NotificationSettings::default(),
+        None,
+    );
+    (service, sent)
 }
 
 #[cfg(test)]

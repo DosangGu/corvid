@@ -14,8 +14,9 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::host_registry::{DesktopHostRegistry, HostRouter, RegistryEffects, TrackedHostSummary};
 use crate::plugin_host::PluginServices;
-use crate::terminal::session::Destination;
+use crate::terminal::session::{Destination, Inventory};
 use crate::workspace::{Lifetime, WorkspaceView};
 
 mod focus;
@@ -88,6 +89,8 @@ pub(crate) struct Inner {
     pub(crate) plugins: RefCell<Option<PluginServices>>,
     pub(crate) plugin_error: RefCell<Option<String>>,
     pub(crate) plugin_shutdown: PluginShutdownSlot,
+    pub(crate) host_router: HostRouter,
+    pub(crate) host_registry: RefCell<DesktopHostRegistry>,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
     window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
     pub(super) last_action_window: Cell<Option<WindowId>>,
@@ -114,6 +117,8 @@ impl Drop for OpeningGuard {
 impl DesktopWindows {
     pub fn new(state_dir: PathBuf) -> Result<Self> {
         let storage = WindowStorage::start(WindowRegistry::new(state_dir.join("desktop-view")))?;
+        let host_router = HostRouter::default();
+        let host_registry = DesktopHostRegistry::new(host_router.clone());
         Ok(Self(Rc::new(Inner {
             storage,
             opening: Cell::new(0),
@@ -127,6 +132,8 @@ impl DesktopWindows {
             plugins: RefCell::new(None),
             plugin_error: RefCell::new(None),
             plugin_shutdown: Default::default(),
+            host_router,
+            host_registry: RefCell::new(host_registry),
             notifications: RefCell::new(None),
             window_terminal_runs: RefCell::new(HashMap::new()),
             last_action_window: Cell::new(None),
@@ -428,9 +435,12 @@ impl DesktopWindows {
                 }
                 Err(error) => Err(error),
             };
-            if result.is_ok() && !windows.0.quitting.get() && windows.0.plugins.borrow().is_none() {
+            if result.is_ok() && !windows.0.quitting.get() {
                 cx.update(|cx| {
-                    let _ = windows.start_plugin_services(cx);
+                    if windows.0.plugins.borrow().is_none() {
+                        let _ = windows.start_plugin_services(cx);
+                    }
+                    windows.probe_running_local_daemon(cx);
                 });
             }
             if let Err(error) = result
@@ -584,8 +594,7 @@ impl DesktopWindows {
         let Some(mut entry) = self.0.entries.borrow_mut().remove(&id) else {
             return true;
         };
-        self.clear_window_hub_host(entry.handle.window_id());
-        self.clear_window_terminal_run(entry.handle.window_id());
+        self.clear_window_active_host(entry.handle.window_id());
         let storage = self.0.storage.clone();
         let state = entry.state.take();
         let closing = entry.lifetime.start_shutdown(move || {
@@ -800,41 +809,38 @@ impl DesktopWindows {
         }
     }
 
+    pub(crate) fn set_window_terminal_run(
+        &self,
+        window_id: WindowId,
+        current_terminal: Option<(Uuid, Uuid, Uuid)>,
+    ) {
+        let mut runs = self.0.window_terminal_runs.borrow_mut();
+        if let Some(run) = current_terminal {
+            runs.insert(window_id, run);
+        } else {
+            runs.remove(&window_id);
+        }
+    }
+
     pub(crate) fn clear_window_terminal_run(&self, window_id: WindowId) {
         self.0.window_terminal_runs.borrow_mut().remove(&window_id);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn observe_attention_inventory(
+    pub(crate) fn observe_host_attention(
         &self,
-        window_id: WindowId,
-        window_active: bool,
-        current_terminal: Option<(Uuid, Uuid, Uuid)>,
         host_id: Uuid,
         epoch: Uuid,
         host_label: &str,
-        inventory: &crate::terminal::session::Inventory,
+        inventory: &Inventory,
         cx: &App,
     ) {
-        {
-            let mut runs = self.0.window_terminal_runs.borrow_mut();
-            if let Some(run) = current_terminal {
-                runs.insert(window_id, run);
-            } else {
-                runs.remove(&window_id);
-            }
-        }
-        let active_terminal = if window_active {
-            current_terminal
-        } else {
-            cx.active_window().and_then(|active_window| {
-                self.0
-                    .window_terminal_runs
-                    .borrow()
-                    .get(&active_window.window_id())
-                    .copied()
-            })
-        };
+        let active_terminal = cx.active_window().and_then(|active_window| {
+            self.0
+                .window_terminal_runs
+                .borrow()
+                .get(&active_window.window_id())
+                .copied()
+        });
         if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
             service.observe_inventory(
                 host_id,
@@ -846,6 +852,269 @@ impl DesktopWindows {
                 std::time::Instant::now(),
             );
         }
+    }
+
+    pub(crate) fn hydrate_hub_from_host_registry(&self) {
+        let plugins_guard = self.0.plugins.borrow();
+        let Some(services) = plugins_guard.as_ref() else {
+            return;
+        };
+        self.0
+            .host_registry
+            .borrow()
+            .core()
+            .hydrate_hub(&services.hub_handle);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_active_host(
+        &self,
+        window_id: WindowId,
+        destination: Destination,
+        host_id: Uuid,
+        epoch: Uuid,
+        endpoint: corvid_client::ControlEndpoint,
+        inventory: std::sync::Arc<Inventory>,
+        cx: &mut App,
+    ) {
+        let effects = {
+            let plugins_guard = self.0.plugins.borrow();
+            let hub = plugins_guard.as_ref().map(|s| &s.hub_handle);
+            self.0
+                .host_registry
+                .borrow_mut()
+                .core_mut()
+                .record_active_host(
+                    window_id,
+                    destination,
+                    host_id,
+                    epoch,
+                    endpoint,
+                    inventory,
+                    std::time::Instant::now(),
+                    hub,
+                )
+        };
+        self.apply_registry_effects(effects, cx);
+    }
+
+    pub(crate) fn register_discovered_host(
+        &self,
+        destination: Destination,
+        host_id: Uuid,
+        epoch: Option<Uuid>,
+        endpoint: corvid_client::ControlEndpoint,
+        inventory: Option<std::sync::Arc<Inventory>>,
+        cx: &mut App,
+    ) {
+        let effects = {
+            let plugins_guard = self.0.plugins.borrow();
+            let hub = plugins_guard.as_ref().map(|s| &s.hub_handle);
+            self.0
+                .host_registry
+                .borrow_mut()
+                .core_mut()
+                .register_discovered_host(
+                    destination,
+                    host_id,
+                    epoch,
+                    endpoint,
+                    inventory,
+                    std::time::Instant::now(),
+                    hub,
+                )
+        };
+        self.apply_registry_effects(effects, cx);
+    }
+
+    pub(crate) fn clear_window_active_host(&self, window_id: WindowId) {
+        self.clear_window_terminal_run(window_id);
+        self.0
+            .host_registry
+            .borrow_mut()
+            .core_mut()
+            .clear_window_active_host(window_id);
+    }
+
+    pub(crate) fn reconnect_tracked_host(&self, destination: &Destination, cx: &App) {
+        let cmd = self
+            .0
+            .host_registry
+            .borrow()
+            .core()
+            .reconnect_host(destination);
+        if let Some(cmd) = cmd {
+            self.0
+                .host_registry
+                .borrow_mut()
+                .apply_watch_commands(vec![cmd], cx);
+        }
+    }
+
+    pub(crate) fn tracked_host(&self, destination: &Destination) -> Option<TrackedHostSummary> {
+        self.0
+            .host_registry
+            .borrow()
+            .core()
+            .tracked_host(destination)
+    }
+
+    pub(crate) fn tracked_destinations(&self) -> Vec<Destination> {
+        self.0.host_registry.borrow().core().tracked_destinations()
+    }
+
+    pub(crate) fn handle_host_watch_update(
+        &self,
+        destination: Destination,
+        host_id: Uuid,
+        update: crate::connection::snapshot_hub::SnapshotUpdate,
+        cx: &mut App,
+    ) {
+        let effects = {
+            let plugins_guard = self.0.plugins.borrow();
+            let hub = plugins_guard.as_ref().map(|s| &s.hub_handle);
+            self.0
+                .host_registry
+                .borrow_mut()
+                .core_mut()
+                .apply_watch_update(&destination, host_id, update, hub)
+        };
+        self.apply_registry_effects(effects, cx);
+    }
+
+    pub(crate) fn route_background_session_restore(
+        &self,
+        expected_host_id: Option<Uuid>,
+        workspace_id: &str,
+        pane_id: Option<&str>,
+        mode: corvid_protocol::wire::SessionRestoreMode,
+        cx: &mut App,
+    ) {
+        let Some((destination, host_id, view)) = self
+            .0
+            .host_registry
+            .borrow()
+            .core()
+            .find_workspace_target(workspace_id, pane_id, expected_host_id)
+        else {
+            return;
+        };
+        let active = cx.active_window().map(|w| w.window_id());
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        let target = active
+            .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
+            .or_else(|| handles.into_iter().next());
+        if let Some(handle) = target {
+            let pane_only = pane_id.is_some();
+            let target = crate::terminal::session::AttachTarget::ResumeAgents {
+                view,
+                host_id,
+                pane_only,
+                automatic_epoch: None,
+                mode: Some(mode),
+            };
+            let _ = handle.update(cx, |ws, window, cx| {
+                ws.restore_background_agents(destination, target, window, cx);
+            });
+        }
+    }
+
+    fn apply_registry_effects(&self, effects: RegistryEffects, cx: &mut App) {
+        if !effects.watch_commands.is_empty() {
+            let mut registry = self.0.host_registry.borrow_mut();
+            registry.ensure_event_loop(self, cx);
+            registry.apply_watch_commands(effects.watch_commands, cx);
+        }
+        if let Some(obs) = effects.attention {
+            self.observe_host_attention(obs.host_id, obs.epoch, &obs.label, &obs.inventory, cx);
+        }
+        if effects.ui_changed {
+            self.notify_workspace_views(cx);
+        }
+    }
+
+    fn notify_workspace_views(&self, cx: &mut App) {
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        for handle in handles {
+            let _ = handle.update(cx, |_, _, cx| cx.notify());
+        }
+    }
+
+    pub(crate) fn probe_running_local_daemon(&self, cx: &mut App) {
+        {
+            let mut registry = self.0.host_registry.borrow_mut();
+            if registry.local_probe_started
+                || registry.core().is_tracked(&Destination::Local)
+                || self.0.quitting.get()
+            {
+                return;
+            }
+            registry.local_probe_started = true;
+        }
+        let Ok(runtime) = corvid_client::runtime_path(None) else {
+            return;
+        };
+        let (send, receive) = oneshot::channel();
+        let Ok(_thread) = crate::connection::inventory_runtime::start(
+            "corvid-desktop-local-probe",
+            move || async move {
+                let endpoint = corvid_client::ControlEndpoint::Local(runtime);
+                let Ok(Ok(state)) = crate::connection::inventory_runtime::timeout(
+                    std::time::Duration::from_secs(2),
+                    endpoint.current_snapshot(None),
+                )
+                .await
+                else {
+                    return;
+                };
+                let Ok(host_id) = Uuid::parse_str(&state.session().host_id) else {
+                    return;
+                };
+                let epoch = Uuid::parse_str(&state.session().server_epoch).ok();
+                let inventory = std::sync::Arc::new(Inventory::read(&state));
+                let _ = send.send((host_id, epoch, endpoint, inventory));
+            },
+        ) else {
+            return;
+        };
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            let Ok((host_id, epoch, endpoint, inventory)) = receive.await else {
+                return;
+            };
+            cx.update(|cx| {
+                if !windows.0.quitting.get()
+                    && !windows
+                        .0
+                        .host_registry
+                        .borrow()
+                        .core()
+                        .is_tracked(&Destination::Local)
+                {
+                    windows.register_discovered_host(
+                        Destination::Local,
+                        host_id,
+                        epoch,
+                        endpoint,
+                        Some(inventory),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn notification_capabilities(
@@ -894,6 +1163,7 @@ impl DesktopWindows {
             notifications.shutdown();
         }
         let mut pending = Vec::new();
+        pending.extend(self.0.host_registry.borrow_mut().take_shutdown_watchers());
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();
             let hub_stop = services.hub_stop.take();

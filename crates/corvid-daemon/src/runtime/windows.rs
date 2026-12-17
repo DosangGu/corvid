@@ -87,72 +87,77 @@ pub(crate) async fn serve_daemon(
     } else {
         None
     };
-    let incoming_upgrade = upgrade::listen(upgrade_pipe.as_ref(), &identity);
-    corvid_async::pin!(incoming_upgrade);
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
     corvid_async::pin!(shutdown);
 
-    // Keep each ConnectNamedPipe operation alive across unrelated events.
-    let mut incoming_control = std::pin::pin!(control_pipe.accept());
-    let mut incoming_client = std::pin::pin!(client_pipe.accept());
+    {
+        let incoming_upgrade = upgrade::listen(upgrade_pipe.as_ref(), &identity);
+        corvid_async::pin!(incoming_upgrade);
+        // Keep each ConnectNamedPipe operation alive across unrelated events.
+        let mut incoming_control = std::pin::pin!(control_pipe.accept());
+        let mut incoming_client = std::pin::pin!(client_pipe.accept());
 
-    loop {
-        corvid_async::select! {
-            () = &mut shutdown => break,
-            _ = controls.join_next() if !controls.is_empty() => {}
-            _ = clients.join_next() if !clients.is_empty() => {}
-            request = &mut incoming_upgrade => {
-                if let Some(task) = auto_restore_task.take() {
-                    task.cancel().await;
-                }
-                let preserve = request.preserve_terminals;
-                let prepare = async {
-                    handoff::prepare(runtime_path, &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
-                };
-                if request.respond(state_path, prepare).await.unwrap_or(false) {
-                    break;
-                }
-                let _ = handoff::cancel(runtime_path, &identity, &workspaces).await;
-                incoming_upgrade.set(upgrade::listen(upgrade_pipe.as_ref(), &identity));
-            }
-            peer = &mut incoming_control => {
-                incoming_control.set(control_pipe.accept());
-                let stream = match peer {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        eprintln!("Corvid control pipe accept error: {error:#}");
-                        continue;
+        loop {
+            corvid_async::select! {
+                () = &mut shutdown => break,
+                _ = controls.join_next() if !controls.is_empty() => {}
+                _ = clients.join_next() if !clients.is_empty() => {}
+                request = &mut incoming_upgrade => {
+                    if let Some(task) = auto_restore_task.take() {
+                        task.cancel().await;
                     }
-                };
-                if controls.len() < MAX_CONTROL_CONNECTIONS {
-                    let identity = Arc::clone(&identity);
-                    let metadata = metadata.clone();
-                    let workspaces = Arc::clone(&workspaces);
-                    controls.spawn(async move {
-                        control::serve(stream, &identity, &metadata, &workspaces).await
-                    });
-                }
-            }
-            peer = &mut incoming_client => {
-                incoming_client.set(client_pipe.accept());
-                let stream = match peer {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        eprintln!("Corvid client pipe accept error: {error:#}");
-                        continue;
+                    let preserve = request.preserve_terminals;
+                    let prepare = async {
+                        handoff::prepare(runtime_path, &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
+                    };
+                    if request.respond(state_path, prepare).await.unwrap_or(false) {
+                        break;
                     }
-                };
-                if clients.len() < MAX_TUI_CONNECTIONS {
-                    let identity = Arc::clone(&identity);
-                    let workspaces = Arc::clone(&workspaces);
-                    clients.spawn(async move {
-                        tui::serve(stream, &identity, &workspaces).await
-                    });
+                    let _ = handoff::cancel(runtime_path, &identity, &workspaces).await;
+                    incoming_upgrade.set(upgrade::listen(upgrade_pipe.as_ref(), &identity));
+                }
+                peer = &mut incoming_control => {
+                    incoming_control.set(control_pipe.accept());
+                    let stream = match peer {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            eprintln!("Corvid control pipe accept error: {error:#}");
+                            continue;
+                        }
+                    };
+                    if controls.len() < MAX_CONTROL_CONNECTIONS {
+                        let identity = Arc::clone(&identity);
+                        let metadata = metadata.clone();
+                        let workspaces = Arc::clone(&workspaces);
+                        controls.spawn(async move {
+                            control::serve(stream, &identity, &metadata, &workspaces).await
+                        });
+                    }
+                }
+                peer = &mut incoming_client => {
+                    incoming_client.set(client_pipe.accept());
+                    let stream = match peer {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            eprintln!("Corvid client pipe accept error: {error:#}");
+                            continue;
+                        }
+                    };
+                    if clients.len() < MAX_TUI_CONNECTIONS {
+                        let identity = Arc::clone(&identity);
+                        let workspaces = Arc::clone(&workspaces);
+                        clients.spawn(async move {
+                            tui::serve(stream, &identity, &workspaces).await
+                        });
+                    }
                 }
             }
         }
     }
+    drop(upgrade_pipe);
+    drop(control_pipe);
+    drop(client_pipe);
     if let Some(task) = auto_restore_task.take() {
         task.cancel().await;
     }

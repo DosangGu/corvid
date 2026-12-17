@@ -84,7 +84,7 @@ fn apply_update(
     {
         publish(shared, (*inventory).clone());
     } else {
-        let offline = update.offline;
+        let offline = update.manual_reconnect_required;
         shared.update_ui(move |ui| {
             if ui.closed_view {
                 return;

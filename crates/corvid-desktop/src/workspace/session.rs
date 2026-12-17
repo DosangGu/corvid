@@ -61,6 +61,9 @@ impl WorkspaceView {
         let ui = session.ui();
         if ui.connected && ui.inventory_offline {
             session.reconnect_ssh_controls();
+            if let Some(destination) = &self.destination {
+                self.windows.reconnect_tracked_host(destination, cx);
+            }
         } else if ui.ssh_offline
             && let Some(destination) = self.destination.clone()
         {
@@ -211,6 +214,17 @@ impl WorkspaceView {
         };
         self.restore_agents(view, pane_id.is_some(), mode, window, cx);
         true
+    }
+
+    pub(crate) fn restore_background_agents(
+        &mut self,
+        destination: Destination,
+        target: AttachTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismissed_restore_errors.clear();
+        self.switch_to(destination, target, window, cx);
     }
 
     pub(super) fn restore_agents(
@@ -371,14 +385,9 @@ impl WorkspaceView {
             self.preferred_tabs.clear();
             self.preferred_panes.clear();
         }
-        let previous = self.destination.replace(live.destination.clone());
+        self.destination = Some(live.destination.clone());
         self.host_lookups.remove(&live.destination);
         self.lookup_errors.remove(&live.destination);
-        if let Some(previous) =
-            previous.filter(|previous| !previous.is_direct() && previous != &live.destination)
-        {
-            self.watch_host(previous, window, cx);
-        }
         let changes = live.session.changes();
         let mut view_changes = live.session.view_changes();
         if let Some(previous_session) = self.session.replace(live.session)
@@ -507,18 +516,9 @@ impl WorkspaceView {
             self.preferred_tabs.clear();
             self.preferred_panes.clear();
         }
-        let previous = self.destination.replace(destination.clone());
+        self.destination = Some(destination.clone());
         self.host_lookups.remove(&destination);
         self.lookup_errors.remove(&destination);
-        if let Some(known) = self.known_sessions.get_mut(&destination) {
-            known.watch = None;
-            known.live = false;
-        }
-        if let Some(previous) =
-            previous.filter(|previous| !previous.is_direct() && previous != &destination)
-        {
-            self.watch_host(previous, window, cx);
-        }
         let changes = session.changes();
         let mut view_changes = session.view_changes();
         if let Some(previous_session) = self.session.replace(session)
@@ -578,60 +578,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn watch_host(
-        &mut self,
-        destination: Destination,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(known) = self
-            .known_sessions
-            .get(&destination)
-            .filter(|known| known.watch.is_none())
-        else {
-            return;
-        };
-        let Ok(updates) = host_watch::start(known.endpoint.clone(), known.host_id.clone()) else {
-            return;
-        };
-        if self
-            .known_sessions
-            .values()
-            .filter(|known| known.watch.is_some())
-            .count()
-            >= MAX_BACKGROUND_HOSTS
-            && let Some(oldest) = self
-                .known_sessions
-                .values_mut()
-                .filter(|known| known.watch.is_some())
-                .min_by_key(|known| known.watch.as_ref().map(|(started, _)| *started))
-        {
-            oldest.watch = None;
-            oldest.live = false;
-        }
-        let target = destination.clone();
-        let task = cx.spawn_in(window, async move |view, cx| {
-            watch_on_frames(updates, cx, move |inventory, _, cx| {
-                view.update(cx, |view, cx| {
-                    if let Some(known) = view.known_sessions.get_mut(&target) {
-                        known.live = inventory.is_some();
-                        if let Some(inventory) = inventory {
-                            known.inventory = Some(inventory);
-                        }
-                        cx.notify();
-                    }
-                })
-                .is_ok()
-            })
-            .await;
-        });
-        let known = self
-            .known_sessions
-            .get_mut(&destination)
-            .expect("known host");
-        known.watch = Some((Instant::now(), task));
-    }
-
     pub(super) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
             self.synced_ui = None;
@@ -641,9 +587,12 @@ impl WorkspaceView {
         };
         self.clear_stale_pending_preview(Some(&ui), ui.changing);
         self.sync_session_toast(&ui, cx);
+        let window_id = window.window_handle().window_id();
         if ui.connected
             && ui.inventory_ready
-            && let (Some(host_id), Some(epoch), Some(endpoint), Some(inventory)) = (
+            && !ui.direct_mode
+            && let (Some(destination), Some(host_id), Some(epoch), Some(endpoint), Some(inventory)) = (
+                self.destination.clone().filter(|d| !d.is_direct()),
                 ui.host_id
                     .as_deref()
                     .and_then(|s| uuid::Uuid::parse_str(s).ok()),
@@ -654,34 +603,19 @@ impl WorkspaceView {
                 ui.inventory.as_ref(),
             )
         {
-            let label = self
-                .destination
-                .as_ref()
-                .map_or("Local", Destination::label)
-                .to_owned();
-            self.windows.publish_hub_inventory(
-                window.window_handle().window_id(),
+            self.windows
+                .set_window_terminal_run(window_id, self.active_terminal_run());
+            self.windows.record_active_host(
+                window_id,
+                destination,
                 host_id,
                 epoch,
-                label.clone(),
                 endpoint,
-                inventory,
-            );
-            let current_terminal = self.active_terminal_run();
-            self.windows.observe_attention_inventory(
-                window.window_handle().window_id(),
-                window.is_window_active(),
-                current_terminal,
-                host_id,
-                epoch,
-                &label,
-                inventory,
+                Arc::clone(inventory),
                 cx,
             );
         } else if !ui.connected || ui.direct_mode {
-            let window_id = window.window_handle().window_id();
-            self.windows.clear_window_hub_host(window_id);
-            self.windows.clear_window_terminal_run(window_id);
+            self.windows.clear_window_active_host(window_id);
         }
         self.sync_creation(&ui, window, cx);
         if !ui.connected || ui.closed_view {
@@ -699,50 +633,18 @@ impl WorkspaceView {
             self.pending_select = None;
             self.prune_direct_sessions(window, cx);
         }
-        if ui.inventory_ready
-            && let (Some(destination), Some(host_id), Some(endpoint), Some(inventory)) =
-                (&self.destination, &ui.host_id, &ui.endpoint, &ui.inventory)
-            && self
-                .known_sessions
-                .get(destination)
-                .and_then(|known| known.inventory.as_ref())
-                .is_none_or(|cached| !Arc::ptr_eq(cached, inventory))
-        {
-            self.known_sessions.insert(
-                destination.clone(),
-                KnownSessions {
-                    host_id: host_id.clone(),
-                    endpoint: endpoint.clone(),
-                    inventory: Some(Arc::clone(inventory)),
-                    live: true,
-                    watch: None,
-                },
-            );
-        }
         if !ui.connected
             && !ui.changing
-            && let Some(destination) = &self.destination
-            && !destination.is_direct()
+            && let Some(destination) = self.destination.clone().filter(|d| !d.is_direct())
+            && let (Some(host_id), Some(endpoint)) = (
+                ui.host_id
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+                ui.endpoint.clone(),
+            )
         {
-            if let (Some(host_id), Some(endpoint)) = (&ui.host_id, &ui.endpoint) {
-                self.known_sessions
-                    .entry(destination.clone())
-                    .or_insert_with(|| KnownSessions {
-                        host_id: host_id.clone(),
-                        endpoint: endpoint.clone(),
-                        inventory: None,
-                        live: false,
-                        watch: None,
-                    });
-            }
-            if ui.ssh_offline {
-                if let Some(known) = self.known_sessions.get_mut(destination) {
-                    known.watch = None;
-                    known.live = false;
-                }
-            } else {
-                self.watch_host(destination.clone(), window, cx);
-            }
+            self.windows
+                .register_discovered_host(destination, host_id, None, endpoint, None, cx);
         }
         if ui.restore_unavailable && ui.selected.is_none() && !self.restore_picker_shown {
             self.restore_picker_shown = true;

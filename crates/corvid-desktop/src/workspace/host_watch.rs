@@ -1,20 +1,28 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use corvid_async::{oneshot, watch};
+use anyhow::{Context, Result};
+use corvid_async::oneshot;
 use corvid_client::{ControlEndpoint, daemon_missing, runtime_path};
+use uuid::Uuid;
 
 use crate::connection::inventory_runtime::{self, timeout};
 use crate::terminal::session::Inventory;
 
-use super::{Destination, KnownSessions};
+use super::Destination;
 use crate::connection::daemon_prompt::has_fault;
+
+pub(super) struct DiscoveredHost {
+    pub(super) host_id: Uuid,
+    pub(super) epoch: Option<Uuid>,
+    pub(super) endpoint: ControlEndpoint,
+    pub(super) inventory: Arc<Inventory>,
+}
 
 pub(super) fn lookup(
     destination: Destination,
     known: Option<(ControlEndpoint, String)>,
-) -> Result<oneshot::Receiver<Result<KnownSessions, &'static str>>> {
+) -> Result<oneshot::Receiver<Result<DiscoveredHost, &'static str>>> {
     let (mut send, receive) = oneshot::channel();
     inventory_runtime::start("corvid-desktop-host-lookup", move || async move {
         let lookup = timeout(Duration::from_secs(30), read_inventory(destination, known));
@@ -35,7 +43,7 @@ pub(super) fn lookup(
 async fn read_inventory(
     destination: Destination,
     known: Option<(ControlEndpoint, String)>,
-) -> Result<KnownSessions> {
+) -> Result<DiscoveredHost> {
     let (endpoint, host) = if let Some((endpoint, host)) = known {
         (endpoint, Some(host))
     } else if let Some(remote) = destination.remote() {
@@ -48,12 +56,13 @@ async fn read_inventory(
         (ControlEndpoint::Local(runtime_path(None)?), None)
     };
     let state = endpoint.current_snapshot(host.as_deref()).await?;
-    Ok(KnownSessions {
-        host_id: state.session().host_id.clone(),
+    let host_id = Uuid::parse_str(&state.session().host_id).context("invalid host_id")?;
+    let epoch = Uuid::parse_str(&state.session().server_epoch).ok();
+    Ok(DiscoveredHost {
+        host_id,
+        epoch,
         endpoint,
-        inventory: Some(Arc::new(Inventory::read(&state))),
-        live: true,
-        watch: None,
+        inventory: Arc::new(Inventory::read(&state)),
     })
 }
 
@@ -69,28 +78,4 @@ fn lookup_status(error: &anyhow::Error) -> &'static str {
     } else {
         "Could not load workspaces"
     }
-}
-
-pub(super) fn start(
-    endpoint: ControlEndpoint,
-    host: String,
-) -> Result<watch::Receiver<Option<Arc<Inventory>>>> {
-    let subscription = crate::connection::snapshot_hub::subscribe(endpoint, host)?;
-    let (send, receive) = watch::channel(None);
-    inventory_runtime::start("corvid-desktop-host-watch", move || async move {
-        let mut updates = subscription.receiver();
-        send.send_replace(updates.borrow().inventory.clone());
-        loop {
-            corvid_async::select! {
-                _ = send.closed() => return,
-                changed = updates.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    send.send_replace(updates.borrow().inventory.clone());
-                }
-            }
-        }
-    })?;
-    Ok(receive)
 }
