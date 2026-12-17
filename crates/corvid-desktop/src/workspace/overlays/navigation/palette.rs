@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::{Command, Overlay};
+use super::{Command, CommandSource, Overlay};
 use crate::workspace::*;
 use corvid_core::layout::Axis;
 use corvid_core::navigation::{Direction, RankedCommand, Rect, WorkspaceCommand, rank_commands};
@@ -135,22 +135,22 @@ impl WorkspaceView {
             None
         };
         if let Some(command) = command {
-            self.run_command(command, window, cx);
+            self.run_command(command, CommandSource::Palette, window, cx);
         }
     }
 
     pub(in crate::workspace) fn run_command(
         &mut self,
         command: Command,
+        source: CommandSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use Command::*;
-        if !matches!(command, Workspace(WorkspaceCommand::Commands))
+        if let Some(id) = command.history_id(source)
             && cx.has_global::<CommandHistory>()
         {
-            cx.global_mut::<CommandHistory>()
-                .record(&command.palette_id());
+            cx.global_mut::<CommandHistory>().record(&id);
         }
         self.dismiss_overlay(window, cx);
         match command {
@@ -536,5 +536,46 @@ mod tests {
 
         assert_eq!(command_row_dom_index(0, "", 0), 0);
         assert_eq!(command_row_dom_index(1, "set", 2), 1);
+    }
+
+    #[test]
+    fn records_history_only_for_palette_invocations() {
+        assert_eq!(
+            Command::Workspace(WorkspaceCommand::Workspaces).history_id(CommandSource::Palette),
+            Some("core:w".to_owned())
+        );
+        for action in [
+            WorkspaceCommand::Workspaces,
+            WorkspaceCommand::Tabs,
+            WorkspaceCommand::Panes,
+            WorkspaceCommand::Detach,
+        ] {
+            assert_eq!(
+                Command::Workspace(action).history_id(CommandSource::Direct),
+                None
+            );
+        }
+        assert_eq!(
+            Command::Workspace(WorkspaceCommand::Commands).history_id(CommandSource::Palette),
+            None
+        );
+
+        assert_eq!(
+            Command::Settings.history_id(CommandSource::Palette),
+            Some("core:settings".to_owned())
+        );
+        assert_eq!(Command::Settings.history_id(CommandSource::Direct), None);
+
+        let plugin = Command::Plugin {
+            plugin_id: "corvid.agent-deck".into(),
+            plugin_name: "Agent Deck".into(),
+            action_id: "open_surface".into(),
+            title: "Agents".into(),
+        };
+        assert_eq!(
+            plugin.history_id(CommandSource::Palette),
+            Some("plugin:corvid.agent-deck:open_surface".to_owned())
+        );
+        assert_eq!(plugin.history_id(CommandSource::Direct), None);
     }
 }

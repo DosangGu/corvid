@@ -3,7 +3,7 @@ use std::ops::Range;
 use super::palette::{
     direction, leader_command_for_key, leader_command_from_text, pane_direction, pane_rects,
 };
-use super::{Command, Overlay};
+use super::{Command, CommandSource, Overlay};
 use crate::workspace::*;
 use corvid_core::navigation::{Direction, Rect};
 use corvid_protocol::wire::reorder_tab::Placement;
@@ -144,7 +144,12 @@ impl WorkspaceView {
                     self.select(target, false, window, cx);
                 }
             } else if let Some(command) = leader_command_for_key(key) {
-                self.run_command(Command::Workspace(command), window, cx);
+                self.run_command(
+                    Command::Workspace(command),
+                    CommandSource::Direct,
+                    window,
+                    cx,
+                );
             }
             cx.notify();
             return;
@@ -186,7 +191,12 @@ impl WorkspaceView {
         }
         self.set_leader(false, cx);
         if let Some(command) = leader_command_from_text(text) {
-            self.run_command(Command::Workspace(command), window, cx);
+            self.run_command(
+                Command::Workspace(command),
+                CommandSource::Direct,
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
