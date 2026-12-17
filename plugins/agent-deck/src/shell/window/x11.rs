@@ -63,7 +63,7 @@ pub fn visible(_: &gpui::Window, visible: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(
+pub fn apply(
     window: &mut gpui::Window,
     transition: super::WindowTransition,
     cx: &gpui::App,

@@ -68,11 +68,7 @@ pub fn show(window: &Window, activate: bool, cx: &App) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(
-    window: &mut Window,
-    transition: super::WindowTransition,
-    cx: &App,
-) -> Result<()> {
+pub fn apply(window: &mut Window, transition: super::WindowTransition, cx: &App) -> Result<()> {
     if !transition.style_changed && !transition.bounds_changed {
         return Ok(());
     }

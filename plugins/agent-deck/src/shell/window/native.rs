@@ -6,8 +6,7 @@ mod implementation;
 #[path = "windows/mod.rs"]
 mod implementation;
 
-#[cfg(not(target_os = "macos"))]
-pub(super) struct WindowTransition {
+pub struct WindowTransition {
     pub pinned: bool,
     pub expanded: bool,
     pub size: gpui::Size<gpui::Pixels>,
