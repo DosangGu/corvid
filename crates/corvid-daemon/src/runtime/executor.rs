@@ -80,7 +80,7 @@ mod native {
                 let result = Runtime::new()
                     .map_err(anyhow::Error::from)
                     .and_then(|executor| {
-                        executor.block_on(crate::run_native_with_policy(
+                        let result = executor.block_on(crate::run_native_with_policy(
                             &runtime_path,
                             &state_path,
                             autostarted,
@@ -88,7 +88,10 @@ mod native {
                             async move {
                                 let _ = stopped.await;
                             },
-                        ))
+                        ));
+                        #[cfg(windows)]
+                        drain_cancelled_iocp(&executor);
+                        result
                     });
                 let _ = send_result.send(result);
             })?;
@@ -100,6 +103,23 @@ mod native {
                 result.await?
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn drain_cancelled_iocp(executor: &Runtime) {
+        // On Windows IOCP, dropping a pending overlapped future issues
+        // CancelIoEx, but the kernel-owned RawOp (holding SharedFd pipe
+        // handles) is only reclaimed when Driver::poll dequeues the
+        // cancellation completion packet. Tick scheduled cancellations and
+        // briefly poll IOCP so server pipe handles close promptly on shutdown.
+        executor.enter(|| {
+            while executor.run() {}
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while std::time::Instant::now() < deadline {
+                executor.poll_with(Some(std::time::Duration::from_millis(5)));
+                while executor.run() {}
+            }
+        });
     }
 }
 

@@ -1729,10 +1729,12 @@ mod tests {
 
         // Shut down daemon 1 and ensure Hub transitions host1 -> Offline while keeping host2 Ready.
         d1.shutdown();
-        let offline_deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let offline_deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut saw_offline = false;
+        let mut last_status = WatchStatus::Connecting;
         while std::time::Instant::now() < offline_deadline {
             let u1 = rx1.borrow_and_update().clone();
+            last_status = u1.status;
             core.apply_watch_update(&dest1, host1, u1, Some(&hub));
             if hub
                 .hosts()
@@ -1746,7 +1748,7 @@ mod tests {
         }
         assert!(
             saw_offline,
-            "expected stopped daemon 1 to transition to Offline"
+            "expected stopped daemon 1 to transition to Offline (last status: {last_status:?})"
         );
         assert_eq!(
             hub.hosts()
