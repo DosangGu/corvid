@@ -68,7 +68,8 @@ pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
                     && terminal
                         .program_resume
                         .as_ref()
-                        .is_none_or(valid_program_resume_info),
+                        .is_none_or(valid_program_resume_info)
+                    && terminal.exit_status.as_ref().is_none_or(valid_exit_status),
                 "terminal location is missing from layout",
             )
         }
@@ -234,6 +235,13 @@ fn valid_program_resume_info(info: &crate::wire::ProgramResumeInfo) -> bool {
         && valid_display(&info.program)
         && info.cwd.as_deref().is_none_or(valid_display)
         && info.arg_count <= 64
+}
+
+fn valid_exit_status(status: &crate::wire::TerminalExitStatus) -> bool {
+    status
+        .signal
+        .as_deref()
+        .is_none_or(|signal| !signal.is_empty() && signal.len() <= 64 && valid_display(signal))
 }
 
 fn require(condition: bool, message: &str) -> Result<()> {

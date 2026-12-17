@@ -7,7 +7,8 @@ use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     AttentionReason, AttentionState, ClientKeymap, ClientState, Envelope, LayoutNodeState,
     PaneWriterView, SnapshotBegin, SnapshotChunk, SnapshotDelta, SnapshotEnd, SnapshotEntity,
-    TabState, TerminalState, TuiInputMode, ViewSelection, Viewport, WatchReady, WorkspaceState,
+    TabState, TerminalExitStatus, TerminalState, TuiInputMode, ViewSelection, Viewport, WatchReady,
+    WorkspaceState,
 };
 use corvid_protocol::{PeerRole, Session, accept_hello, decode_envelope, hello};
 use prost::Message;
@@ -306,4 +307,51 @@ fn attention_requires_an_owning_live_terminal_in_snapshot() {
         .apply(event(&session, BASE + 1, Body::SnapshotDelta(orphan)))
         .unwrap_err();
     assert_eq!(fault.code, "ResyncRequired");
+}
+
+#[test]
+fn terminal_exit_status_accepts_valid_signals_and_rejects_invalid_ones() {
+    let session = session();
+    let mut cache = ready(&session);
+
+    let valid = SnapshotDelta {
+        upsert: vec![SnapshotEntity {
+            body: Some(EntityBody::Terminal(TerminalState {
+                terminal_id: "terminal".into(),
+                location: Some(location()),
+                exit_status: Some(TerminalExitStatus {
+                    exit_code: 2,
+                    signal: Some("SIGINT".into()),
+                }),
+                ..Default::default()
+            })),
+        }],
+        remove: Vec::new(),
+    };
+    assert!(
+        cache
+            .apply(event(&session, BASE + 1, Body::SnapshotDelta(valid)))
+            .unwrap()
+    );
+
+    for bad_signal in [String::new(), "bad\x1bsignal".into(), "S".repeat(65)] {
+        let invalid = SnapshotDelta {
+            upsert: vec![SnapshotEntity {
+                body: Some(EntityBody::Terminal(TerminalState {
+                    terminal_id: "terminal".into(),
+                    location: Some(location()),
+                    exit_status: Some(TerminalExitStatus {
+                        exit_code: 1,
+                        signal: Some(bad_signal),
+                    }),
+                    ..Default::default()
+                })),
+            }],
+            remove: Vec::new(),
+        };
+        let fault = cache
+            .apply(event(&session, BASE + 2, Body::SnapshotDelta(invalid)))
+            .unwrap_err();
+        assert_eq!(fault.code, "ResyncRequired");
+    }
 }

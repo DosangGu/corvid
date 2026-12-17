@@ -205,7 +205,9 @@ def check_monitored_ssh(ssh, command, directory, local):
         third.expect("한글 e\u0301".encode())
         third.send(b"q")
         third.expect(b"TERMINAL-EXIT")
-        third.wait(7)
+        third.expect(rb"Exited \(7\)")
+        third.send(b"\x1dpx")
+        third.wait(0)
     final = fields(subprocess.check_output([*local, "control", "host"], text=True))
     assert final["server_epoch"] == initial["server_epoch"]
 

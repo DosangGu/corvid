@@ -86,6 +86,9 @@ fn apply_update(
     } else {
         let offline = update.offline;
         shared.update_ui(move |ui| {
+            if ui.closed_view {
+                return;
+            }
             ui.inventory_ready = false;
             ui.inventory_offline = offline;
         });
@@ -95,6 +98,9 @@ fn apply_update(
 fn publish(shared: &Shared, inventory: Inventory) {
     let image_cache = Arc::clone(&shared.images);
     shared.edit(move |state| {
+        if state.ui.closed_view {
+            return Changed::Ui;
+        }
         let active_pane = state
             .ui
             .selected

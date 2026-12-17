@@ -25,6 +25,7 @@ authority for accepted state changes and terminal lifetimes.
 | Names | Rename sets the current tab's name. Each pane follows its terminal title, and an unnamed tab with one pane follows that pane's title |
 | Session lifetime | Hiding a tab, closing a presentation window, or detaching is distinct from explicitly closing a terminal; daemon-owned sessions survive client loss |
 | Capabilities and limits | Unsupported operations and resource limits are explicit; temporary platform gaps do not define a second set of workspace semantics |
+| Runtime exits | Clean exits (`0`, no signal) auto-close the pane and focus the next live pane in the workspace; non-zero or signal exits hold final output read-only with an exit status until explicitly closed |
 
 Share layout transitions and their validation through `corvid-core` and the
 daemon; keep rendering, mouse interaction, and key bindings in the presentations.
@@ -43,6 +44,30 @@ If none is available, the client detaches.
 Closing the final workspace leaves a fresh layout without a running shell.
 Closing the GUI window releases its writer lease while the daemon keeps its PTYs
 alive. Operation-by-operation parity remains subject to A32.
+
+Runtime child exits share the same lifecycle across daemon-managed views
+(including Command Palette agent launches and custom `CreateView.launch` targets)
+and Desktop Direct Mode:
+
+- **Clean exits (`exit 0`, no signal)**: When a foreground or background child
+  process exits cleanly, the runtime automatically closes its pane using the
+  same tab/workspace collapse and destination-selection rules above. An attached
+  active client seamlessly switches via `ViewChanged` to the nearest available
+  live pane without disconnecting; only closing the last available pane detaches
+  the client (`TerminalExited`).
+- **Abnormal exits (non-zero status or signal)**: The pane stays open in a
+  read-only held state with its final output, scrollback/history, and
+  formatted exit status (`Exited (N)` / signal) so errors remain inspectable.
+  Switching away to another tab and back stays connected without forcing a
+  reattach, and Hub/Agent Deck live state retires immediately
+  (`TerminalState.exit_status` populated, `ProjectedTerminal.is_live = false`).
+  Explicitly closing a held-exited pane, tab, or workspace requires one gesture
+  without a confirmation prompt in Desktop (the held-exited bar's `Close`
+  button or view close controls) and works via `Ctrl+] p x` or close commands
+  in TUI.
+- **Daemon shutdown vs. runtime exit**: Stopping or upgrading the daemon
+  tears down its child processes without treating them as clean runtime exits,
+  preserving saved workspace, tab, and pane layouts for explicit restoration.
 
 Tab reordering updates the daemon's persisted layout and is published through the
 existing workspace watch. Both gestures keep the same tab, pane, terminal, and

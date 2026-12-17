@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::timeout;
 use corvid_client::view_state::ViewStore;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
@@ -10,10 +10,23 @@ use super::super::*;
 
 #[test]
 fn desktop_relaunch_restores_the_same_terminal() -> Result<()> {
-    isolated_fixture(
-        "terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal",
-        run_fixture,
-    )
+    let test = "terminal::session::tests::restore::desktop_relaunch_restores_the_same_terminal";
+    if let Some(root) = std::env::var_os("CORVID_DESKTOP_RESTORE_FIXTURE") {
+        let phase = std::env::var("CORVID_DESKTOP_RESTORE_PHASE").unwrap_or_default();
+        let runtime = compio::runtime::Runtime::new()?;
+        return match phase.as_str() {
+            "1" => runtime.block_on(run_fixture_phase1(Path::new(&root))),
+            "2" => runtime.block_on(run_fixture_phase2(Path::new(&root))),
+            other => bail!("unexpected Desktop restore phase {other:?}"),
+        };
+    }
+    let fixture = tempfile::Builder::new()
+        .prefix("corvid-desktop-view-test-")
+        .tempdir()?;
+    for phase in ["1", "2"] {
+        run_isolated_subprocess(test, fixture.path(), Some(phase))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -32,11 +45,19 @@ fn isolated_fixture(test: &str, run: impl AsyncFnOnce(&Path) -> Result<()>) -> R
     let fixture = tempfile::Builder::new()
         .prefix("corvid-desktop-view-test-")
         .tempdir()?;
-    let output = std::process::Command::new(std::env::current_exe()?)
+    run_isolated_subprocess(test, fixture.path(), None)
+}
+
+fn run_isolated_subprocess(test: &str, root: &Path, phase: Option<&str>) -> Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
         .args(["--exact", test, "--nocapture"])
-        .env("CORVID_DESKTOP_RESTORE_FIXTURE", fixture.path())
-        .env("CORVID_RUNTIME_DIR", fixture.path().join("runtime"))
-        .output()?;
+        .env("CORVID_DESKTOP_RESTORE_FIXTURE", root)
+        .env("CORVID_RUNTIME_DIR", root.join("runtime"));
+    if let Some(phase) = phase {
+        command.env("CORVID_DESKTOP_RESTORE_PHASE", phase);
+    }
+    let output = command.output()?;
     ensure!(
         output.status.success(),
         "Desktop fixture failed:\n{}\n{}",
@@ -46,10 +67,17 @@ fn isolated_fixture(test: &str, run: impl AsyncFnOnce(&Path) -> Result<()>) -> R
     Ok(())
 }
 
-async fn run_fixture(root: &Path) -> Result<()> {
+async fn run_fixture_phase1(root: &Path) -> Result<()> {
     with_daemon(root, async |runtime| {
         verify_restore(runtime, &root.join("desktop")).await?;
         verify_window_restore(runtime, &root.join("windows")).await
+    })
+    .await
+}
+
+async fn run_fixture_phase2(root: &Path) -> Result<()> {
+    with_daemon(root, async |runtime| {
+        verify_post_restart_empty_restore(runtime, &root.join("desktop")).await
     })
     .await
 }
@@ -72,17 +100,31 @@ async fn with_daemon(root: &Path, run: impl AsyncFnOnce(&Path) -> Result<()>) ->
             corvid_daemon::run(&server_runtime, &state, false, shutdown).await
         }
     });
+    let mut server = std::pin::pin!(server);
+    let mut server_exited = false;
     let result = async {
-        timeout(Duration::from_secs(15), async {
+        let mut ping_loop = std::pin::pin!(timeout(Duration::from_secs(15), async {
             while corvid_client::ping(&runtime).await.is_err() {
                 corvid_async::time::sleep(Duration::from_millis(25)).await;
             }
-        })
-        .await
-        .context("starting the fixture daemon")?;
+        }));
+        corvid_async::select! {
+            ready = &mut ping_loop => ready.context("starting the fixture daemon")?,
+            exit = &mut server => {
+                server_exited = true;
+                match exit {
+                    Ok(Ok(())) => bail!("fixture daemon exited before becoming ready"),
+                    Ok(Err(error)) => return Err(error).context("fixture daemon failed to start"),
+                    Err(join_err) => bail!("fixture daemon task panicked: {join_err:?}"),
+                }
+            }
+        }
         run(&runtime).await
     }
     .await;
+    if server_exited {
+        return result;
+    }
     let _ = stop.send(());
     let stopped = timeout(Duration::from_secs(15), server)
         .await
@@ -343,10 +385,54 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             .session
             .send(&view.pane_id, b"exit\r".to_vec(), false)
     );
-    wait_disconnected(&reopened.session).await?;
+    let switched = wait_view(&reopened.session, |ui| {
+        ui.selected.as_ref() == Some(&tab)
+            && ui.inventory.as_ref().is_some_and(|inventory| {
+                !inventory.live(view)
+                    && !inventory
+                        .workspaces
+                        .iter()
+                        .flat_map(|ws| &ws.tabs)
+                        .flat_map(|item| &item.nodes)
+                        .any(|node| {
+                            matches!(
+                                &node.body,
+                                Some(corvid_protocol::wire::layout_node_state::Body::PaneId(id))
+                                    if id == &view.pane_id
+                            )
+                        })
+            })
+    })
+    .await?;
+    ensure!(
+        switched.connected && !switched.changing,
+        "clean exit disconnected or left view changing"
+    );
+    timeout(Duration::from_secs(10), async {
+        while !store
+            .last()
+            .is_some_and(|saved| saved.location.pane.to_string() == tab.pane_id)
+        {
+            corvid_async::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("waiting for Desktop to persist switched surviving tab")??;
     reopened.detach().await?;
     wait_for_client_release(runtime).await?;
+    Ok(())
+}
 
+async fn verify_post_restart_empty_restore(runtime: &Path, state: &Path) -> Result<()> {
+    let store = ViewStore::new(state.join("desktop-view"));
+    let saved = store.last().context("missing persisted surviving view")?;
+    let view = ViewSelection {
+        workspace_id: saved.location.workspace.to_string(),
+        tab_id: saved.location.tab.to_string(),
+        pane_id: saved.location.pane.to_string(),
+    };
+    let host_id = corvid_client::host(runtime).await?.host_id;
     let empty = AttachedSession::start(state)?;
     let ui = wait_disconnected(&empty.session).await?;
     ensure!(
@@ -357,33 +443,34 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
     ensure!(
         ui.inventory
             .as_ref()
-            .is_some_and(|inventory| !inventory.live(view)),
+            .is_some_and(|inventory| !inventory.live(&view)),
         "the ended terminal was restarted"
     );
     ensure!(
         store
             .last()
-            .is_some_and(|saved| saved.location.pane.to_string() == view.pane_id),
+            .is_some_and(|current| current.location.pane == saved.location.pane),
         "failed restoration overwrote the saved view"
     );
     empty.detach().await?;
+    wait_for_client_release(runtime).await?;
     let empty = AttachedSession::with_target(
         state,
         store,
         AttachTarget::ResumeAgents {
             view: view.clone(),
-            host_id: selected.host_id.clone().unwrap(),
+            host_id,
             pane_only: true,
             automatic_epoch: None,
             mode: None,
         },
     )?;
     let ui = wait_disconnected(&empty.session).await?;
-    ensure!(ui.restore_supported && ui.selected.as_ref() == Some(view));
+    ensure!(ui.restore_supported && ui.selected.as_ref() == Some(&view));
     ensure!(
         ui.restore_results
             .iter()
-            .any(|result| result.location.as_ref() == Some(view)
+            .any(|result| result.location.as_ref() == Some(&view)
                 && result.status() == corvid_protocol::wire::PaneRestoreStatus::Empty),
         "explicit restore did not preserve the empty shell pane"
     );
@@ -644,4 +731,54 @@ async fn verify_resize_and_queued_changes(runtime: &Path, state: &Path) -> Resul
     attached.detach().await?;
     wait_for_client_release(runtime).await?;
     Ok(())
+}
+
+#[test]
+fn clean_exit_of_sole_pane_clears_selected_view_and_inventory() -> Result<()> {
+    isolated_fixture(
+        "terminal::session::tests::restore::clean_exit_of_sole_pane_clears_selected_view_and_inventory",
+        run_sole_pane_clean_exit_fixture,
+    )
+}
+
+async fn run_sole_pane_clean_exit_fixture(root: &Path) -> Result<()> {
+    with_daemon(root, async |runtime| {
+        let attached = AttachedSession::start(&root.join("desktop"))?;
+        let initial = wait_view(&attached.session, |ui| ui.inventory_ready)
+            .await?
+            .selected
+            .unwrap();
+
+        ensure!(
+            attached
+                .session
+                .send(&initial.pane_id, b"exit\r".to_vec(), false),
+            "sending clean exit to sole daemon pane failed"
+        );
+
+        let mut changes = attached.session.changes();
+        let exited_ui = timeout(Duration::from_secs(10), async {
+            loop {
+                let ui = attached.session.ui();
+                if !ui.connected && ui.closed_view {
+                    return Ok::<_, anyhow::Error>(ui);
+                }
+                changes.changed().await?;
+            }
+        })
+        .await
+        .context("waiting for sole pane clean exit disconnect")??;
+
+        ensure!(!exited_ui.connected);
+        ensure!(exited_ui.closed_view);
+        ensure!(exited_ui.selected.is_none());
+        ensure!(exited_ui.terminal_id.is_none());
+        ensure!(exited_ui.inventory.is_none());
+        ensure!(!exited_ui.inventory_ready);
+
+        attached.detach().await?;
+        wait_for_client_release(runtime).await?;
+        Ok(())
+    })
+    .await
 }

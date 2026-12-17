@@ -300,7 +300,7 @@ impl Worker {
         let running = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         let (viewport, ansi) = running.session.preview().map_err(|_| terminal_fault())?;
         if ansi.len() > MAX_ANSI {
@@ -313,7 +313,7 @@ impl Worker {
         let running = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         running
             .session
@@ -336,7 +336,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         terminal
             .session
@@ -359,7 +359,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         terminal
             .session
@@ -511,7 +511,7 @@ impl Worker {
             .launch
             .filter(|launch| !launch.if_empty || self.terminal.is_none());
         match (&mut self.terminal, launch) {
-            (Some(terminal), None) if terminal.exit.is_some() => return Err(terminal_fault()),
+            (Some(terminal), None) if !terminal.is_viewable() => return Err(terminal_fault()),
             (Some(_), None) if spec.dormant => {}
             (Some(terminal), None) => {
                 terminal
@@ -601,7 +601,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         if lease.frozen
             || lease.switch_pending
@@ -650,7 +650,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         if lease.switch_pending || lease.paste.is_some() || terminal.session.paste_pending() {
             return Err(input_busy());
@@ -672,7 +672,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         let revision = route.view_revision.checked_add(1).ok_or_else(overloaded)?;
         let generation = lease
@@ -697,7 +697,7 @@ impl Worker {
         let terminal = self
             .terminal
             .as_mut()
-            .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
         terminal
             .resize_with_cell_size(
@@ -739,6 +739,7 @@ impl Worker {
             } => {
                 lease.check_input(route, sequence, terminal)?;
                 let passthrough = lease.input_mode() == InputMode::Passthrough && !bytes.is_empty();
+                let exited = terminal.is_held_exit();
                 let display = lease
                     .keymap
                     .workspace_ui
@@ -749,8 +750,12 @@ impl Worker {
                     &mut terminal.session,
                     display.as_ref().map(|display| display.layout.as_ref()),
                     &self.scope,
+                    exited,
                 )?;
-                if passthrough && command.is_none() && lease.input_mode() == InputMode::Passthrough
+                if !exited
+                    && passthrough
+                    && command.is_none()
+                    && lease.input_mode() == InputMode::Passthrough
                 {
                     let id = terminal.id;
                     self.scope
@@ -957,12 +962,15 @@ impl Worker {
                     .session
                     .render(None, size, None)
                     .map_err(|_| terminal_fault())?;
-                let (bytes, swallow) = encode_mouse_click(mouse, &terminal.session.rendered_meta());
-                if !bytes.is_empty() {
-                    if !terminal.session.keys(bytes) {
-                        return Err(overloaded());
+                if !terminal.is_held_exit() {
+                    let (bytes, swallow) =
+                        encode_mouse_click(mouse, &terminal.session.rendered_meta());
+                    if !bytes.is_empty() {
+                        if !terminal.session.keys(bytes) {
+                            return Err(overloaded());
+                        }
+                        lease.swallow_release = swallow;
                     }
-                    lease.swallow_release = swallow;
                 }
             }
             Action::PasteBegin {
@@ -975,7 +983,8 @@ impl Worker {
                     return Err(input_busy());
                 }
                 if !lease.command_help && lease.naming.is_none() {
-                    lease.flush_leader(&mut terminal.session)?;
+                    let exited = terminal.is_held_exit();
+                    lease.flush_leader(&mut terminal.session, exited)?;
                 }
                 lease.paste = Some(Paste::new(id, route, request_id));
                 lease.input_sequence = sequence;
@@ -989,13 +998,14 @@ impl Worker {
             Action::PasteEnd { id } => {
                 let paste = lease.paste.take().ok_or_else(stale_route)?;
                 paste.check(id, lease.route)?;
-                if terminal.exit.is_some() {
+                if terminal.is_clean_exit() {
                     return Err(stale_route());
                 }
                 let bytes = paste.finish();
                 if let Some(editor) = &mut lease.naming {
                     editor.append(&String::from_utf8_lossy(&bytes));
-                } else if lease.overlay.is_none() && !lease.command_help {
+                } else if !terminal.is_held_exit() && lease.overlay.is_none() && !lease.command_help
+                {
                     let non_empty = !bytes.is_empty();
                     if !terminal.session.paste(bytes) {
                         return Err(input_busy());
@@ -1111,6 +1121,7 @@ impl Worker {
         let Some(terminal) = &mut self.terminal else {
             return;
         };
+        let was_exited = terminal.exit.is_some();
         let clipboard_route = self.lease.as_ref().and_then(Lease::clipboard_route);
         let notifications_route = self.lease.as_ref().and_then(Lease::notifications_route);
         self.phase.store(PHASE_ADVANCE_POLL, Ordering::Relaxed);
@@ -1130,7 +1141,7 @@ impl Worker {
         if output {
             bump_version(&self.screen_version);
         }
-        if terminal.exit.is_some() {
+        if terminal.is_clean_exit() {
             self.live.store(false, Ordering::Release);
             if let Some(lease) = &mut self.lease {
                 lease.command_help = false;
@@ -1139,22 +1150,36 @@ impl Worker {
                 lease.history = None;
                 lease.notice = None;
             }
-        }
-        if terminal.exit.is_some()
-            && let Some(failure) = failure
-        {
-            self.write_failed(failure);
-            self.finish_exited();
+            if let Some(failure) = failure {
+                self.write_failed(failure);
+                self.finish_exited();
+                return;
+            }
+        } else if terminal.is_held_exit() {
+            if !was_exited {
+                terminal.dirty = true;
+                bump_version(&self.screen_version);
+                if failure.is_some()
+                    || self
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.paste.is_some())
+                {
+                    if let Some(lease) = &mut self.lease {
+                        lease.paste = None;
+                    }
+                    let _ = terminal.fence_input();
+                }
+            }
+        } else if let Some(error) = failure {
+            self.write_failed(error);
             return;
         }
+        let exited = terminal.is_held_exit();
         if let Some(lease) = &mut self.lease
-            && lease.expire_input(&mut terminal.session).is_err()
+            && lease.expire_input(&mut terminal.session, exited).is_err()
         {
             self.fail(overloaded(), false);
-            return;
-        }
-        if let Some(error) = failure {
-            self.write_failed(error);
             return;
         }
         if let Some(text) = clipboard
@@ -1248,18 +1273,31 @@ impl Worker {
     }
 
     fn finish_exited(&mut self) {
-        let Some(terminal) = &self.terminal else {
+        let Some(terminal) = &mut self.terminal else {
             return;
         };
-        let Some(status) = &terminal.exit else { return };
+        let Some(status) = terminal
+            .exit
+            .as_ref()
+            .filter(|status| status.success())
+            .cloned()
+        else {
+            return;
+        };
         if let Some(lease) = &self.lease {
             if terminal.dirty || lease.in_flight.is_some() {
                 return;
             }
-            let _ = lease.events.try_send(Event::Exited {
-                terminal_id: terminal.id,
-                status: status.clone(),
-            });
+            if lease
+                .events
+                .try_send(Event::Exited {
+                    terminal_id: terminal.id,
+                    status,
+                })
+                .is_ok()
+            {
+                terminal.notified_client = Some(lease.route.client_id);
+            }
         }
         self.lease = None;
         self.viewing.store(false, Ordering::Release);
@@ -1307,6 +1345,7 @@ pub(super) struct Running {
     clipboard_route: Option<InputRoute>,
     last_resume_sweep: Instant,
     pub(super) exit: Option<ExitStatus>,
+    notified_client: Option<Uuid>,
     stopped: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     process: TerminalProcess,
@@ -1322,6 +1361,18 @@ struct AdvanceResult {
 }
 
 impl Running {
+    pub(super) fn is_clean_exit(&self) -> bool {
+        self.exit.as_ref().is_some_and(ExitStatus::success)
+    }
+
+    pub(super) fn is_held_exit(&self) -> bool {
+        self.exit.as_ref().is_some_and(|status| !status.success())
+    }
+
+    pub(super) fn is_viewable(&self) -> bool {
+        !self.is_clean_exit()
+    }
+
     fn fence_input(&mut self) -> Result<()> {
         self.session.fence()
     }
@@ -1390,6 +1441,7 @@ impl Running {
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
             exit: None,
+            notified_client: None,
             stopped: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
@@ -1469,6 +1521,7 @@ impl Running {
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
             exit: None,
+            notified_client: None,
             stopped: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             process,
@@ -1524,6 +1577,10 @@ impl Running {
             {
                 self.process.clear_probe();
             }
+            if !status.success() {
+                self.reported_program_status = None;
+                obs.exit_status = Some(wire_exit_status(&status));
+            }
             self.exit = Some(status);
         } else {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1553,10 +1610,37 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop_session();
+        let process_exited = self.exit.is_some();
         let clean_exit = self.exit.as_ref().is_some_and(ExitStatus::success);
+        let notified_client = self.notified_client;
         let id = self.id;
-        self.registry
-            .defer(move |registry| registry.terminal_closed_with_exit(id, None, clean_exit));
+        self.registry.defer(move |registry| {
+            registry.terminal_closed_with_exit(
+                id,
+                None,
+                process_exited,
+                clean_exit,
+                notified_client,
+            )
+        });
+    }
+}
+
+fn wire_exit_status(status: &ExitStatus) -> corvid_protocol::wire::TerminalExitStatus {
+    let signal = status.signal().and_then(|raw| {
+        let mut cleaned = corvid_core::layout::clean_title(raw);
+        if cleaned.len() > 64 {
+            let mut end = 64;
+            while end > 0 && !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            cleaned.truncate(end);
+        }
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+    corvid_protocol::wire::TerminalExitStatus {
+        exit_code: status.exit_code(),
+        signal,
     }
 }
 

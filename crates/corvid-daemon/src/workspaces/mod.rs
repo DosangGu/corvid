@@ -22,8 +22,8 @@ use corvid_core::layout::{CloseTarget, CwdObservation, CwdSource, Layout, Locati
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalState, TuiInputMode,
-    Viewport as WireViewport,
+    ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalExitStatus,
+    TerminalState, TuiInputMode, Viewport as WireViewport,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -158,10 +158,12 @@ pub(crate) struct Registry {
     titles: Arc<HashMap<Uuid, String>>,
     terminals: HashMap<Uuid, Location>,
     terminal_hosts: HashMap<Uuid, (Option<String>, bool)>,
+    terminal_exits: HashMap<Uuid, TerminalExitStatus>,
     clients: HashMap<Uuid, Client>,
     controllers: Controllers,
     generation: u64,
     pane_claims: HashMap<Uuid, Claim>,
+    pending_exit_closes: HashMap<Uuid, (Uuid, Location)>,
     closing: Vec<CloseTarget>,
     slots: HashMap<Uuid, Slot>,
     retired: Vec<Task>,
@@ -271,10 +273,12 @@ impl Workspaces {
                 titles: Arc::default(),
                 terminals: HashMap::new(),
                 terminal_hosts: HashMap::new(),
+                terminal_exits: HashMap::new(),
                 clients: HashMap::new(),
                 controllers: Controllers::default(),
                 generation: 0,
                 pane_claims: HashMap::new(),
+                pending_exit_closes: HashMap::new(),
                 closing: Vec::new(),
                 slots: HashMap::new(),
                 retired: Vec::new(),
@@ -1312,7 +1316,21 @@ impl Registry {
                 .attention
                 .record_terminal_notifications(id, location, &obs.notifications);
 
-        if emit_layout || emit_terminal || notif_changed {
+        let mut retired_attention = false;
+        if let Some(exit_status) = obs.exit_status {
+            retired_attention = self.attention.retire_terminal(id);
+            self.metadata.publish_program_status(location.pane, None);
+            self.terminal_exits.insert(id, exit_status.clone());
+            self.metadata
+                .publish_exit_status(location.pane, Some(exit_status));
+            emit_terminal = true;
+        }
+        if retired_attention {
+            self.metadata
+                .publish_pending_input_panes(self.attention.pending_input_panes());
+        }
+
+        if emit_layout || emit_terminal || notif_changed || retired_attention {
             let mut projections = Vec::new();
             if emit_layout {
                 projections.push(self.layout_projection());
@@ -1410,20 +1428,25 @@ impl Registry {
 
     #[cfg(test)]
     pub(crate) fn terminal_closed(&mut self, id: Uuid, association: Option<Uuid>) {
-        self.terminal_closed_with_exit(id, association, false);
+        self.terminal_closed_with_exit(id, association, false, false, None);
     }
 
     pub(crate) fn terminal_closed_with_exit(
         &mut self,
         id: Uuid,
         _association: Option<Uuid>,
+        process_exited: bool,
         clean_exit: bool,
+        notified_client: Option<Uuid>,
     ) {
-        self.attention.retire_terminal(id);
+        let any_retired = self.attention.retire_terminal(id);
         let clear_resume = self.program_resumes.terminal_closed(id, clean_exit);
         self.terminal_hosts.remove(&id);
-        if let Some(location) = self.terminals.remove(&id) {
+        self.terminal_exits.remove(&id);
+        let removed_terminal = self.terminals.remove(&id);
+        if let Some(location) = removed_terminal {
             self.metadata.publish_program_status(location.pane, None);
+            self.metadata.publish_exit_status(location.pane, None);
             self.metadata.publish_program_resume(location.pane, None);
             self.metadata
                 .publish_reported_directory(location.pane, None);
@@ -1452,18 +1475,58 @@ impl Registry {
                 cleared.push(*client_id);
             }
         }
+        let notified_was_viewing =
+            notified_client.is_some_and(|client_id| cleared.contains(&client_id));
         projections.extend(
             cleared
                 .into_iter()
                 .map(|client| self.client_projection(client)),
         );
-        self.publish(projections);
+
+        let mut closed_layout = None;
+        if process_exited
+            && clean_exit
+            && let Some(location) = removed_terminal
+        {
+            let already_closing = self.closing.iter().any(|target| target.contains(location));
+            if !already_closing {
+                if let Some(client_id) = notified_client.filter(|_| notified_was_viewing) {
+                    self.pending_exit_closes
+                        .insert(location.pane, (client_id, location));
+                } else if !self.pane_claims.contains_key(&location.pane)
+                    && self
+                        .slots
+                        .get(&location.pane)
+                        .is_none_or(|slot| !slot.reserved)
+                {
+                    let mut layout = self.metadata.layout();
+                    if let Ok(removed) =
+                        Arc::make_mut(&mut layout).close(CloseTarget::Pane(location))
+                    {
+                        self.retire_closed_panes(&removed, &mut projections);
+                        closed_layout = Some(layout);
+                    }
+                }
+            }
+        }
+
+        if any_retired {
+            self.metadata
+                .publish_pending_input_panes(self.attention.pending_input_panes());
+        }
+        if let Some(layout) = closed_layout {
+            projections.retain(|(group, _)| !matches!(group, Group::Layout));
+            self.publish_layout(layout, projections);
+        } else {
+            self.publish(projections);
+        }
     }
 
     fn record_view(&mut self, active: &View) {
         if self.set_view(active) {
             self.publish_client(active.route.client_id);
         }
+        self.close_pending_exit_panes(active.route.client_id);
     }
 
     fn set_view(&mut self, active: &View) -> bool {
@@ -1581,6 +1644,7 @@ pub(crate) struct RegistryObservation {
     pub(crate) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
     pub(crate) program_resume_events: Vec<corvid_vt::ProgramResumeEvent>,
     pub(crate) sweep_program_resumes: bool,
+    pub(crate) exit_status: Option<TerminalExitStatus>,
 }
 
 impl RegistryObservation {
@@ -1594,6 +1658,7 @@ impl RegistryObservation {
             && self.notifications.is_empty()
             && self.program_resume_events.is_empty()
             && !self.sweep_program_resumes
+            && self.exit_status.is_none()
     }
 }
 
@@ -1622,6 +1687,7 @@ impl Registry {
             program_observed_unix_ms,
             response_observed_unix_ms,
             response_pending,
+            exit_status: self.terminal_exits.get(&id).cloned(),
         };
         let attention_records = self.attention.attention_records(id);
         let mut entities = Vec::with_capacity(1 + attention_records.len());
@@ -1760,10 +1826,12 @@ mod observation_tests {
             titles: Arc::default(),
             terminals: HashMap::new(),
             terminal_hosts: HashMap::new(),
+            terminal_exits: HashMap::new(),
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
+            pending_exit_closes: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),
@@ -1864,10 +1932,12 @@ mod restart_tests {
             titles: Arc::default(),
             terminals: HashMap::new(),
             terminal_hosts: HashMap::new(),
+            terminal_exits: HashMap::new(),
             clients: HashMap::new(),
             controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
+            pending_exit_closes: HashMap::new(),
             closing: Vec::new(),
             slots: HashMap::new(),
             retired: Vec::new(),

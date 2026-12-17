@@ -204,6 +204,18 @@ impl WorkspaceView {
             }))
     }
 
+    pub(super) fn close_now(&self, mut target: CloseView) {
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.ui().can_close())
+        else {
+            return;
+        };
+        target.expected_view_revision = Some(session.view_revision());
+        session.close(target);
+    }
+
     pub(super) fn confirm_close(
         &self,
         title: &str,
@@ -218,6 +230,11 @@ impl WorkspaceView {
         else {
             return;
         };
+        let ui = session.ui();
+        if target_has_only_inactive_panes(&ui, &target) {
+            self.close_now(target);
+            return;
+        }
         target.expected_view_revision = Some(session.view_revision());
         let end = PromptButton::ok("End terminals");
         let cancel = PromptButton::cancel("Cancel");
@@ -382,5 +399,162 @@ impl WorkspaceView {
         if let Some((target, open)) = self.choose(workspace, tab, &inventory) {
             self.open_pane(target, open, window, cx);
         }
+    }
+}
+
+pub(super) fn target_has_only_inactive_panes(ui: &Ui, target: &CloseView) -> bool {
+    if !ui.inventory_ready {
+        return false;
+    }
+    let Some(inventory) = ui.inventory.as_ref() else {
+        return false;
+    };
+    if let Some(pane_id) = target.pane_id.as_deref() {
+        let Some(tab_id) = target.tab_id.as_deref() else {
+            return false;
+        };
+        return !inventory.has_running_terminal_in_pane(&ViewSelection {
+            workspace_id: target.workspace_id.clone(),
+            tab_id: tab_id.to_owned(),
+            pane_id: pane_id.to_owned(),
+        });
+    }
+    if let Some(tab_id) = target.tab_id.as_deref() {
+        return !inventory.has_running_terminal_in_tab(&target.workspace_id, tab_id);
+    }
+    !inventory.has_running_terminal_in_workspace(&target.workspace_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use corvid_protocol::wire::{TerminalExitStatus, TerminalState};
+
+    use super::*;
+
+    fn terminal_at(id: &str, ws: &str, tab: &str, pane: &str, exited: bool) -> TerminalState {
+        TerminalState {
+            terminal_id: id.into(),
+            location: Some(ViewSelection {
+                workspace_id: ws.into(),
+                tab_id: tab.into(),
+                pane_id: pane.into(),
+            }),
+            exit_status: exited.then_some(TerminalExitStatus {
+                exit_code: 1,
+                signal: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn target_has_only_inactive_panes_handles_running_exited_and_unready_targets() {
+        let mut ui = super::super::chrome::banners::test_ui(true, false, "");
+        ui.inventory = Some(Arc::new(Inventory {
+            terminals: vec![
+                terminal_at("t-run", "w1", "t1", "p1", false),
+                terminal_at("t-mix-run", "w1", "t2", "p2", false),
+                terminal_at("t-mix-exit", "w1", "t2", "p3", true),
+                terminal_at("t-dead-1", "w1", "t3", "p4", true),
+                terminal_at("t-dead-2", "w1", "t3", "p5", true),
+                terminal_at("t-other-dead", "w2", "t4", "p6", true),
+            ],
+            ..Default::default()
+        }));
+
+        // Running pane vs held-exited pane vs empty pane.
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: Some("t1".into()),
+                pane_id: Some("p1".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: Some("t2".into()),
+                pane_id: Some("p3".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: Some("t3".into()),
+                pane_id: Some("p-empty".into()),
+                ..Default::default()
+            }
+        ));
+
+        // Pane id without tab id is malformed and requires normal close path.
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: None,
+                pane_id: Some("p3".into()),
+                ..Default::default()
+            }
+        ));
+
+        // Mixed split tab has a running terminal; all-exited split tab does not.
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: Some("t2".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                tab_id: Some("t3".into()),
+                ..Default::default()
+            }
+        ));
+
+        // Workspace target checks across all tabs in that workspace.
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w1".into(),
+                ..Default::default()
+            }
+        ));
+        assert!(target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            }
+        ));
+
+        // Unready or missing inventory never skips confirmation.
+        ui.inventory_ready = false;
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            }
+        ));
+        ui.inventory_ready = true;
+        ui.inventory = None;
+        assert!(!target_has_only_inactive_panes(
+            &ui,
+            &CloseView {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            }
+        ));
     }
 }

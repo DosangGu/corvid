@@ -516,7 +516,12 @@ impl WorkspaceView {
                             })
                             .filter_map(|terminal| terminal.program_status.as_ref())
                             .max_by_key(|status| status.summary_priority())
-                            .map(|status| status.label())
+                            .map(|status| status.label().to_owned())
+                            .or_else(|| {
+                                inventory?
+                                    .tab_exit_status(&workspace.workspace_id, &tab.tab_id)
+                                    .map(corvid_protocol::format_exit_badge)
+                            })
                     })
                     .flatten();
                 let outdated_tab = ui.connected
@@ -524,13 +529,14 @@ impl WorkspaceView {
                     && inventory.is_some_and(|inventory| {
                         inventory.terminals.iter().any(|terminal| {
                             terminal.host_outdated
+                                && terminal.exit_status.is_none()
                                 && terminal.location.as_ref().is_some_and(|location| {
                                     location.workspace_id == workspace.workspace_id
                                         && location.tab_id == tab.tab_id
                                 })
                         })
                     });
-                let title = tab_display_title(&tab.label, program_summary);
+                let title = tab_display_title(&tab.label, program_summary.as_deref());
                 let badge = if attention {
                     Some("!")
                 } else if outdated_tab {

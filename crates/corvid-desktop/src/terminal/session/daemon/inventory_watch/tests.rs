@@ -377,3 +377,31 @@ async fn delayed_title_delivery_does_not_add_a_retry_or_polling_interval() -> Re
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[compio::test]
+async fn publish_ignores_updates_after_closed_view() -> Result<()> {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    shared.update_ui(|ui| {
+        ui.closed_view = true;
+        ui.inventory = None;
+        ui.inventory_ready = false;
+    });
+
+    publish(&shared, Inventory::default());
+    apply_update(
+        crate::connection::snapshot_hub::SnapshotUpdate {
+            epoch: None,
+            inventory: None,
+            offline: true,
+        },
+        "epoch-1",
+        &shared,
+    );
+
+    let snapshot = shared.snapshot();
+    assert!(snapshot.ui.closed_view);
+    assert!(snapshot.ui.inventory.is_none());
+    assert!(!snapshot.ui.inventory_ready);
+    assert!(!snapshot.ui.inventory_offline);
+    Ok(())
+}

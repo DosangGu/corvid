@@ -293,6 +293,55 @@ impl Inventory {
             .iter()
             .any(|client| client.active_selection() == Some(selection))
     }
+
+    pub fn exit_status(
+        &self,
+        selection: &ViewSelection,
+    ) -> Option<&corvid_protocol::wire::TerminalExitStatus> {
+        self.terminals
+            .iter()
+            .find(|terminal| terminal.location.as_ref() == Some(selection))?
+            .exit_status
+            .as_ref()
+    }
+
+    pub fn tab_exit_status(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+    ) -> Option<&corvid_protocol::wire::TerminalExitStatus> {
+        self.terminals.iter().find_map(|terminal| {
+            let location = terminal.location.as_ref()?;
+            (location.workspace_id == workspace_id && location.tab_id == tab_id)
+                .then_some(terminal.exit_status.as_ref())
+                .flatten()
+        })
+    }
+
+    pub fn has_running_terminal_in_pane(&self, selection: &ViewSelection) -> bool {
+        self.terminals.iter().any(|terminal| {
+            terminal.exit_status.is_none() && terminal.location.as_ref() == Some(selection)
+        })
+    }
+
+    pub fn has_running_terminal_in_tab(&self, workspace_id: &str, tab_id: &str) -> bool {
+        self.terminals.iter().any(|terminal| {
+            terminal.exit_status.is_none()
+                && terminal.location.as_ref().is_some_and(|location| {
+                    location.workspace_id == workspace_id && location.tab_id == tab_id
+                })
+        })
+    }
+
+    pub fn has_running_terminal_in_workspace(&self, workspace_id: &str) -> bool {
+        self.terminals.iter().any(|terminal| {
+            terminal.exit_status.is_none()
+                && terminal
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location.workspace_id == workspace_id)
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -440,4 +489,75 @@ pub(super) fn wheel_report_with_pixels(
 
 pub(super) fn validate_history(history: &TerminalHistory) -> Result<()> {
     corvid_protocol::history::validate_history(history).map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use corvid_protocol::wire::TerminalExitStatus;
+
+    use super::*;
+
+    fn loc(ws: &str, tab: &str, pane: &str) -> ViewSelection {
+        ViewSelection {
+            workspace_id: ws.into(),
+            tab_id: tab.into(),
+            pane_id: pane.into(),
+        }
+    }
+
+    #[test]
+    fn inventory_tracks_exit_status_and_running_terminals_across_panes_tabs_and_workspaces() {
+        let exited = TerminalExitStatus {
+            exit_code: 7,
+            signal: Some("SIGTERM".into()),
+        };
+        let inv = Inventory {
+            terminals: vec![
+                TerminalState {
+                    terminal_id: "term-live".into(),
+                    location: Some(loc("w1", "t1", "p1")),
+                    ..Default::default()
+                },
+                TerminalState {
+                    terminal_id: "term-mix-live".into(),
+                    location: Some(loc("w1", "t2", "p2")),
+                    ..Default::default()
+                },
+                TerminalState {
+                    terminal_id: "term-mix-exited".into(),
+                    location: Some(loc("w1", "t2", "p3")),
+                    exit_status: Some(exited.clone()),
+                    ..Default::default()
+                },
+                TerminalState {
+                    terminal_id: "term-other-exited".into(),
+                    location: Some(loc("w2", "t3", "p4")),
+                    exit_status: Some(TerminalExitStatus {
+                        exit_code: 2,
+                        signal: None,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(inv.exit_status(&loc("w1", "t1", "p1")), None);
+        assert_eq!(inv.exit_status(&loc("w1", "t2", "p3")), Some(&exited));
+        assert_eq!(inv.exit_status(&loc("w1", "t1", "missing")), None);
+
+        assert_eq!(inv.tab_exit_status("w1", "t1"), None);
+        assert_eq!(inv.tab_exit_status("w1", "t2"), Some(&exited));
+
+        assert!(inv.has_running_terminal_in_pane(&loc("w1", "t1", "p1")));
+        assert!(!inv.has_running_terminal_in_pane(&loc("w1", "t2", "p3")));
+        assert!(!inv.has_running_terminal_in_pane(&loc("w1", "t1", "empty")));
+
+        assert!(inv.has_running_terminal_in_tab("w1", "t1"));
+        assert!(inv.has_running_terminal_in_tab("w1", "t2"));
+        assert!(!inv.has_running_terminal_in_tab("w2", "t3"));
+
+        assert!(inv.has_running_terminal_in_workspace("w1"));
+        assert!(!inv.has_running_terminal_in_workspace("w2"));
+    }
 }

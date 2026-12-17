@@ -181,6 +181,22 @@ pub fn terminal_colors_is_dark(colors: &wire::TerminalColors) -> Option<bool> {
         .or_else(|| colors.background_rgb.map(terminal_colors_is_dark_rgb))
 }
 
+/// Formats a human-readable description for a held abnormally exited terminal.
+pub fn format_exit_status(status: &wire::TerminalExitStatus) -> String {
+    match status.signal.as_deref().filter(|signal| !signal.is_empty()) {
+        Some(signal) => format!("Process terminated by {signal}"),
+        None => format!("Process exited with code {}", status.exit_code),
+    }
+}
+
+/// Formats a compact status badge for a held abnormally exited terminal.
+pub fn format_exit_badge(status: &wire::TerminalExitStatus) -> String {
+    match status.signal.as_deref().filter(|signal| !signal.is_empty()) {
+        Some(signal) => format!("Exited ({signal})"),
+        None => format!("Exited ({})", status.exit_code),
+    }
+}
+
 pub const MAX_HYPERLINK_URI_BYTES: usize = 2048;
 pub const MAX_HYPERLINK_ID_BYTES: usize = 256;
 
@@ -314,5 +330,28 @@ mod tests {
             ..Default::default()
         };
         assert!(!valid_terminal_notification(&control_title));
+    }
+
+    #[test]
+    fn formats_exit_status_and_badge_consistently() {
+        let code_exit = wire::TerminalExitStatus {
+            exit_code: 127,
+            signal: None,
+        };
+        assert_eq!(
+            format_exit_status(&code_exit),
+            "Process exited with code 127"
+        );
+        assert_eq!(format_exit_badge(&code_exit), "Exited (127)");
+
+        let signal_exit = wire::TerminalExitStatus {
+            exit_code: 137,
+            signal: Some("SIGKILL".into()),
+        };
+        assert_eq!(
+            format_exit_status(&signal_exit),
+            "Process terminated by SIGKILL"
+        );
+        assert_eq!(format_exit_badge(&signal_exit), "Exited (SIGKILL)");
     }
 }

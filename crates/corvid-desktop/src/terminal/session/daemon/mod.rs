@@ -1193,24 +1193,28 @@ impl Client<'_> {
                                 == Some(route.view_revision)),
                     "invalid daemon view update"
                 );
+                let switched_pane =
+                    selection != self.selected || route.terminal_id != self.route.terminal_id;
+                let matches_pending_resize = |pending: &Pending| {
+                    id.as_deref() == Some(&pending.id)
+                        || (!switched_pane
+                            && id.is_none()
+                            && matches!(pending.kind, Operation::Resize { .. }))
+                };
                 let pending_kind = self
                     .pending
                     .as_ref()
-                    .filter(|pending| {
-                        id.as_deref() == Some(&pending.id)
-                            || (id.is_none() && matches!(pending.kind, Operation::Resize { .. }))
-                    })
+                    .filter(|pending| matches_pending_resize(pending))
                     .map(|pending| matches!(pending.kind, Operation::Resize { .. }));
                 let pending_resize_cell_size = self.pending.as_ref().and_then(|pending| {
-                    (id.as_deref() == Some(&pending.id)
-                        || (id.is_none() && matches!(pending.kind, Operation::Resize { .. })))
-                    .then_some(match pending.kind {
-                        Operation::Resize {
-                            requested_cell_size,
-                        } => Some(requested_cell_size),
-                        _ => None,
-                    })
-                    .flatten()
+                    matches_pending_resize(pending)
+                        .then_some(match pending.kind {
+                            Operation::Resize {
+                                requested_cell_size,
+                            } => Some(requested_cell_size),
+                            _ => None,
+                        })
+                        .flatten()
                 });
                 let pending = pending_kind.is_some();
                 let was_resize = pending_kind == Some(true);
@@ -1218,8 +1222,6 @@ impl Client<'_> {
                     self.pending = None;
                 }
                 if route != self.route {
-                    let switched_pane =
-                        selection != self.selected || route.terminal_id != self.route.terminal_id;
                     let grid = Grid::read(view.viewport.context("view update has no viewport")?)?;
                     if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
                         self.cell_size_supported = false;
@@ -1317,13 +1319,12 @@ impl Client<'_> {
                 });
             }
             Body::TerminalExited(exit) if exit.terminal_id == self.route.terminal_id => {
-                let terminal_id = exit.terminal_id;
                 self.shared.update_ui(move |ui| {
-                    if let Some(inventory) = &mut ui.inventory {
-                        Arc::make_mut(inventory)
-                            .terminals
-                            .retain(|terminal| terminal.terminal_id != terminal_id);
-                    }
+                    ui.closed_view = true;
+                    ui.selected = None;
+                    ui.terminal_id = None;
+                    ui.inventory = None;
+                    ui.inventory_ready = false;
                 });
                 return Ok(Some(format!("Shell exited ({}).", exit.exit_code)));
             }

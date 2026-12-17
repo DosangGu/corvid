@@ -114,6 +114,7 @@ impl Workspaces {
         self.registry
             .request(move |registry| {
                 registry.release_pane_claims(client);
+                registry.close_pending_exit_panes(client);
                 if registry.clients.remove(&client).is_some() {
                     registry.publish(vec![(super::Group::Client(client), Vec::new())]);
                 }
@@ -287,7 +288,9 @@ impl Registry {
     }
 
     pub(super) fn check_not_closing(&self, location: Location) -> Reply<()> {
-        if self.closing.iter().any(|target| target.contains(location)) {
+        if self.closing.iter().any(|target| target.contains(location))
+            || self.pending_exit_closes.contains_key(&location.pane)
+        {
             return Err(input_busy());
         }
         Ok(())

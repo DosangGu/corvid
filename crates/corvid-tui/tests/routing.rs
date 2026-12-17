@@ -3009,3 +3009,559 @@ async fn create_view_launch_runs_with_shell_env_and_syncs_osc_title() {
     .await
     .unwrap();
 }
+
+async fn wait_for_tab_count(runtime: &Path, expected_tabs: usize, expected_terminals: usize) {
+    loop {
+        let snapshot = corvid_client::snapshot(runtime).await.unwrap();
+        let mut tabs = 0usize;
+        let mut terminals = 0usize;
+        for entity in snapshot.snapshot().entities() {
+            match &entity.body {
+                Some(EntityBody::Workspace(workspace)) => tabs += workspace.tabs.len(),
+                Some(EntityBody::Terminal(_)) => terminals += 1,
+                _ => {}
+            }
+        }
+        if tabs == expected_tabs && terminals == expected_terminals {
+            return;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn workspace_tabs_include(
+    snapshot: &corvid_protocol::snapshot::SynchronizedSnapshot,
+    tab_id: &str,
+) -> bool {
+    snapshot.snapshot().entities().any(|entity| {
+        matches!(
+            &entity.body,
+            Some(EntityBody::Workspace(workspace))
+                if workspace.tabs.iter().any(|tab| tab.tab_id == tab_id)
+        )
+    })
+}
+
+fn write_mock_claude(bin: &Path, script: &str) {
+    std::fs::create_dir_all(bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn step<T>(label: &str, future: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(4), Box::pin(future))
+        .await
+        .unwrap_or_else(|_| panic!("timed out during step: {label}"))
+}
+
+#[compio::test]
+async fn command_palette_and_launch_clean_exit_auto_close_and_switch_back() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let bin = fixture.path().join("bin");
+    write_mock_claude(
+        &bin,
+        "#!/bin/sh\nprintf '\\033]7501;state=idle:app=claude\\007READY-claude\\n'\nIFS= read -r _\nexit 0\n",
+    );
+
+    let mut daemon_command = command(&runtime);
+    daemon_command
+        .env("HOME", fixture.path())
+        .env(
+            "PATH",
+            std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+        )
+        .env("SHELL", "/bin/sh")
+        .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
+    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand {
+                    argv: shell(
+                        "printf 'ORIG_READY\\n'; while IFS= read -r line; do printf 'ORIG=%s\\n' \"$line\"; done",
+                    ),
+                    ..Default::default()
+                }),
+                terminal_capabilities: [
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let original = tui.selection.clone();
+        let mut output = Vec::new();
+        wait_for_text(&mut tui, &mut output, "ORIG_READY").await;
+
+        // 1. Launched pane via CreateView.launch exits 0 -> auto-closes and switches back seamlessly.
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+        }))
+        .await;
+        let Body::ViewChanged(created_view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for CreateView.launch");
+        };
+        let created = created_view.selection.unwrap();
+        tui.selection = created.clone();
+        tui.route = created_view.route_token.unwrap();
+        assert_ne!(created.tab_id, original.tab_id);
+        wait_for_text(&mut tui, &mut output, "READY-claude").await;
+
+        tui.input(tui.route.clone(), 1, b"\r").await;
+        let Body::ViewChanged(returned) = tui.next_body(&mut output).await else {
+            panic!("expected seamless ViewChanged back to original tab on clean exit");
+        };
+        tui.selection = returned.selection.unwrap();
+        tui.route = returned.route_token.unwrap();
+        assert_eq!(tui.selection, original);
+        wait_for_tab_count(&runtime, 1, 1).await;
+        assert!(!workspace_tabs_include(
+            &corvid_client::snapshot(&runtime).await.unwrap(),
+            &created.tab_id,
+        ));
+
+        // 2. Launched agent via Command Palette ("Launch Claude Code") exits 0 -> auto-closes and returns.
+        output.clear();
+        let palette_sel = launch_from_command_palette(&mut tui, &mut output, "Launch Claude Code").await;
+        assert_ne!(palette_sel.tab_id, original.tab_id);
+        wait_for_text(&mut tui, &mut output, "READY-claude").await;
+
+        tui.input(tui.route.clone(), 1, b"\r").await;
+        let Body::ViewChanged(returned_after_palette) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged back to original tab after Command Palette agent clean exit");
+        };
+        tui.selection = returned_after_palette.selection.unwrap();
+        tui.route = returned_after_palette.route_token.unwrap();
+        assert_eq!(tui.selection, original);
+        wait_for_tab_count(&runtime, 1, 1).await;
+
+        output.clear();
+        tui.input(tui.route.clone(), 1, b"ping\n").await;
+        wait_for_text(&mut tui, &mut output, "ORIG=ping").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn nonzero_exit_holds_pane_for_inspection_and_closes_explicitly() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let bin = fixture.path().join("bin");
+    write_mock_claude(
+        &bin,
+        "#!/bin/sh\nprintf 'ERR_SENTINEL_7\\n'\nprintf '\\033]7501;state=blocked:kind=permission:app=claude\\007ERR_READY\\n'\nIFS= read -r _\nexit 7\n",
+    );
+
+    let mut daemon_command = command(&runtime);
+    daemon_command
+        .env("HOME", fixture.path())
+        .env(
+            "PATH",
+            std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+        )
+        .env("SHELL", "/bin/sh")
+        .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
+    let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand {
+                    argv: shell(
+                        "printf 'ORIG_READY\\n'; while IFS= read -r line; do printf 'ORIG=%s\\n' \"$line\"; done",
+                    ),
+                    ..Default::default()
+                }),
+                terminal_capabilities: [
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CLOSE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let original = tui.selection.clone();
+        let mut output = Vec::new();
+        wait_for_text(&mut tui, &mut output, "ORIG_READY").await;
+
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+        }))
+        .await;
+        let Body::ViewChanged(created) =
+            step("view changed for failing agent", tui.next_body(&mut output)).await
+        else {
+            panic!("expected ViewChanged for failing agent");
+        };
+        let failing_sel = created.selection.unwrap();
+        tui.selection = failing_sel.clone();
+        tui.route = created.route_token.unwrap();
+        step("ERR_READY", wait_for_text(&mut tui, &mut output, "ERR_READY")).await;
+        step(
+            "program_status",
+            wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+                t.program_status.is_some()
+            }),
+        )
+        .await;
+
+        // Trigger abnormal exit 7 -> pane stays held open with status and retired live/attention state.
+        tui.input(tui.route.clone(), 1, b"\r").await;
+        let exited = step(
+            "exit_status",
+            wait_for_terminal(&runtime, &tui.route.terminal_id, |t| {
+                t.exit_status.is_some()
+            }),
+        )
+        .await;
+        assert_eq!(
+            exited.exit_status,
+            Some(corvid_protocol::wire::TerminalExitStatus {
+                exit_code: 7,
+                signal: None,
+            })
+        );
+        assert!(exited.program_status.is_none());
+
+        let snapshot = corvid_client::snapshot(&runtime).await.unwrap();
+        let projected = corvid_protocol::snapshot::project_snapshot(&snapshot).unwrap();
+        let failing_pane_uuid = Uuid::parse_str(&failing_sel.pane_id).unwrap();
+        let failing_terminal_uuid = Uuid::parse_str(&tui.route.terminal_id).unwrap();
+        assert!(!projected.terminals[&failing_pane_uuid].is_live);
+        assert!(
+            !projected
+                .attention
+                .iter()
+                .any(|item| item.terminal_id == failing_terminal_uuid)
+        );
+        step(
+            "Exited (7) render",
+            wait_for_text(&mut tui, &mut output, "Exited (7)"),
+        )
+        .await;
+
+        // Held-exited pane tolerates passthrough input and viewport resize without disconnecting or faulting.
+        tui.input(tui.route.clone(), 2, b"ignored").await;
+        resize(&mut tui).await;
+        step("resize ViewChanged", async {
+            loop {
+                match tui.event(&mut output).await {
+                    None => {}
+                    Some(Body::ViewChanged(view)) => {
+                        tui.route = view.route_token.unwrap();
+                        break;
+                    }
+                    Some(other) => panic!("unexpected event on held exited pane: {other:?}"),
+                }
+            }
+        })
+        .await;
+
+        // Scrollback / terminal history remains readable.
+        tui.send(Body::ReadTerminalHistory(
+            corvid_protocol::wire::ReadTerminalHistory {
+                expected_view_revision: Some(tui.route.view_revision),
+                shell_only: false,
+            },
+        ))
+        .await;
+        let Body::TerminalHistory(history) =
+            step("TerminalHistory", tui.next_body(&mut output)).await
+        else {
+            panic!("expected TerminalHistory for held exited pane");
+        };
+        assert!(history.lines.join("\n").contains("ERR_SENTINEL_7"));
+
+        // Switching to original tab and back works without reconnecting or losing final output.
+        output.clear();
+        tui.select(&original).await;
+        let Body::ViewChanged(on_orig) =
+            step("switch to original", tui.next_body(&mut output)).await
+        else {
+            panic!("expected ViewChanged to original tab");
+        };
+        tui.selection = on_orig.selection.unwrap();
+        tui.route = on_orig.route_token.unwrap();
+        assert_eq!(tui.selection, original);
+        tui.input(tui.route.clone(), 1, b"alive\n").await;
+        step("ORIG=alive", wait_for_text(&mut tui, &mut output, "ORIG=alive")).await;
+
+        output.clear();
+        tui.select(&failing_sel).await;
+        let Body::ViewChanged(back_to_failed) =
+            step("switch back to failed", tui.next_body(&mut output)).await
+        else {
+            panic!("expected ViewChanged back to held exited pane");
+        };
+        tui.selection = back_to_failed.selection.unwrap();
+        tui.route = back_to_failed.route_token.unwrap();
+        assert_eq!(tui.selection, failing_sel);
+        step(
+            "ERR_SENTINEL_7 after switch back",
+            wait_for_text(&mut tui, &mut output, "ERR_SENTINEL_7"),
+        )
+        .await;
+        step(
+            "Exited (7) after switch back",
+            wait_for_text(&mut tui, &mut output, "Exited (7)"),
+        )
+        .await;
+
+        // Explicit close via `Ctrl+] p x` removes the held pane and switches back to original.
+        tui.input(tui.route.clone(), 1, &[corvid_core::KEY_LEADER]).await;
+        tui.input(tui.route.clone(), 2, b"p").await;
+        tui.input(tui.route.clone(), 3, b"x").await;
+        let Body::ViewChanged(closed) =
+            step("ViewChanged after Ctrl+] p x", tui.next_body(&mut output)).await
+        else {
+            panic!("expected ViewChanged back to original after explicit close");
+        };
+        tui.selection = closed.selection.unwrap();
+        tui.route = closed.route_token.unwrap();
+        assert_eq!(tui.selection, original);
+        step("tab count 1 after close", wait_for_tab_count(&runtime, 1, 1)).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn shell_clean_exits_close_split_background_and_last_pane() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let _daemon = daemon(&runtime, &fixture.path().join("state")).await;
+    let bg_flag = fixture.path().join("bg-exit");
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand {
+                    argv: shell("printf 'PANE1_READY\\n'; while IFS= read -r l; do [ \"$l\" = \"EXIT\" ] && exit 0; done"),
+                    ..Default::default()
+                }),
+                terminal_capabilities: [
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let first = tui.selection.clone();
+        let mut output = Vec::new();
+        wait_for_text(&mut tui, &mut output, "PANE1_READY").await;
+
+        // Split pane inside tab 1.
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::SplitAxis(SplitAxis::Vertical as i32)),
+            launch: Some(LaunchCommand {
+                argv: shell("printf 'SPLIT_READY\\n'; while IFS= read -r l; do [ \"$l\" = \"EXIT\" ] && exit 0; done"),
+                ..Default::default()
+            }),
+        }))
+        .await;
+        let Body::ViewChanged(split_view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for split pane");
+        };
+        let split = split_view.selection.unwrap();
+        tui.selection = split.clone();
+        tui.route = split_view.route_token.unwrap();
+        assert_eq!(split.tab_id, first.tab_id);
+        assert_ne!(split.pane_id, first.pane_id);
+        wait_for_text(&mut tui, &mut output, "SPLIT_READY").await;
+
+        // Create background tab 2 controlled by flag file, then switch back to `split`.
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel("bg".into())),
+            launch: Some(LaunchCommand {
+                argv: shell(&format!(
+                    "printf 'BG_READY\\n'; while [ ! -f '{}' ]; do sleep 0.05; done; exit 0",
+                    bg_flag.display()
+                )),
+                ..Default::default()
+            }),
+        }))
+        .await;
+        let Body::ViewChanged(bg_view) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for background tab");
+        };
+        let bg = bg_view.selection.unwrap();
+        tui.selection = bg.clone();
+        tui.route = bg_view.route_token.unwrap();
+        wait_for_text(&mut tui, &mut output, "BG_READY").await;
+
+        tui.select(&split).await;
+        let Body::ViewChanged(back_to_split) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged back to split pane");
+        };
+        tui.selection = back_to_split.selection.unwrap();
+        tui.route = back_to_split.route_token.unwrap();
+        assert_eq!(tui.selection, split);
+
+        // Background tab exits cleanly -> layout collapses it automatically without disturbing active focus.
+        std::fs::write(&bg_flag, b"go").unwrap();
+        wait_for_tab_count(&runtime, 1, 2).await;
+        assert!(!workspace_tabs_include(
+            &corvid_client::snapshot(&runtime).await.unwrap(),
+            &bg.tab_id,
+        ));
+        assert_eq!(tui.selection, split);
+
+        // Split pane exits cleanly -> switches seamlessly to sibling `first`.
+        tui.input(tui.route.clone(), 1, b"EXIT\n").await;
+        let Body::ViewChanged(to_sibling) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged to sibling pane on clean split exit");
+        };
+        tui.selection = to_sibling.selection.unwrap();
+        tui.route = to_sibling.route_token.unwrap();
+        assert_eq!(tui.selection, first);
+        wait_for_tab_count(&runtime, 1, 1).await;
+
+        // Sole remaining pane exits cleanly -> emits TerminalExited(0) and closes empty layout.
+        tui.input(tui.route.clone(), 1, b"EXIT\n").await;
+        let Body::TerminalExited(exited) = tui.next_body(&mut output).await else {
+            panic!("expected TerminalExited on last pane clean exit");
+        };
+        assert_eq!(exited.exit_code, 0);
+        assert!(exited.signal.is_none());
+        while let Some(frame) = tui.reader.next_frame().await.unwrap() {
+            assert!(matches!(frame, Frame::Render(_)));
+        }
+
+        loop {
+            let snapshot = corvid_client::snapshot(&runtime).await.unwrap();
+            let terminals = snapshot
+                .snapshot()
+                .entities()
+                .filter(|entity| matches!(entity.body, Some(EntityBody::Terminal(_))))
+                .count();
+            if terminals == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn daemon_shutdown_preserves_layout_for_restart() {
+    let fixture = fixture_directory().unwrap();
+    let runtime = fixture.path().join("run");
+    let state = fixture.path().join("state");
+    let mut first_daemon = daemon(&runtime, &state).await;
+
+    timeout(WAIT, async {
+        let mut tui = Tui::attach_target(
+            &runtime,
+            Attach {
+                launch: Some(LaunchCommand {
+                    argv: shell("sleep 30"),
+                    ..Default::default()
+                }),
+                terminal_capabilities: [
+                    WORKSPACE_UI_CAPABILITY,
+                    "tabs.v1",
+                    CREATE_VIEW_CAPABILITY,
+                    corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut output = Vec::new();
+        tui.send(Body::CreateView(CreateView {
+            expected_view_revision: Some(tui.route.view_revision),
+            target: Some(Target::TabLabel("Keep Tab".into())),
+            launch: Some(LaunchCommand {
+                argv: shell("sleep 30"),
+                ..Default::default()
+            }),
+        }))
+        .await;
+        let Body::ViewChanged(_) = tui.next_body(&mut output).await else {
+            panic!("expected ViewChanged for second tab");
+        };
+        wait_for_tab_count(&runtime, 2, 2).await;
+    })
+    .await
+    .unwrap();
+
+    let pid = i32::try_from(first_daemon.id()).unwrap();
+    // Cleanly stop the test daemon child so stopped PTYs are NOT treated as runtime exits.
+    let signalled = unsafe { nix::libc::kill(pid, nix::libc::SIGTERM) };
+    assert_ne!(signalled, -1);
+    assert!(
+        timeout(WAIT, first_daemon.status())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+
+    let _restarted = daemon(&runtime, &state).await;
+    let snapshot = corvid_client::snapshot(&runtime).await.unwrap();
+    let tabs: Vec<String> = snapshot
+        .snapshot()
+        .entities()
+        .filter_map(|entity| match &entity.body {
+            Some(EntityBody::Workspace(workspace)) => Some(
+                workspace
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.label.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        tabs.len(),
+        2,
+        "expected layout tabs preserved after daemon shutdown: {tabs:?}"
+    );
+    assert!(tabs.iter().any(|label| label == "Keep Tab"));
+    let live_terminals = snapshot
+        .snapshot()
+        .entities()
+        .filter(|entity| matches!(entity.body, Some(EntityBody::Terminal(_))))
+        .count();
+    assert_eq!(live_terminals, 0);
+}
