@@ -67,7 +67,6 @@ pub struct TerminalView {
     history_request: Option<Task<()>>,
     copy_request: Option<Task<()>>,
     notice: Option<String>,
-    notice_id: Option<String>,
     notice_task: Option<Task<()>>,
     pending_wheel_back: usize,
     pending_wheel_copy: bool,
@@ -147,31 +146,21 @@ impl TerminalView {
                     if let Some(view) = view.upgrade() {
                         let window_active = window.is_window_active();
                         let gpui_window_id = window.window_handle().window_id();
-                        view.update(cx, |view, cx| {
+                        view.update(cx, |view, _cx| {
                             let Some(notification) = view.session.take_notification(&view.pane)
                             else {
                                 return;
                             };
                             match notification.action() {
                                 corvid_protocol::wire::TerminalNotificationAction::Show => {
-                                    let Some(text) =
-                                        crate::platform::notifications::sanitize_notice_text(
-                                            &notification.title,
-                                            &notification.body,
-                                        )
-                                    else {
-                                        return;
-                                    };
                                     let osc_id = (!notification.id.is_empty())
-                                        .then(|| notification.id.clone());
-                                    view.notice_id = osc_id.clone();
-                                    view.set_notice(text, cx);
+                                        .then_some(notification.id.as_str());
                                     if let Some((scope_id, target)) =
                                         notification_scope_and_target(view, gpui_window_id)
                                     {
                                         view.windows.send_terminal_osc_notification(
                                             &scope_id,
-                                            osc_id.as_deref(),
+                                            osc_id,
                                             &notification.title,
                                             &notification.body,
                                             target,
@@ -180,23 +169,14 @@ impl TerminalView {
                                     }
                                 }
                                 corvid_protocol::wire::TerminalNotificationAction::Close => {
-                                    if !notification.id.is_empty() {
-                                        if view.notice_id.as_deref()
-                                            == Some(notification.id.as_str())
-                                        {
-                                            view.notice = None;
-                                            view.notice_id = None;
-                                            view.notice_task = None;
-                                            cx.notify();
-                                        }
-                                        if let Some((scope_id, _)) =
+                                    if !notification.id.is_empty()
+                                        && let Some((scope_id, _)) =
                                             notification_scope_and_target(view, gpui_window_id)
-                                        {
-                                            view.windows.dismiss_terminal_osc_notification(
-                                                &scope_id,
-                                                &notification.id,
-                                            );
-                                        }
+                                    {
+                                        view.windows.dismiss_terminal_osc_notification(
+                                            &scope_id,
+                                            &notification.id,
+                                        );
                                     }
                                 }
                                 corvid_protocol::wire::TerminalNotificationAction::Unspecified => {}
@@ -288,7 +268,6 @@ impl TerminalView {
             history_request: None,
             copy_request: None,
             notice: None,
-            notice_id: None,
             notice_task: None,
             pending_wheel_back: 0,
             pending_wheel_copy: false,
@@ -323,7 +302,6 @@ impl TerminalView {
         self.clear_history();
         self.copy_request = None;
         self.notice = None;
-        self.notice_id = None;
         self.notice_task = None;
         self.last_focus_active = None;
         self.gesture = WheelGesture::default();
@@ -470,7 +448,6 @@ impl TerminalView {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.notice = None;
-                view.notice_id = None;
                 view.notice_task = None;
                 cx.notify();
             });
@@ -1078,19 +1055,6 @@ impl Render for TerminalView {
                         .child(history.title(&self.marked)),
                 )
             })
-            .when(self.history.is_none(), |this| {
-                this.when_some(self.notice.as_ref(), |this, notice| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_sm()
-                            .text_color(rgb(0xa1a1aa))
-                            .pb(ui_px(6.))
-                            .overflow_hidden()
-                            .child(notice.clone()),
-                    )
-                })
-            })
             .child(
                 div()
                     .relative()
@@ -1116,6 +1080,34 @@ impl Render for TerminalView {
                                 .whitespace_nowrap()
                                 .child(preview),
                         )
+                    })
+                    .when(self.history.is_none(), |this| {
+                        this.when_some(self.notice.as_ref(), |this, notice| {
+                            this.child(
+                                div()
+                                    .id("terminal-notice")
+                                    .occlude()
+                                    .absolute()
+                                    .right(ui_px(4.))
+                                    .bottom(ui_px(4.))
+                                    .max_w_full()
+                                    .px(ui_px(8.))
+                                    .py(ui_px(4.))
+                                    .rounded(ui_px(4.))
+                                    .bg(rgb(palette.active_surface))
+                                    .border_1()
+                                    .border_color(rgb(palette.active_border))
+                                    .shadow_md()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(notice.clone()),
+                            )
+                        })
                     }),
             )
     }

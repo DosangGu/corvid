@@ -785,17 +785,6 @@ fn sanitize(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-pub(crate) fn sanitize_notice_text(title: &str, body: &str) -> Option<String> {
-    let clean_title = sanitize(title, MAX_TITLE_CHARS);
-    let clean_body = sanitize(body, MAX_BODY_CHARS);
-    match (clean_title.is_empty(), clean_body.is_empty()) {
-        (false, false) => Some(format!("{clean_title} — {clean_body}")),
-        (false, true) => Some(clean_title),
-        (true, false) => Some(clean_body),
-        (true, true) => None,
-    }
-}
-
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn escape_pango_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1026,8 +1015,8 @@ mod tests {
             "&lt;b&gt;&amp;\"hi\"&lt;/b&gt;"
         );
         assert_eq!(
-            sanitize_notice_text("T\u{202e}itle", "Body\x1b[31m!"),
-            Some("Title — Body[31m!".into())
+            normalize_notification("T\u{202e}itle", "Body\x1b[31m!"),
+            Some(("Title".into(), "Body[31m!".into()))
         );
         let long = "a".repeat(300);
         let (title, body) = normalize_notification(&long, &long).unwrap();
