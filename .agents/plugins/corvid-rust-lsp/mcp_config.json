@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "mcpls": {
-      "command": "mcpls",
-      "args": ["--config", "${PLUGIN_ROOT}/../../../mcpls.toml"]
-    }
-  }
-}

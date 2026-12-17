@@ -22,11 +22,10 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 ## Contributors & AI Agents
 
 - [Repository Guidelines (`AGENTS.md`)](../AGENTS.md) — Always-on contributor/agent rules (coding style, testing, workflow/PR/TODO rules, architecture/security invariants), workspace map, build/lint commands, and task router
-- [Coding and Testing Guidelines](contributing/coding-and-testing.md) — Acceptance Matrix (A1–A32) and pointer to `AGENTS.md` style/testing rules
+- [Coding and Testing Guidelines](contributing/coding-and-testing.md) — Acceptance Matrix (A1–A32), pointer to `AGENTS.md` style/testing rules, and optional local Rust LSP/MCP tip
 - [Workflow, PRs, and TODOs](contributing/workflow-and-prs.md) — `feature/*` and `release/*` branch procedures, TODO-to-issue automation details, and GitHub Release titles
 - [Presentation UX](contributing/presentation-ux.md) — Desktop/TUI parity rules and shared TUI/GUI behavior contract
 - [Continuous Integration and Validation](contributing/ci-and-validation.md) — PR/release CI coverage, local UI/TTY/SSH reproduction, WSL 2 checks, and flaky CI tracking
-- [Corvid Rust LSP Plugin (`mcpls`)](../.agents/plugins/corvid-rust-lsp/README.md) — Optional local `rust-analyzer` and `mcpls` MCP setup for coding agents
 
 ## Qualification & Benchmarks
 
