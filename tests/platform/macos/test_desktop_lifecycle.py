@@ -247,6 +247,11 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     ui.keys(window, "leader", "p", "r")
     split = wait_for_route(cli, env, desktop, "split right pane input route", lambda route: route != second)
     wait_for_layout(tabs=2, panes=3)
+    split_ready = root / "split-right-ready"
+    expect_shell_output(
+        ui, desktop, window, split_ready,
+        f"printf ready > {shlex.quote(str(split_ready))}", "ready", probe=True,
+    )
 
     # Mouse click focus between left and right split panes.
     ui.click(window, width // 4, height // 2)

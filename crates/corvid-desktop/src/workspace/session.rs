@@ -97,6 +97,7 @@ impl WorkspaceView {
         self.clear_error();
         self.menu_open = false;
         self.switcher_open = false;
+        self.pending_select = None;
         if matches!(target, AttachTarget::Default)
             && ui.is_some_and(|ui| ui.can_write())
             && self.destination.as_ref() == Some(&destination)
@@ -338,6 +339,7 @@ impl WorkspaceView {
             self.synced_ui = None;
             self.terminal = None;
             self.pending_preview_tab = None;
+            self.pending_select = None;
         }
         self.on_direct_disconnected(&direct);
         cx.notify();
@@ -362,6 +364,7 @@ impl WorkspaceView {
         self.selected = None;
         self.synced_ui = None;
         self.pending_preview_tab = None;
+        self.pending_select = None;
         self.tab_bar = tab_bar::TabBar::default();
         self.zoom_pane = false;
         if self.destination.as_ref() != Some(&live.destination) {
@@ -498,6 +501,7 @@ impl WorkspaceView {
         self.selected = None;
         self.synced_ui = None;
         self.pending_preview_tab = None;
+        self.pending_select = None;
         self.tab_bar = tab_bar::TabBar::default();
         if self.destination.as_ref() != Some(&destination) {
             self.preferred_tabs.clear();
@@ -632,6 +636,7 @@ impl WorkspaceView {
         let Some(ui) = self.session.as_ref().map(Session::ui) else {
             self.synced_ui = None;
             self.pending_preview_tab = None;
+            self.pending_select = None;
             return;
         };
         self.clear_stale_pending_preview(Some(&ui), ui.changing);
@@ -681,6 +686,7 @@ impl WorkspaceView {
         self.sync_creation(&ui, window, cx);
         if !ui.connected || ui.closed_view {
             self.pending_rename_tab = None;
+            self.pending_select = None;
         }
         if ui.closed_view || (ui.direct_mode && !ui.connected && !ui.changing) {
             if let Some(session) = &self.session {
@@ -690,6 +696,7 @@ impl WorkspaceView {
             self.selected = None;
             self.synced_ui = None;
             self.terminal = None;
+            self.pending_select = None;
             self.prune_direct_sessions(window, cx);
         }
         if ui.inventory_ready
@@ -760,8 +767,18 @@ impl WorkspaceView {
             self.pending_rename_tab = None;
             self.open_naming(window, cx);
         }
+        let pending_select = if ui.connected && !ui.changing {
+            self.pending_select
+                .take()
+                .filter(|(target, _)| should_flush_pending_select(target, &ui))
+        } else {
+            None
+        };
         self.synced_ui = Some(ui);
         cx.notify();
+        if let Some((target, open)) = pending_select {
+            self.select(target, open, window, cx);
+        }
     }
 
     pub(super) fn sync_selected_terminal(
@@ -812,18 +829,10 @@ impl WorkspaceView {
                 view
             }));
         }
-        if !self.switcher_open
-            && !self.menu_open
-            && self.navigation.is_none()
-            && self.creation.is_none()
-        {
+        if self.should_focus_terminal() {
             self.focus_terminal(window, cx);
             cx.defer_in(window, |view, window, cx| {
-                if !view.switcher_open
-                    && !view.menu_open
-                    && view.navigation.is_none()
-                    && view.creation.is_none()
-                {
+                if view.should_focus_terminal() {
                     view.focus_terminal(window, cx);
                 }
             });
