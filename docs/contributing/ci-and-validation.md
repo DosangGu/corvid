@@ -37,6 +37,11 @@ stack's trunk for every entry. To run CI only as each PR reaches `main`,
 keep each PR based on the preceding branch and retarget it after that PR merges.
 See [GitHub's stack CI documentation](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests).
 
+`DosangGu/corvid` configures GitHub Actions' fork PR approval policy to
+`all_external_contributors`, so external contributor PR workflows wait for
+maintainer approval after Stage 1 source and security review. See
+[External Contributor PR Review and Prompt-Injection Defense](workflow-and-prs.md#external-contributor-pr-review-and-prompt-injection-defense).
+
 ### Hosted macOS runner cancellations
 
 If GitHub cancels a `macos-latest` job before assigning a runner, check the
