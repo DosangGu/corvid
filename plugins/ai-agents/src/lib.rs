@@ -112,6 +112,8 @@ pub fn run_with_client(
                             label: spec.display_name,
                             argv: spec.argv,
                             target: PaneLaunchTarget::NewTab,
+                            host_id: None,
+                            workspace_id: None,
                         })?;
                     }
                 }

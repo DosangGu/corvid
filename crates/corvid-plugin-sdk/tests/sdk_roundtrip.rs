@@ -730,3 +730,226 @@ fn sdk_notifications_roundtrip_enforces_permissions_and_delivers_events() {
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
+    use corvid_extension_host::server::ExtensionHostMediator;
+    use corvid_plugin_sdk::{
+        PaneLaunchRequest, PaneLaunchTarget, RestoreSessionMode, RestoreSessionRequest,
+    };
+    use corvid_protocol::ProtocolFault;
+    use corvid_protocol::wire::{
+        ScmPrQueryRequest as WireScmPrQueryRequest, ScmPrQueryResponse, ServiceResponse,
+        WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+        WorkspaceListDirRequest as WireWorkspaceListDirRequest, WorkspaceListDirResponse,
+        WorkspaceReadFileRequest as WireWorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    };
+
+    struct RemoteHostMediator {
+        remote_host: Uuid,
+        remote_ws: Uuid,
+    }
+    impl ExtensionHostMediator for RemoteHostMediator {
+        fn workspace_host(&self, workspace_id: &str) -> Option<Uuid> {
+            (Uuid::parse_str(workspace_id).ok() == Some(self.remote_ws)).then_some(self.remote_host)
+        }
+
+        fn call_remote_service(
+            &self,
+            caller_plugin_id: &str,
+            host_id: Uuid,
+            service_id: &str,
+            method: &str,
+            payload_json: Vec<u8>,
+        ) -> Result<ServiceResponse, ProtocolFault> {
+            let reply = serde_json::json!({
+                "caller": caller_plugin_id,
+                "host_id": host_id.to_string(),
+                "service_id": service_id,
+                "method": method,
+                "bytes": payload_json.len(),
+            });
+            Ok(ServiceResponse {
+                call_id: "sdk-remote".into(),
+                ok: true,
+                payload_json: serde_json::to_vec(&reply).unwrap(),
+                error_code: None,
+                error_message: None,
+            })
+        }
+
+        fn workspace_read_file(
+            &self,
+            req: WireWorkspaceReadFileRequest,
+        ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+            Ok(WorkspaceReadFileResponse {
+                content: req.host_id.unwrap_or_default().into_bytes(),
+                truncated: false,
+                total_bytes: 0,
+                is_binary: false,
+            })
+        }
+
+        fn workspace_list_dir(
+            &self,
+            req: WireWorkspaceListDirRequest,
+        ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+            Ok(WorkspaceListDirResponse {
+                entries: vec![corvid_protocol::wire::WorkspaceDirEntry {
+                    name: req.host_id.unwrap_or_default(),
+                    is_dir: false,
+                    size_bytes: 1,
+                }],
+                truncated: false,
+            })
+        }
+
+        fn workspace_git_query(
+            &self,
+            req: WireWorkspaceGitQueryRequest,
+        ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            Ok(WorkspaceGitQueryResponse {
+                stdout: req.host_id.unwrap_or_default().into_bytes(),
+                truncated: false,
+                exit_code: 0,
+            })
+        }
+
+        fn scm_pr_query(
+            &self,
+            req: WireScmPrQueryRequest,
+        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
+            Ok(ScmPrQueryResponse {
+                stdout: req.host_id.unwrap_or_default().into_bytes(),
+                stderr: Vec::new(),
+                exit_code: 0,
+                truncated: false,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("targeted");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.targeted",
+            "name": "Targeted",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "scope": ["local"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "targeted" },
+            "requires": ["corvid.remote.v1"],
+            "permissions": [
+                "service.consume",
+                "action.launch_pane",
+                "action.restore_session",
+                "read.workspace_files",
+                "read.workspace_git",
+                "scm.pr.read"
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let local_host = Uuid::new_v4();
+    let remote_host = Uuid::new_v4();
+    let remote_ws = Uuid::new_v4();
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let runtime = dir.path().join("ext");
+    let (server, handle, server_events) =
+        ExtensionServer::new(&runtime, registry, local_host, Uuid::new_v4()).unwrap();
+    handle.set_mediator(Arc::new(RemoteHostMediator {
+        remote_host,
+        remote_ws,
+    }));
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop_rx, Some(ready_tx)))
+    });
+    ready_rx.recv_blocking().unwrap();
+
+    let (client, _) = HostClient::connect(
+        &runtime,
+        "community.targeted",
+        "0.1.0",
+        &[
+            PluginPermission::ServiceConsume,
+            PluginPermission::ActionLaunchPane,
+            PluginPermission::ActionRestoreSession,
+            PluginPermission::ReadWorkspaceFiles,
+            PluginPermission::ReadWorkspaceGit,
+            PluginPermission::ScmPrRead,
+        ],
+    )
+    .unwrap();
+
+    let listed = client
+        .workspace_list_dir_on_host(remote_host, remote_ws, "")
+        .unwrap();
+    assert_eq!(listed.entries[0].name, remote_host.to_string());
+
+    let svc_res: serde_json::Value = client
+        .call_service_json_on_host(
+            remote_host,
+            "corvid.remote.v1",
+            "status",
+            &serde_json::json!({"ok": true}),
+        )
+        .unwrap();
+    assert_eq!(svc_res["host_id"], remote_host.to_string());
+    assert_eq!(svc_res["caller"], "community.targeted");
+
+    client
+        .launch_pane(PaneLaunchRequest {
+            label: "Claude".into(),
+            argv: vec!["claude".into()],
+            target: PaneLaunchTarget::NewTab,
+            host_id: Some(remote_host),
+            workspace_id: Some(remote_ws),
+        })
+        .unwrap();
+    client
+        .request_session_restore(RestoreSessionRequest {
+            workspace_id: remote_ws.to_string(),
+            pane_id: None,
+            mode: RestoreSessionMode::Resume,
+            host_id: Some(remote_host),
+        })
+        .unwrap();
+
+    let mut saw_launch = false;
+    let mut saw_restore = false;
+    while let Ok(ev) = server_events.try_recv() {
+        match ev {
+            ExtensionHostEvent::PaneLaunchRequested(req)
+                if req.host_id.as_deref() == Some(&remote_host.to_string())
+                    && req.workspace_id.as_deref() == Some(&remote_ws.to_string()) =>
+            {
+                saw_launch = true;
+            }
+            ExtensionHostEvent::SessionRestoreRequested(req)
+                if req.host_id.as_deref() == Some(&remote_host.to_string())
+                    && req.workspace_id == remote_ws.to_string() =>
+            {
+                saw_restore = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_launch);
+    assert!(saw_restore);
+
+    drop(client);
+    drop(stop_tx);
+    server_thread.join().unwrap().unwrap();
+}

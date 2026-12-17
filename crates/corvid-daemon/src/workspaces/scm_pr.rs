@@ -184,6 +184,7 @@ mod tests {
             args: Vec::new(),
             body_text: None,
             confirmed: false,
+            host_id: None,
         })
         .unwrap();
         assert_eq!(list[0], "pr");
@@ -198,6 +199,7 @@ mod tests {
                 args: vec!["--repo=evil/repo".into()],
                 body_text: None,
                 confirmed: false,
+                host_id: None,
             })
             .is_err()
         );
@@ -211,6 +213,7 @@ mod tests {
                 args: Vec::new(),
                 body_text: Some("LGTM".into()),
                 confirmed: false,
+                host_id: None,
             })
             .is_err()
         );
@@ -223,6 +226,7 @@ mod tests {
             args: Vec::new(),
             body_text: Some("LGTM".into()),
             confirmed: true,
+            host_id: None,
         })
         .unwrap();
         assert_eq!(write, vec!["pr", "comment", "42", "--body-file", "-"]);

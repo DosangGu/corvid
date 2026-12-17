@@ -2,11 +2,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use compio::runtime::spawn;
 use corvid_hub::{HubActionHandler, HubHandle};
 
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{ServiceProviderChanged, ServiceResponse};
-use corvid_protocol::{MAX_SERVICE_PAYLOAD_BYTES, ProtocolFault};
+use corvid_protocol::wire::{ServiceCallRequest, ServiceProviderChanged, ServiceResponse};
+use corvid_protocol::{
+    COMMAND_TIMEOUT, MAX_SERVICE_PAYLOAD_BYTES, ProtocolFault, valid_service_id,
+    valid_service_method,
+};
 use uuid::Uuid;
 
 use super::ExtensionHostEvent;
@@ -15,8 +19,9 @@ use crate::host::{CommandEntryState, ExtensionRegistry};
 use crate::permissions::PluginPermission;
 
 use super::{
-    ExtensionHostMediator, ExtensionServerHandle, MAX_PENDING_ACTIONS_PER_PLUGIN, OutboundCommand,
-    OutboundPair, PeerEntry, ReplyCommand, ReplyPair, ServerInner,
+    ExtensionHostMediator, ExtensionServerHandle, MAX_PENDING_ACTIONS_PER_PLUGIN,
+    MAX_PENDING_SERVICE_CALLS_PER_PEER, OutboundCommand, OutboundPair, PeerEntry,
+    PendingServiceCall, ReplyCommand, ReplyPair, ServerInner, ServiceCallOrigin,
 };
 
 impl ExtensionServerHandle {
@@ -106,9 +111,12 @@ impl ExtensionServerHandle {
                         .iter()
                         .find(|p| p.manifest.id == **plugin_id)
                         .map(|p| &p.manifest);
+                    let grant_changed =
+                        inner.registry.grant_scope(plugin_id) != registry.grant_scope(plugin_id);
                     match (old_manifest, new_manifest) {
                         (Some(old_m), Some(new_m)) => {
-                            old_m.permissions != new_m.permissions
+                            grant_changed
+                                || old_m.permissions != new_m.permissions
                                 || old_m.provides != new_m.provides
                                 || old_m.requires != new_m.requires
                                 || old_m.sandbox != new_m.sandbox
@@ -268,6 +276,107 @@ impl ExtensionServerHandle {
         notified
     }
 
+    /// Invokes a registered service provider on behalf of the host (or a relayed control client).
+    pub async fn call_service_from_host(
+        &self,
+        caller_plugin_id: &str,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> std::result::Result<ServiceResponse, ProtocolFault> {
+        if !valid_service_id(service_id)
+            || !valid_service_method(method)
+            || payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid service call arguments",
+            ));
+        }
+
+        let call_id = Uuid::new_v4().to_string();
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        let (provider_tx, req) = {
+            let mut inner = self.inner.lock().unwrap();
+            let in_flight = inner
+                .pending_service_calls
+                .values()
+                .filter(|c| matches!(c.origin, ServiceCallOrigin::Host { .. }))
+                .count();
+            if in_flight >= MAX_PENDING_SERVICE_CALLS_PER_PEER {
+                return Err(ProtocolFault::new(
+                    "ResourceExhausted",
+                    "too many concurrent host service calls in flight",
+                ));
+            }
+            let Some((provider_id, provider_gen)) =
+                inner.service_providers.get(service_id).cloned()
+            else {
+                return Err(ProtocolFault::new(
+                    "ServiceUnavailable",
+                    &format!("service '{service_id}' has no active provider"),
+                ));
+            };
+            let Some(provider_tx) = inner
+                .peers
+                .get(&provider_id)
+                .filter(|p| p.generation == provider_gen && !p.tx.is_closed())
+                .map(|p| p.tx.clone())
+            else {
+                return Err(ProtocolFault::new(
+                    "ServiceUnavailable",
+                    &format!("provider for '{service_id}' is not connected"),
+                ));
+            };
+            inner.pending_service_calls.insert(
+                call_id.clone(),
+                PendingServiceCall {
+                    origin: ServiceCallOrigin::Host { reply_tx },
+                    provider_plugin_id: provider_id,
+                    provider_generation: provider_gen,
+                },
+            );
+            let req = ServiceCallRequest {
+                call_id: call_id.clone(),
+                caller_plugin_id: caller_plugin_id.to_owned(),
+                service_id: service_id.to_owned(),
+                method: method.to_owned(),
+                payload_json,
+            };
+            (provider_tx, req)
+        };
+
+        if provider_tx
+            .try_send(OutboundCommand::ServiceCall(req))
+            .is_err()
+        {
+            self.inner
+                .lock()
+                .unwrap()
+                .pending_service_calls
+                .remove(&call_id);
+            return Err(ProtocolFault::new(
+                "ResourceExhausted",
+                "service provider outbound queue is full",
+            ));
+        }
+
+        let timeout_handle = self.clone();
+        let timeout_call_id = call_id.clone();
+        spawn(async move {
+            compio::time::sleep(COMMAND_TIMEOUT).await;
+            timeout_handle.expire_service_call(&timeout_call_id);
+        })
+        .detach();
+
+        reply_rx.recv().await.unwrap_or_else(|_| {
+            Err(ProtocolFault::new(
+                "ServiceUnavailable",
+                "service call channel closed",
+            ))
+        })
+    }
+
     pub(super) fn complete_service_call(
         &self,
         provider_plugin_id: &str,
@@ -282,7 +391,14 @@ impl ExtensionServerHandle {
                 "service response payload exceeds {MAX_SERVICE_PAYLOAD_BYTES} bytes"
             ));
         }
-        let outbound = {
+        enum CompletedDelivery {
+            Plugin(async_channel::Sender<ReplyCommand>, ReplyCommand),
+            Host(
+                async_channel::Sender<std::result::Result<ServiceResponse, ProtocolFault>>,
+                ServiceResponse,
+            ),
+        }
+        let delivery = {
             let mut inner = self.inner.lock().unwrap();
             let Some(existing) = inner.pending_service_calls.get(&resp.call_id) else {
                 return;
@@ -296,53 +412,89 @@ impl ExtensionServerHandle {
                 .pending_service_calls
                 .remove(&resp.call_id)
                 .expect("checked above");
-            inner
-                .peers
-                .get(&call.caller_plugin_id)
-                .filter(|peer| {
-                    peer.generation == call.caller_generation && !peer.reply_tx.is_closed()
-                })
-                .map(|peer| {
-                    (
-                        peer.reply_tx.clone(),
-                        ReplyCommand {
-                            request_id: call.caller_request_id,
-                            body: Box::new(Body::ServiceResponse(resp)),
-                        },
-                    )
-                })
+            match call.origin {
+                ServiceCallOrigin::Plugin {
+                    caller_plugin_id,
+                    caller_generation,
+                    caller_request_id,
+                } => inner
+                    .peers
+                    .get(&caller_plugin_id)
+                    .filter(|peer| {
+                        peer.generation == caller_generation && !peer.reply_tx.is_closed()
+                    })
+                    .map(|peer| {
+                        CompletedDelivery::Plugin(
+                            peer.reply_tx.clone(),
+                            ReplyCommand {
+                                request_id: caller_request_id,
+                                body: Box::new(Body::ServiceResponse(resp)),
+                            },
+                        )
+                    }),
+                ServiceCallOrigin::Host { reply_tx } => {
+                    Some(CompletedDelivery::Host(reply_tx, resp))
+                }
+            }
         };
-        if let Some((tx, cmd)) = outbound {
-            let _ = tx.try_send(cmd);
+        match delivery {
+            Some(CompletedDelivery::Plugin(tx, cmd)) => {
+                let _ = tx.try_send(cmd);
+            }
+            Some(CompletedDelivery::Host(tx, resp)) => {
+                let _ = tx.try_send(Ok(resp));
+            }
+            None => {}
         }
     }
 
     pub(super) fn expire_service_call(&self, call_id: &str) {
-        let outbound = {
+        enum ExpiredDelivery {
+            Plugin(async_channel::Sender<ReplyCommand>, ReplyCommand),
+            Host(
+                async_channel::Sender<std::result::Result<ServiceResponse, ProtocolFault>>,
+                ProtocolFault,
+            ),
+        }
+        let delivery = {
             let mut inner = self.inner.lock().unwrap();
             let Some(call) = inner.pending_service_calls.remove(call_id) else {
                 return;
             };
-            inner
-                .peers
-                .get(&call.caller_plugin_id)
-                .filter(|peer| {
-                    peer.generation == call.caller_generation && !peer.reply_tx.is_closed()
-                })
-                .map(|peer| {
-                    (
-                        peer.reply_tx.clone(),
-                        ReplyCommand {
-                            request_id: call.caller_request_id,
-                            body: Box::new(Body::Error(
-                                ProtocolFault::new("Timeout", "service call timed out").into_wire(),
-                            )),
-                        },
-                    )
-                })
+            let fault = ProtocolFault::new("Timeout", "service call timed out");
+            match call.origin {
+                ServiceCallOrigin::Plugin {
+                    caller_plugin_id,
+                    caller_generation,
+                    caller_request_id,
+                } => inner
+                    .peers
+                    .get(&caller_plugin_id)
+                    .filter(|peer| {
+                        peer.generation == caller_generation && !peer.reply_tx.is_closed()
+                    })
+                    .map(|peer| {
+                        ExpiredDelivery::Plugin(
+                            peer.reply_tx.clone(),
+                            ReplyCommand {
+                                request_id: caller_request_id,
+                                body: Box::new(Body::Error(fault.into_wire())),
+                            },
+                        )
+                    }),
+                ServiceCallOrigin::Host { reply_tx } => {
+                    Some(ExpiredDelivery::Host(reply_tx, fault))
+                }
+            }
         };
-        if let Some((tx, cmd)) = outbound {
-            let _ = tx.try_send(cmd);
+        match delivery {
+            Some(ExpiredDelivery::Plugin(tx, cmd)) => {
+                let _ = tx.try_send(cmd);
+            }
+            Some(ExpiredDelivery::Host(tx, fault)) => {
+                let _ = tx.try_send(Err(fault));
+            }
+            None => {}
         }
     }
 }
@@ -393,26 +545,43 @@ pub(super) fn cleanup_peer_services(
         .map(|(call_id, _)| call_id.clone())
         .collect();
     for call_id in failed_call_ids {
-        if let Some(call) = inner.pending_service_calls.remove(&call_id)
-            && let Some(peer) = inner.peers.get(&call.caller_plugin_id)
-            && peer.generation == call.caller_generation
-            && !peer.reply_tx.is_closed()
-        {
-            replies.push((
-                peer.reply_tx.clone(),
-                ReplyCommand {
-                    request_id: call.caller_request_id,
-                    body: Box::new(Body::Error(
-                        ProtocolFault::new("ServiceUnavailable", "service provider disconnected")
-                            .into_wire(),
-                    )),
-                },
-            ));
+        if let Some(call) = inner.pending_service_calls.remove(&call_id) {
+            let fault = ProtocolFault::new("ServiceUnavailable", "service provider disconnected");
+            match call.origin {
+                ServiceCallOrigin::Plugin {
+                    caller_plugin_id,
+                    caller_generation,
+                    caller_request_id,
+                } => {
+                    if let Some(peer) = inner.peers.get(&caller_plugin_id)
+                        && peer.generation == caller_generation
+                        && !peer.reply_tx.is_closed()
+                    {
+                        replies.push((
+                            peer.reply_tx.clone(),
+                            ReplyCommand {
+                                request_id: caller_request_id,
+                                body: Box::new(Body::Error(fault.into_wire())),
+                            },
+                        ));
+                    }
+                }
+                ServiceCallOrigin::Host { reply_tx } => {
+                    let _ = reply_tx.try_send(Err(fault));
+                }
+            }
         }
     }
 
     inner.pending_service_calls.retain(|_, call| {
-        !(call.caller_plugin_id == plugin_id && call.caller_generation == generation)
+        !matches!(
+            &call.origin,
+            ServiceCallOrigin::Plugin {
+                caller_plugin_id,
+                caller_generation,
+                ..
+            } if caller_plugin_id == plugin_id && *caller_generation == generation
+        )
     });
 
     for subs in inner.service_subscriptions.values_mut() {

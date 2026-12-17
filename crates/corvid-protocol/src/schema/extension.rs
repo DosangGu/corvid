@@ -193,6 +193,10 @@ pub fn valid_register_plugin_commands(req: &RegisterPluginCommands) -> bool {
     })
 }
 
+fn valid_optional_uuid(raw: Option<&str>) -> bool {
+    raw.is_none_or(|value| uuid::Uuid::parse_str(value).is_ok())
+}
+
 pub fn valid_launch_plugin_pane(req: &LaunchPluginPane) -> bool {
     valid_plugin_id(&req.plugin_id)
         && !req.label.is_empty()
@@ -200,6 +204,8 @@ pub fn valid_launch_plugin_pane(req: &LaunchPluginPane) -> bool {
         && !req.label.chars().any(char::is_control)
         && valid_launcher_argv(&req.argv)
         && PluginLaunchTarget::try_from(req.target).is_ok()
+        && valid_optional_uuid(req.host_id.as_deref())
+        && valid_optional_uuid(req.workspace_id.as_deref())
 }
 
 #[cfg(test)]
@@ -269,8 +275,23 @@ mod tests {
             label: "Claude Code".into(),
             argv: vec!["claude".into()],
             target: PluginLaunchTarget::NewTab as i32,
+            host_id: None,
+            workspace_id: None,
         };
         assert!(valid_launch_plugin_pane(&valid_launch));
+
+        let mut targeted_launch = valid_launch.clone();
+        targeted_launch.host_id = Some("00000000-0000-4000-8000-000000000001".into());
+        targeted_launch.workspace_id = Some("00000000-0000-4000-8000-000000000002".into());
+        assert!(valid_launch_plugin_pane(&targeted_launch));
+
+        let mut bad_host_launch = valid_launch.clone();
+        bad_host_launch.host_id = Some("not-a-uuid".into());
+        assert!(!valid_launch_plugin_pane(&bad_host_launch));
+
+        let mut bad_ws_launch = valid_launch.clone();
+        bad_ws_launch.workspace_id = Some("not-a-uuid".into());
+        assert!(!valid_launch_plugin_pane(&bad_ws_launch));
 
         let mut shell_launch = valid_launch.clone();
         shell_launch.argv = vec!["bash".into(), "-c".into(), "id".into()];

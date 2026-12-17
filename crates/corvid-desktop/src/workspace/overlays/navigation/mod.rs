@@ -275,6 +275,27 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn matches_plugin_target(
+        &self,
+        host_id: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> bool {
+        let Some(ui) = self.session.as_ref().map(|session| session.ui()) else {
+            return false;
+        };
+        if let Some(expected_host) = host_id
+            && ui.host_id.as_deref() != Some(expected_host)
+        {
+            return false;
+        }
+        if let Some(expected_workspace) = workspace_id
+            && ui.selected.as_ref().map(|sel| sel.workspace_id.as_str()) != Some(expected_workspace)
+        {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn launch_plugin_pane(
         &mut self,
         request: PluginPaneLaunchState,

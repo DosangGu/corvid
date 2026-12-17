@@ -1,19 +1,84 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use uuid::Uuid;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "state.json";
+
+/// Optional per-plugin target restrictions persisted in `state.json`.
+///
+/// Empty sets mean unrestricted within the plugin's granted permissions so
+/// pre-existing `state.json` files keep their behavior unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginGrantScope {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_hosts: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_workspaces: BTreeSet<String>,
+}
+
+impl PluginGrantScope {
+    pub fn is_unrestricted(&self) -> bool {
+        self.allowed_hosts.is_empty() && self.allowed_workspaces.is_empty()
+    }
+
+    pub fn allows_host(&self, host_id: Uuid) -> bool {
+        self.allowed_hosts.is_empty() || contains_uuid(&self.allowed_hosts, host_id)
+    }
+
+    pub fn allows_workspace(&self, workspace_id: Uuid) -> bool {
+        self.allowed_workspaces.is_empty() || contains_uuid(&self.allowed_workspaces, workspace_id)
+    }
+
+    /// Returns `None` when unrestricted, or `Some(set)` when restricted to specific host UUIDs.
+    pub fn allowed_host_uuids(&self) -> Option<BTreeSet<Uuid>> {
+        if self.allowed_hosts.is_empty() {
+            return None;
+        }
+        Some(
+            self.allowed_hosts
+                .iter()
+                .filter_map(|raw| Uuid::parse_str(raw).ok())
+                .collect(),
+        )
+    }
+
+    fn normalized(self) -> Self {
+        Self {
+            allowed_hosts: normalize_uuid_set(self.allowed_hosts),
+            allowed_workspaces: normalize_uuid_set(self.allowed_workspaces),
+        }
+    }
+}
+
+fn contains_uuid(set: &BTreeSet<String>, id: Uuid) -> bool {
+    let canonical = id.to_string();
+    set.contains(&canonical) || set.iter().any(|raw| Uuid::parse_str(raw).ok() == Some(id))
+}
+
+fn normalize_uuid_set(raw_set: BTreeSet<String>) -> BTreeSet<String> {
+    raw_set
+        .into_iter()
+        .map(|raw| {
+            Uuid::parse_str(raw.trim())
+                .map(|id| id.to_string())
+                .unwrap_or(raw)
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginStoreState {
     pub schema_version: u32,
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grants: BTreeMap<String, PluginGrantScope>,
 }
 
 impl Default for PluginStoreState {
@@ -21,6 +86,7 @@ impl Default for PluginStoreState {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             disabled: BTreeSet::new(),
+            grants: BTreeMap::new(),
         }
     }
 }
@@ -77,6 +143,19 @@ impl PluginStoreState {
             self.disabled.insert(plugin_id.to_owned())
         }
     }
+
+    pub fn grant_scope(&self, plugin_id: &str) -> PluginGrantScope {
+        self.grants.get(plugin_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_grant_scope(&mut self, plugin_id: &str, scope: PluginGrantScope) {
+        let normalized = scope.normalized();
+        if normalized.is_unrestricted() {
+            self.grants.remove(plugin_id);
+        } else {
+            self.grants.insert(plugin_id.to_owned(), normalized);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -101,5 +180,31 @@ mod tests {
         updated.save(dir.path()).unwrap();
         let final_state = PluginStoreState::load(dir.path()).unwrap();
         assert!(final_state.is_enabled("community.example"));
+    }
+
+    #[test]
+    fn grant_scope_persists_and_clears_when_unrestricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PluginStoreState::default();
+        let host_id = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        let mut scope = PluginGrantScope::default();
+        scope
+            .allowed_hosts
+            .insert(host_id.to_string().to_uppercase());
+        scope.allowed_workspaces.insert(ws_id.to_string());
+        state.set_grant_scope("community.example", scope);
+        state.save(dir.path()).unwrap();
+
+        let reloaded = PluginStoreState::load(dir.path()).unwrap();
+        let loaded_scope = reloaded.grant_scope("community.example");
+        assert!(loaded_scope.allows_host(host_id));
+        assert!(!loaded_scope.allows_host(Uuid::new_v4()));
+        assert!(loaded_scope.allows_workspace(ws_id));
+        assert!(!loaded_scope.allows_workspace(Uuid::new_v4()));
+
+        let mut cleared = reloaded;
+        cleared.set_grant_scope("community.example", PluginGrantScope::default());
+        assert!(!cleared.grants.contains_key("community.example"));
     }
 }

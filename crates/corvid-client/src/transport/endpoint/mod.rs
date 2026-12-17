@@ -297,40 +297,78 @@ impl ControlEndpoint {
         }
     }
 
-    async fn request_workspace_mediation(&self, body: Body) -> Result<Body> {
-        let mut conn = self
-            .connect(corvid_protocol::WORKSPACE_MEDIATION_CAPABILITY, None)
-            .await?;
+    async fn request_control_exchange(
+        &self,
+        capability: &str,
+        unsupported_message: &str,
+        timeout_duration: Duration,
+        controller: Option<String>,
+        body: Body,
+    ) -> Result<Body> {
+        let mut conn = self.connect(capability, controller).await?;
         ensure!(
             conn.wire
                 .session
                 .capabilities
                 .iter()
-                .any(|cap| cap == corvid_protocol::WORKSPACE_MEDIATION_CAPABILITY),
-            ProtocolFault::new(
-                "UnsupportedCapability",
-                "target host daemon does not support workspace mediation"
-            )
+                .any(|cap| cap == capability),
+            ProtocolFault::new("UnsupportedCapability", unsupported_message)
         );
         let req_id = Uuid::new_v4().to_string();
         let env = conn.wire.session.envelope(Some(req_id.clone()), body);
         timeout(COMMAND_TIMEOUT, conn.wire.writer.envelope(&env)).await??;
-        const WORKSPACE_MEDIATION_TIMEOUT: Duration = Duration::from_secs(20);
-        let reply = timeout(
-            WORKSPACE_MEDIATION_TIMEOUT,
-            conn.wire.reader.next_envelope(),
-        )
-        .await??
-        .ok_or_else(|| ProtocolFault::new("Offline", "daemon closed control connection"))?;
+        let reply = timeout(timeout_duration, conn.wire.reader.next_envelope())
+            .await??
+            .ok_or_else(|| ProtocolFault::new("Offline", "daemon closed control connection"))?;
         conn.wire.session.validate_scope(&reply)?;
         ensure!(
             reply.request_id.as_deref() == Some(req_id.as_str()),
-            "workspace mediation response ID mismatch"
+            "control exchange response ID mismatch"
         );
         match reply.body {
             Some(Body::Error(err)) => Err(ProtocolFault::from_wire(&err).into()),
             Some(other) => Ok(other),
-            None => bail!("empty workspace mediation response"),
+            None => bail!("empty control exchange response"),
+        }
+    }
+
+    async fn request_workspace_mediation(&self, body: Body) -> Result<Body> {
+        const WORKSPACE_MEDIATION_TIMEOUT: Duration = Duration::from_secs(20);
+        self.request_control_exchange(
+            corvid_protocol::WORKSPACE_MEDIATION_CAPABILITY,
+            "target host daemon does not support workspace mediation",
+            WORKSPACE_MEDIATION_TIMEOUT,
+            None,
+            body,
+        )
+        .await
+    }
+
+    pub async fn call_remote_service(
+        &self,
+        caller_plugin_id: Option<&str>,
+        host_id: Option<Uuid>,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> Result<corvid_protocol::wire::ServiceResponse> {
+        match self
+            .request_control_exchange(
+                corvid_protocol::REMOTE_SERVICE_BUS_CAPABILITY,
+                "target host daemon does not support remote service bus",
+                COMMAND_TIMEOUT,
+                caller_plugin_id.map(str::to_owned),
+                Body::CallService(corvid_protocol::wire::CallService {
+                    service_id: service_id.to_owned(),
+                    method: method.to_owned(),
+                    payload_json,
+                    host_id: host_id.map(|id| id.to_string()),
+                }),
+            )
+            .await?
+        {
+            Body::ServiceResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to CallService"),
         }
     }
 

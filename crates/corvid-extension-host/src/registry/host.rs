@@ -1,7 +1,9 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use corvid_protocol::ProtocolFault;
+use uuid::Uuid;
 
 use std::ffi::OsStr;
 
@@ -10,8 +12,8 @@ use crate::discovery::{
     resolve_entrypoint,
 };
 use crate::manifest::{PluginScope, PluginTrust};
-use crate::permissions::PluginPermission;
-use crate::state::PluginStoreState;
+use crate::permissions::{PermissionTargetScope, PluginPermission};
+use crate::state::{PluginGrantScope, PluginStoreState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionOrigin {
@@ -50,6 +52,7 @@ pub struct DependencyPlan {
 pub struct ExtensionRegistry {
     plugins: Vec<DiscoveredPlugin>,
     disabled: BTreeSet<String>,
+    grants: BTreeMap<String, PluginGrantScope>,
     settings_entries: Vec<SettingsEntryState>,
     command_entries: Vec<CommandEntryState>,
 }
@@ -59,12 +62,11 @@ impl ExtensionRegistry {
         let (bundled, user) = default_plugin_dirs(current_exe);
         let mut plugins = discover_in_dirs(&bundled, &user);
         hydrate_bundled_executables(&mut plugins, current_exe);
-        let disabled = primary_user_plugins_dir()
+        let state = primary_user_plugins_dir()
             .ok()
             .and_then(|dir| PluginStoreState::load(&dir).ok())
-            .map(|state| state.disabled)
             .unwrap_or_default();
-        Self::from_discovered_with_disabled(plugins, disabled)
+        Self::from_discovered_with_state(plugins, state)
     }
 
     pub fn discover_for_scope(current_exe: Option<&Path>, scope: PluginScope) -> Self {
@@ -75,12 +77,11 @@ impl ExtensionRegistry {
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
         hydrate_bundled_executables(&mut plugins, current_exe);
-        let disabled = state_dir
+        let state = state_dir
             .as_deref()
             .and_then(|dir| PluginStoreState::load(dir).ok())
-            .map(|state| state.disabled)
             .unwrap_or_default();
-        Self::from_discovered_with_disabled(plugins, disabled)
+        Self::from_discovered_with_state(plugins, state)
     }
 
     pub fn discover_in_dirs_for_scope(
@@ -93,21 +94,35 @@ impl ExtensionRegistry {
             .into_iter()
             .filter(|plugin| plugin.manifest.supports_scope(scope))
             .collect();
-        let disabled = state_dir
+        let state = state_dir
             .and_then(|dir| PluginStoreState::load(dir).ok())
-            .map(|state| state.disabled)
             .unwrap_or_default();
-        Self::from_discovered_with_disabled(plugins, disabled)
+        Self::from_discovered_with_state(plugins, state)
     }
 
     pub fn from_discovered(plugins: Vec<DiscoveredPlugin>) -> Self {
-        Self::from_discovered_with_disabled(plugins, BTreeSet::new())
+        Self::from_discovered_with_state(plugins, PluginStoreState::default())
     }
 
     pub fn from_discovered_with_disabled(
         plugins: Vec<DiscoveredPlugin>,
         disabled: BTreeSet<String>,
     ) -> Self {
+        Self::from_discovered_with_state(
+            plugins,
+            PluginStoreState {
+                disabled,
+                ..PluginStoreState::default()
+            },
+        )
+    }
+
+    pub fn from_discovered_with_state(
+        plugins: Vec<DiscoveredPlugin>,
+        state: PluginStoreState,
+    ) -> Self {
+        let disabled = state.disabled;
+        let grants = state.grants;
         let mut settings_entries = Vec::new();
         let mut command_entries = Vec::new();
 
@@ -144,6 +159,7 @@ impl ExtensionRegistry {
         Self {
             plugins,
             disabled,
+            grants,
             settings_entries,
             command_entries,
         }
@@ -168,6 +184,93 @@ impl ExtensionRegistry {
                 .iter()
                 .find(|plugin| plugin.manifest.id == plugin_id)
                 .is_some_and(|plugin| plugin.manifest.permissions.contains(&permission))
+    }
+
+    pub fn grant_scope(&self, plugin_id: &str) -> Option<&PluginGrantScope> {
+        self.grants.get(plugin_id)
+    }
+
+    pub fn effective_grant_scope(&self, plugin_id: &str) -> PluginGrantScope {
+        self.grants.get(plugin_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_grant_scope(&mut self, plugin_id: &str, scope: PluginGrantScope) {
+        if scope.is_unrestricted() {
+            self.grants.remove(plugin_id);
+        } else {
+            self.grants.insert(plugin_id.to_owned(), scope);
+        }
+    }
+
+    /// Authorizes both the permission capability and optional host/workspace grant scope.
+    pub fn authorize_target(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+        host_id: Option<Uuid>,
+        workspace_id: Option<Uuid>,
+    ) -> std::result::Result<(), ProtocolFault> {
+        if !self.has_permission(plugin_id, permission) {
+            return Err(ProtocolFault::new(
+                "PermissionDenied",
+                &format!("plugin lacks {} permission", permission.as_str()),
+            ));
+        }
+        if !permission.supports_grant_scoping() {
+            return Ok(());
+        }
+        let Some(grant) = self.grants.get(plugin_id) else {
+            return Ok(());
+        };
+        if !grant.allowed_hosts.is_empty() {
+            match host_id {
+                Some(id) => {
+                    if !grant.allows_host(id) {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!("plugin '{plugin_id}' is not authorized for host '{id}'"),
+                        ));
+                    }
+                }
+                None if permission.target_scope() != PermissionTargetScope::HostSet => {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        &format!(
+                            "plugin '{plugin_id}' has a host-restricted grant and requires a resolved host target"
+                        ),
+                    ));
+                }
+                None => {}
+            }
+        }
+        let requires_workspace_check = permission.target_scope()
+            == PermissionTargetScope::Workspace
+            || workspace_id.is_some()
+            || matches!(
+                permission,
+                PluginPermission::ActionLaunchPane | PluginPermission::ActionRestoreSession
+            );
+        if !grant.allowed_workspaces.is_empty() && requires_workspace_check {
+            match workspace_id {
+                Some(id) => {
+                    if !grant.allows_workspace(id) {
+                        return Err(ProtocolFault::new(
+                            "PermissionDenied",
+                            &format!("plugin '{plugin_id}' is not authorized for workspace '{id}'"),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        &format!(
+                            "plugin '{plugin_id}' has a workspace-restricted grant and requires a workspace target"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn authorize_focus(&self, plugin_id: &str) -> Result<()> {

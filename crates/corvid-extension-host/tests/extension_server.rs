@@ -522,6 +522,7 @@ async fn service_bus_routes_calls_events_permissions_and_hot_reload_notification
                 service_id: "ai.agents.v1".into(),
                 method: "list_providers".into(),
                 payload_json: br#"{"include_custom":true}"#.to_vec(),
+                host_id: None,
             }),
         ))
         .await
@@ -754,6 +755,8 @@ async fn register_commands_and_launch_plugin_pane_enforce_permissions_and_lifecy
                 label: "Claude Code".into(),
                 argv: vec!["claude".into()],
                 target: WireLaunchTarget::NewTab as i32,
+                host_id: None,
+                workspace_id: None,
             }),
         ))
         .await
@@ -780,6 +783,8 @@ async fn register_commands_and_launch_plugin_pane_enforce_permissions_and_lifecy
                 label: "Shell".into(),
                 argv: vec!["bash".into(), "-c".into(), "id".into()],
                 target: WireLaunchTarget::NewTab as i32,
+                host_id: None,
+                workspace_id: None,
             }),
         ))
         .await
@@ -798,6 +803,8 @@ async fn register_commands_and_launch_plugin_pane_enforce_permissions_and_lifecy
                 label: "Bad".into(),
                 argv: Vec::new(),
                 target: WireLaunchTarget::NewTab as i32,
+                host_id: None,
+                workspace_id: None,
             }),
         ))
         .await
@@ -818,6 +825,7 @@ async fn register_commands_and_launch_plugin_pane_enforce_permissions_and_lifecy
                 workspace_id: ws_id.clone(),
                 pane_id: None,
                 mode: SessionRestoreMode::Resume as i32,
+                host_id: None,
             }),
         ))
         .await
@@ -924,6 +932,7 @@ async fn request_session_restore_enforces_permission_and_validates_args() {
                 workspace_id: ws_id.clone(),
                 pane_id: None,
                 mode: SessionRestoreMode::Resume as i32,
+                host_id: None,
             }),
         ))
         .await
@@ -946,6 +955,7 @@ async fn request_session_restore_enforces_permission_and_validates_args() {
                 workspace_id: "not-a-uuid".into(),
                 pane_id: None,
                 mode: SessionRestoreMode::Resume as i32,
+                host_id: None,
             }),
         ))
         .await
@@ -1318,6 +1328,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 relative_path: "src/lib.rs".into(),
                 max_bytes: None,
                 offset: None,
+                host_id: None,
             }),
         ))
         .await
@@ -1334,6 +1345,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
             Body::WorkspaceListDirRequest(WorkspaceListDirRequest {
                 workspace_id: Uuid::new_v4().to_string(),
                 relative_path: String::new(),
+                host_id: None,
             }),
         ))
         .await
@@ -1352,6 +1364,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 op: "status".into(),
                 args: Vec::new(),
                 max_bytes: None,
+                host_id: None,
             }),
         ))
         .await
@@ -1372,6 +1385,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 args: Vec::new(),
                 body_text: None,
                 confirmed: false,
+                host_id: None,
             }),
         ))
         .await
@@ -1392,6 +1406,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 args: Vec::new(),
                 body_text: Some("hi".into()),
                 confirmed: true,
+                host_id: None,
             }),
         ))
         .await
@@ -2319,4 +2334,731 @@ async fn stops_extension_server_cleanly_with_connected_plugin() {
         .unwrap();
     result.unwrap();
     worker.join().unwrap();
+}
+
+#[compio::test]
+async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() {
+    use std::collections::BTreeMap;
+
+    use corvid_hub::{
+        HostSnapshot, HubAttentionKey, HubAttentionRecord, HubTerminalKey, HubTerminalRecord,
+    };
+    use corvid_protocol::wire::{
+        AttentionReason, CallService, HubAcknowledgeAttention, HubFocusTerminal, HubTopic,
+        LaunchPluginPane, ListHubAttention, ListHubHosts, ListHubTerminals,
+        PluginLaunchTarget as WireLaunchTarget, RequestSessionRestore, SubscribeHubEvents,
+    };
+
+    #[derive(Default)]
+    struct NoopActions;
+    impl corvid_hub::HubActionHandler for NoopActions {
+        fn focus_terminal(
+            &self,
+            _target: corvid_hub::HubTerminalTarget,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+        fn acknowledge_attention(
+            &self,
+            _key: corvid_hub::HubAttentionKey,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+    }
+
+    struct ScopedMediator {
+        host_a: Uuid,
+        host_b: Uuid,
+        ws_a: Uuid,
+        ws_b: Uuid,
+    }
+    impl ExtensionHostMediator for ScopedMediator {
+        fn workspace_host(&self, workspace_id: &str) -> Option<Uuid> {
+            match Uuid::parse_str(workspace_id).ok() {
+                Some(id) if id == self.ws_a => Some(self.host_a),
+                Some(id) if id == self.ws_b => Some(self.host_b),
+                _ => None,
+            }
+        }
+
+        fn call_remote_service(
+            &self,
+            _caller_plugin_id: &str,
+            host_id: Uuid,
+            service_id: &str,
+            method: &str,
+            _payload_json: Vec<u8>,
+        ) -> std::result::Result<ServiceResponse, ProtocolFault> {
+            Ok(ServiceResponse {
+                call_id: "remote-1".into(),
+                ok: true,
+                payload_json: format!("{host_id}:{service_id}:{method}").into_bytes(),
+                error_code: None,
+                error_message: None,
+            })
+        }
+
+        fn workspace_read_file(
+            &self,
+            req: WorkspaceReadFileRequest,
+        ) -> std::result::Result<WorkspaceReadFileResponse, ProtocolFault> {
+            Ok(WorkspaceReadFileResponse {
+                content: req.workspace_id.into_bytes(),
+                truncated: false,
+                total_bytes: 36,
+                is_binary: false,
+            })
+        }
+
+        fn workspace_list_dir(
+            &self,
+            _req: WorkspaceListDirRequest,
+        ) -> std::result::Result<WorkspaceListDirResponse, ProtocolFault> {
+            Ok(WorkspaceListDirResponse {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+
+        fn workspace_git_query(
+            &self,
+            _req: WorkspaceGitQueryRequest,
+        ) -> std::result::Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            Ok(WorkspaceGitQueryResponse {
+                stdout: b"ok".to_vec(),
+                truncated: false,
+                exit_code: 0,
+            })
+        }
+
+        fn scm_pr_query(
+            &self,
+            _req: ScmPrQueryRequest,
+        ) -> std::result::Result<ScmPrQueryResponse, ProtocolFault> {
+            Ok(ScmPrQueryResponse {
+                stdout: b"ok".to_vec(),
+                stderr: Vec::new(),
+                exit_code: 0,
+                truncated: false,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("scoped");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "community.scoped",
+            "name": "Scoped Plugin",
+            "version": "0.1.0",
+            "publisher": "community",
+            "trust": "user",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "scoped" },
+            "requires": ["remote.helper.v1"],
+            "permissions": [
+                "read.hosts",
+                "read.terminals",
+                "read.attention",
+                "action.focus",
+                "action.ack_attention",
+                "action.launch_pane",
+                "action.restore_session",
+                "read.workspace_files",
+                "service.consume"
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let host_a = Uuid::new_v4();
+    let host_b = Uuid::new_v4();
+    let local_host = Uuid::new_v4();
+    let ws_a = Uuid::new_v4();
+    let ws_b = Uuid::new_v4();
+
+    let actions = Arc::new(NoopActions);
+    let (hub_server, hub_handle) =
+        corvid_hub::HubServer::new(&hub_dir, local_host, Uuid::new_v4(), actions.clone()).unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_task = spawn(async move { hub_server.run(hub_stop_rx, Some(hub_ready_tx)).await });
+    hub_ready_rx.recv().await.unwrap();
+
+    let epoch_a = Uuid::new_v4();
+    let epoch_b = Uuid::new_v4();
+    let term_a = Uuid::new_v4();
+    let term_b = Uuid::new_v4();
+    let attn_a_id = Uuid::new_v4().to_string();
+    let attn_b_id = Uuid::new_v4().to_string();
+    let make_snapshot = |host: Uuid, epoch: Uuid, term: Uuid, attn_id: &str| {
+        let attn_key = HubAttentionKey {
+            host_id: host,
+            epoch,
+            terminal_id: term,
+            attention_id: attn_id.to_owned(),
+        };
+        let term_key = HubTerminalKey {
+            host_id: host,
+            epoch,
+            pane_id: Uuid::new_v4(),
+        };
+        HostSnapshot {
+            epoch,
+            sequence: 1,
+            attention: BTreeMap::from([(
+                attn_key.clone(),
+                HubAttentionRecord {
+                    key: attn_key,
+                    reason: AttentionReason::Input as i32,
+                    created_unix_ms: 100,
+                    app_id: None,
+                    session_title: None,
+                    acknowledged: false,
+                },
+            )]),
+            terminals: BTreeMap::from([(
+                term_key,
+                HubTerminalRecord {
+                    key: term_key,
+                    workspace_id: Uuid::new_v4(),
+                    tab_id: Uuid::new_v4(),
+                    terminal_id: Some(term),
+                    pane_title: None,
+                    is_live: true,
+                    program_status: None,
+                    program_resume: None,
+                    reported_directory: None,
+                    execution_context: None,
+                    user_vars: Vec::new(),
+                    program_observed_unix_ms: None,
+                    response_observed_unix_ms: None,
+                    response_pending: false,
+                },
+            )]),
+        }
+    };
+    hub_handle.upsert_host_snapshot(
+        host_a,
+        "alpha".into(),
+        make_snapshot(host_a, epoch_a, term_a, &attn_a_id),
+    );
+    hub_handle.upsert_host_snapshot(
+        host_b,
+        "beta".into(),
+        make_snapshot(host_b, epoch_b, term_b, &attn_b_id),
+    );
+
+    let mut reg = ExtensionRegistry::from_discovered(discover_in_dirs(
+        &[],
+        std::slice::from_ref(&plugins_dir),
+    ));
+    let mut scope = corvid_extension_host::PluginGrantScope::default();
+    scope.allowed_hosts.insert(host_a.to_string());
+    scope.allowed_workspaces.insert(ws_a.to_string());
+    reg.set_grant_scope("community.scoped", scope);
+
+    let (ext_server, ext_handle, ext_events) =
+        ExtensionServer::new(&ext_dir, reg.clone(), local_host, Uuid::new_v4()).unwrap();
+    ext_handle.set_hub(hub_handle.clone(), actions);
+    ext_handle.set_mediator(Arc::new(ScopedMediator {
+        host_a,
+        host_b,
+        ws_a,
+        ws_b,
+    }));
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_task = spawn(async move { ext_server.run(ext_stop_rx, Some(ext_ready_tx)).await });
+    ext_ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&ext_dir).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello-scoped".into(),
+        Some("community.scoped".into()),
+        vec![
+            EXTENSION_HOST_CAPABILITY.into(),
+            EXTENSION_SERVICE_BUS_CAPABILITY.into(),
+        ],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "community.scoped".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec![
+                    "read.hosts".into(),
+                    "read.terminals".into(),
+                    "read.attention".into(),
+                    "action.focus".into(),
+                    "action.ack_attention".into(),
+                    "action.launch_pane".into(),
+                    "action.restore_session".into(),
+                    "read.workspace_files".into(),
+                    "service.consume".into(),
+                ],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::PluginRegistered(_))
+    ));
+    let _ = ext_events.recv().await.unwrap();
+
+    // Hub queries filter to host_a and reject explicit host_b queries.
+    writer
+        .envelope(&session.envelope(Some("hosts".into()), Body::ListHubHosts(ListHubHosts {})))
+        .await
+        .unwrap();
+    match reader.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubHostList(list)) => {
+            assert_eq!(list.hosts.len(), 1);
+            assert_eq!(list.hosts[0].host_id, host_a.to_string());
+        }
+        other => panic!("expected HubHostList, got {other:?}"),
+    }
+
+    writer
+        .envelope(&session.envelope(
+            Some("terms-all".into()),
+            Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+        ))
+        .await
+        .unwrap();
+    match reader.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubTerminalList(list)) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert_eq!(
+                list.terminals[0].key.as_ref().unwrap().host_id,
+                host_a.to_string()
+            );
+        }
+        other => panic!("expected HubTerminalList, got {other:?}"),
+    }
+
+    writer
+        .envelope(&session.envelope(
+            Some("attn-denied".into()),
+            Body::ListHubAttention(ListHubAttention {
+                host_id: Some(host_b.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    // Hub actions & FocusDesktopTarget reject host_b and allow host_a.
+    writer
+        .envelope(&session.envelope(
+            Some("hub-focus-denied".into()),
+            Body::HubFocusTerminal(HubFocusTerminal {
+                host_id: host_b.to_string(),
+                epoch: epoch_b.to_string(),
+                terminal_id: term_b.to_string(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("hub-ack-denied".into()),
+            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
+                key: Some(corvid_protocol::wire::HubAttentionKey {
+                    host_id: host_b.to_string(),
+                    epoch: epoch_b.to_string(),
+                    terminal_id: term_b.to_string(),
+                    attention_id: attn_b_id.clone(),
+                }),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("focus-b".into()),
+            Body::FocusDesktopTarget(FocusDesktopTarget {
+                host_id: host_b.to_string(),
+                remote_epoch: epoch_b.to_string(),
+                terminal_id: Some(term_b.to_string()),
+                pane_id: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("focus-a".into()),
+            Body::FocusDesktopTarget(FocusDesktopTarget {
+                host_id: host_a.to_string(),
+                remote_epoch: epoch_a.to_string(),
+                terminal_id: Some(term_a.to_string()),
+                pane_id: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        ext_events.recv().await.unwrap(),
+        ExtensionHostEvent::FocusRequested { host_id, .. } if host_id == host_a
+    ));
+
+    // SubscribeHubEvents redacts host_b from initial replay.
+    writer
+        .envelope(&session.envelope(
+            Some("sub-hub".into()),
+            Body::SubscribeHubEvents(SubscribeHubEvents {
+                topics: vec![HubTopic::Hosts as i32],
+                replay_initial: true,
+            }),
+        ))
+        .await
+        .unwrap();
+    match reader.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubEventBatch(batch)) => {
+            assert_eq!(batch.events.len(), 1);
+        }
+        other => panic!("expected HubEventBatch, got {other:?}"),
+    }
+
+    // LaunchPluginPane enforces workspace_id, grant, and host consistency.
+    writer
+        .envelope(&session.envelope(
+            Some("launch-no-ws".into()),
+            Body::LaunchPluginPane(LaunchPluginPane {
+                plugin_id: "community.scoped".into(),
+                label: "Claude".into(),
+                argv: vec!["claude".into()],
+                target: WireLaunchTarget::NewTab as i32,
+                host_id: Some(host_a.to_string()),
+                workspace_id: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("launch-mismatch".into()),
+            Body::LaunchPluginPane(LaunchPluginPane {
+                plugin_id: "community.scoped".into(),
+                label: "Claude".into(),
+                argv: vec!["claude".into()],
+                target: WireLaunchTarget::NewTab as i32,
+                host_id: Some(host_b.to_string()),
+                workspace_id: Some(ws_a.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "HostMismatch"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("launch-ok".into()),
+            Body::LaunchPluginPane(LaunchPluginPane {
+                plugin_id: "community.scoped".into(),
+                label: "Claude".into(),
+                argv: vec!["claude".into()],
+                target: WireLaunchTarget::NewTab as i32,
+                host_id: None,
+                workspace_id: Some(ws_a.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert!(matches!(
+        ext_events.recv().await.unwrap(),
+        ExtensionHostEvent::PaneLaunchRequested(state)
+            if state.host_id.as_deref() == Some(&host_a.to_string())
+                && state.workspace_id.as_deref() == Some(&ws_a.to_string())
+    ));
+
+    // RequestSessionRestore & WorkspaceReadFile enforce workspace/host grants and mismatch.
+    writer
+        .envelope(&session.envelope(
+            Some("restore-denied".into()),
+            Body::RequestSessionRestore(RequestSessionRestore {
+                plugin_id: "community.scoped".into(),
+                workspace_id: ws_b.to_string(),
+                pane_id: None,
+                mode: SessionRestoreMode::Resume as i32,
+                host_id: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("ws-mismatch".into()),
+            Body::WorkspaceReadFileRequest(WorkspaceReadFileRequest {
+                workspace_id: ws_a.to_string(),
+                relative_path: "README.md".into(),
+                max_bytes: None,
+                offset: None,
+                host_id: Some(host_b.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "HostMismatch"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("ws-ok".into()),
+            Body::WorkspaceReadFileRequest(WorkspaceReadFileRequest {
+                workspace_id: ws_a.to_string(),
+                relative_path: "README.md".into(),
+                max_bytes: None,
+                offset: None,
+                host_id: Some(host_a.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::WorkspaceReadFileResponse(_))
+    ));
+
+    // Remote CallService rejects disallowed host_b and forwards allowed host_a.
+    writer
+        .envelope(&session.envelope(
+            Some("svc-denied".into()),
+            Body::CallService(CallService {
+                service_id: "remote.helper.v1".into(),
+                method: "ping".into(),
+                payload_json: b"{}".to_vec(),
+                host_id: Some(host_b.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Error(e)) if e.code == "PermissionDenied"
+    ));
+
+    writer
+        .envelope(&session.envelope(
+            Some("svc-ok".into()),
+            Body::CallService(CallService {
+                service_id: "remote.helper.v1".into(),
+                method: "ping".into(),
+                payload_json: b"{}".to_vec(),
+                host_id: Some(host_a.to_string()),
+            }),
+        ))
+        .await
+        .unwrap();
+    match reader.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::ServiceResponse(resp)) => {
+            assert!(resp.ok);
+            assert_eq!(
+                String::from_utf8_lossy(&resp.payload_json),
+                format!("{host_a}:remote.helper.v1:ping")
+            );
+        }
+        other => panic!("expected ServiceResponse, got {other:?}"),
+    }
+
+    // Changing PluginGrantScope in replace_registry retires the connected peer.
+    let mut updated_reg = reg;
+    updated_reg.set_grant_scope(
+        "community.scoped",
+        corvid_extension_host::PluginGrantScope::default(),
+    );
+    let retired = ext_handle.replace_registry(updated_reg);
+    assert!(retired.contains("community.scoped"));
+
+    drop((writer, reader));
+    drop(ext_stop_tx);
+    drop(hub_stop_tx);
+    ext_task.await.unwrap().unwrap();
+    hub_task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn host_service_call_and_remote_forwarding_roundtrip() {
+    use corvid_protocol::wire::RegisterService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("provider");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.provider",
+            "name": "Provider",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "trust": "bundled",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "provider" },
+            "provides": ["corvid.hostbus.v1"],
+            "permissions": ["service.provide"]
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[plugins_dir], &[]));
+    let (ext_server, ext_handle, _events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let ext_task = spawn(async move { ext_server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&ext_dir).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "hello-prov".into(),
+        Some("corvid.provider".into()),
+        vec![
+            EXTENSION_HOST_CAPABILITY.into(),
+            EXTENSION_SERVICE_BUS_CAPABILITY.into(),
+        ],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.provider".into(),
+                plugin_version: "0.1.0".into(),
+                requested_permissions: vec!["service.provide".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = reader.next_envelope().await.unwrap().unwrap();
+
+    writer
+        .envelope(&session.envelope(
+            Some("reg-svc".into()),
+            Body::RegisterService(RegisterService {
+                plugin_id: "corvid.provider".into(),
+                service_ids: vec!["corvid.hostbus.v1".into()],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::ServiceRegistered(_))
+    ));
+
+    let provider_task = spawn(async move {
+        let env = reader.next_envelope().await.unwrap().unwrap();
+        let req = match env.body {
+            Some(Body::ServiceCallRequest(req)) => req,
+            other => panic!("expected ServiceCallRequest, got {other:?}"),
+        };
+        assert_eq!(req.caller_plugin_id, "corvid.desktop");
+        assert_eq!(req.service_id, "corvid.hostbus.v1");
+        assert_eq!(req.method, "echo");
+        writer
+            .envelope(&session.envelope(
+                None,
+                Body::ServiceResponse(ServiceResponse {
+                    call_id: req.call_id,
+                    ok: true,
+                    payload_json: b"\"pong\"".to_vec(),
+                    error_code: None,
+                    error_message: None,
+                }),
+            ))
+            .await
+            .unwrap();
+    });
+
+    let resp = ext_handle
+        .call_service_from_host(
+            "corvid.desktop",
+            "corvid.hostbus.v1",
+            "echo",
+            b"{}".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.ok);
+    assert_eq!(resp.payload_json, b"\"pong\"");
+
+    provider_task.await.unwrap();
+    drop(stop_tx);
+    ext_task.await.unwrap().unwrap();
 }

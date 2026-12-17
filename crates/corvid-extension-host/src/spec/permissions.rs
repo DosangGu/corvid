@@ -52,7 +52,60 @@ pub enum PluginPermission {
     UiNotifications,
 }
 
+/// Target granularity axis describing which Corvid execution scope a permission
+/// operates on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionTargetScope {
+    /// Targets a single workspace / project subtree.
+    Workspace,
+    /// Targets a single daemon instance (`host_id`), e.g. terminal/session operations.
+    Daemon,
+    /// Aggregates across all authorized daemons known to the Desktop Hub.
+    HostSet,
+    /// Local plugin-owned UI, storage, network, or IPC without a Corvid target scope.
+    None,
+}
+
+/// Capability side-effect boundary axis describing the risk/effect class of a permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityBoundary {
+    /// Reads Corvid or mediated workspace/SCM metadata without side effects.
+    ReadOnly,
+    /// Mutates Corvid runtime state, focus, workspaces, or external SCM state.
+    Mutating,
+    /// Performs mediated outbound HTTP or cross-plugin service calls.
+    ExternalIo,
+    /// Reads/writes plugin-private state or host-rendered plugin UI chrome.
+    LocalState,
+}
+
 impl PluginPermission {
+    /// Exhaustive list of all defined permissions.
+    pub const ALL: &'static [Self] = &[
+        Self::ReadHosts,
+        Self::ReadTerminals,
+        Self::ReadUserVars,
+        Self::ReadAttention,
+        Self::ActionFocus,
+        Self::ActionAckAttention,
+        Self::ActionLaunchPane,
+        Self::ActionRestoreSession,
+        Self::ReadWorkspaceFiles,
+        Self::ReadWorkspaceGit,
+        Self::ScmPrRead,
+        Self::ScmPrWrite,
+        Self::StoragePrivate,
+        Self::NetHttp,
+        Self::ServiceProvide,
+        Self::ServiceConsume,
+        Self::UiSettings,
+        Self::UiCommands,
+        Self::UiSurface,
+        Self::UiNotifications,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadHosts => "read.hosts",
@@ -102,5 +155,112 @@ impl PluginPermission {
             "ui.notifications" => Some(Self::UiNotifications),
             _ => None,
         }
+    }
+
+    /// Returns the target scope axis for this permission.
+    pub const fn target_scope(self) -> PermissionTargetScope {
+        match self {
+            Self::ReadHosts | Self::ReadTerminals | Self::ReadUserVars | Self::ReadAttention => {
+                PermissionTargetScope::HostSet
+            }
+            Self::ActionFocus
+            | Self::ActionAckAttention
+            | Self::ActionLaunchPane
+            | Self::ActionRestoreSession => PermissionTargetScope::Daemon,
+            Self::ReadWorkspaceFiles
+            | Self::ReadWorkspaceGit
+            | Self::ScmPrRead
+            | Self::ScmPrWrite => PermissionTargetScope::Workspace,
+            Self::StoragePrivate
+            | Self::NetHttp
+            | Self::ServiceProvide
+            | Self::ServiceConsume
+            | Self::UiSettings
+            | Self::UiCommands
+            | Self::UiSurface
+            | Self::UiNotifications => PermissionTargetScope::None,
+        }
+    }
+
+    /// Returns the capability boundary axis for this permission.
+    pub const fn capability_boundary(self) -> CapabilityBoundary {
+        match self {
+            Self::ReadHosts
+            | Self::ReadTerminals
+            | Self::ReadUserVars
+            | Self::ReadAttention
+            | Self::ReadWorkspaceFiles
+            | Self::ReadWorkspaceGit
+            | Self::ScmPrRead => CapabilityBoundary::ReadOnly,
+            Self::ActionFocus
+            | Self::ActionAckAttention
+            | Self::ActionLaunchPane
+            | Self::ActionRestoreSession
+            | Self::ScmPrWrite => CapabilityBoundary::Mutating,
+            Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
+                CapabilityBoundary::ExternalIo
+            }
+            Self::StoragePrivate
+            | Self::UiSettings
+            | Self::UiCommands
+            | Self::UiSurface
+            | Self::UiNotifications => CapabilityBoundary::LocalState,
+        }
+    }
+
+    /// Whether user-configured grant scoping (`allowed_hosts` / `allowed_workspaces`) applies.
+    pub const fn supports_grant_scoping(self) -> bool {
+        !matches!(self.target_scope(), PermissionTargetScope::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_two_axis_classification_is_complete_and_consistent() {
+        for &perm in PluginPermission::ALL {
+            assert_eq!(PluginPermission::parse(perm.as_str()), Some(perm));
+            let has_scope = perm.target_scope() != PermissionTargetScope::None;
+            assert_eq!(perm.supports_grant_scoping(), has_scope);
+        }
+
+        assert_eq!(
+            PluginPermission::ReadHosts.target_scope(),
+            PermissionTargetScope::HostSet
+        );
+        assert_eq!(
+            PluginPermission::ReadHosts.capability_boundary(),
+            CapabilityBoundary::ReadOnly
+        );
+        assert_eq!(
+            PluginPermission::ActionFocus.target_scope(),
+            PermissionTargetScope::Daemon
+        );
+        assert_eq!(
+            PluginPermission::ActionFocus.capability_boundary(),
+            CapabilityBoundary::Mutating
+        );
+        assert_eq!(
+            PluginPermission::ReadWorkspaceFiles.target_scope(),
+            PermissionTargetScope::Workspace
+        );
+        assert_eq!(
+            PluginPermission::ScmPrWrite.capability_boundary(),
+            CapabilityBoundary::Mutating
+        );
+        assert_eq!(
+            PluginPermission::NetHttp.target_scope(),
+            PermissionTargetScope::None
+        );
+        assert_eq!(
+            PluginPermission::NetHttp.capability_boundary(),
+            CapabilityBoundary::ExternalIo
+        );
+        assert_eq!(
+            PluginPermission::StoragePrivate.capability_boundary(),
+            CapabilityBoundary::LocalState
+        );
     }
 }

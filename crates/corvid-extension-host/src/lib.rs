@@ -39,7 +39,7 @@ pub use manifest::{
     PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig,
     SandboxProfile, SettingsContribution,
 };
-pub use permissions::PluginPermission;
+pub use permissions::{CapabilityBoundary, PermissionTargetScope, PluginPermission};
 #[cfg(feature = "plugin-runtime")]
 pub use registry::host;
 #[cfg(feature = "installer")]
@@ -55,7 +55,7 @@ pub use server::{
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
 pub use spec::{env, manifest, permissions};
-pub use state::{PluginStoreState, STATE_SCHEMA_VERSION};
+pub use state::{PluginGrantScope, PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,

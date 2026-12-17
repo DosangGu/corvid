@@ -322,7 +322,8 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
-                | Body::ScmPrQueryRequest(_),
+                | Body::ScmPrQueryRequest(_)
+                | Body::CallService(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {
                 match AttachRole::try_from(attach.requested_role) {
