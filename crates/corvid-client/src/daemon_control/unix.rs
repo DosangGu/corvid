@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_process::Child;
 use corvid_async::time::{sleep, timeout};
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
-use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
+use corvid_protocol::{COMMAND_TIMEOUT, HANDOFF_TIMEOUT, ProtocolFault};
 use nix::errno::Errno;
 use nix::fcntl::Flock;
 use std::os::unix::process::CommandExt;
@@ -203,7 +203,7 @@ async fn stop_for_upgrade(
 }
 
 async fn wait_for_upgrade_shutdown(runtime: &RuntimeDir) -> Result<()> {
-    timeout(COMMAND_TIMEOUT, wait_for_shutdown(runtime))
+    timeout(HANDOFF_TIMEOUT, wait_for_shutdown(runtime))
         .await
         .context("waiting for the previous Corvid daemon to shut down")?
 }

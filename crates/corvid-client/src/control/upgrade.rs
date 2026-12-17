@@ -7,7 +7,7 @@ use corvid_protocol::upgrade::decode_state_path;
 use corvid_protocol::wire::UpgradeDaemon;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::{
-    COMMAND_TIMEOUT, DAEMON_HANDOFF_CAPABILITY, DAEMON_UPGRADE_CAPABILITY, PeerRole, ProtocolFault,
+    DAEMON_HANDOFF_CAPABILITY, DAEMON_UPGRADE_CAPABILITY, HANDOFF_TIMEOUT, PeerRole, ProtocolFault,
 };
 use uuid::Uuid;
 
@@ -74,7 +74,7 @@ async fn request_upgrade(
         handoff_epoch.is_none_or(|epoch| connection.session.server_epoch == epoch.to_string()),
         ProtocolFault::new("EpochMismatch", "the daemon changed before the handoff")
     );
-    let target = timeout(COMMAND_TIMEOUT, async {
+    let target = timeout(HANDOFF_TIMEOUT, async {
         let request = connection.session.envelope(
             Some(Uuid::new_v4().to_string()),
             Body::UpgradeDaemon(UpgradeDaemon {

@@ -12,10 +12,10 @@ pub use framing::compio::{CompioFrameReader, CompioFrameWriter};
 
 pub use framing::session::{
     CAPABILITY_QUERY, CLIENT_UPGRADE_REQUIRED_CODE, COMMAND_TIMEOUT, CompatibilityDetail,
-    CompatibilityStatus, MIN_COMPATIBLE_CLIENT_VERSION, MIN_COMPATIBLE_DAEMON_VERSION,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault, Session, accept_hello,
-    accept_hello_with_compatibility, check_hello_result, evaluate_compatibility, hello,
-    hello_with_version,
+    CompatibilityStatus, HANDOFF_TIMEOUT, MIN_COMPATIBLE_CLIENT_VERSION,
+    MIN_COMPATIBLE_DAEMON_VERSION, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault,
+    Session, accept_hello, accept_hello_with_compatibility, check_hello_result,
+    evaluate_compatibility, hello, hello_with_version,
 };
 pub use framing::{
     CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER_LIMIT, RenderFrame,
