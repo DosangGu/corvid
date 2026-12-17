@@ -79,7 +79,7 @@ Read the relevant guide before making changes in that area:
 | PTYs, terminal emulation, rendering, input, or overload | [docs/architecture/terminal-runtime.md](docs/architecture/terminal-runtime.md) |
 | Terminal OSC trust tiers, native-vs-plugin OSC policy, or OSC 7577 resume | [docs/architecture/osc-policy.md](docs/architecture/osc-policy.md) |
 | Terminal OSC observation (`OSC 7501`, `OSC 9;4`) and exact focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
-| Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/guides/plugins.md](docs/guides/plugins.md) |
+| Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/architecture/plugins.md](docs/architecture/plugins.md), [docs/guides/plugins.md](docs/guides/plugins.md) |
 | Acceptance matrix (A1–A32) | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
 | Multi-PR feature branches, release branches, TODO automation details, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
 | Desktop/TUI UX parity and shared workspace behavior | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |

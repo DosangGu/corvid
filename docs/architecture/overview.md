@@ -12,6 +12,7 @@
 - [Protocol & IPC](protocol.md) — Discovery, SSH transport, Public protocol v1, framing, schema evolution, snapshot/watch barrier
 - [Terminal Runtime](terminal-runtime.md) — PTY/screen pipeline, rendering, writer ownership, input protocols, overload bounds
 - [Native OSC Policy & OSC 7577](osc-policy.md) — Four-tier OSC trust model, native-vs-plugin consumption boundary, and token-authenticated program resume (`OSC 7577`)
+- [Plugin Access & Multi-Host Routing](plugins.md) — Two-axis plugin access model, security boundaries, and Desktop multi-host routing
 - [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`TerminalAttentionTracker`), exact terminal focus & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
 - [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract

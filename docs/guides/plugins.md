@@ -9,7 +9,7 @@ Plugins **never** connect directly to `client.sock` or `control.sock`. Instead t
 1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
 2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, receive `InvokePluginAction` / `RetirePlugin`, dynamically register Command Palette commands (`RegisterPluginCommands`), and request `LaunchPluginPane`, `FocusDesktopTarget`, `RequestSessionRestore`, `SendPluginNotification`, or `DismissPluginNotification`.
 
-Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
+Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md). For the two-axis scope/capability model, security boundaries, and multi-host routing architecture, see [Plugin Access Architecture](../architecture/plugins.md).
 
 ## License and Open-Source Philosophy
 
