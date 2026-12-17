@@ -532,6 +532,7 @@ fn handle_pty_exit(
     if let Some(status) = exit_status {
         if let Some(pane) = workspace.panes.get_mut(pane_id) {
             pane.exit_status = Some(status);
+            pane.close_master();
             pane.screen.expire_program_status();
         }
         shared.update_inventory(workspace.inventory(), Vec::new());
@@ -607,6 +608,19 @@ async fn run(
                 std::future::pending::<()>().await;
             }
         };
+        let exit_drain_deadline = workspace
+            .panes
+            .values()
+            .filter_map(DirectPane::exit_drain_deadline)
+            .min();
+        let exit_drain_sleep = async {
+            if let Some(deadline) = exit_drain_deadline {
+                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let next_pty_event = async {
             if let Some(ev) = deferred_event.take() {
                 Some(ev)
@@ -615,6 +629,29 @@ async fn run(
             }
         };
         corvid_async::select! {
+            _ = exit_drain_sleep => {
+                let now = std::time::Instant::now();
+                let ready: Vec<(String, Option<corvid_protocol::wire::TerminalExitStatus>)> = workspace
+                    .panes
+                    .iter_mut()
+                    .filter_map(|(pane_id, pane)| {
+                        pane.take_ready_exit(now).map(|status| (pane_id.clone(), status))
+                    })
+                    .collect();
+                for (pane_id, exit_status) in ready {
+                    if handle_pty_exit(
+                        &mut workspace,
+                        shared,
+                        sink,
+                        &pane_id,
+                        exit_status,
+                        anim_epoch,
+                        &mut next_animation_due,
+                    ) {
+                        return Ok("Direct terminal closed.".into());
+                    }
+                }
+            },
             _ = anim_sleep => {
                 next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
                 if workspace
@@ -654,6 +691,7 @@ async fn run(
                     let mut dnd_requests = Vec::new();
                     let mut has_active_images = false;
                     if let Some(pane) = workspace.panes.get_mut(&pane_id) {
+                        pane.note_output();
                         let prev_title = pane.title.clone();
                         let prev_status = pane.screen.program_status();
                         let prev_dir = pane.screen.reported_directory();
@@ -744,7 +782,7 @@ async fn run(
                     if let Some(exit_status) = workspace
                         .panes
                         .get_mut(&pane_id)
-                        .and_then(|pane| pane.resolve_eof(&workspace.events_tx))
+                        .and_then(DirectPane::note_eof)
                         && handle_pty_exit(
                             &mut workspace,
                             shared,
@@ -758,16 +796,21 @@ async fn run(
                         return Ok("Direct terminal closed.".into());
                     }
                 }
-                Some(PtyEvent::Exited(pane_id, exit_status)) => {
-                    if handle_pty_exit(
-                        &mut workspace,
-                        shared,
-                        sink,
-                        &pane_id,
-                        exit_status,
-                        anim_epoch,
-                        &mut next_animation_due,
-                    ) {
+                Some(PtyEvent::ChildExited(pane_id, status)) => {
+                    if let Some(exit_status) = workspace
+                        .panes
+                        .get_mut(&pane_id)
+                        .and_then(|pane| pane.note_child_exit(status))
+                        && handle_pty_exit(
+                            &mut workspace,
+                            shared,
+                            sink,
+                            &pane_id,
+                            exit_status,
+                            anim_epoch,
+                            &mut next_animation_due,
+                        )
+                    {
                         return Ok("Direct terminal closed.".into());
                     }
                 }

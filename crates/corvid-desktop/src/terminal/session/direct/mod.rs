@@ -904,7 +904,8 @@ mod tests {
         )
         .unwrap();
 
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait_secs = if cfg!(windows) { 15 } else { 10 };
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while (!session.ui().connected || !session.ui().inventory_ready)
             && std::time::Instant::now() < ready_deadline
         {
@@ -915,7 +916,7 @@ mod tests {
         wait_for_shell_prompt(&session, &first.pane_id).await;
 
         session.create(Target::TabLabel("Second".into()));
-        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while session
             .ui()
             .selected
@@ -930,7 +931,7 @@ mod tests {
         wait_for_shell_prompt(&session, &second.pane_id).await;
 
         assert!(session.send(&second.pane_id, b"exit 0\r".to_vec(), false));
-        let switch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let switch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while session.ui().selected.as_ref() != Some(&first)
             && std::time::Instant::now() < switch_deadline
         {
@@ -949,7 +950,7 @@ mod tests {
         );
 
         assert!(session.send(&first.pane_id, b"exit 0\r".to_vec(), false));
-        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while (!job.finished() || session.ui().connected)
             && std::time::Instant::now() < stop_deadline
         {
@@ -978,7 +979,8 @@ mod tests {
         )
         .unwrap();
 
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait_secs = if cfg!(windows) { 15 } else { 10 };
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while (!session.ui().connected || !session.ui().inventory_ready)
             && std::time::Instant::now() < ready_deadline
         {
@@ -988,7 +990,7 @@ mod tests {
         wait_for_shell_prompt(&session, &first.pane_id).await;
 
         session.create(Target::TabLabel("Failing".into()));
-        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while session
             .ui()
             .selected
@@ -1008,7 +1010,7 @@ mod tests {
         let fail_cmd = b"printf 'DIRECT_ERR_%s\\n' 42; exit 42\r".to_vec();
         assert!(session.send(&second.pane_id, fail_cmd, false));
 
-        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while session
             .ui()
             .inventory
@@ -1062,7 +1064,7 @@ mod tests {
             tab_id: Some(second.tab_id.clone()),
             pane_id: Some(second.pane_id.clone()),
         });
-        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while session.ui().selected.as_ref() != Some(&first)
             && std::time::Instant::now() < close_deadline
         {

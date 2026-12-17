@@ -253,7 +253,9 @@ def verify(command, directory):
         second.expect("한글 e\u0301".encode())
         second.send(b"q")
         second.expect(b"TERMINAL-EXIT")
-        second.wait(7)
+        second.expect(rb"Exited \(7\)")
+        second.send(b"\x1dpx")
+        second.wait(0)
 
 
 def verify_command_menu(outer, progress, pid):

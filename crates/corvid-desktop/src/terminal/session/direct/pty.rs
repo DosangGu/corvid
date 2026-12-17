@@ -15,17 +15,23 @@ use super::super::model::{Destination, Grid};
 pub(super) enum PtyEvent {
     Output(String, Vec<u8>),
     Eof(String),
-    Exited(String, Option<corvid_protocol::wire::TerminalExitStatus>),
+    ChildExited(String, Option<corvid_protocol::wire::TerminalExitStatus>),
 }
+
+pub(super) const EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub(super) struct DirectPane {
     pub(super) pane_id: String,
     pub(super) terminal_id: String,
     pub(super) title: String,
-    pub(super) master: Box<dyn MasterPty + Send>,
+    pub(super) master: Option<Box<dyn MasterPty + Send>>,
     writer_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    child: Option<Box<dyn Child + Send + Sync>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    eof: bool,
+    pending_exit: Option<(
+        Option<corvid_protocol::wire::TerminalExitStatus>,
+        std::time::Instant,
+    )>,
     pub(super) exit_status: Option<corvid_protocol::wire::TerminalExitStatus>,
     pub(super) screen: TerminalScreen,
     pub(super) grid: Grid,
@@ -79,9 +85,25 @@ impl DirectPane {
             })?;
 
         let command = build_command(destination, directory)?;
-        let child = pair.slave.spawn_command(command)?;
+        let mut child: Box<dyn Child + Send + Sync> = pair.slave.spawn_command(command)?;
         drop(pair.slave);
         let killer = child.clone_killer();
+        let mut fail_killer = child.clone_killer();
+        let wait_id = pane_id.to_owned();
+        let wait_tx = events_tx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("corvid-direct-pty-wait".into())
+            .spawn(move || {
+                let status = child
+                    .wait()
+                    .ok()
+                    .and_then(|status| abnormal_exit_status(&status));
+                let _ = wait_tx.send_blocking(PtyEvent::ChildExited(wait_id, status));
+            })
+        {
+            let _ = fail_killer.kill();
+            return Err(error.into());
+        }
 
         let title = match destination {
             Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
@@ -110,10 +132,11 @@ impl DirectPane {
             pane_id: pane_id.to_owned(),
             terminal_id: Uuid::new_v4().to_string(),
             title,
-            master: pair.master,
+            master: Some(pair.master),
             writer_tx,
-            child: Some(child),
             killer: Some(killer),
+            eof: false,
+            pending_exit: None,
             exit_status: None,
             screen,
             grid,
@@ -130,8 +153,10 @@ impl DirectPane {
         if self.grid == grid {
             return Ok(());
         }
-        if self.exit_status.is_none() {
-            self.master.resize(pty_size(grid))?;
+        if self.exit_status.is_none()
+            && let Some(master) = &self.master
+        {
+            master.resize(pty_size(grid))?;
         }
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         let replies =
@@ -144,58 +169,64 @@ impl DirectPane {
         Ok(())
     }
 
-    pub(super) fn resolve_eof(
+    pub(super) fn note_output(&mut self) {
+        if let Some((_, at)) = &mut self.pending_exit {
+            *at = std::time::Instant::now();
+        }
+    }
+
+    pub(super) fn note_eof(&mut self) -> Option<Option<corvid_protocol::wire::TerminalExitStatus>> {
+        self.eof = true;
+        self.pending_exit.take().map(|(status, _)| status)
+    }
+
+    pub(super) fn note_child_exit(
         &mut self,
-        events_tx: &mpsc::Sender<PtyEvent>,
+        status: Option<corvid_protocol::wire::TerminalExitStatus>,
     ) -> Option<Option<corvid_protocol::wire::TerminalExitStatus>> {
-        if let Some(status) = &self.exit_status {
-            return Some(Some(status.clone()));
+        self.killer = None;
+        if self.exit_status.is_some() {
+            return None;
         }
-        let mut child = self.child.take()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                self.killer = None;
-                return Some(abnormal_exit_status(&status));
-            }
-            Ok(None) => {}
-            Err(_) => {
-                self.killer = None;
-                return Some(None);
-            }
+        if self.eof {
+            return Some(status);
         }
-        let pane_id = self.pane_id.clone();
-        let tx = events_tx.clone();
-        if std::thread::Builder::new()
-            .name("corvid-direct-pty-wait".into())
-            .spawn(move || {
-                let status = child
-                    .wait()
-                    .ok()
-                    .and_then(|status| abnormal_exit_status(&status));
-                let _ = tx.send_blocking(PtyEvent::Exited(pane_id, status));
-            })
-            .is_err()
-        {
-            self.killer = None;
-            return Some(None);
-        }
+        self.pending_exit = Some((status, std::time::Instant::now()));
         None
     }
 
+    pub(super) fn exit_drain_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_exit.as_ref().map(|(_, at)| *at + EXIT_DRAIN)
+    }
+
+    pub(super) fn take_ready_exit(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<Option<corvid_protocol::wire::TerminalExitStatus>> {
+        let ready = self
+            .pending_exit
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= EXIT_DRAIN);
+        if !ready {
+            return None;
+        }
+        self.pending_exit.take().map(|(status, _)| status)
+    }
+
+    pub(super) fn close_master(&mut self) {
+        self.master = None;
+    }
+
     pub(super) fn kill(&mut self) {
-        if let Some(child) = self.child.take() {
-            self.killer = None;
-            reap_child(child, true);
-        } else if let Some(mut killer) = self.killer.take() {
+        self.master = None;
+        if let Some(mut killer) = self.killer.take() {
             let _ = killer.kill();
         }
     }
 
     pub(super) fn reap_exited(&mut self) {
+        self.master = None;
         self.killer = None;
-        if let Some(child) = self.child.take() {
-            reap_child(child, false);
-        }
     }
 }
 
@@ -224,26 +255,6 @@ impl Drop for DirectPane {
     fn drop(&mut self) {
         self.kill();
     }
-}
-
-fn reap_child(mut child: Box<dyn Child + Send + Sync>, kill_first: bool) {
-    if kill_first {
-        let _ = child.kill();
-    }
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    if !kill_first {
-        let _ = child.kill();
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-    }
-    let _ = std::thread::Builder::new()
-        .name("corvid-direct-pty-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
 }
 
 pub(super) fn pty_size(grid: Grid) -> PtySize {
