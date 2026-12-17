@@ -133,6 +133,7 @@ jobs:
               "Cargo.lock",
               "rust-toolchain.toml",
               "LICENSE",
+              "LICENSE-GPL-3.0",
               "crates/corvid-async/",
               "crates/corvid-core/",
               "crates/corvid-protocol/",

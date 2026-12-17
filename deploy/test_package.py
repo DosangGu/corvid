@@ -82,14 +82,20 @@ class PackageTests(unittest.TestCase):
                 daemon = binary.replace("corvid", "corvidd")
                 self.assertEqual(contents[daemon], f"daemon:{target.replace('-linux-gnu', '-linux-musl')}".encode())
                 self.assertEqual(json.loads(contents["package.json"])["target"], target)
+                self.assertEqual(contents["LICENSE"], (package.ROOT / "LICENSE").read_bytes())
+                self.assertEqual(contents["LICENSE-GPL-3.0"], (package.ROOT / "LICENSE-GPL-3.0").read_bytes())
                 self.assertEqual(contents["STIX-OFL.txt"],
                                  (package.ROOT / "assets/fonts/STIX-OFL.txt").read_bytes())
                 ai_agents_bin = f"plugins/ai-agents/corvid-ai-agents{'.exe' if target in package.WINDOWS_TARGETS else ''}"
                 self.assertEqual(contents[ai_agents_bin], b"synthetic executable")
                 self.assertEqual(contents["plugins/ai-agents/plugin.json"],
                                  (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/ai-agents/LICENSE"],
+                                 (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
                 self.assertEqual(contents["plugins/agent-deck/plugin.json"],
                                  (package.ROOT / "plugins/agent-deck/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/agent-deck/LICENSE"],
+                                 (package.ROOT / "plugins/agent-deck/LICENSE").read_bytes())
                 for remote in package.RUNTIME_TARGETS:
                     manifest = json.loads(contents[f"daemon/{remote}/manifest.json"])
                     self.assertEqual(manifest["target"], remote)
@@ -107,6 +113,26 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(ai_members[ai_bin], f"ai-agents:{remote}".encode())
                     self.assertEqual(ai_members["plugin.json"],
                                      (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
+                    self.assertEqual(ai_members["LICENSE"],
+                                     (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
+
+    def test_tui_packages_include_bundled_ai_agents_and_gpl_license(self):
+        for target in (package.LINUX, package.WINDOWS):
+            with self.subTest(target=target):
+                package.package(self.arguments("tui", target))
+                path = self.archive("tui", target)
+                if target in package.WINDOWS_TARGETS:
+                    with zipfile.ZipFile(path) as archive:
+                        contents = {name: archive.read(name) for name in archive.namelist()}
+                else:
+                    with tarfile.open(path) as archive:
+                        contents = {entry.name: archive.extractfile(entry).read() for entry in archive}
+                self.assertEqual(contents["LICENSE"], (package.ROOT / "LICENSE").read_bytes())
+                self.assertEqual(contents["LICENSE-GPL-3.0"], (package.ROOT / "LICENSE-GPL-3.0").read_bytes())
+                self.assertEqual(contents["plugins/ai-agents/plugin.json"],
+                                 (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/ai-agents/LICENSE"],
+                                 (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
 
     def test_rejects_swapped_or_missing_arm64_runtimes(self):
         args = self.arguments("desktop", package.WINDOWS_ARM64)

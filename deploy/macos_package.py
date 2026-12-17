@@ -72,6 +72,9 @@ def app_bundle(stage, version):
     shutil.move(stage / "daemon", app / "Contents/Resources/daemon")
     icon(app / "Contents/Resources/corvid.icns")
     copy(stage / "LICENSE", app / "Contents/Resources/LICENSE")
+    gpl_license = stage / "LICENSE-GPL-3.0"
+    if gpl_license.exists():
+        copy(gpl_license, app / "Contents/Resources/LICENSE-GPL-3.0")
     copy(stage / "STIX-OFL.txt", app / "Contents/Resources/STIX-OFL.txt")
     sign(binaries / "corvid")
     sign(binaries / "corvidd")
@@ -83,10 +86,15 @@ def app_bundle(stage, version):
         copy(plugin, helper / "Contents/MacOS/corvid-agent-deck", True)
         plist(helper, "Corvid Agent Deck", "corvid-agent-deck", "org.corvid.agent-deck", version, True)
         copy(app / "Contents/Resources/corvid.icns", helper / "Contents/Resources/corvid.icns")
+        deck_license = stage / "plugins/agent-deck/LICENSE"
+        if deck_license.exists():
+            copy(deck_license, helper / "Contents/Resources/LICENSE")
         deck_manifest = stage / "plugins/agent-deck/plugin.json"
         if deck_manifest.exists():
             deck_dest = app / "Contents/Resources/plugins/agent-deck"
             copy(deck_manifest, deck_dest / "plugin.json")
+            if deck_license.exists():
+                copy(deck_license, deck_dest / "LICENSE")
         sign(helper)
     ai_agents = stage / "plugins/ai-agents/corvid-ai-agents"
     if ai_agents.exists():
@@ -95,6 +103,9 @@ def app_bundle(stage, version):
         ai_manifest = stage / "plugins/ai-agents/plugin.json"
         if ai_manifest.exists():
             copy(ai_manifest, ai_dest / "plugin.json")
+        ai_license = stage / "plugins/ai-agents/LICENSE"
+        if ai_license.exists():
+            copy(ai_license, ai_dest / "LICENSE")
         sign(ai_dest / "corvid-ai-agents")
     if (stage / "plugins").exists():
         shutil.rmtree(stage / "plugins")
