@@ -54,6 +54,7 @@ impl WorkspaceView {
                 window.window_handle().window_id(),
                 &plugin,
                 action_id,
+                cx,
             ) {
                 self.set_error(format!("{err:#}"), cx);
             }

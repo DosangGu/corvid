@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
-use compio::runtime::spawn;
+use compio::runtime::CancelToken;
+#[cfg(windows)]
+use compio::runtime::FutureExt as _;
 use corvid_hub::{HubActionHandler, HubHandle};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::local::{
@@ -329,45 +331,107 @@ impl ExtensionServer {
         stop: async_channel::Receiver<()>,
         ready: Option<async_channel::Sender<()>>,
     ) -> Result<()> {
+        if !matches!(stop.try_recv(), Err(async_channel::TryRecvError::Empty)) {
+            return Ok(());
+        }
+        let listener = corvid_async::select! {
+            _ = stop.recv() => return Ok(()),
+            bound = LocalListener::bind_runtime(&self.runtime_dir, LocalRole::Extension) => bound?,
+        };
+        let cancel = CancelToken::new();
+        let stop_cancel = cancel.clone();
+        let stop_watcher = corvid_async::task::spawn(async move {
+            let _ = stop.recv().await;
+            stop_cancel.cancel();
+        });
+        if let Some(tx) = ready {
+            let _ = tx.try_send(());
+        }
+
         let active_peers = Arc::new(AtomicUsize::new(0));
         let handle = self.handle;
         let host_id = self.host_id.to_string();
         let epoch = self.epoch.to_string();
-        accept_loop(&self.runtime_dir, stop, ready, |stream| {
+        let mut peer_tasks: Vec<corvid_async::task::JoinHandle<()>> = Vec::new();
+        let accept_result = accept_loop(&listener, &cancel, |stream| {
             if active_peers.load(Ordering::Relaxed) >= MAX_PEERS {
                 return;
             }
+            peer_tasks.retain(|task| !task.is_finished());
             let peers = Arc::clone(&active_peers);
             peers.fetch_add(1, Ordering::Relaxed);
             let handle = handle.clone();
             let host_id = host_id.clone();
             let epoch = epoch.clone();
-            spawn(async move {
-                let _ = serve_peer(stream, &host_id, &epoch, handle).await;
+            let peer_cancel = cancel.clone();
+            peer_tasks.push(corvid_async::task::spawn(async move {
+                let fut = serve_peer(stream, &host_id, &epoch, handle, peer_cancel.clone());
+                #[cfg(windows)]
+                let fut = fut.with_cancel(peer_cancel);
+                let _ = fut.await;
                 peers.fetch_sub(1, Ordering::Relaxed);
-            })
-            .detach();
+            }));
         })
-        .await
+        .await;
+
+        cancel.cancel();
+        stop_watcher.abort();
+        let _ = stop_watcher.await;
+        let _ = compio::time::timeout(std::time::Duration::from_secs(1), async {
+            for task in &mut peer_tasks {
+                let _ = task.await;
+            }
+        })
+        .await;
+        for task in peer_tasks {
+            if !task.is_finished() {
+                task.abort();
+            }
+        }
+        accept_result
     }
 }
 
 async fn accept_loop(
-    runtime_dir: &Path,
-    stop: async_channel::Receiver<()>,
-    ready: Option<async_channel::Sender<()>>,
+    listener: &LocalListener,
+    cancel: &CancelToken,
     mut on_accept: impl FnMut(ExtensionServerStream),
 ) -> Result<()> {
-    let listener = LocalListener::bind_runtime(runtime_dir, LocalRole::Extension).await?;
-    if let Some(tx) = ready {
-        let _ = tx.try_send(());
+    #[cfg(windows)]
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let mut accept = std::pin::pin!(listener.accept().with_cancel(cancel.clone()));
+            corvid_async::select! {
+                _ = cancel.clone().wait() => {
+                    let _ = compio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        &mut accept,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                accepted = &mut accept => match accepted {
+                    Ok(stream) => on_accept(stream),
+                    Err(_) if cancel.is_cancelled() => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
-    loop {
-        let stream = corvid_async::select! {
-            _ = stop.recv() => break,
-            accepted = listener.accept() => accepted?,
-        };
-        on_accept(stream);
+    #[cfg(not(windows))]
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let stream = corvid_async::select! {
+                _ = cancel.clone().wait() => return Ok(()),
+                accepted = listener.accept() => accepted?,
+            };
+            on_accept(stream);
+        }
     }
-    Ok(())
 }

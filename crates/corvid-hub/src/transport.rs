@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use compio::runtime::CancelToken;
 use corvid_protocol::local::{
     LocalClientStream, LocalListener, LocalRole, LocalServerStream, connect_runtime,
 };
@@ -18,19 +19,48 @@ pub async fn bind(runtime_dir: &Path) -> Result<LocalListener> {
 
 pub async fn accept_loop(
     listener: &LocalListener,
-    stop: async_channel::Receiver<()>,
-    ready: Option<async_channel::Sender<()>>,
+    cancel: &CancelToken,
     mut on_accept: impl FnMut(ServerStream),
 ) -> Result<()> {
-    if let Some(tx) = ready {
-        let _ = tx.try_send(());
+    #[cfg(windows)]
+    {
+        use compio::runtime::FutureExt as _;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let mut accept = std::pin::pin!(listener.accept().with_cancel(cancel.clone()));
+            corvid_async::select! {
+                _ = cancel.clone().wait() => {
+                    // Allow the cancelled IOCP ConnectNamedPipe op to settle so
+                    // the underlying pipe handle is released before returning.
+                    let _ = compio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        &mut accept,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                accepted = &mut accept => match accepted {
+                    Ok(stream) => on_accept(stream),
+                    Err(_) if cancel.is_cancelled() => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
-    loop {
-        let stream = corvid_async::select! {
-            _ = stop.recv() => break,
-            accepted = listener.accept() => accepted?,
-        };
-        on_accept(stream);
+    #[cfg(not(windows))]
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let stream = corvid_async::select! {
+                _ = cancel.clone().wait() => return Ok(()),
+                accepted = listener.accept() => accepted?,
+            };
+            on_accept(stream);
+        }
     }
-    Ok(())
 }

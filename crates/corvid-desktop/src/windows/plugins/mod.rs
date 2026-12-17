@@ -320,7 +320,7 @@ impl PluginsView {
             };
             if let Err(error) = auth.and_then(|()| {
                 self.windows
-                    .invoke_external_plugin_action(target_window_id, plugin, action_id)
+                    .invoke_external_plugin_action(target_window_id, plugin, action_id, cx)
             }) {
                 drop(window.prompt(
                     gpui::PromptLevel::Warning,

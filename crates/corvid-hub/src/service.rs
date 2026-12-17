@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use compio::runtime::spawn;
+use compio::runtime::CancelToken;
+#[cfg(windows)]
+use compio::runtime::FutureExt as _;
 use compio::time::timeout;
 use corvid_protocol::local::{AcceptOptions, accept_session, ensure_runtime_dir};
 use corvid_protocol::wire::envelope::Body;
@@ -304,29 +306,73 @@ impl HubServer {
         stop: async_channel::Receiver<()>,
         ready: Option<async_channel::Sender<()>>,
     ) -> Result<()> {
+        if !matches!(stop.try_recv(), Err(async_channel::TryRecvError::Empty)) {
+            return Ok(());
+        }
+        let listener = corvid_async::select! {
+            _ = stop.recv() => return Ok(()),
+            bound = transport::bind(&self.runtime_dir) => bound?,
+        };
+        let cancel = CancelToken::new();
+        let stop_cancel = cancel.clone();
+        let stop_watcher = corvid_async::task::spawn(async move {
+            let _ = stop.recv().await;
+            stop_cancel.cancel();
+        });
+        if let Some(tx) = ready {
+            let _ = tx.try_send(());
+        }
+
         let active_peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let handle = self.handle;
         let actions = self.actions;
         let hub_id = self.hub_id.to_string();
         let epoch = self.epoch.to_string();
-        let listener = transport::bind(&self.runtime_dir).await?;
-        transport::accept_loop(&listener, stop, ready, |stream| {
-            if active_peers.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PEERS {
+        let mut peer_tasks: Vec<corvid_async::task::JoinHandle<()>> = Vec::new();
+        let accept_result = transport::accept_loop(&listener, &cancel, |stream| {
+            if active_peers.load(Ordering::Relaxed) >= MAX_PEERS {
                 return;
             }
+            peer_tasks.retain(|task| !task.is_finished());
             let peers = Arc::clone(&active_peers);
-            peers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            peers.fetch_add(1, Ordering::Relaxed);
             let handle = handle.clone();
             let actions = Arc::clone(&actions);
             let hub_id = hub_id.clone();
             let epoch = epoch.clone();
-            spawn(async move {
-                let _ = serve_peer(stream, &hub_id, &epoch, handle, actions).await;
-                peers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            })
-            .detach();
+            let peer_cancel = cancel.clone();
+            peer_tasks.push(corvid_async::task::spawn(async move {
+                let fut = serve_peer(
+                    stream,
+                    &hub_id,
+                    &epoch,
+                    handle,
+                    actions,
+                    peer_cancel.clone(),
+                );
+                #[cfg(windows)]
+                let fut = fut.with_cancel(peer_cancel);
+                let _ = fut.await;
+                peers.fetch_sub(1, Ordering::Relaxed);
+            }));
         })
-        .await
+        .await;
+
+        cancel.cancel();
+        stop_watcher.abort();
+        let _ = stop_watcher.await;
+        let _ = timeout(std::time::Duration::from_secs(1), async {
+            for task in &mut peer_tasks {
+                let _ = task.await;
+            }
+        })
+        .await;
+        for task in peer_tasks {
+            if !task.is_finished() {
+                task.abort();
+            }
+        }
+        accept_result
     }
 }
 
@@ -336,6 +382,7 @@ async fn serve_peer(
     epoch: &str,
     handle: HubHandle,
     actions: Arc<dyn HubActionHandler>,
+    cancel: CancelToken,
 ) -> Result<()> {
     let accepted = match accept_session(
         stream,
@@ -355,7 +402,17 @@ async fn serve_peer(
     let mut reader = accepted.reader;
     let mut writer = accepted.writer;
 
-    while let Some(request) = reader.next_envelope().await? {
+    loop {
+        #[cfg(not(windows))]
+        let next_request = corvid_async::select! {
+            _ = cancel.clone().wait() => return Ok(()),
+            next = reader.next_envelope() => next?,
+        };
+        #[cfg(windows)]
+        let next_request = reader.next_envelope().await?;
+        let Some(request) = next_request else {
+            break;
+        };
         let request_id = request.request_id.clone();
         let body = match session.validate_request(&request) {
             Ok(body) => body,
@@ -558,12 +615,32 @@ async fn serve_peer(
                     }
                 }
                 let (eof_tx, eof_rx) = async_channel::bounded::<()>(1);
+                #[cfg(windows)]
+                let reader_cancel = CancelToken::new();
+                #[cfg(windows)]
+                let mut reader_task = {
+                    let reader_task_cancel = reader_cancel.clone();
+                    corvid_async::task::spawn(async move {
+                        while matches!(
+                            reader
+                                .next_envelope()
+                                .with_cancel(reader_task_cancel.clone())
+                                .await,
+                            Ok(Some(_))
+                        ) {}
+                        let _ = eof_tx.send(()).await;
+                    })
+                };
+                #[cfg(not(windows))]
                 let reader_task = corvid_async::task::spawn(async move {
                     while matches!(reader.next_envelope().await, Ok(Some(_))) {}
                     let _ = eof_tx.send(()).await;
                 });
                 'serve_sub: loop {
                     corvid_async::select! {
+                        _ = cancel.clone().wait() => {
+                            break;
+                        }
                         _ = eof_rx.recv() => {
                             break;
                         }
@@ -600,7 +677,22 @@ async fn serve_peer(
                         }
                     }
                 }
-                reader_task.abort();
+                #[cfg(windows)]
+                {
+                    reader_cancel.cancel();
+                    if timeout(std::time::Duration::from_millis(200), &mut reader_task)
+                        .await
+                        .is_err()
+                    {
+                        reader_task.abort();
+                        let _ = reader_task.await;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    reader_task.abort();
+                    let _ = reader_task.await;
+                }
                 handle.unsubscribe(sub_id);
                 return Ok(());
             }

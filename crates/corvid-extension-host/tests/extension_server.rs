@@ -2193,3 +2193,130 @@ async fn plugin_notifications_enforce_permissions_validation_and_rate_limits() {
     drop(stop_tx);
     task.await.unwrap().unwrap();
 }
+
+#[compio::test]
+async fn rebinds_extension_server_immediately_after_stop_in_same_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("agent-deck");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
+
+    let runtime = dir.path().join("ext-run");
+    let registry =
+        ExtensionRegistry::from_discovered(discover_in_dirs(&[dir.path().join("plugins")], &[]));
+
+    let (stop1_tx, stop1_rx) = async_channel::bounded(1);
+    let (ready1_tx, ready1_rx) = async_channel::bounded(1);
+    let rt1 = runtime.clone();
+    let reg1 = registry.clone();
+    let worker1 = std::thread::spawn(move || {
+        let (server, _handle, _events) =
+            ExtensionServer::new(&rt1, reg1, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop1_rx, Some(ready1_tx)))
+            .unwrap();
+    });
+    ready1_rx.recv().await.unwrap();
+    drop(stop1_tx);
+    worker1.join().unwrap();
+
+    let (stop2_tx, stop2_rx) = async_channel::bounded(1);
+    let (ready2_tx, ready2_rx) = async_channel::bounded(1);
+    let rt2 = runtime.clone();
+    let worker2 = std::thread::spawn(move || {
+        let (server, _handle, _events) =
+            ExtensionServer::new(&rt2, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop2_rx, Some(ready2_tx)))
+            .unwrap();
+    });
+    ready2_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "rebind-hello".into(),
+        Some("corvid.agent-deck".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+    drop((reader, writer));
+    drop(stop2_tx);
+    worker2.join().unwrap();
+}
+
+#[compio::test]
+async fn stops_extension_server_cleanly_with_connected_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("agent-deck");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), sample_agent_deck_json()).unwrap();
+
+    let runtime = dir.path().join("ext-run");
+    let registry =
+        ExtensionRegistry::from_discovered(discover_in_dirs(&[dir.path().join("plugins")], &[]));
+
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let (done_tx, done_rx) = async_channel::bounded(1);
+    let rt = runtime.clone();
+    let worker = std::thread::spawn(move || {
+        let (server, _handle, _events) =
+            ExtensionServer::new(&rt, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let res = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop_rx, Some(ready_tx)));
+        let _ = done_tx.try_send(res);
+    });
+    ready_rx.recv().await.unwrap();
+
+    let stream = connect_extension(&runtime).await.unwrap();
+    let (read, write) = stream.split();
+    let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+        .await
+        .unwrap();
+    let greeting = hello(
+        "active-hello".into(),
+        Some("corvid.agent-deck".into()),
+        vec![EXTENSION_HOST_CAPABILITY.into()],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+    writer
+        .envelope(&session.envelope(
+            Some("reg".into()),
+            Body::RegisterPlugin(RegisterPlugin {
+                plugin_id: "corvid.agent-deck".into(),
+                plugin_version: "0.20.0".into(),
+                requested_permissions: vec!["ui.commands".into()],
+                auth_token: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+    assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+
+    drop(stop_tx);
+    let result = compio::time::timeout(std::time::Duration::from_secs(1), done_rx.recv())
+        .await
+        .expect("Extension server should exit promptly despite connected plugin")
+        .unwrap();
+    result.unwrap();
+    worker.join().unwrap();
+}

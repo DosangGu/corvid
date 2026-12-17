@@ -86,6 +86,7 @@ pub(crate) struct Inner {
     pub(super) ready_to_quit: Cell<bool>,
     pub(super) closing: RefCell<Vec<watch::Receiver<()>>>,
     pub(crate) plugins: RefCell<Option<PluginServices>>,
+    pub(crate) plugin_error: RefCell<Option<String>>,
     pub(crate) plugin_shutdown: PluginShutdownSlot,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
     window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
@@ -124,6 +125,7 @@ impl DesktopWindows {
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
+            plugin_error: RefCell::new(None),
             plugin_shutdown: Default::default(),
             notifications: RefCell::new(None),
             window_terminal_runs: RefCell::new(HashMap::new()),
@@ -426,6 +428,11 @@ impl DesktopWindows {
                 }
                 Err(error) => Err(error),
             };
+            if result.is_ok() && !windows.0.quitting.get() && windows.0.plugins.borrow().is_none() {
+                cx.update(|cx| {
+                    let _ = windows.start_plugin_services(cx);
+                });
+            }
             if let Err(error) = result
                 && !windows.0.quitting.get()
             {
@@ -699,7 +706,7 @@ impl DesktopWindows {
                 action_id,
             }) => {
                 cx.activate(true);
-                if let Err(error) = self.invoke_plugin_action_by_id(&plugin_id, &action_id) {
+                if let Err(error) = self.invoke_plugin_action_by_id(&plugin_id, &action_id, cx) {
                     eprintln!(
                         "Could not invoke plugin action '{action_id}' for '{plugin_id}': {error:#}"
                     );
@@ -889,14 +896,24 @@ impl DesktopWindows {
         let mut pending = Vec::new();
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();
-            services.hub_stop.take();
-            services.extension_stop.take();
+            let hub_stop = services.hub_stop.take();
+            let extension_stop = services.extension_stop.take();
+            let hub_thread = services.hub_thread.take();
+            let extension_thread = services.extension_thread.take();
             let (done_tx, done_rx) = watch::channel(());
             let slot = std::sync::Arc::clone(&self.0.plugin_shutdown);
             if std::thread::Builder::new()
                 .name("corvid-plugin-shutdown".into())
                 .spawn(move || {
                     shutdown_plugins_from_slot(&slot);
+                    drop(hub_stop);
+                    drop(extension_stop);
+                    if let Some(handle) = hub_thread {
+                        let _ = handle.join();
+                    }
+                    if let Some(handle) = extension_thread {
+                        let _ = handle.join();
+                    }
                     let _ = done_tx.send(());
                 })
                 .is_ok()

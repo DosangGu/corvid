@@ -19,11 +19,15 @@ use crate::windows::DesktopWindows;
 pub(crate) struct PluginServices {
     pub(crate) hub_handle: HubHandle,
     pub(crate) hub_stop: Option<async_channel::Sender<()>>,
+    pub(crate) hub_thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) extension_handle: ExtensionServerHandle,
     pub(crate) extension_stop: Option<async_channel::Sender<()>>,
+    pub(crate) extension_thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) extension_runtime_dir: PathBuf,
     pub(crate) supervisor: std::sync::Arc<std::sync::Mutex<PluginSupervisor>>,
     pub(crate) supervisor_stop: Option<async_channel::Sender<()>>,
+    pub(crate) ready: bool,
+    pub(crate) pending_spawns: Vec<DiscoveredPlugin>,
     pub(crate) host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
     pub(crate) window_hosts: HashMap<WindowId, Uuid>,
     pub(crate) workspace_endpoints:
@@ -32,9 +36,18 @@ pub(crate) struct PluginServices {
 
 impl DesktopWindows {
     pub fn start_plugin_services(&self, cx: &mut App) -> Result<()> {
+        if let Err(error) = self.start_plugin_services_inner(cx) {
+            *self.0.plugin_error.borrow_mut() = Some(format!("{error:#}"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn start_plugin_services_inner(&self, cx: &mut App) -> Result<()> {
         if self.0.plugins.borrow().is_some() {
             return Ok(());
         }
+        *self.0.plugin_error.borrow_mut() = None;
         let hub_runtime_dir = corvid_protocol::paths::desktop_hub_runtime(None)?.prepare()?;
         let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
@@ -55,9 +68,11 @@ impl DesktopWindows {
             HubServer::new(&hub_runtime_dir, hub_id, epoch, actions.clone())?;
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
         let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
-        corvid_async::task::worker("corvid-hub-server", move |runtime| {
+        let (hub_err_tx, hub_err_rx) = async_channel::bounded::<String>(1);
+        let hub_thread = corvid_async::task::worker("corvid-hub-server", move |runtime| {
             if let Err(error) = runtime.block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx))) {
                 eprintln!("Corvid Hub server stopped: {error:#}");
+                let _ = hub_err_tx.try_send(format!("{error:#}"));
             }
         })?;
 
@@ -65,13 +80,24 @@ impl DesktopWindows {
         let mut supervisor =
             PluginSupervisor::with_scope(corvid_extension_host::PluginScope::Local);
         let storage_dir = self.0.state_dir.join("plugin-storage");
-        let (ext_server, extension_handle, ext_events) = ExtensionServer::new_with_storage_dir(
+        let (ext_server, extension_handle, ext_events) = match ExtensionServer::new_with_storage_dir(
             &ext_runtime_dir,
             &storage_dir,
             registry.clone(),
             hub_id,
             epoch,
-        )?;
+        ) {
+            Ok(server) => server,
+            Err(error) => {
+                drop(hub_stop);
+                let _ = std::thread::Builder::new()
+                    .name("corvid-hub-cleanup".into())
+                    .spawn(move || {
+                        let _ = hub_thread.join();
+                    });
+                return Err(error);
+            }
+        };
         extension_handle.set_hub(hub_handle.clone(), actions);
         supervisor.set_extension_handle(extension_handle.clone());
         let workspace_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
@@ -83,11 +109,28 @@ impl DesktopWindows {
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
-        corvid_async::task::worker("corvid-ext-server", move |runtime| {
-            if let Err(error) = runtime.block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx))) {
-                eprintln!("Corvid Extension server stopped: {error:#}");
-            }
-        })?;
+        let (ext_err_tx, ext_err_rx) = async_channel::bounded::<String>(1);
+        let extension_thread =
+            match corvid_async::task::worker("corvid-ext-server", move |runtime| {
+                if let Err(error) =
+                    runtime.block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+                {
+                    eprintln!("Corvid Extension server stopped: {error:#}");
+                    let _ = ext_err_tx.try_send(format!("{error:#}"));
+                }
+            }) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    drop(hub_stop);
+                    drop(extension_stop);
+                    let _ = std::thread::Builder::new()
+                        .name("corvid-hub-cleanup".into())
+                        .spawn(move || {
+                            let _ = hub_thread.join();
+                        });
+                    return Err(error.into());
+                }
+            };
 
         let (supervisor_stop, supervisor_stop_rx) = async_channel::bounded::<()>(1);
         let supervisor_arc = std::sync::Arc::new(std::sync::Mutex::new(supervisor));
@@ -102,11 +145,15 @@ impl DesktopWindows {
         *self.0.plugins.borrow_mut() = Some(PluginServices {
             hub_handle,
             hub_stop: Some(hub_stop),
+            hub_thread: Some(hub_thread),
             extension_handle,
             extension_stop: Some(extension_stop),
+            extension_thread: Some(extension_thread),
             extension_runtime_dir: ext_runtime_dir,
             supervisor: supervisor_arc,
             supervisor_stop: Some(supervisor_stop),
+            ready: false,
+            pending_spawns: Vec::new(),
             host_endpoints,
             window_hosts: HashMap::new(),
             workspace_endpoints,
@@ -114,17 +161,70 @@ impl DesktopWindows {
 
         let windows = self.clone();
         cx.spawn(async move |cx| {
-            let hub_ok = hub_ready_rx.recv().await.is_ok();
-            let ext_ok = ext_ready_rx.recv().await.is_ok();
+            let (hub_res, ext_res) = corvid_async::join!(hub_ready_rx.recv(), ext_ready_rx.recv());
+            let hub_ok = hub_res.is_ok();
+            let ext_ok = ext_res.is_ok();
             if !hub_ok || !ext_ok {
-                cx.update(|_| {
-                    *windows.0.plugins.borrow_mut() = None;
+                let mut reasons = Vec::new();
+                if !hub_ok {
+                    reasons.push(
+                        hub_err_rx.recv().await.unwrap_or_else(|_| {
+                            "Hub server exited before becoming ready".to_owned()
+                        }),
+                    );
+                }
+                if !ext_ok {
+                    reasons.push(ext_err_rx.recv().await.unwrap_or_else(|_| {
+                        "Extension server exited before becoming ready".to_owned()
+                    }));
+                }
+                let reason = reasons.join("; ");
+                cx.update(|cx| {
+                    *windows.0.plugin_error.borrow_mut() = Some(reason.clone());
+                    windows
+                        .0
+                        .plugin_shutdown
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let failed = windows.0.plugins.borrow_mut().take();
+                    let had_pending_spawns = if let Some(mut services) = failed {
+                        let had_pending = !services.pending_spawns.is_empty();
+                        services.supervisor_stop.take();
+                        let hub_stop = services.hub_stop.take();
+                        let ext_stop = services.extension_stop.take();
+                        let hub_thread = services.hub_thread.take();
+                        let ext_thread = services.extension_thread.take();
+                        drop(hub_stop);
+                        drop(ext_stop);
+                        let _ = std::thread::Builder::new()
+                            .name("corvid-plugin-cleanup".into())
+                            .spawn(move || {
+                                if let Some(handle) = hub_thread {
+                                    let _ = handle.join();
+                                }
+                                if let Some(handle) = ext_thread {
+                                    let _ = handle.join();
+                                }
+                            });
+                        had_pending
+                    } else {
+                        false
+                    };
+                    if had_pending_spawns && !windows.0.quitting.get() {
+                        windows.report_plugin_error(
+                            format!("Desktop plugin services are unavailable: {reason}"),
+                            cx,
+                        );
+                    }
                 });
                 return;
             }
             let bg_args = cx.update(|_| {
-                let guard = windows.0.plugins.borrow();
-                let services = guard.as_ref()?;
+                let mut guard = windows.0.plugins.borrow_mut();
+                let services = guard.as_mut()?;
+                services.ready = true;
+                *windows.0.plugin_error.borrow_mut() = None;
                 let mut supervisor = services
                     .supervisor
                     .lock()
@@ -133,6 +233,13 @@ impl DesktopWindows {
                     supervisor.spawn_background_services(&registry, &services.extension_runtime_dir)
                 {
                     eprintln!("Could not start background plugin '{plugin_id}': {error:#}");
+                }
+                for plugin in services.pending_spawns.drain(..) {
+                    if let Err(error) =
+                        supervisor.spawn_plugin(&plugin, &services.extension_runtime_dir)
+                    {
+                        eprintln!("Could not start plugin '{}': {error:#}", plugin.manifest.id);
+                    }
                 }
                 Some((
                     std::sync::Arc::clone(&services.supervisor),
@@ -314,40 +421,95 @@ impl DesktopWindows {
         self.current_extensions().command_entries().to_vec()
     }
 
+    fn ensure_plugin_services_available(&self, cx: &mut App) -> Result<()> {
+        if self.0.plugins.borrow().is_none() && !self.0.quitting.get() {
+            self.start_plugin_services(cx)
+                .context("Desktop plugin services are unavailable")?;
+        }
+        if self.0.plugins.borrow().is_none() {
+            let reason = self.0.plugin_error.borrow().clone();
+            match reason {
+                Some(reason) => anyhow::bail!("Desktop plugin services are unavailable: {reason}"),
+                None => anyhow::bail!("Desktop plugin services are unavailable"),
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_plugin_action(
+        services: &mut PluginServices,
+        plugin_id: &str,
+        plugin: Option<&DiscoveredPlugin>,
+        action_id: &str,
+    ) -> Result<()> {
+        let delivered = services
+            .extension_handle
+            .invoke_or_queue_action(plugin_id, action_id.to_owned())?;
+        if !delivered && let Some(plugin) = plugin {
+            if services.ready {
+                services
+                    .supervisor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .spawn_plugin(plugin, &services.extension_runtime_dir)?;
+            } else if !services
+                .pending_spawns
+                .iter()
+                .any(|queued| queued.manifest.id == plugin.manifest.id)
+            {
+                services.pending_spawns.push(plugin.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn report_plugin_error(&self, message: String, cx: &mut App) {
+        let target_id = self.0.last_action_window.get();
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        let target = target_id
+            .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
+            .or_else(|| handles.into_iter().next());
+        if let Some(handle) = target {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.set_error(message, cx);
+            });
+        }
+    }
+
     pub fn invoke_external_plugin_action(
         &self,
         window_id: WindowId,
         plugin: &DiscoveredPlugin,
         action_id: &str,
+        cx: &mut App,
     ) -> Result<()> {
         self.0.last_action_window.set(Some(window_id));
+        self.ensure_plugin_services_available(cx)?;
         let mut guard = self.0.plugins.borrow_mut();
         let services = guard
             .as_mut()
             .context("Desktop plugin services are unavailable")?;
-        let delivered = services
-            .extension_handle
-            .invoke_or_queue_action(&plugin.manifest.id, action_id.to_owned())?;
-        if !delivered {
-            services
-                .supervisor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .spawn_plugin(plugin, &services.extension_runtime_dir)?;
-        }
-        Ok(())
+        Self::dispatch_plugin_action(services, &plugin.manifest.id, Some(plugin), action_id)
     }
 
     pub(crate) fn invoke_plugin_action_by_id(
         &self,
         plugin_id: &str,
         action_id: &str,
+        cx: &mut App,
     ) -> Result<()> {
         if let Some(origin) = self.fallback_workspace_origin() {
             self.0
                 .last_action_window
                 .set(Some(origin.window.window_id()));
         }
+        self.ensure_plugin_services_available(cx)?;
         let registry = self.current_extensions();
         let plugin = registry
             .plugins()
@@ -358,20 +520,13 @@ impl DesktopWindows {
         let services = guard
             .as_mut()
             .context("Desktop plugin services are unavailable")?;
-        let delivered = services
-            .extension_handle
-            .invoke_or_queue_action(plugin_id, action_id.to_owned())?;
-        if !delivered && let Some(plugin) = plugin.as_ref() {
-            services
-                .supervisor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .spawn_plugin(plugin, &services.extension_runtime_dir)?;
-        }
-        Ok(())
+        Self::dispatch_plugin_action(services, plugin_id, plugin.as_ref(), action_id)
     }
 
     pub fn reload_plugins_async(&self, cx: &mut App) -> gpui::Task<Result<ExtensionRegistry>> {
+        if self.0.plugins.borrow().is_none() && !self.0.quitting.get() {
+            let _ = self.start_plugin_services(cx);
+        }
         let services = self.0.plugins.borrow().as_ref().map(|services| {
             (
                 services.extension_handle.clone(),

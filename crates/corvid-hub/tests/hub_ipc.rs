@@ -236,3 +236,80 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     drop(stop_tx);
     server_task.await.unwrap().unwrap();
 }
+
+#[compio::test]
+async fn rebinds_hub_server_immediately_after_stop_in_same_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+
+    let (stop1_tx, stop1_rx) = async_channel::bounded(1);
+    let (ready1_tx, ready1_rx) = async_channel::bounded(1);
+    let rt1 = runtime.clone();
+    let worker1 = std::thread::spawn(move || {
+        let actions = Arc::new(RecordingActions::default());
+        let (server, _handle) =
+            HubServer::new(&rt1, Uuid::new_v4(), Uuid::new_v4(), actions).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop1_rx, Some(ready1_tx)))
+            .unwrap();
+    });
+    ready1_rx.recv().await.unwrap();
+    drop(stop1_tx);
+    worker1.join().unwrap();
+
+    let (stop2_tx, stop2_rx) = async_channel::bounded(1);
+    let (ready2_tx, ready2_rx) = async_channel::bounded(1);
+    let rt2 = runtime.clone();
+    let worker2 = std::thread::spawn(move || {
+        let actions = Arc::new(RecordingActions::default());
+        let (server, _handle) =
+            HubServer::new(&rt2, Uuid::new_v4(), Uuid::new_v4(), actions).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop2_rx, Some(ready2_tx)))
+            .unwrap();
+    });
+    ready2_rx.recv().await.unwrap();
+
+    let mut client = HubClient::connect(&runtime, "rebind-check").await.unwrap();
+    assert!(client.list_hosts().await.unwrap().is_empty());
+    drop(client);
+    drop(stop2_tx);
+    worker2.join().unwrap();
+}
+
+#[compio::test]
+async fn stops_hub_server_cleanly_with_active_event_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let (done_tx, done_rx) = async_channel::bounded(1);
+    let rt = runtime.clone();
+    let worker = std::thread::spawn(move || {
+        let actions = Arc::new(RecordingActions::default());
+        let (server, _handle) =
+            HubServer::new(&rt, Uuid::new_v4(), Uuid::new_v4(), actions).unwrap();
+        let res = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop_rx, Some(ready_tx)));
+        let _ = done_tx.try_send(res);
+    });
+    ready_rx.recv().await.unwrap();
+
+    let client = HubClient::connect(&runtime, "active-sub").await.unwrap();
+    let (_initial, _stream) = client
+        .subscribe_events(vec![HubTopic::Hosts], true)
+        .await
+        .unwrap();
+
+    drop(stop_tx);
+    let result = compio::time::timeout(std::time::Duration::from_secs(1), done_rx.recv())
+        .await
+        .expect("Hub server should exit promptly despite active subscriber")
+        .unwrap();
+    result.unwrap();
+    worker.join().unwrap();
+}
