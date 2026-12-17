@@ -16,15 +16,7 @@ impl DesktopWindows {
         peer_pid: Option<u32>,
         cx: &mut App,
     ) {
-        let endpoint = self.0.plugins.borrow().as_ref().and_then(|services| {
-            services
-                .host_endpoints
-                .lock()
-                .expect("desktop host_endpoints lock")
-                .get(&host_id)
-                .cloned()
-        });
-        let Some(endpoint) = endpoint else {
+        let Some(endpoint) = self.0.host_router.endpoint_for_host(host_id) else {
             return;
         };
         let (request, done) =

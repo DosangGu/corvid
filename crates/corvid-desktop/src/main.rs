@@ -5,6 +5,8 @@ mod config;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod connection;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod host_registry;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod platform;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod plugin_host;

@@ -392,7 +392,8 @@ async fn publish_ignores_updates_after_closed_view() -> Result<()> {
         crate::connection::snapshot_hub::SnapshotUpdate {
             epoch: None,
             inventory: None,
-            offline: true,
+            status: crate::connection::snapshot_hub::WatchStatus::Offline,
+            manual_reconnect_required: true,
         },
         "epoch-1",
         &shared,

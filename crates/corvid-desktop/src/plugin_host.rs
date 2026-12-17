@@ -1,9 +1,8 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use corvid_async::mpsc;
-use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
+use corvid_client::{ControllerRequest, ControllerScope};
 use corvid_extension_host::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, DiscoveredPlugin,
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle,
@@ -13,7 +12,7 @@ use corvid_hub::{HubActionHandler, HubAttentionKey, HubHandle, HubServer, HubTer
 use gpui::{App, WindowId};
 use uuid::Uuid;
 
-use crate::terminal::session::Inventory;
+use crate::host_registry::HostRouter;
 use crate::windows::DesktopWindows;
 
 pub(crate) struct PluginServices {
@@ -28,10 +27,6 @@ pub(crate) struct PluginServices {
     pub(crate) supervisor_stop: Option<async_channel::Sender<()>>,
     pub(crate) ready: bool,
     pub(crate) pending_spawns: Vec<DiscoveredPlugin>,
-    pub(crate) host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
-    pub(crate) window_hosts: HashMap<WindowId, Uuid>,
-    pub(crate) workspace_endpoints:
-        std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
 }
 
 impl DesktopWindows {
@@ -53,14 +48,11 @@ impl DesktopWindows {
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
         let (ack_tx, mut ack_rx) = mpsc::channel::<HubAttentionKey>(16);
-        let host_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
-            Uuid,
-            ControlEndpoint,
-        >::new()));
+        let host_router = self.0.host_router.clone();
         let actions = std::sync::Arc::new(DesktopHubActions {
             focus_tx,
             ack_tx,
-            host_endpoints: std::sync::Arc::clone(&host_endpoints),
+            host_router: host_router.clone(),
         });
         let hub_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
@@ -100,13 +92,8 @@ impl DesktopWindows {
         };
         extension_handle.set_hub(hub_handle.clone(), actions);
         supervisor.set_extension_handle(extension_handle.clone());
-        let workspace_endpoints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
-            Uuid,
-            (Uuid, ControlEndpoint),
-        >::new()));
         extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
-            host_endpoints: std::sync::Arc::clone(&host_endpoints),
-            workspace_endpoints: std::sync::Arc::clone(&workspace_endpoints),
+            host_router: host_router.clone(),
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
@@ -155,10 +142,8 @@ impl DesktopWindows {
             supervisor_stop: Some(supervisor_stop),
             ready: false,
             pending_spawns: Vec::new(),
-            host_endpoints,
-            window_hosts: HashMap::new(),
-            workspace_endpoints,
         });
+        self.hydrate_hub_from_host_registry();
 
         let windows = self.clone();
         cx.spawn(async move |cx| {
@@ -282,13 +267,7 @@ impl DesktopWindows {
         })
         .detach();
 
-        let ack_endpoints = {
-            let guard = self.0.plugins.borrow();
-            guard
-                .as_ref()
-                .map(|services| std::sync::Arc::clone(&services.host_endpoints))
-        };
-        if let Some(ack_endpoints) = ack_endpoints {
+        {
             const MAX_INFLIGHT_ACKS: usize = 4;
             let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bg = cx.background_executor().clone();
@@ -297,12 +276,7 @@ impl DesktopWindows {
                     let Ok(attention) = Uuid::parse_str(&key.attention_id) else {
                         continue;
                     };
-                    let endpoint = ack_endpoints
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&key.host_id)
-                        .cloned();
-                    let Some(endpoint) = endpoint else {
+                    let Some(endpoint) = host_router.endpoint_for_host(key.host_id) else {
                         continue;
                     };
                     if inflight
@@ -351,61 +325,6 @@ impl DesktopWindows {
         }
 
         Ok(())
-    }
-
-    pub fn publish_hub_inventory(
-        &self,
-        window_id: WindowId,
-        host_id: Uuid,
-        _epoch: Uuid,
-        label: String,
-        endpoint: ControlEndpoint,
-        inventory: &Inventory,
-    ) {
-        let mut guard = self.0.plugins.borrow_mut();
-        let Some(services) = guard.as_mut() else {
-            return;
-        };
-        let previous_host = services.window_hosts.insert(window_id, host_id);
-        if let Some(old_host) = previous_host.filter(|&old| old != host_id)
-            && !services.window_hosts.values().any(|&h| h == old_host)
-        {
-            prune_hub_host(services, old_host);
-        }
-        services
-            .host_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(host_id, endpoint.clone());
-        {
-            let mut ws_map = services
-                .workspace_endpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ws_map.retain(|_, (owner_host, _)| *owner_host != host_id);
-            for ws in &inventory.workspaces {
-                if let Ok(ws_id) = Uuid::parse_str(&ws.workspace_id) {
-                    ws_map.insert(ws_id, (host_id, endpoint.clone()));
-                }
-            }
-        }
-        if let Some(snapshot) = inventory.hub_snapshot.clone() {
-            services
-                .hub_handle
-                .upsert_host_snapshot(host_id, label, snapshot);
-        }
-    }
-
-    pub fn clear_window_hub_host(&self, window_id: WindowId) {
-        let mut guard = self.0.plugins.borrow_mut();
-        let Some(services) = guard.as_mut() else {
-            return;
-        };
-        if let Some(old_host) = services.window_hosts.remove(&window_id)
-            && !services.window_hosts.values().any(|&h| h == old_host)
-        {
-            prune_hub_host(services, old_host);
-        }
     }
 
     pub fn current_extensions(&self) -> ExtensionRegistry {
@@ -649,13 +568,6 @@ impl DesktopWindows {
                     .host_id
                     .as_deref()
                     .and_then(|raw| Uuid::parse_str(raw).ok());
-                let window_hosts = self
-                    .0
-                    .plugins
-                    .borrow()
-                    .as_ref()
-                    .map(|services| services.window_hosts.clone())
-                    .unwrap_or_default();
                 let handles: Vec<_> = self
                     .0
                     .entries
@@ -663,16 +575,18 @@ impl DesktopWindows {
                     .values()
                     .map(|entry| entry.handle)
                     .collect();
+                let mut handled = false;
                 for handle in handles {
-                    if let Some(expected) = expected_host
-                        && window_hosts.get(&handle.window_id()).copied() != Some(expected)
-                    {
-                        continue;
-                    }
+                    let expected_host_str = req.host_id.clone();
                     let workspace_id = req.workspace_id.clone();
                     let pane_id = req.pane_id.clone();
-                    let handled = handle
+                    handled = handle
                         .update(cx, |view, window, cx| {
+                            if expected_host.is_some()
+                                && !view.matches_plugin_target(expected_host_str.as_deref(), None)
+                            {
+                                return false;
+                            }
                             view.restore_agents_by_id(
                                 &workspace_id,
                                 pane_id.as_deref(),
@@ -685,6 +599,15 @@ impl DesktopWindows {
                     if handled {
                         break;
                     }
+                }
+                if !handled {
+                    self.route_background_session_restore(
+                        expected_host,
+                        &req.workspace_id,
+                        req.pane_id.as_deref(),
+                        mode,
+                        cx,
+                    );
                 }
             }
             ExtensionHostEvent::NotificationRequested(req) => {
@@ -733,7 +656,7 @@ impl DesktopWindows {
 struct DesktopHubActions {
     focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
     ack_tx: mpsc::Sender<HubAttentionKey>,
-    host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
+    host_router: HostRouter,
 }
 
 impl HubActionHandler for DesktopHubActions {
@@ -756,12 +679,7 @@ impl HubActionHandler for DesktopHubActions {
                 "Invalid attention ID".to_owned(),
             ));
         }
-        let has_host = self
-            .host_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&key.host_id);
-        if !has_host {
+        if !self.host_router.contains_host(key.host_id) {
             return Err((
                 "HostNotFound".to_owned(),
                 "Host is not connected".to_owned(),
@@ -776,23 +694,8 @@ impl HubActionHandler for DesktopHubActions {
     }
 }
 
-fn prune_hub_host(services: &mut PluginServices, host_id: Uuid) {
-    services.hub_handle.remove_host(host_id);
-    services
-        .host_endpoints
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&host_id);
-    services
-        .workspace_endpoints
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, (owner_host, _)| *owner_host != host_id);
-}
-
 struct DesktopMediator {
-    host_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, ControlEndpoint>>>,
-    workspace_endpoints: std::sync::Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, ControlEndpoint)>>>,
+    host_router: HostRouter,
 }
 
 impl DesktopMediator {
@@ -809,41 +712,20 @@ impl DesktopMediator {
         &self,
         workspace_id: &str,
         expected_host_id: Option<Uuid>,
-    ) -> Result<ControlEndpoint, corvid_protocol::ProtocolFault> {
+    ) -> Result<corvid_client::ControlEndpoint, corvid_protocol::ProtocolFault> {
         let ws_uuid = Uuid::parse_str(workspace_id).map_err(|_| {
             corvid_protocol::ProtocolFault::new("InvalidArgument", "invalid workspace_id")
         })?;
-        let (owner_host, endpoint) = self
-            .workspace_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ws_uuid)
-            .cloned()
-            .ok_or_else(|| {
-                corvid_protocol::ProtocolFault::new("NotFound", "workspace host is not connected")
-            })?;
-        if let Some(expected) = expected_host_id
-            && owner_host != expected
-        {
-            return Err(corvid_protocol::ProtocolFault::new(
-                "HostMismatch",
-                &format!(
-                    "workspace '{workspace_id}' belongs to host '{owner_host}', not '{expected}'"
-                ),
-            ));
-        }
-        Ok(endpoint)
+        self.host_router
+            .endpoint_for_workspace_with_host(ws_uuid, expected_host_id)
     }
 
     fn endpoint_for_host(
         &self,
         host_id: Uuid,
-    ) -> Result<ControlEndpoint, corvid_protocol::ProtocolFault> {
-        self.host_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&host_id)
-            .cloned()
+    ) -> Result<corvid_client::ControlEndpoint, corvid_protocol::ProtocolFault> {
+        self.host_router
+            .endpoint_for_host(host_id)
             .ok_or_else(|| corvid_protocol::ProtocolFault::new("NotFound", "host is not connected"))
     }
 
@@ -886,11 +768,7 @@ impl DesktopMediator {
 impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
     fn workspace_host(&self, workspace_id: &str) -> Option<Uuid> {
         let ws_uuid = Uuid::parse_str(workspace_id).ok()?;
-        self.workspace_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ws_uuid)
-            .map(|(owner_host, _)| *owner_host)
+        self.host_router.host_for_workspace(ws_uuid)
     }
 
     fn call_remote_service(

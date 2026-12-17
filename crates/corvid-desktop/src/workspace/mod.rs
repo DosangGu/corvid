@@ -41,8 +41,6 @@ use crate::ui::widgets::{button, button_frame};
 use crate::windows::{DesktopWindows, WindowLaunch};
 use corvid_async::{oneshot, watch};
 
-const MAX_BACKGROUND_HOSTS: usize = 8;
-
 async fn watch_on_frames<T: Clone + 'static>(
     mut changes: watch::Receiver<T>,
     cx: &mut AsyncWindowContext,
@@ -86,7 +84,6 @@ pub struct WorkspaceView {
     session: Option<Session>,
     destination: Option<Destination>,
     direct_sessions: HashMap<Destination, LiveDirectSession>,
-    known_sessions: HashMap<Destination, KnownSessions>,
     host_lookups: HashMap<Destination, Task<()>>,
     lookup_errors: HashMap<Destination, &'static str>,
     terminal: Option<Entity<TerminalView>>,
@@ -119,14 +116,6 @@ pub struct WorkspaceView {
     pending_preview_tab: Option<(String, String)>,
     pending_select: Option<(ViewSelection, bool)>,
     _setup_focus_subscription: gpui::Subscription,
-}
-
-struct KnownSessions {
-    host_id: String,
-    endpoint: ControlEndpoint,
-    inventory: Option<Arc<Inventory>>,
-    live: bool,
-    watch: Option<(Instant, Task<()>)>,
 }
 
 #[derive(Clone)]
@@ -181,7 +170,6 @@ impl WorkspaceView {
             session: None,
             destination: None,
             direct_sessions: HashMap::new(),
-            known_sessions: HashMap::new(),
             host_lookups: HashMap::new(),
             lookup_errors: HashMap::new(),
             terminal: None,
