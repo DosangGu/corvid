@@ -1,4 +1,4 @@
-use super::{Command, Overlay, collect_panes};
+use super::{Command, CommandSource, Overlay, collect_panes};
 use crate::workspace::*;
 use corvid_core::navigation::{KeyHint, pane_mode_hints, tab_mode_hints};
 use corvid_protocol::wire::TabStep;
@@ -83,7 +83,12 @@ impl WorkspaceView {
                     .child(div().flex_1().min_w_0().truncate().child(command.label()))
                     .child(key_badge(key, theme))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.run_command(Command::Workspace(command), window, cx);
+                        view.run_command(
+                            Command::Workspace(command),
+                            CommandSource::Direct,
+                            window,
+                            cx,
+                        );
                     }))
                     .into_any_element()
             })
@@ -432,7 +437,7 @@ impl WorkspaceView {
                         row.child(key_badge(shortcut, theme))
                     })
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.run_command(command.clone(), window, cx);
+                        view.run_command(command.clone(), CommandSource::Palette, window, cx);
                     }))
                     .into_any_element(),
             );

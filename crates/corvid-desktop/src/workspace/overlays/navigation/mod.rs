@@ -35,6 +35,12 @@ impl Overlay {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum CommandSource {
+    Palette,
+    Direct,
+}
+
 #[derive(Clone)]
 pub(in crate::workspace) enum Command {
     Workspace(WorkspaceCommand),
@@ -134,6 +140,12 @@ impl Command {
         }
     }
 
+    pub(in crate::workspace) fn history_id(&self, source: CommandSource) -> Option<String> {
+        (source == CommandSource::Palette
+            && !matches!(self, Self::Workspace(WorkspaceCommand::Commands)))
+        .then(|| self.palette_id())
+    }
+
     pub(in crate::workspace) fn shortcut(&self) -> Option<String> {
         match self {
             Self::Workspace(command) => Some(format!("Ctrl+] {}", command.key())),
@@ -165,7 +177,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_command(Command::Workspace(WorkspaceCommand::Commands), window, cx);
+        self.run_command(
+            Command::Workspace(WorkspaceCommand::Commands),
+            CommandSource::Direct,
+            window,
+            cx,
+        );
     }
 
     pub(in crate::workspace) fn toggle_commands(
