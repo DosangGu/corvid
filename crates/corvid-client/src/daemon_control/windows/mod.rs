@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use corvid_async::time::{sleep, sleep_until, timeout_at};
-use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::windows::StateDirectory;
+use corvid_protocol::{COMMAND_TIMEOUT, HANDOFF_TIMEOUT};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
@@ -109,7 +109,7 @@ async fn wait_for_upgrade_shutdown(
     directory: &StateDirectory,
     previous: &DaemonProcess,
 ) -> Result<()> {
-    corvid_async::time::timeout(COMMAND_TIMEOUT, async {
+    corvid_async::time::timeout(HANDOFF_TIMEOUT, async {
         loop {
             if previous.exit_code()?.is_none() {
                 sleep(STARTUP_POLL).await;
@@ -262,12 +262,11 @@ pub async fn ensure(
     resolve: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<()> {
     let directory = StateDirectory::create_all(runtime)?;
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let _startup = lock_startup(&directory, deadline).await?;
-    // The daemon owns its instance lock before publishing the control pipe.
-    // A busy or unavailable pipe while the lock is held means readiness is
-    // still unknown. Keep one deadline for both waiting and starting.
-    while Instant::now() < deadline {
+    let wait_deadline = Instant::now() + STARTUP_TIMEOUT;
+    let _startup = lock_startup(&directory, wait_deadline).await?;
+    // Separate waiting for a retiring/initializing instance from the new
+    // daemon's own startup budget so lock contention cannot starve launch.
+    while Instant::now() < wait_deadline {
         match directory.lock_instance() {
             Ok(instance) => {
                 drop(instance);
@@ -278,17 +277,17 @@ pub async fn ensure(
                     ssh,
                     desktop_image,
                     resolve()?,
-                    deadline,
+                    Instant::now() + STARTUP_TIMEOUT,
                 )
                 .await;
             }
             Err(error) if sharing_violation(&error) => {}
             Err(error) => return Err(error),
         }
-        if probe(runtime, deadline).await? {
+        if probe(runtime, wait_deadline).await? {
             return Ok(());
         }
-        sleep_until(deadline.min(Instant::now() + STARTUP_POLL)).await;
+        sleep_until(wait_deadline.min(Instant::now() + STARTUP_POLL)).await;
     }
     bail!(
         "Windows daemon instance held its lock without answering the control pipe before the startup deadline"

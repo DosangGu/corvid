@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -197,14 +197,7 @@ impl StateDirectory {
             let source = wide(&temporary);
             let destination = wide(&destination);
             // Both paths are NUL-terminated and stay in the locked private directory.
-            checked(unsafe {
-                MoveFileExW(
-                    source.as_ptr(),
-                    destination.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            })
-            .with_context(|| format!("publishing {name}"))
+            replace_file_with_retry(&source, &destination, name)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -221,9 +214,7 @@ impl StateDirectory {
                 Err(error) => {
                     let remaining = STATE_OPEN_TIMEOUT.saturating_sub(started.elapsed());
                     // Atomic replacement can briefly hold a conflicting handle.
-                    if error.raw_os_error() != Some(ERROR_SHARING_VIOLATION as i32)
-                        || remaining.is_zero()
-                    {
+                    if !is_transient_file_lock(&error) || remaining.is_zero() {
                         return Err(error)
                             .with_context(|| format!("opening private Windows state file {name}"));
                     }
@@ -251,6 +242,36 @@ impl StateDirectory {
         );
         check_component(component)?;
         Ok(self.path.join(component))
+    }
+}
+
+fn is_transient_file_lock(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_ACCESS_DENIED as i32
+    )
+}
+
+fn replace_file_with_retry(source: &[u16], destination: &[u16], name: &str) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let result = checked(unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        });
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let remaining = STATE_OPEN_TIMEOUT.saturating_sub(started.elapsed());
+                if !is_transient_file_lock(&error) || remaining.is_zero() {
+                    return Err(error).with_context(|| format!("publishing {name}"));
+                }
+                thread::sleep(remaining.min(LOCK_RETRY_INTERVAL));
+            }
+        }
     }
 }
 

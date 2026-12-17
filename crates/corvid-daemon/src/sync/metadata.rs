@@ -169,6 +169,7 @@ pub(crate) struct MetadataView {
     updates: watch::Receiver<Stored>,
     display: watch::Receiver<DisplayLayout>,
     saved: watch::Receiver<Saved>,
+    flush: async_channel::Sender<()>,
     pub(crate) recovery: Recovery,
 }
 
@@ -194,7 +195,9 @@ impl MetadataView {
             match self.save_state() {
                 SaveState::Saved => return true,
                 SaveState::Failed => return false,
-                SaveState::Pending => {}
+                SaveState::Pending => {
+                    let _ = self.flush.try_send(());
+                }
             }
             if self.saved.changed().await.is_err() {
                 return false;
@@ -500,7 +503,7 @@ pub(crate) fn start(
     }
     let (updates, snapshots) = watch::channel(stored.clone());
     let (flush_tx, flush_rx) = async_channel::bounded(1);
-    let updates = MetadataUpdates::new(updates, flush_tx);
+    let updates = MetadataUpdates::new(updates, flush_tx.clone());
     let (results, saved) = watch::channel(Saved {
         stored,
         succeeded: true,
@@ -511,6 +514,7 @@ pub(crate) fn start(
             updates: snapshots,
             display: updates.1.subscribe(),
             saved,
+            flush: flush_tx,
             recovery,
         },
         updates,
@@ -540,6 +544,7 @@ async fn write_loop(
                         return;
                     }
                 }
+                _ = flush_rx.recv() => {}
                 _ = crate::runtime::executor::time::sleep(FAILED_RETRY_INTERVAL) => {}
             }
         } else if updates.changed().await.is_err() {
@@ -870,5 +875,32 @@ mod tests {
             *reloaded.recent_commands,
             vec!["core:previous-command".to_owned(), "core:w".to_owned(),]
         );
+    }
+
+    #[compio::test]
+    async fn wait_saved_flushes_pending_metadata_before_debounce() {
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let directory = StateDirectory::create_all(&root.path().join("state")).unwrap();
+        let lock = directory.lock_storage().unwrap();
+        let (mut view, metadata, store_task) = start(directory, lock).unwrap();
+
+        let mut layout = (*metadata.layout()).clone();
+        let first = layout.primary().unwrap();
+        layout
+            .add_tab(first.workspace, "Second".into())
+            .expect("add tab");
+        metadata.update(Arc::new(layout));
+
+        let saved = corvid_async::time::timeout(Duration::from_millis(500), view.wait_saved())
+            .await
+            .expect("wait_saved should flush immediately without waiting for debounce");
+        assert!(saved);
+
+        drop(metadata);
+        drop(view);
+        corvid_async::time::timeout(Duration::from_secs(5), store_task.finish())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

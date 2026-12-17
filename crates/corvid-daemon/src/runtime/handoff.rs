@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use corvid_core::layout::Location;
@@ -12,6 +13,7 @@ use crate::workspaces::{MAX_PTY_WORKERS, Workspaces};
 
 const FILE: &str = "handoff.json";
 const LIMIT: u64 = 4 * 1024 * 1024;
+const HANDOFF_SAVE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize, Serialize)]
 struct Handoff {
@@ -38,12 +40,9 @@ pub(crate) async fn prepare(
     clients.shutdown().await;
     let result = async {
         ensure!(
-            crate::runtime::executor::time::timeout(
-                corvid_protocol::COMMAND_TIMEOUT,
-                metadata.wait_saved()
-            )
-            .await
-            .unwrap_or(false),
+            crate::runtime::executor::time::timeout(HANDOFF_SAVE_TIMEOUT, metadata.wait_saved())
+                .await
+                .unwrap_or(false),
             corvid_protocol::ProtocolFault::new(
                 "PersistenceUnavailable",
                 "daemon metadata could not be saved before handoff"
