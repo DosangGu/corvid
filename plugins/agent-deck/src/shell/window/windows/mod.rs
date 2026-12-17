@@ -68,8 +68,43 @@ pub fn show(window: &Window, activate: bool, cx: &App) -> Result<()> {
     Ok(())
 }
 
-pub fn configure(window: &Window, pinned: bool, expanded: bool) -> Result<()> {
+pub fn apply(window: &mut Window, transition: super::WindowTransition, cx: &App) -> Result<()> {
+    if !transition.style_changed && !transition.bounds_changed {
+        return Ok(());
+    }
     let hwnd = handle(window)?;
+    // Apply style changes and bounds together on the foreground executor so
+    // non-client frame changes (WS_THICKFRAME) and the resized rect land in
+    // one transition without an intermediate mini-sized teleport.
+    cx.foreground_executor()
+        .spawn(async move {
+            if let Err(error) = apply_hwnd(hwnd, transition) {
+                eprintln!("Could not update Agent Deck window: {error:#}");
+            }
+        })
+        .detach();
+    Ok(())
+}
+
+fn apply_hwnd(hwnd: HWND, transition: super::WindowTransition) -> Result<()> {
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Ok(());
+    }
+    let anchored = if transition.bounds_changed {
+        Some(is_anchored(hwnd, transition.initial)?)
+    } else {
+        None
+    };
+    if transition.style_changed {
+        configure_hwnd(hwnd, transition.pinned, transition.expanded)?;
+    }
+    if let Some(anchored) = anchored {
+        apply_size(hwnd, transition.size, transition.initial, anchored)?;
+    }
+    Ok(())
+}
+
+fn configure_hwnd(hwnd: HWND, pinned: bool, expanded: bool) -> Result<()> {
     let resizable = expanded && !pinned;
     snap::install(hwnd, pinned, resizable)?;
     unsafe {
@@ -112,56 +147,24 @@ fn outer_size(size: Size<Pixels>, scale: f32, window: RECT, client: RECT) -> [i3
     ]
 }
 
-pub fn set_bounds(window: &mut Window, size: Size<Pixels>, initial: bool, cx: &App) -> Result<()> {
-    let hwnd = handle(window)?;
-    let scale = window.scale_factor();
-    let anchored = unsafe {
-        let monitor = if initial {
-            tray_monitor()
-        } else {
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-        };
+fn is_anchored(hwnd: HWND, initial: bool) -> Result<bool> {
+    if initial {
+        return Ok(true);
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let mut rect = RECT::default();
-        let mut client = RECT::default();
         ensure!(
-            GetMonitorInfoW(monitor, &mut info) != 0
-                && GetWindowRect(hwnd, &mut rect) != 0
-                && GetClientRect(hwnd, &mut client) != 0,
+            GetMonitorInfoW(monitor, &mut info) != 0 && GetWindowRect(hwnd, &mut rect) != 0,
             "reading Agent Deck monitor bounds"
         );
-        let target = outer_size(size, scale, rect, client);
-        let gap = (12. * scale).round() as i32;
-        let anchored = initial || at_default_position(info.rcWork, rect, gap);
-        let (x, y) = position(info.rcWork, target, rect, anchored, gap);
-        ensure!(
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
-            ) != 0,
-            "placing Agent Deck window"
-        );
-        anchored
-    };
-    // Resize on the foreground executor using the live non-client border delta
-    // rather than GPUI's window.resize(), which adds its creation-time
-    // thick-frame border_offset even after WS_THICKFRAME is removed.
-    cx.foreground_executor()
-        .spawn(async move {
-            if let Err(error) = apply_size(hwnd, size, initial, anchored) {
-                eprintln!("Could not size Agent Deck: {error:#}");
-            }
-        })
-        .detach();
-    Ok(())
+        let gap = (12. * dpi_scale(GetDpiForWindow(hwnd))).round() as i32;
+        Ok(at_default_position(info.rcWork, rect, gap))
+    }
 }
 
 fn tray_monitor() -> HMONITOR {

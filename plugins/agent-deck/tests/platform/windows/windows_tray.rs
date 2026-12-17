@@ -159,8 +159,13 @@ fn tray_reopen_preserves_view_bounds_and_pin() -> Result<()> {
     hide_and_reopen(window, tray, TrayEntry::Menu, mini)?;
 
     click_header(window, 53)?;
+    let expanded_client = (
+        (800.0 * dpi / 96.0).round() as i32,
+        (560.0 * dpi / 96.0).round() as i32,
+    );
     until("expanded resizable Deck", || {
-        window_state(window).ok().filter(|state| state.resizable)
+        let state = window_state(window).ok()?;
+        (state.resizable && client_size(window).ok() == Some(expanded_client)).then_some(state)
     })?;
     assert_eq!(top_edge_hit_test(window)?, HTTOP as isize);
     let expanded = window_state(window)?;

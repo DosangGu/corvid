@@ -207,18 +207,24 @@ impl Window {
 
     #[cfg(not(target_os = "macos"))]
     fn apply(&self, window: &mut gpui::Window, state: Applied, cx: &gpui::App) -> Result<()> {
-        if self
+        let style_changed = self
             .applied
-            .is_none_or(|old| old.pinned != state.pinned || old.expanded != state.expanded)
-        {
-            native::configure(window, state.pinned, state.expanded)?;
-        }
-        if self.applied.is_none_or(|old| {
+            .is_none_or(|old| old.pinned != state.pinned || old.expanded != state.expanded);
+        let bounds_changed = self.applied.is_none_or(|old| {
             old.expanded != state.expanded || (!state.expanded && old.layout != state.layout)
-        }) {
-            native::set_bounds(window, window_size(state), self.applied.is_none(), cx)?;
-        }
-        Ok(())
+        });
+        native::apply(
+            window,
+            native::WindowTransition {
+                pinned: state.pinned,
+                expanded: state.expanded,
+                size: window_size(state),
+                initial: self.applied.is_none(),
+                style_changed,
+                bounds_changed,
+            },
+            cx,
+        )
     }
 }
 

@@ -63,6 +63,20 @@ pub fn visible(_: &gpui::Window, visible: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn apply(
+    window: &mut gpui::Window,
+    transition: super::WindowTransition,
+    cx: &gpui::App,
+) -> Result<()> {
+    if transition.style_changed {
+        configure(window, transition.pinned, transition.expanded)?;
+    }
+    if transition.bounds_changed {
+        set_bounds(window, transition.size, transition.initial, cx)?;
+    }
+    Ok(())
+}
+
 pub fn configure(_: &gpui::Window, pinned: bool, expanded: bool) -> Result<()> {
     const HINT_FUNCTIONS: u32 = 1;
     const HINT_DECORATIONS: u32 = 2;
