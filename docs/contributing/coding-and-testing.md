@@ -48,3 +48,25 @@ negative assertions (including no unexpected process/window/input creation).
 | A30 | Split/coalesced stream reads; bad preamble/kind/role; zero, overflowing, oversized, or truncated lengths; inconsistent render header; excessive nesting/collections | Exact framing survives arbitrary read boundaries; limits apply before allocation/mutation; invalid frames emit no partial ANSI; only offending connection fails and unrelated work continues | P1 |
 | A31 | Regenerate schema on a clean pinned toolchain and round-trip uint64 above 2^53 and arbitrary bytes | Reproducible generated contract. IDs, revisions, and bytes round-trip exactly. Packaged binaries need no compiler | P1 build |
 | A32 | Run equivalent tab/pane create, select, split, resize, close, detach, and reattach actions through TUI and GUI | Equivalent domain transitions, focus, terminal identity, and lifecycle outcomes. Unsupported capabilities are explicit | Later |
+
+## Optional Local LSP / MCP Tip
+
+Corvid intentionally does not commit or require an LSP or MCP configuration:
+standard Cargo commands (`cargo build`, `cargo test`, `cargo fmt`, and
+`cargo clippy`) remain the shared baseline for contributors and CI.
+
+If you work with a coding agent and want semantic Rust navigation
+(definitions, references, hover types, diagnostics, or renames), you can
+optionally configure `rust-analyzer` through a local MCP server (such as
+`rust-analyzer-mcp`, `mcpls`, or `mcp-language-server`) in your **user-level**
+agent configuration instead of committing project-local MCP files.
+
+Two workspace-specific notes if you enable this locally:
+
+- `rust-toolchain.toml` uses `profile = "minimal"` and pins only `clippy` and
+  `rustfmt`, so install `rust-analyzer` locally for the active toolchain with
+  `rustup component add rust-analyzer` (and repeat after toolchain bumps).
+- When working in a dedicated Git worktree, point or switch the LSP server's
+  workspace root to the active worktree (for example via
+  `rust_analyzer_set_workspace`) so analysis targets the worktree rather than
+  the main checkout.
