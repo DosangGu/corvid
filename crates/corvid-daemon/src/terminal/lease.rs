@@ -85,6 +85,7 @@ pub(super) struct Status {
     mode: InputMode,
     cols: u16,
     program: Option<String>,
+    exited: bool,
     ansi: String,
 }
 
@@ -184,7 +185,7 @@ impl Lease {
         sequence: u64,
         terminal: &Running,
     ) -> Reply<()> {
-        if route != self.route || sequence <= self.input_sequence || terminal.exit.is_some() {
+        if route != self.route || sequence <= self.input_sequence || terminal.is_clean_exit() {
             return Err(stale_route());
         }
         if self.paste.is_some() {
@@ -200,6 +201,7 @@ impl Lease {
         queue: &mut Backend,
         layout: Option<&Layout>,
         scope: &LaunchScope,
+        exited: bool,
     ) -> Reply<Option<KeyCommand>> {
         if self.notice.take().is_some() {
             self.navigation_dirty = true;
@@ -307,7 +309,9 @@ impl Lease {
                     if *pane != self.location.pane {
                         return Ok(route_unfocused_pane_mouse(*pane, view.body(*region), mouse));
                     }
-                    if let Some(relative) = relative {
+                    if let Some(relative) = relative
+                        && !exited
+                    {
                         let bytes = relative.encode(queue.rendered_wheel_encoding(), false);
                         if !bytes.is_empty() && !queue.keys(bytes) {
                             return Err(overloaded());
@@ -369,7 +373,7 @@ impl Lease {
             .leader
             .is_some_and(|started| started.elapsed() >= LEADER_TIMEOUT)
         {
-            self.flush_leader(queue)?;
+            self.flush_leader(queue, exited)?;
         }
         if self.command_help || self.leader.is_some() {
             if matches!(bytes.as_slice(), b"\x1b" | b"\x03") {
@@ -395,7 +399,7 @@ impl Lease {
                 return Ok(Some(command));
             }
             if bytes == [KEY_LEADER] {
-                if !queue.keys(bytes) {
+                if !exited && !queue.keys(bytes) {
                     return Err(overloaded());
                 }
                 self.command_help = false;
@@ -418,17 +422,17 @@ impl Lease {
             self.input_sequence = sequence;
             return Ok(None);
         }
-        if !queue.keys(bytes) {
+        if !exited && !queue.keys(bytes) {
             return Err(overloaded());
         }
         self.input_sequence = sequence;
         Ok(None)
     }
 
-    pub(super) fn flush_leader(&mut self, queue: &mut Backend) -> Reply<()> {
+    pub(super) fn flush_leader(&mut self, queue: &mut Backend, exited: bool) -> Reply<()> {
         if self.leader.is_some() {
             self.navigation_dirty = true;
-            if !queue.keys(vec![KEY_LEADER]) {
+            if !exited && !queue.keys(vec![KEY_LEADER]) {
                 return Err(overloaded());
             }
             self.leader = None;
@@ -436,7 +440,7 @@ impl Lease {
         Ok(())
     }
 
-    pub(super) fn expire_input(&mut self, queue: &mut Backend) -> Reply<()> {
+    pub(super) fn expire_input(&mut self, queue: &mut Backend, exited: bool) -> Reply<()> {
         if self
             .notice
             .as_ref()
@@ -449,7 +453,7 @@ impl Lease {
             .leader
             .is_some_and(|started| started.elapsed() >= LEADER_TIMEOUT)
         {
-            self.flush_leader(queue)?;
+            self.flush_leader(queue, exited)?;
         }
         if self.paste.as_ref().is_some_and(Paste::expired)
             && let Some(paste) = self.paste.take()
@@ -494,6 +498,7 @@ impl Lease {
         let display = metadata.display();
         let layout = Arc::clone(&display.layout);
         let program = super::ui::composition::pane_status(&display, self.location.pane);
+        let exited = display.exit_statuses.contains_key(&self.location.pane);
         let cols = self.viewport.outer.cols.get();
         let mode = self.input_mode();
         if self.status.as_ref().is_some_and(|previous| {
@@ -501,6 +506,7 @@ impl Lease {
                 && previous.mode == mode
                 && previous.cols == cols
                 && previous.program == program
+                && previous.exited == exited
         }) {
             return false;
         }
@@ -524,6 +530,7 @@ impl Lease {
             mode,
             pane.as_deref(),
             self.host_outdated,
+            exited,
         );
         let changed = self
             .status
@@ -534,6 +541,7 @@ impl Lease {
             mode,
             cols,
             program,
+            exited,
             ansi,
         });
         changed

@@ -19,6 +19,7 @@ pub(in crate::terminal) struct Composition {
     pub(in crate::terminal) tabs: Vec<TabLabel>,
     workspace: Option<WorkspaceLabel>,
     pub(in crate::terminal) tab_mode: bool,
+    exit_status: Option<corvid_protocol::wire::TerminalExitStatus>,
 }
 
 pub(in crate::terminal) struct TabLabel {
@@ -104,7 +105,16 @@ impl Composition {
     ) -> Self {
         let outer = outer.fit_screen();
         let (panes, split) = Self::pane_layout(outer, layout, location);
-        let (workspace, tabs) = top_row(layout, location, outer.cols.get(), selected_tab, display);
+        let exit_status =
+            display.and_then(|display| display.exit_statuses.get(&location.pane).cloned());
+        let (workspace, tabs) = top_row(
+            layout,
+            location,
+            outer.cols.get(),
+            selected_tab,
+            display,
+            exit_status.as_ref(),
+        );
         Self {
             outer,
             panes,
@@ -112,6 +122,7 @@ impl Composition {
             tabs,
             workspace,
             tab_mode: selected_tab.is_some(),
+            exit_status,
         }
     }
 
@@ -215,16 +226,15 @@ impl Composition {
         if self.tab_mode {
             return;
         }
-        let hint = "Ctrl+] commands";
-        let start = self.outer.cols.get().saturating_sub(hint.len() as u16);
-        if start
-            >= self
-                .tabs
+        let available = self.outer.cols.get().saturating_sub(
+            self.tabs
                 .last()
-                .map_or(0, |tab| tab.rect.x + tab.rect.width + 1)
-            && start > workspace_width
-        {
-            let _ = write!(ansi, "\x1b[1;{}H\x1b[0;2m{hint}", start + 1);
+                .map_or(workspace_width, |tab| tab.rect.x + tab.rect.width + 1)
+                .max(workspace_width),
+        );
+        if let Some((color, hint)) = right_header_hint(self.exit_status.as_ref(), available) {
+            let start = self.outer.cols.get() - hint.width() as u16;
+            let _ = write!(ansi, "\x1b[1;{}H{color}{hint}", start + 1);
         }
     }
 
@@ -365,6 +375,7 @@ fn top_row(
     width: u16,
     selected_tab: Option<Uuid>,
     display: Option<&DisplayLayout>,
+    exit_status: Option<&corvid_protocol::wire::TerminalExitStatus>,
 ) -> (Option<WorkspaceLabel>, Vec<TabLabel>) {
     let Some(workspace) = layout
         .workspaces
@@ -373,12 +384,23 @@ fn top_row(
     else {
         return (None, Vec::new());
     };
-    let limit = width
-        - if width >= 48 && selected_tab.is_none() {
-            16
+    let reserved_right = if selected_tab.is_some() {
+        0
+    } else if let Some(status) = exit_status {
+        let badge = corvid_protocol::format_exit_badge(status);
+        if width >= 72 {
+            ((badge.width() + " · Ctrl+] p x close".width() + 1) as u16).min(width / 2)
+        } else if width >= 48 {
+            ((badge.width() + 1) as u16).min(width / 3)
         } else {
             0
-        };
+        }
+    } else if width >= 48 {
+        16
+    } else {
+        0
+    };
+    let limit = width.saturating_sub(reserved_right);
     let workspace_label = (width >= 16).then(|| {
         let budget = usize::from(width / 3);
         let host = if width >= 72 {
@@ -400,7 +422,7 @@ fn top_row(
     let start = workspace_label
         .as_ref()
         .map_or(0, |label| (label.host.width() + label.width + 2) as u16);
-    let label_width = usize::from(limit - start).clamp(1, 20);
+    let label_width = usize::from(limit.saturating_sub(start)).clamp(1, 20);
     let mut tabs: Vec<_> = workspace
         .tabs
         .iter()
@@ -436,6 +458,11 @@ fn top_row(
                                 status.summary()
                             }
                         })
+                        .or_else(|| {
+                            panes()
+                                .find_map(|location| display.exit_statuses.get(&location.pane))
+                                .map(corvid_protocol::format_exit_badge)
+                        })
                 };
                 if let Some(status) = status {
                     title = format!("{status} · {title}");
@@ -463,8 +490,9 @@ fn top_row(
         .or_else(|| tabs.iter().position(|tab| tab.active))
         .unwrap_or(0);
     let mut first = anchor;
-    let mut remaining =
-        (limit - start).saturating_sub(tabs.get(anchor).map_or(0, |tab| tab.rect.width));
+    let mut remaining = limit
+        .saturating_sub(start)
+        .saturating_sub(tabs.get(anchor).map_or(0, |tab| tab.rect.width));
     while first > 0 {
         let required = tabs[first - 1].rect.width + 2;
         if remaining < required {
@@ -488,6 +516,9 @@ fn top_row(
 }
 
 pub(in crate::terminal) fn pane_status(display: &DisplayLayout, pane: Uuid) -> Option<String> {
+    if let Some(exit) = display.exit_statuses.get(&pane) {
+        return Some(corvid_protocol::format_exit_badge(exit));
+    }
     let status = display.program_statuses.get(&pane);
     if display.pending_input_panes.contains(&pane) {
         return Some(status.map_or_else(
@@ -496,6 +527,30 @@ pub(in crate::terminal) fn pane_status(display: &DisplayLayout, pane: Uuid) -> O
         ));
     }
     status.map(|status| status.detail())
+}
+
+fn right_header_hint(
+    exit_status: Option<&corvid_protocol::wire::TerminalExitStatus>,
+    available: u16,
+) -> Option<(&'static str, String)> {
+    let available = usize::from(available);
+    if let Some(status) = exit_status {
+        let badge = corvid_protocol::format_exit_badge(status);
+        let full = format!("{badge} · Ctrl+] p x close");
+        if full.width() <= available {
+            return Some(("\x1b[0;1;33m", full));
+        }
+        let compact = format!("{badge} · ^]px");
+        if compact.width() <= available {
+            return Some(("\x1b[0;1;33m", compact));
+        }
+        if badge.width() <= available {
+            return Some(("\x1b[0;1;33m", badge));
+        }
+        return None;
+    }
+    let hint = "Ctrl+] commands";
+    (hint.width() <= available).then(|| ("\x1b[0;2m", hint.to_owned()))
 }
 
 fn host_name() -> Option<&'static str> {
@@ -763,6 +818,7 @@ impl super::super::lease::Lease {
         let layout_changed = cache.layout.as_ref().is_none_or(|old| {
             !Arc::ptr_eq(&old.layout, &display.layout)
                 || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
+                || !Arc::ptr_eq(&old.exit_statuses, &display.exit_statuses)
                 || !Arc::ptr_eq(&old.reported_directories, &display.reported_directories)
                 || !Arc::ptr_eq(&old.execution_contexts, &display.execution_contexts)
                 || !Arc::ptr_eq(&old.user_vars, &display.user_vars)
@@ -1003,6 +1059,7 @@ mod tests {
             layout: std::sync::Arc::new(layout),
             titles: Default::default(),
             program_statuses: Default::default(),
+            exit_statuses: Default::default(),
             program_resumes: Default::default(),
             reported_directories: Default::default(),
             execution_contexts: Default::default(),

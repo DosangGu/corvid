@@ -47,9 +47,16 @@ fn isolated_fixture(test: &str, run: impl AsyncFnOnce(&Path) -> Result<()>) -> R
 }
 
 async fn run_fixture(root: &Path) -> Result<()> {
+    let mut surviving = None;
     with_daemon(root, async |runtime| {
-        verify_restore(runtime, &root.join("desktop")).await?;
+        surviving = Some(verify_restore(runtime, &root.join("desktop")).await?);
         verify_window_restore(runtime, &root.join("windows")).await
+    })
+    .await?;
+    let (surviving_tab, host_id) = surviving.context("missing surviving tab")?;
+    with_daemon(root, async |runtime| {
+        verify_post_restart_empty_restore(runtime, &root.join("desktop"), &surviving_tab, &host_id)
+            .await
     })
     .await
 }
@@ -216,7 +223,7 @@ async fn wait_for_client_release(runtime: &Path) -> Result<()> {
     .context("waiting for the fixture daemon to release Desktop clients")?
 }
 
-async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
+async fn verify_restore(runtime: &Path, state: &Path) -> Result<(ViewSelection, String)> {
     let first = AttachedSession::start(state)?;
     let initial = wait_view(&first.session, |_| true).await?.selected.unwrap();
     first
@@ -343,10 +350,46 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             .session
             .send(&view.pane_id, b"exit\r".to_vec(), false)
     );
-    wait_disconnected(&reopened.session).await?;
+    let switched = wait_view(&reopened.session, |ui| ui.selected.as_ref() == Some(&tab)).await?;
+    ensure!(
+        switched.connected && !switched.changing,
+        "clean exit disconnected or left view changing"
+    );
+    ensure!(
+        switched.inventory.as_ref().is_some_and(|inventory| {
+            !inventory.live(view)
+                && !inventory
+                    .workspaces
+                    .iter()
+                    .flat_map(|ws| &ws.tabs)
+                    .flat_map(|item| &item.nodes)
+                    .any(|node| matches!(&node.body, Some(corvid_protocol::wire::layout_node_state::Body::PaneId(id)) if id == &view.pane_id))
+        }),
+        "cleanly exited split pane remained in layout"
+    );
+    timeout(Duration::from_secs(10), async {
+        while !store
+            .last()
+            .is_some_and(|saved| saved.location.pane.to_string() == tab.pane_id)
+        {
+            corvid_async::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("waiting for Desktop to persist switched surviving tab")??;
     reopened.detach().await?;
     wait_for_client_release(runtime).await?;
+    Ok((tab, snapshot.session().host_id.clone()))
+}
 
+async fn verify_post_restart_empty_restore(
+    runtime: &Path,
+    state: &Path,
+    view: &ViewSelection,
+    host_id: &str,
+) -> Result<()> {
+    let store = ViewStore::new(state.join("desktop-view"));
     let empty = AttachedSession::start(state)?;
     let ui = wait_disconnected(&empty.session).await?;
     ensure!(
@@ -367,12 +410,13 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
         "failed restoration overwrote the saved view"
     );
     empty.detach().await?;
+    wait_for_client_release(runtime).await?;
     let empty = AttachedSession::with_target(
         state,
         store,
         AttachTarget::ResumeAgents {
             view: view.clone(),
-            host_id: selected.host_id.clone().unwrap(),
+            host_id: host_id.to_owned(),
             pane_only: true,
             automatic_epoch: None,
             mode: None,
@@ -644,4 +688,54 @@ async fn verify_resize_and_queued_changes(runtime: &Path, state: &Path) -> Resul
     attached.detach().await?;
     wait_for_client_release(runtime).await?;
     Ok(())
+}
+
+#[test]
+fn clean_exit_of_sole_pane_clears_selected_view_and_inventory() -> Result<()> {
+    isolated_fixture(
+        "terminal::session::tests::restore::clean_exit_of_sole_pane_clears_selected_view_and_inventory",
+        run_sole_pane_clean_exit_fixture,
+    )
+}
+
+async fn run_sole_pane_clean_exit_fixture(root: &Path) -> Result<()> {
+    with_daemon(root, async |runtime| {
+        let attached = AttachedSession::start(&root.join("desktop"))?;
+        let initial = wait_view(&attached.session, |ui| ui.inventory_ready)
+            .await?
+            .selected
+            .unwrap();
+
+        ensure!(
+            attached
+                .session
+                .send(&initial.pane_id, b"exit\r".to_vec(), false),
+            "sending clean exit to sole daemon pane failed"
+        );
+
+        let mut changes = attached.session.changes();
+        let exited_ui = timeout(Duration::from_secs(10), async {
+            loop {
+                let ui = attached.session.ui();
+                if !ui.connected && ui.closed_view {
+                    return Ok::<_, anyhow::Error>(ui);
+                }
+                changes.changed().await?;
+            }
+        })
+        .await
+        .context("waiting for sole pane clean exit disconnect")??;
+
+        ensure!(!exited_ui.connected);
+        ensure!(exited_ui.closed_view);
+        ensure!(exited_ui.selected.is_none());
+        ensure!(exited_ui.terminal_id.is_none());
+        ensure!(exited_ui.inventory.is_none());
+        ensure!(!exited_ui.inventory_ready);
+
+        attached.detach().await?;
+        wait_for_client_release(runtime).await?;
+        Ok(())
+    })
+    .await
 }

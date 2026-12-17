@@ -138,6 +138,31 @@ Per-client state includes current workspace/tab/pane, mode/keymap, viewport, pri
 input-route revision, connection generation, and lease ownership. Foreground/keymap
 changes affect only clients viewing that pane, never all clients' focus.
 
+#### Runtime exits and held abnormal panes
+
+Child process exits are distinguished from daemon shutdown/teardown so runtime
+exits clean up finished launches while daemon restarts and upgrades preserve
+empty pane layouts for restore:
+
+- **Clean runtime exits (`exit 0`, no signal)**: Any runtime PTY exit (foreground
+  or background, Command Palette launch or shell) triggers automatic pane closure.
+  When the exited terminal had an active writer, the daemon drains final rendered
+  output, sends `Event::Exited`, runs `Workspaces::close_exited`, and transitions
+  that client to an available live pane in the same workspace via `ViewChanged`
+  without dropping the session; only the last live pane detaches with
+  `TerminalExited` (clearing Desktop's selected view and inventory while gating
+  trailing background `InventoryWatch` updates on `ui.closed_view`). Background
+  clean exits close silently once unclaimed.
+- **Abnormal runtime exits (non-zero status or signal)**: The worker publishes
+  `TerminalState.exit_status` (causing `project_entities` to set
+  `ProjectedTerminal.is_live = false` and retiring active attention and
+  `program_status`), marks the pane read-only for passthrough PTY writes/mouse
+  clicks without tearing down the lease or client connection, and keeps local screen
+  reflow on resize, scrollback/history reads, tab/pane switching, and explicit
+  close (`CloseView` or `Ctrl+] p x`) active until closed.
+- **Daemon shutdown**: Terminating a worker during daemon stop or upgrade leaves
+  `process_exited == false`, so saved layouts and empty panes stay intact.
+
 ### 7.4 Input protocols and races
 
 Initial input supports UTF-8 and a qualified legacy VT key-sequence profile with bracketed

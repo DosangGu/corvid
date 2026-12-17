@@ -489,8 +489,9 @@ def verify_default_start(binary, directory):
 
         named_tab = [*command, "attach", "--new-tab", "Upgrade layout"]
         with OuterTerminal(named_tab, cols=319, rows=80, env=env) as tab:
-            shell_pid(tab)
-            tab.send(b"exit\n")
+            tab_pid = shell_pid(tab)
+            tab.output.clear()
+            tab.send(b"\x1dd")
             tab.wait(0)
 
         with socket.socket(socket.AF_UNIX) as attaching:
@@ -505,9 +506,8 @@ def verify_default_start(binary, directory):
             daemon = background_daemon_pid(runtime)
 
         verify_upgrade(command, runtime, home, env, daemon)
-        # Both saved shells exited above. Reopening a closed pane is explicit.
-        with OuterTerminal([*command, "attach", "--new"], cols=319, rows=80, env=env) as updated:
-            shell_pid(updated)
+        with OuterTerminal(command, cols=319, rows=80, env=env) as updated:
+            assert shell_pid(updated) == tab_pid
             updated.send(b"exit\n")
             updated.wait(0)
     finally:

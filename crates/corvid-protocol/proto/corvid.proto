@@ -441,6 +441,16 @@ message TerminalState {
   optional uint64 program_observed_unix_ms = 10;
   optional uint64 response_observed_unix_ms = 11;
   bool response_pending = 12;
+  // Present when the terminal's process ended abnormally and is held open for
+  // read-only inspection until explicitly closed.
+  TerminalExitStatus exit_status = 13;
+}
+
+// Exit status for a terminal whose child process ended abnormally and is held
+// open in read-only inspection mode until explicitly closed.
+message TerminalExitStatus {
+  uint32 exit_code = 1;
+  optional string signal = 2;
 }
 
 // Sanitized summary of an authenticated OSC 7577 program resume hint or

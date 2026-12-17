@@ -879,7 +879,11 @@ async fn retains_the_windows_shell_across_tui_detach() -> Result<()> {
     second.wait_for("[1 ")?;
 
     second.send(b"exit 7\r")?;
-    second.expect_exit(7)?;
+    second.wait_for("Exited (7)")?;
+    second.send(b"\x1dpx")?;
+    second
+        .expect_exit(0)
+        .context("closing the held non-zero exited pane from the TUI")?;
 
     let mut third = Tui::open(&runtime, shell)?;
     third.wait_for("PS ")?;

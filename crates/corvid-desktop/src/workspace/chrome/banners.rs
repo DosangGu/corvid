@@ -354,6 +354,7 @@ pub(super) fn active_outdated_terminal(
     let inventory = ui.inventory.as_ref()?;
     let terminal = inventory.terminals.iter().find(|terminal| {
         terminal.host_outdated
+            && terminal.exit_status.is_none()
             && terminal
                 .location
                 .as_ref()
@@ -380,7 +381,7 @@ pub(super) fn outdated_locations_in_workspace(ui: &Ui, workspace_id: &str) -> Ve
     inventory
         .terminals
         .iter()
-        .filter(|terminal| terminal.host_outdated)
+        .filter(|terminal| terminal.host_outdated && terminal.exit_status.is_none())
         .filter_map(|terminal| {
             terminal
                 .location
@@ -661,5 +662,48 @@ mod tests {
         let updated = restore_error_entries(&ui, false, &dismissed);
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].2, "Second · Pane 1: exit 3");
+    }
+
+    #[test]
+    fn exited_terminals_are_excluded_from_outdated_host_banners() {
+        let mut ui = test_ui(true, false, "");
+        let exited_sel = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t1".into(),
+            pane_id: "p1".into(),
+        };
+        let live_sel = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t2".into(),
+            pane_id: "p2".into(),
+        };
+        ui.selected = Some(exited_sel.clone());
+        ui.inventory = Some(Arc::new(Inventory {
+            terminals: vec![
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: "term-exited".into(),
+                    location: Some(exited_sel),
+                    host_version: Some("0.8.2".into()),
+                    host_outdated: true,
+                    exit_status: Some(corvid_protocol::wire::TerminalExitStatus {
+                        exit_code: 1,
+                        signal: None,
+                    }),
+                    ..Default::default()
+                },
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: "term-live".into(),
+                    location: Some(live_sel.clone()),
+                    host_version: Some("0.8.2".into()),
+                    host_outdated: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+
+        let dismissed = std::collections::HashSet::new();
+        assert_eq!(active_outdated_terminal(&ui, &dismissed), None);
+        assert_eq!(outdated_locations_in_workspace(&ui, "w1"), vec![live_sel]);
     }
 }

@@ -20,6 +20,7 @@ pub(super) struct TerminalSession {
     pty: TerminalPty,
     pub(super) screen: TerminalScreen,
     pub(super) input: InputQueue,
+    exited: bool,
 }
 
 impl TerminalSession {
@@ -38,6 +39,7 @@ impl TerminalSession {
             pty: TerminalPty::spawn(command, viewport)?,
             screen,
             input: InputQueue::default(),
+            exited: false,
         })
     }
 
@@ -48,6 +50,7 @@ impl TerminalSession {
             pty,
             screen,
             input: InputQueue::default(),
+            exited: false,
         }
     }
 
@@ -66,9 +69,10 @@ impl TerminalSession {
             return self.screen.history();
         }
         if !self.screen.allows_shell_history()
-            || !self
-                .pty
-                .foreground_shell(self.screen.shell_prompt() == Some(true))
+            || (!self.exited
+                && !self
+                    .pty
+                    .foreground_shell(self.screen.shell_prompt() == Some(true)))
         {
             return Ok(TerminalHistory {
                 columns: self.screen.viewport().cols.get().into(),
@@ -85,7 +89,9 @@ impl TerminalSession {
         colors: &corvid_protocol::wire::TerminalColors,
     ) -> Result<()> {
         let replies = self.screen.set_colors(colors)?;
-        self.input.reply(replies)?;
+        if !self.exited {
+            self.input.reply(replies)?;
+        }
         Ok(())
     }
 
@@ -95,11 +101,15 @@ impl TerminalSession {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        self.pty.resize(viewport, cell_width_px, cell_height_px)?;
+        if !self.exited {
+            self.pty.resize(viewport, cell_width_px, cell_height_px)?;
+        }
         let replies = self
             .screen
             .resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
-        self.input.reply(replies)?;
+        if !self.exited {
+            self.input.reply(replies)?;
+        }
         Ok(())
     }
 
@@ -136,12 +146,17 @@ impl TerminalSession {
     }
 
     pub(super) fn fence_input(&mut self) -> Result<()> {
-        self.complete_input_write()?;
+        if !self.exited {
+            self.complete_input_write()?;
+        }
         self.input.fence();
         Ok(())
     }
 
     pub(super) fn complete_input_write(&mut self) -> Result<()> {
+        if self.exited {
+            return Ok(());
+        }
         #[cfg(windows)]
         if let Some(written) = self.pty.complete_write()? {
             self.input.record_written(written);
@@ -150,7 +165,11 @@ impl TerminalSession {
     }
 
     pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        self.pty.try_wait()
+        let exited = self.pty.try_wait()?;
+        if exited.is_some() {
+            self.exited = true;
+        }
+        Ok(exited)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -164,6 +183,7 @@ impl TerminalSession {
     }
 
     pub(super) fn stop(&mut self) -> Option<ExitStatus> {
+        self.exited = true;
         self.pty.stop()
     }
 }

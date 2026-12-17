@@ -594,13 +594,29 @@ impl TuiConnection<'_> {
                 terminal_id,
                 status,
             } => {
-                let exited = TerminalExited {
-                    terminal_id: terminal_id.to_string(),
-                    exit_code: status.exit_code(),
-                    signal: status.signal().map(str::to_owned),
-                };
-                self.send(None, Body::TerminalExited(exited)).await?;
-                return Ok(true);
+                if terminal_id != self.active.route.terminal_id {
+                    return Ok(false);
+                }
+                match self
+                    .workspaces
+                    .close_exited(&self.active, terminal_id)
+                    .await
+                {
+                    Ok(Closed::Switched(switched)) => {
+                        self.active = switched.active;
+                        self.view_changed(None, switched.paste_discarded).await?;
+                        return Ok(false);
+                    }
+                    Ok(Closed::Detached | Closed::Unchanged) | Err(_) => {
+                        let exited = TerminalExited {
+                            terminal_id: terminal_id.to_string(),
+                            exit_code: status.exit_code(),
+                            signal: status.signal().map(str::to_owned),
+                        };
+                        self.send(None, Body::TerminalExited(exited)).await?;
+                        return Ok(true);
+                    }
+                }
             }
             Event::Error { request_id, fault } => self.fault(request_id, fault).await?,
             Event::Pong { request_id } => self.send(request_id, Body::Pong(Pong {})).await?,

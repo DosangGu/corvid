@@ -304,6 +304,7 @@ impl DirectWorkspace {
                 program_observed_unix_ms: None,
                 response_observed_unix_ms: None,
                 response_pending: false,
+                exit_status: pane.exit_status.clone(),
             });
         }
         Arc::new(Inventory {
@@ -519,6 +520,45 @@ fn cache_pane_images(
     }
 }
 
+fn handle_pty_exit(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    sink: &DriverSink,
+    pane_id: &str,
+    exit_status: Option<corvid_protocol::wire::TerminalExitStatus>,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) -> bool {
+    if let Some(status) = exit_status {
+        if let Some(pane) = workspace.panes.get_mut(pane_id) {
+            pane.exit_status = Some(status);
+            pane.screen.expire_program_status();
+        }
+        shared.update_inventory(workspace.inventory(), Vec::new());
+        if pane_id == workspace.selected.pane_id {
+            workspace.publish_active_screen(shared);
+        }
+        return false;
+    }
+    let prev_selected = workspace.selected.clone();
+    let (done, removed) = workspace.close_pane(pane_id, true);
+    if done {
+        workspace.shutdown();
+        return true;
+    }
+    if workspace.selected != prev_selected {
+        if let Err(error) = workspace.resize_active(workspace.grid) {
+            eprintln!("corvid: direct pane resize failed: {error:#}");
+        }
+        sink.evict_panes(&removed);
+        workspace.publish_view(shared, true);
+        *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+    } else if !removed.is_empty() {
+        shared.update_inventory(workspace.inventory(), removed);
+    }
+    false
+}
+
 fn refresh_active_animation(
     workspace: &mut DirectWorkspace,
     anim_epoch: std::time::Instant,
@@ -700,22 +740,35 @@ async fn run(
                         }
                     }
                 }
-                Some(PtyEvent::Exited(pane_id)) => {
-                    let prev_selected = workspace.selected.clone();
-                    let (done, removed) = workspace.close_pane(&pane_id, true);
-                    if done {
-                        workspace.shutdown();
+                Some(PtyEvent::Eof(pane_id)) => {
+                    if let Some(exit_status) = workspace
+                        .panes
+                        .get_mut(&pane_id)
+                        .and_then(|pane| pane.resolve_eof(&workspace.events_tx))
+                        && handle_pty_exit(
+                            &mut workspace,
+                            shared,
+                            sink,
+                            &pane_id,
+                            exit_status,
+                            anim_epoch,
+                            &mut next_animation_due,
+                        )
+                    {
                         return Ok("Direct terminal closed.".into());
                     }
-                    if workspace.selected != prev_selected {
-                        if let Err(error) = workspace.resize_active(workspace.grid) {
-                            eprintln!("corvid: direct pane resize failed: {error:#}");
-                        }
-                        sink.evict_panes(&removed);
-                        workspace.publish_view(shared, true);
-                        next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
-                    } else if !removed.is_empty() {
-                        shared.update_inventory(workspace.inventory(), removed);
+                }
+                Some(PtyEvent::Exited(pane_id, exit_status)) => {
+                    if handle_pty_exit(
+                        &mut workspace,
+                        shared,
+                        sink,
+                        &pane_id,
+                        exit_status,
+                        anim_epoch,
+                        &mut next_animation_due,
+                    ) {
+                        return Ok("Direct terminal closed.".into());
                     }
                 }
                 None => {

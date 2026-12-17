@@ -8,7 +8,7 @@ use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
 use corvid_core::layout::Layout;
 use corvid_core::layout::Location;
-use corvid_protocol::wire::{ProgramResumeInfo, ProgramStatus};
+use corvid_protocol::wire::{ProgramResumeInfo, ProgramStatus, TerminalExitStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::platform::{StateDirectory, StateLock};
@@ -211,6 +211,7 @@ pub(crate) struct DisplayLayout {
     pub(crate) layout: Arc<Layout>,
     pub(crate) titles: Arc<HashMap<Uuid, String>>,
     pub(crate) program_statuses: Arc<HashMap<Uuid, ProgramStatus>>,
+    pub(crate) exit_statuses: Arc<HashMap<Uuid, TerminalExitStatus>>,
     pub(crate) program_resumes: Arc<HashMap<Uuid, ProgramResumeInfo>>,
     pub(crate) reported_directories: Arc<HashMap<Uuid, corvid_protocol::wire::ReportedDirectory>>,
     pub(crate) execution_contexts: Arc<HashMap<Uuid, corvid_protocol::wire::ExecutionContext>>,
@@ -357,6 +358,7 @@ impl MetadataUpdates {
             layout,
             titles,
             program_statuses: Arc::default(),
+            exit_statuses: Arc::default(),
             program_resumes: Arc::default(),
             reported_directories: Arc::default(),
             execution_contexts: Arc::default(),
@@ -368,15 +370,35 @@ impl MetadataUpdates {
 
     pub(crate) fn publish_display(&self, titles: &Arc<HashMap<Uuid, String>>) {
         let layout = Arc::new(self.layout().display(titles));
+        let panes: std::collections::HashSet<Uuid> =
+            layout.locations().map(|location| location.pane).collect();
         self.1.send_modify(|display| {
             display.layout = layout;
             display.titles = Arc::clone(titles);
+            if display
+                .exit_statuses
+                .keys()
+                .any(|pane| !panes.contains(pane))
+            {
+                Arc::make_mut(&mut display.exit_statuses).retain(|pane, _| panes.contains(pane));
+            }
         });
     }
 
     pub(crate) fn publish_program_status(&self, pane: Uuid, status: Option<ProgramStatus>) {
         self.1.send_modify(|display| {
             let statuses = Arc::make_mut(&mut display.program_statuses);
+            if let Some(status) = status {
+                statuses.insert(pane, status);
+            } else {
+                statuses.remove(&pane);
+            }
+        });
+    }
+
+    pub(crate) fn publish_exit_status(&self, pane: Uuid, status: Option<TerminalExitStatus>) {
+        self.1.send_modify(|display| {
+            let statuses = Arc::make_mut(&mut display.exit_statuses);
             if let Some(status) = status {
                 statuses.insert(pane, status);
             } else {

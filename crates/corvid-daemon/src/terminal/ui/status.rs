@@ -35,9 +35,11 @@ pub(in crate::terminal) fn line(
     mode: InputMode,
     pane: Option<&str>,
     host_outdated: bool,
+    exited: bool,
 ) -> String {
     let width = usize::from(cols - 1);
     let (style, title, help) = match mode {
+        InputMode::Passthrough if exited => ("\x1b[0;33m", "CORVID", " | Ctrl-] p x close"),
         InputMode::Passthrough => ("\x1b[0;2m", "CORVID", " | Ctrl-] commands"),
         InputMode::Command => ("\x1b[0;1m", "CORVID CMD", " | ? all commands · Esc return"),
     };
@@ -175,13 +177,49 @@ mod tests {
         let layout = Layout::empty_terminal();
         let location = layout.primary().expect("initial pane");
 
-        let wide = line(&layout, location, 120, InputMode::Passthrough, None, true);
+        let wide = line(
+            &layout,
+            location,
+            120,
+            InputMode::Passthrough,
+            None,
+            true,
+            false,
+        );
         assert!(wide.contains("[legacy host · Ctrl-] R]"), "wide: {wide:?}");
 
-        let medium = line(&layout, location, 60, InputMode::Passthrough, None, true);
+        let medium = line(
+            &layout,
+            location,
+            60,
+            InputMode::Passthrough,
+            None,
+            true,
+            false,
+        );
         assert!(medium.contains("[legacy host]"), "medium: {medium:?}");
 
-        let current = line(&layout, location, 120, InputMode::Passthrough, None, false);
+        let current = line(
+            &layout,
+            location,
+            120,
+            InputMode::Passthrough,
+            None,
+            false,
+            false,
+        );
         assert!(!current.contains("legacy host"), "current: {current:?}");
+
+        let exited = line(
+            &layout,
+            location,
+            120,
+            InputMode::Passthrough,
+            Some("Exited (7)"),
+            false,
+            true,
+        );
+        assert!(exited.contains("Exited (7)"), "exited: {exited:?}");
+        assert!(exited.contains("Ctrl-] p x close"), "exited: {exited:?}");
     }
 }

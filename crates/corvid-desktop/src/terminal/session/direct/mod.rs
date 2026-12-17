@@ -888,4 +888,195 @@ mod tests {
             .map(|screen| screen.size());
         assert_eq!(active_size.map(|(r, c)| (r.get(), c.get())), Some((24, 40)));
     }
+
+    #[compio::test]
+    async fn direct_session_auto_closes_clean_exits_and_stops_on_last_tab() {
+        let (session, job, _prompts, _activations) = crate::terminal::session::Session::start(
+            Destination::DirectLocal,
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Clean Exit".into()),
+                directory: None,
+            },
+            true,
+            crate::terminal::session::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (!session.ui().connected || !session.ui().inventory_ready)
+            && std::time::Instant::now() < ready_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(session.ui().connected);
+        let first = session.ui().selected.unwrap();
+        wait_for_shell_prompt(&session, &first.pane_id).await;
+
+        session.create(Target::TabLabel("Second".into()));
+        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while session
+            .ui()
+            .selected
+            .as_ref()
+            .is_none_or(|sel| sel.tab_id == first.tab_id)
+            && std::time::Instant::now() < second_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let second = session.ui().selected.unwrap();
+        assert_ne!(second.tab_id, first.tab_id);
+        wait_for_shell_prompt(&session, &second.pane_id).await;
+
+        assert!(session.send(&second.pane_id, b"exit 0\r".to_vec(), false));
+        let switch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while session.ui().selected.as_ref() != Some(&first)
+            && std::time::Instant::now() < switch_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ui = session.ui();
+        assert!(ui.connected);
+        assert_eq!(ui.selected.as_ref(), Some(&first));
+        let inv = ui.inventory.as_ref().unwrap();
+        assert_eq!(inv.terminals.len(), 1);
+        assert!(
+            !inv.workspaces[0]
+                .tabs
+                .iter()
+                .any(|tab| tab.tab_id == second.tab_id)
+        );
+
+        assert!(session.send(&first.pane_id, b"exit 0\r".to_vec(), false));
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (!job.finished() || session.ui().connected)
+            && std::time::Instant::now() < stop_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(job.finished());
+        job.join();
+
+        let final_ui = session.ui();
+        assert!(!final_ui.connected);
+        assert!(final_ui.closed_view);
+    }
+
+    #[compio::test]
+    async fn direct_session_holds_nonzero_exit_until_explicit_close() {
+        let (session, mut job, _prompts, _activations) = crate::terminal::session::Session::start(
+            Destination::DirectLocal,
+            corvid_client::view_state::ViewStore::new(std::env::temp_dir()),
+            AttachTarget::Direct {
+                workspace_id: None,
+                label: Some("Direct Held Exit".into()),
+                directory: None,
+            },
+            true,
+            crate::terminal::session::ParkedConnections::default(),
+        )
+        .unwrap();
+
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (!session.ui().connected || !session.ui().inventory_ready)
+            && std::time::Instant::now() < ready_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let first = session.ui().selected.unwrap();
+        wait_for_shell_prompt(&session, &first.pane_id).await;
+
+        session.create(Target::TabLabel("Failing".into()));
+        let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while session
+            .ui()
+            .selected
+            .as_ref()
+            .is_none_or(|sel| sel.tab_id == first.tab_id)
+            && std::time::Instant::now() < second_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let second = session.ui().selected.unwrap();
+        assert_ne!(second.tab_id, first.tab_id);
+        wait_for_shell_prompt(&session, &second.pane_id).await;
+
+        #[cfg(windows)]
+        let fail_cmd = b"Write-Output ('DIRECT_ERR_' + '42'); exit 42\r".to_vec();
+        #[cfg(not(windows))]
+        let fail_cmd = b"printf 'DIRECT_ERR_%s\\n' 42; exit 42\r".to_vec();
+        assert!(session.send(&second.pane_id, fail_cmd, false));
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while session
+            .ui()
+            .inventory
+            .as_ref()
+            .and_then(|inv| inv.exit_status(&second).cloned())
+            .is_none()
+            && std::time::Instant::now() < exit_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let ui = session.ui();
+        assert!(ui.connected);
+        assert_eq!(ui.selected.as_ref(), Some(&second));
+        let inv = ui.inventory.as_ref().unwrap();
+        assert_eq!(
+            inv.exit_status(&second).map(|status| status.exit_code),
+            Some(42)
+        );
+        assert!(!inv.has_running_terminal_in_pane(&second));
+        assert!(
+            session
+                .screen_snapshot(&second.pane_id)
+                .is_some_and(|screen| screen.contents().contains("DIRECT_ERR_42"))
+        );
+
+        // Resizing reflows and passthrough input is ignored while keeping the exited pane intact.
+        session.resize(&second.pane_id, crate::terminal::session::Grid::new(28, 90));
+        let _ = session.send(&second.pane_id, b"ignored-input\r".to_vec(), false);
+        corvid_async::time::sleep(std::time::Duration::from_millis(150)).await;
+        let held_ui = session.ui();
+        assert!(held_ui.connected);
+        assert_eq!(held_ui.selected.as_ref(), Some(&second));
+        assert_eq!(
+            held_ui
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.exit_status(&second))
+                .map(|status| status.exit_code),
+            Some(42)
+        );
+        assert!(
+            session
+                .screen_snapshot(&second.pane_id)
+                .is_some_and(|screen| screen.contents().contains("DIRECT_ERR_42"))
+        );
+
+        session.close(corvid_protocol::wire::CloseView {
+            expected_view_revision: Some(session.view_revision()),
+            workspace_id: second.workspace_id.clone(),
+            tab_id: Some(second.tab_id.clone()),
+            pane_id: Some(second.pane_id.clone()),
+        });
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while session.ui().selected.as_ref() != Some(&first)
+            && std::time::Instant::now() < close_deadline
+        {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(session.ui().selected.as_ref(), Some(&first));
+        assert_eq!(session.ui().inventory.as_ref().unwrap().terminals.len(), 1);
+
+        job.stop(false);
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !job.finished() && std::time::Instant::now() < stop_deadline {
+            corvid_async::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(job.finished());
+        job.join();
+    }
 }

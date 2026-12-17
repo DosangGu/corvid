@@ -481,7 +481,8 @@ impl Host {
             }
             Operation::Resize => {
                 ensure!(!self.session.input.paste_pending(), "paste is pending");
-                if request.fence {
+                let fence_input = self.exit.is_none() && request.fence;
+                if fence_input {
                     self.session.complete_input_write()?;
                 }
                 self.session.resize_with_cell_size(
@@ -493,16 +494,24 @@ impl Host {
                     self.session.input.fence();
                 }
             }
-            Operation::Keys => ensure!(
-                self.session.input.user(request.bytes),
-                "terminal input queue is full"
-            ),
-            Operation::Paste => ensure!(
-                self.session
-                    .input
-                    .paste(request.bytes, self.session.screen.bracketed_paste()),
-                "terminal paste queue is full"
-            ),
+            Operation::Keys => {
+                if self.exit.is_none() {
+                    ensure!(
+                        self.session.input.user(request.bytes),
+                        "terminal input queue is full"
+                    );
+                }
+            }
+            Operation::Paste => {
+                if self.exit.is_none() {
+                    ensure!(
+                        self.session
+                            .input
+                            .paste(request.bytes, self.session.screen.bracketed_paste()),
+                        "terminal paste queue is full"
+                    );
+                }
+            }
             Operation::Fence => self.session.fence_input()?,
             Operation::Preview => {
                 let size = self.session.screen.viewport();
@@ -578,8 +587,7 @@ impl Host {
                     .as_ref()
                     .filter(|colors| corvid_protocol::valid_terminal_colors(colors))
                     .context("invalid terminal colors")?;
-                let replies = self.session.screen.set_colors(colors)?;
-                self.session.input.reply(replies)?;
+                self.session.set_colors(colors)?;
             }
             Operation::ExportHandoff => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]

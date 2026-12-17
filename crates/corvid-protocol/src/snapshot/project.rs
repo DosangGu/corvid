@@ -135,7 +135,7 @@ pub fn project_entities<'a>(
                             location,
                             terminal_id: Some(terminal_id),
                             pane_title: None,
-                            is_live: true,
+                            is_live: terminal.exit_status.is_none(),
                             program_status: terminal.program_status.clone(),
                             program_resume: terminal.program_resume.clone(),
                             reported_directory: terminal.reported_directory.clone(),
@@ -449,5 +449,53 @@ mod tests {
             saved.program_resume.as_ref().map(|r| r.program.as_str()),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn projects_abnormal_exit_terminal_as_not_live() {
+        let host = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        let tab_id = Uuid::new_v4();
+        let pane_id = Uuid::new_v4();
+        let term_id = Uuid::new_v4();
+        let entities = vec![
+            SnapshotEntity {
+                body: Some(Body::Workspace(WorkspaceState {
+                    workspace_id: ws_id.to_string(),
+                    label: "Main".into(),
+                    tabs: vec![TabState {
+                        tab_id: tab_id.to_string(),
+                        label: "Agent".into(),
+                        nodes: vec![LayoutNodeState {
+                            title: "Claude".into(),
+                            body: Some(NodeBody::PaneId(pane_id.to_string())),
+                            resume_info: None,
+                        }],
+                        ..Default::default()
+                    }],
+                })),
+            },
+            SnapshotEntity {
+                body: Some(Body::Terminal(TerminalState {
+                    terminal_id: term_id.to_string(),
+                    location: Some(ViewSelection {
+                        workspace_id: ws_id.to_string(),
+                        tab_id: tab_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                    }),
+                    exit_status: Some(crate::wire::TerminalExitStatus {
+                        exit_code: 1,
+                        signal: None,
+                    }),
+                    ..Default::default()
+                })),
+            },
+        ];
+
+        let projected = project_entities(host, epoch, 8, &entities).unwrap();
+        let terminal = &projected.terminals[&pane_id];
+        assert!(!terminal.is_live);
+        assert_eq!(terminal.terminal_id, Some(term_id));
     }
 }

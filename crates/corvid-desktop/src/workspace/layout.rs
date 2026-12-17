@@ -175,9 +175,18 @@ impl WorkspaceView {
                             }),
                     );
                 if preview_only {
-                    return region.child(self.read_only_pane(pane, ui, live, theme));
+                    return region
+                        .when_some(inventory.exit_status(&target), |region, status| {
+                            region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
+                        })
+                        .child(self.read_only_pane(pane, ui, live, theme));
                 }
                 region
+                    .when(active || preview_session.is_some(), |region| {
+                        region.when_some(inventory.exit_status(&target), |region, status| {
+                            region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
+                        })
+                    })
                     .when(active, |region| {
                         region.child(
                             div()
@@ -344,6 +353,72 @@ impl WorkspaceView {
         ui.keeps_terminal_view() && self.terminal.is_some()
     }
 
+    fn exited_pane_bar(
+        &self,
+        target: &ViewSelection,
+        status: &corvid_protocol::wire::TerminalExitStatus,
+        ui: &Ui,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let close_target = CloseView {
+            workspace_id: target.workspace_id.clone(),
+            tab_id: Some(target.tab_id.clone()),
+            pane_id: Some(target.pane_id.clone()),
+            ..Default::default()
+        };
+        let status_text = corvid_protocol::format_exit_status(status);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(ui_px(8.))
+            .px(ui_px(10.))
+            .py(ui_px(5.))
+            .bg(rgb(theme.panel))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(ui_px(8.))
+                    .child(
+                        div()
+                            .size(ui_px(7.))
+                            .rounded_full()
+                            .bg(rgb(theme.attention)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_px(12.))
+                            .text_color(rgb(theme.text))
+                            .child(status_text),
+                    ),
+            )
+            .when(ui.can_close() && !ui.changing, |bar| {
+                bar.child(
+                    button(
+                        SharedString::from(format!("close-exited-{}", target.pane_id)),
+                        "Close",
+                        true,
+                        theme,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.close_now(close_target.clone());
+                    })),
+                )
+            })
+    }
+
     pub(super) fn terminal_layout(
         &self,
         ui: &Ui,
@@ -356,11 +431,15 @@ impl WorkspaceView {
         };
         let show_terminal = self.show_terminal_view(ui);
         if self.zoom_pane && show_terminal && preview_tab.is_none() {
+            let theme = cx.global::<Appearance>().palette();
             return div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .when_some(inventory.exit_status(selected), |region, status| {
+                    region.child(self.exited_pane_bar(selected, status, ui, theme, cx))
+                })
                 .children(self.terminal.iter().cloned());
         }
         let workspace = inventory
@@ -384,6 +463,9 @@ impl WorkspaceView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .when_some(inventory.exit_status(&target), |region, status| {
+                        region.child(self.exited_pane_bar(&target, status, ui, theme, cx))
+                    })
                     .child(self.read_only_pane(pane, ui, inventory.live(&target), theme));
             }
             return self.panes(tab, 0, ui, inventory, &mut 0, cx);
@@ -402,11 +484,15 @@ impl WorkspaceView {
                 == 1
         }) && show_terminal
         {
+            let theme = cx.global::<Appearance>().palette();
             return div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .when_some(inventory.exit_status(selected), |region, status| {
+                    region.child(self.exited_pane_bar(selected, status, ui, theme, cx))
+                })
                 .children(self.terminal.iter().cloned());
         }
         let body = match tab {

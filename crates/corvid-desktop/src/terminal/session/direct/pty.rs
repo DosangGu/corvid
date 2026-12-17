@@ -5,14 +5,17 @@ use anyhow::{Result, bail, ensure};
 use corvid_async::mpsc;
 use corvid_core::Viewport;
 use corvid_vt::{KittyGraphicsPolicy, TerminalScreen};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{
+    Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system,
+};
 use uuid::Uuid;
 
 use super::super::model::{Destination, Grid};
 
 pub(super) enum PtyEvent {
     Output(String, Vec<u8>),
-    Exited(String),
+    Eof(String),
+    Exited(String, Option<corvid_protocol::wire::TerminalExitStatus>),
 }
 
 pub(super) struct DirectPane {
@@ -22,6 +25,8 @@ pub(super) struct DirectPane {
     pub(super) master: Box<dyn MasterPty + Send>,
     writer_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     child: Option<Box<dyn Child + Send + Sync>>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    pub(super) exit_status: Option<corvid_protocol::wire::TerminalExitStatus>,
     pub(super) screen: TerminalScreen,
     pub(super) grid: Grid,
 }
@@ -58,7 +63,7 @@ impl DirectPane {
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) | Err(_) => {
-                            let _ = tx.send_blocking(PtyEvent::Exited(id));
+                            let _ = tx.send_blocking(PtyEvent::Eof(id));
                             break;
                         }
                         Ok(n) => {
@@ -76,6 +81,7 @@ impl DirectPane {
         let command = build_command(destination, directory)?;
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
+        let killer = child.clone_killer();
 
         let title = match destination {
             Destination::DirectSsh(alias) => format!("ssh {}", alias.as_str()),
@@ -107,13 +113,15 @@ impl DirectPane {
             master: pair.master,
             writer_tx,
             child: Some(child),
+            killer: Some(killer),
+            exit_status: None,
             screen,
             grid,
         })
     }
 
     pub(super) fn write_bytes(&self, bytes: Vec<u8>) {
-        if !bytes.is_empty() {
+        if self.exit_status.is_none() && !bytes.is_empty() {
             let _ = self.writer_tx.try_send(bytes);
         }
     }
@@ -122,29 +130,94 @@ impl DirectPane {
         if self.grid == grid {
             return Ok(());
         }
-        self.master.resize(pty_size(grid))?;
+        if self.exit_status.is_none() {
+            self.master.resize(pty_size(grid))?;
+        }
         let viewport = Viewport::new(grid.cols.get(), grid.rows.get())?;
         let replies =
             self.screen
                 .resize_with_cell_size(viewport, grid.cell_width_px, grid.cell_height_px)?;
-        if !replies.is_empty() {
+        if self.exit_status.is_none() && !replies.is_empty() {
             self.write_bytes(replies);
         }
         self.grid = grid;
         Ok(())
     }
 
+    pub(super) fn resolve_eof(
+        &mut self,
+        events_tx: &mpsc::Sender<PtyEvent>,
+    ) -> Option<Option<corvid_protocol::wire::TerminalExitStatus>> {
+        if let Some(status) = &self.exit_status {
+            return Some(Some(status.clone()));
+        }
+        let mut child = self.child.take()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.killer = None;
+                return Some(abnormal_exit_status(&status));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.killer = None;
+                return Some(None);
+            }
+        }
+        let pane_id = self.pane_id.clone();
+        let tx = events_tx.clone();
+        if std::thread::Builder::new()
+            .name("corvid-direct-pty-wait".into())
+            .spawn(move || {
+                let status = child
+                    .wait()
+                    .ok()
+                    .and_then(|status| abnormal_exit_status(&status));
+                let _ = tx.send_blocking(PtyEvent::Exited(pane_id, status));
+            })
+            .is_err()
+        {
+            self.killer = None;
+            return Some(None);
+        }
+        None
+    }
+
     pub(super) fn kill(&mut self) {
         if let Some(child) = self.child.take() {
+            self.killer = None;
             reap_child(child, true);
+        } else if let Some(mut killer) = self.killer.take() {
+            let _ = killer.kill();
         }
     }
 
     pub(super) fn reap_exited(&mut self) {
+        self.killer = None;
         if let Some(child) = self.child.take() {
             reap_child(child, false);
         }
     }
+}
+
+fn abnormal_exit_status(status: &ExitStatus) -> Option<corvid_protocol::wire::TerminalExitStatus> {
+    if status.success() {
+        return None;
+    }
+    let signal = status.signal().and_then(|raw| {
+        let mut cleaned = corvid_core::layout::clean_title(raw);
+        if cleaned.len() > 64 {
+            let mut end = 64;
+            while end > 0 && !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            cleaned.truncate(end);
+        }
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+    Some(corvid_protocol::wire::TerminalExitStatus {
+        exit_code: status.exit_code(),
+        signal,
+    })
 }
 
 impl Drop for DirectPane {
