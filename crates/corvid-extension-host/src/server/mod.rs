@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
-use compio::runtime::{CancelToken, FutureExt as _};
+use compio::runtime::CancelToken;
+#[cfg(windows)]
+use compio::runtime::FutureExt as _;
 use corvid_hub::{HubActionHandler, HubHandle};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::local::{
@@ -363,9 +365,10 @@ impl ExtensionServer {
             let epoch = epoch.clone();
             let peer_cancel = cancel.clone();
             peer_tasks.push(corvid_async::task::spawn(async move {
-                let _ = serve_peer(stream, &host_id, &epoch, handle, peer_cancel.clone())
-                    .with_cancel(peer_cancel)
-                    .await;
+                let fut = serve_peer(stream, &host_id, &epoch, handle, peer_cancel.clone());
+                #[cfg(windows)]
+                let fut = fut.with_cancel(peer_cancel);
+                let _ = fut.await;
                 peers.fetch_sub(1, Ordering::Relaxed);
             }));
         })
@@ -394,14 +397,41 @@ async fn accept_loop(
     cancel: &CancelToken,
     mut on_accept: impl FnMut(ExtensionServerStream),
 ) -> Result<()> {
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(());
+    #[cfg(windows)]
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let mut accept = std::pin::pin!(listener.accept().with_cancel(cancel.clone()));
+            corvid_async::select! {
+                _ = cancel.clone().wait() => {
+                    let _ = compio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        &mut accept,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                accepted = &mut accept => match accepted {
+                    Ok(stream) => on_accept(stream),
+                    Err(_) if cancel.is_cancelled() => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
         }
-        match listener.accept().with_cancel(cancel.clone()).await {
-            Ok(stream) => on_accept(stream),
-            Err(_) if cancel.is_cancelled() => return Ok(()),
-            Err(error) => return Err(error),
+    }
+    #[cfg(not(windows))]
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let stream = corvid_async::select! {
+                _ = cancel.clone().wait() => return Ok(()),
+                accepted = listener.accept() => accepted?,
+            };
+            on_accept(stream);
         }
     }
 }

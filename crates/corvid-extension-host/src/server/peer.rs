@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use compio::runtime::{CancelToken, FutureExt as _};
+use compio::runtime::CancelToken;
+#[cfg(windows)]
+use compio::runtime::FutureExt as _;
 use compio::time::timeout;
 use corvid_hub::HubHandle;
 use corvid_protocol::local::{AcceptOptions, accept_session};
@@ -271,14 +273,27 @@ pub(super) async fn serve_peer(
     }
 
     let (in_tx, in_rx) = async_channel::bounded::<Option<corvid_protocol::wire::Envelope>>(8);
+    #[cfg(windows)]
     let reader_cancel = CancelToken::new();
-    let reader_task_cancel = reader_cancel.clone();
-    let mut reader_task = corvid_async::task::spawn(async move {
-        while let Ok(Some(env)) = reader
-            .next_envelope()
-            .with_cancel(reader_task_cancel.clone())
-            .await
-        {
+    #[cfg(windows)]
+    let mut reader_task = {
+        let reader_task_cancel = reader_cancel.clone();
+        corvid_async::task::spawn(async move {
+            while let Ok(Some(env)) = reader
+                .next_envelope()
+                .with_cancel(reader_task_cancel.clone())
+                .await
+            {
+                if in_tx.send(Some(env)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = in_tx.send(None).await;
+        })
+    };
+    #[cfg(not(windows))]
+    let reader_task = corvid_async::task::spawn(async move {
+        while let Ok(Some(env)) = reader.next_envelope().await {
             if in_tx.send(Some(env)).await.is_err() {
                 return;
             }
@@ -405,10 +420,18 @@ pub(super) async fn serve_peer(
         let _ = task.await;
     }
     drop(in_rx);
-    reader_cancel.cancel();
-    if timeout(std::time::Duration::from_millis(200), &mut reader_task)
-        .await
-        .is_err()
+    #[cfg(windows)]
+    {
+        reader_cancel.cancel();
+        if timeout(std::time::Duration::from_millis(200), &mut reader_task)
+            .await
+            .is_err()
+        {
+            reader_task.abort();
+            let _ = reader_task.await;
+        }
+    }
+    #[cfg(not(windows))]
     {
         reader_task.abort();
         let _ = reader_task.await;
