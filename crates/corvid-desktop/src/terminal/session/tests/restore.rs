@@ -385,22 +385,28 @@ async fn verify_restore(runtime: &Path, state: &Path) -> Result<()> {
             .session
             .send(&view.pane_id, b"exit\r".to_vec(), false)
     );
-    let switched = wait_view(&reopened.session, |ui| ui.selected.as_ref() == Some(&tab)).await?;
+    let switched = wait_view(&reopened.session, |ui| {
+        ui.selected.as_ref() == Some(&tab)
+            && ui.inventory.as_ref().is_some_and(|inventory| {
+                !inventory.live(view)
+                    && !inventory
+                        .workspaces
+                        .iter()
+                        .flat_map(|ws| &ws.tabs)
+                        .flat_map(|item| &item.nodes)
+                        .any(|node| {
+                            matches!(
+                                &node.body,
+                                Some(corvid_protocol::wire::layout_node_state::Body::PaneId(id))
+                                    if id == &view.pane_id
+                            )
+                        })
+            })
+    })
+    .await?;
     ensure!(
         switched.connected && !switched.changing,
         "clean exit disconnected or left view changing"
-    );
-    ensure!(
-        switched.inventory.as_ref().is_some_and(|inventory| {
-            !inventory.live(view)
-                && !inventory
-                    .workspaces
-                    .iter()
-                    .flat_map(|ws| &ws.tabs)
-                    .flat_map(|item| &item.nodes)
-                    .any(|node| matches!(&node.body, Some(corvid_protocol::wire::layout_node_state::Body::PaneId(id)) if id == &view.pane_id))
-        }),
-        "cleanly exited split pane remained in layout"
     );
     timeout(Duration::from_secs(10), async {
         while !store
