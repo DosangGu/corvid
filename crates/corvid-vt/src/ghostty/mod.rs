@@ -11,12 +11,12 @@ use anyhow::{Result, ensure};
 use corvid_core::Viewport;
 use corvid_protocol::ansi_screen::{Cell as FrameCell, Hyperlink, Screen, Width};
 use corvid_protocol::wire::{
-    MouseTrackingMode, ReportedDirectory, TerminalColors, TerminalHistory, TerminalImagePlacement,
-    WheelEncoding,
+    MouseTrackingMode, PaletteOverride, ReportedDirectory, TerminalColors, TerminalHistory,
+    TerminalImagePlacement, WheelEncoding,
 };
 use corvid_protocol::{
-    DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
-    TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
+    DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB, TERMINAL_HISTORY_MAX_ROWS,
+    TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
 };
 use ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
 use ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
@@ -32,6 +32,7 @@ use self::commands::{CommandTracker, ResolvedCommand};
 use self::projection::{Projection, cell_style, read_hyperlink};
 use super::MAX_REPLY_BYTES;
 use super::sgr::ShellMarker;
+use super::sgr::colors::ColorSnapshot;
 use history::{HistoryBuilder, HistoryLine};
 use reply_filter::profile_reply;
 
@@ -45,7 +46,7 @@ const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const COMPRESSION_INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GhosttyHandoffMeta {
     pub viewport: Viewport,
     pub cell_width_px: u32,
@@ -55,6 +56,7 @@ pub struct GhosttyHandoffMeta {
     pub title: String,
     pub reported_directory: Option<ReportedDirectory>,
     pub prompt_phase: Option<bool>,
+    pub base_colors: Option<TerminalColors>,
 }
 
 pub(super) struct Ghostty {
@@ -72,6 +74,7 @@ pub(super) struct Ghostty {
     pending_notifications: Vec<(String, String)>,
     pub(super) kitty_graphics_policy: crate::KittyGraphicsPolicy,
     current_dark_mode: Option<bool>,
+    base_colors: Option<TerminalColors>,
     cell_width_px: u32,
     cell_height_px: u32,
     pub(super) viewport: Viewport,
@@ -109,6 +112,7 @@ impl Ghostty {
             pending_notifications: Vec::new(),
             kitty_graphics_policy,
             current_dark_mode: Some(true),
+            base_colors: None,
             cell_width_px: 0,
             cell_height_px: 0,
             viewport,
@@ -131,6 +135,7 @@ impl Ghostty {
             title: self.title.clone(),
             reported_directory: self.reported_directory.clone(),
             prompt_phase: self.prompt_phase,
+            base_colors: self.base_colors.clone(),
         })
     }
 
@@ -172,6 +177,7 @@ impl Ghostty {
             pending_notifications: Vec::new(),
             kitty_graphics_policy: meta.kitty_graphics_policy,
             current_dark_mode: meta.current_dark_mode,
+            base_colors: meta.base_colors,
             cell_width_px: meta.cell_width_px,
             cell_height_px: meta.cell_height_px,
             viewport: meta.viewport,
@@ -181,22 +187,144 @@ impl Ghostty {
     }
 
     pub(super) fn set_colors(&mut self, colors: &TerminalColors) -> Result<Option<&'static [u8]>> {
+        self.base_colors = Some(colors.clone());
         if let Some(fg) = colors.foreground_rgb {
             self.terminal.set_default_fg_color(Some(rgb_color(fg)))?;
         }
         if let Some(bg) = colors.background_rgb {
             self.terminal.set_default_bg_color(Some(rgb_color(bg)))?;
         }
-        if let Some(cursor) = colors.cursor_rgb {
-            self.terminal
-                .set_default_cursor_color(Some(rgb_color(cursor)))?;
-        }
-        if colors.ansi_palette.len() == 16 {
-            self.terminal
-                .set_default_color_palette(Some(default_palette(Some(&colors.ansi_palette))))?;
-        }
+        self.terminal
+            .set_default_cursor_color(colors.cursor_rgb.map(rgb_color))?;
+        let palette = if colors.ansi_palette.len() == 16 {
+            default_palette(Some(&colors.ansi_palette))
+        } else {
+            default_palette(None)
+        };
+        self.terminal.set_default_color_palette(Some(palette))?;
         Ok(corvid_protocol::terminal_colors_is_dark(colors)
             .and_then(|dark| self.set_color_scheme(dark)))
+    }
+
+    pub(super) fn snapshot_color_overrides(&self) -> Result<ColorSnapshot> {
+        let fg_default = self.terminal.default_fg_color()?.map(rgb_u32);
+        let fg_effective = self.terminal.fg_color()?.map(rgb_u32);
+        let bg_default = self.terminal.default_bg_color()?.map(rgb_u32);
+        let bg_effective = self.terminal.bg_color()?.map(rgb_u32);
+        let cursor_default = self.terminal.default_cursor_color()?.map(rgb_u32);
+        let cursor_effective = self.terminal.cursor_color()?.map(rgb_u32);
+
+        let default_palette = self.terminal.default_color_palette()?;
+        let effective_palette = self.terminal.color_palette()?;
+        let mut palette_overrides = Vec::new();
+        for (index, (effective, default)) in effective_palette
+            .0
+            .iter()
+            .zip(default_palette.0.iter())
+            .enumerate()
+        {
+            if effective != default {
+                palette_overrides.push((index as u8, rgb_u32(*effective)));
+            }
+        }
+
+        Ok(ColorSnapshot {
+            foreground_rgb: (fg_effective != fg_default)
+                .then_some(fg_effective)
+                .flatten(),
+            background_rgb: (bg_effective != bg_default)
+                .then_some(bg_effective)
+                .flatten(),
+            cursor_rgb: (cursor_effective != cursor_default)
+                .then_some(cursor_effective)
+                .flatten(),
+            palette_overrides,
+        })
+    }
+
+    pub(super) fn effective_colors(&self) -> Option<TerminalColors> {
+        let overrides = self.snapshot_color_overrides().ok()?;
+        if overrides.is_empty() {
+            return None;
+        }
+        let has_ansi_override = overrides
+            .palette_overrides
+            .iter()
+            .any(|&(index, _)| index < 16);
+        let ansi_palette = if has_ansi_override {
+            let effective = self.terminal.color_palette().ok()?;
+            effective.0[..16].iter().copied().map(rgb_u32).collect()
+        } else {
+            Vec::new()
+        };
+        let extended_palette = overrides
+            .palette_overrides
+            .iter()
+            .filter(|&&(index, _)| index >= 16)
+            .map(|&(index, rgb)| PaletteOverride {
+                index: u32::from(index),
+                rgb,
+            })
+            .collect();
+        Some(TerminalColors {
+            foreground_rgb: overrides
+                .foreground_rgb
+                .or_else(|| self.base_colors.as_ref().and_then(|c| c.foreground_rgb)),
+            background_rgb: overrides
+                .background_rgb
+                .or_else(|| self.base_colors.as_ref().and_then(|c| c.background_rgb)),
+            ansi_palette,
+            dark_mode: self.base_colors.as_ref().and_then(|c| c.dark_mode),
+            cursor_rgb: overrides
+                .cursor_rgb
+                .or_else(|| self.base_colors.as_ref().and_then(|c| c.cursor_rgb)),
+            extended_palette,
+        })
+    }
+
+    pub(super) fn apply_color_overrides(&mut self, snapshot: &ColorSnapshot) -> Result<()> {
+        if !self.terminal.is_vt_ground().unwrap_or(false) {
+            return Ok(());
+        }
+        // Reset palette and apply OSC 21 updates directly in libghostty-vt so
+        // queries, render state, and effective_colors stay authoritative.
+        let mut seq = String::from("\x1b]104\x1b\\\x1b]21");
+        append_kitty_dynamic(&mut seq, "foreground", snapshot.foreground_rgb);
+        append_kitty_dynamic(&mut seq, "background", snapshot.background_rgb);
+        append_kitty_dynamic(&mut seq, "cursor", snapshot.cursor_rgb);
+        seq.push_str("\x1b\\");
+
+        // Chunk palette updates well below libghostty-vt's 2048-byte fixed OSC buffer.
+        const PALETTE_BATCH: usize = 48;
+        for chunk in snapshot.palette_overrides.chunks(PALETTE_BATCH) {
+            seq.push_str("\x1b]21");
+            for &(index, rgb) in chunk {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut seq,
+                    format_args!(
+                        ";{index}=rgb:{:02x}/{:02x}/{:02x}",
+                        (rgb >> 16) & 0xff,
+                        (rgb >> 8) & 0xff,
+                        rgb & 0xff
+                    ),
+                );
+            }
+            seq.push_str("\x1b\\");
+        }
+
+        self.surface.take();
+        self.terminal.vt_write(seq.as_bytes());
+        self.drain_events(&mut Vec::new())
+    }
+
+    pub(super) fn reset_dynamic_colors(&mut self) -> Result<()> {
+        if !self.terminal.is_vt_ground().unwrap_or(false) {
+            return Ok(());
+        }
+        self.surface.take();
+        self.terminal
+            .vt_write(b"\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
+        self.drain_events(&mut Vec::new())
     }
 
     pub(super) fn process(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> Result<()> {
@@ -711,28 +839,27 @@ fn rgb_color(rgb: u32) -> RgbColor {
     }
 }
 
+fn rgb_u32(color: RgbColor) -> u32 {
+    (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
+}
+
+fn append_kitty_dynamic(seq: &mut String, key: &str, rgb: Option<u32>) {
+    let _ = std::fmt::Write::write_fmt(seq, format_args!(";{key}="));
+    if let Some(rgb) = rgb {
+        let _ = std::fmt::Write::write_fmt(
+            seq,
+            format_args!(
+                "rgb:{:02x}/{:02x}/{:02x}",
+                (rgb >> 16) & 0xff,
+                (rgb >> 8) & 0xff,
+                rgb & 0xff
+            ),
+        );
+    }
+}
+
 fn default_palette(ansi_16: Option<&[u32]>) -> Palette {
-    let mut colors = [RgbColor { r: 0, g: 0, b: 0 }; 256];
-    let base_16 = ansi_16.unwrap_or(&DEFAULT_ANSI_PALETTE_16);
-    for (slot, &rgb) in colors[..16].iter_mut().zip(base_16.iter()) {
-        *slot = rgb_color(rgb);
-    }
-    let level = [0u8, 95, 135, 175, 215, 255];
-    for (offset, slot) in colors[16..232].iter_mut().enumerate() {
-        *slot = RgbColor {
-            r: level[offset / 36],
-            g: level[(offset / 6) % 6],
-            b: level[offset % 6],
-        };
-    }
-    for (offset, slot) in colors[232..256].iter_mut().enumerate() {
-        let gray = 8 + (offset as u8) * 10;
-        *slot = RgbColor {
-            r: gray,
-            g: gray,
-            b: gray,
-        };
-    }
+    let colors = corvid_protocol::default_palette_256(ansi_16).map(rgb_color);
     Palette(colors)
 }
 

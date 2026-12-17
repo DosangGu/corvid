@@ -144,6 +144,7 @@ impl ThemePalette {
                 self.terminal_bg,
             )),
             cursor_rgb: None,
+            extended_palette: Vec::new(),
         }
     }
 }

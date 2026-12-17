@@ -28,6 +28,7 @@ Every supported OSC sequence belongs to one of four trust tiers that define what
 |---|---|---|---|---|---|
 | `OSC 0`, `OSC 2` | Window / pane title | Tier 0 | 4 KiB control string; sanitized with `clean_title` | Cleared | `LayoutNodeState.title`, `HubTerminalRecord.pane_title` |
 | `OSC 4`, `10–12`, `104–112` | Color palette & dynamic defaults | Tier 0 | VT engine bounds | Reset to defaults | Rendered frame state only |
+| `OSC 21`, `OSC 30001/30101` (+ `CSI [Ps] # P/Q/R`) | Kitty Color Protocol & color stack | Tier 0 | `foreground`, `background`, `cursor`, `0..=255`; batch queries/updates/resets; 10-slot color stack | Stack cleared & colors reset to defaults (preserved on `DECSTR`) | Rendered frame state only (`effective_colors`, `cursor.color`) |
 | `OSC 8` | Hyperlinks | Tier 0 | Bounded URI/ID in VT engine | Cleared | Rendered frame / Desktop link clicks |
 | `OSC 7` | Working directory (`file://host/path`) | Tier 1 | 4 KiB; host/path validated; cross-checked against OS namespace | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |
 | `OSC 9;9` | ConEmu / Windows Terminal CWD | Tier 1 | 4 KiB; absolute path validated | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |

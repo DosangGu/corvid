@@ -1,5 +1,7 @@
 use crate::DEVICE_ATTRIBUTES;
 
+const MAX_OSC21_REPLY_ENTRIES: usize = 528;
+
 pub(super) fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
     if let Some(osc) = bytes.strip_prefix(b"\x1b]") {
         let body = osc
@@ -16,6 +18,11 @@ pub(super) fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
             && let Some((index, rgb)) = split_once_bytes(rest, b";rgb:")
             && valid_palette_index(index)
             && osc_rgb_triplet(rgb)
+        {
+            return Some(bytes);
+        }
+        if let Some(rest) = body.strip_prefix(b"21;")
+            && valid_osc21_reply(rest)
         {
             return Some(bytes);
         }
@@ -134,10 +141,73 @@ fn osc_rgb_triplet(bytes: &[u8]) -> bool {
             .all(|part| (1..=4).contains(&part.len()) && part.iter().all(u8::is_ascii_hexdigit))
 }
 
+fn valid_osc21_reply(rest: &[u8]) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for entry in rest.split(|&byte| byte == b';') {
+        count += 1;
+        if count > MAX_OSC21_REPLY_ENTRIES {
+            return false;
+        }
+        let Some((key, value)) = split_once_bytes(entry, b"=") else {
+            return false;
+        };
+        if !valid_osc21_key(key) || !valid_osc21_value(value) {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn valid_osc21_key(key: &[u8]) -> bool {
+    matches!(key, b"foreground" | b"background" | b"cursor") || valid_palette_index(key)
+}
+
+fn valid_osc21_value(value: &[u8]) -> bool {
+    value.is_empty() || value.strip_prefix(b"rgb:").is_some_and(osc_rgb_triplet)
+}
+
 fn numeric_fields(bytes: &[u8], count: Option<usize>) -> bool {
     let fields = bytes.split(|&byte| byte == b';');
     count.is_none_or(|count| fields.clone().count() == count)
         && fields
             .into_iter()
             .all(|field| !field.is_empty() && field.iter().all(u8::is_ascii_digit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_reply;
+
+    #[test]
+    fn allows_valid_osc21_multi_color_and_unset_replies() {
+        let bel = b"\x1b]21;foreground=rgb:d4/d4/d8;background=;cursor=rgb:11/22/33;0=rgb:00/00/00;255=rgb:ee/ee/ee\x07";
+        assert_eq!(profile_reply(bel), Some(bel.as_slice()));
+
+        let st = b"\x1b]21;196=rgb:ff/00/00\x1b\\";
+        assert_eq!(profile_reply(st), Some(st.as_slice()));
+    }
+
+    #[test]
+    fn rejects_malformed_or_oversized_osc21_replies() {
+        assert_eq!(profile_reply(b"\x1b]21;\x07"), None);
+        assert_eq!(
+            profile_reply(b"\x1b]21;selection_foreground=rgb:11/22/33\x07"),
+            None
+        );
+        assert_eq!(profile_reply(b"\x1b]21;256=rgb:11/22/33\x07"), None);
+        assert_eq!(profile_reply(b"\x1b]21;foreground=#112233\x07"), None);
+        assert_eq!(profile_reply(b"\x1b]21;foreground=rgb:11/22\x07"), None);
+        assert_eq!(profile_reply(b"\x1b]21;foreground\x07"), None);
+
+        let too_many = format!(
+            "\x1b]21;{}\x07",
+            std::iter::repeat_n("0=rgb:00/00/00", 529)
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        assert_eq!(profile_reply(too_many.as_bytes()), None);
+    }
 }

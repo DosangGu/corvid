@@ -1,272 +1,195 @@
-use corvid_protocol::DEFAULT_ANSI_PALETTE_16;
-use corvid_protocol::wire::TerminalColors;
+pub const MAX_COLOR_STACK_DEPTH: usize = 10;
 
-use super::framer::OscFramer;
+/// Snapshot of active terminal color overrides pushed onto the color stack.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColorSnapshot {
+    pub foreground_rgb: Option<u32>,
+    pub background_rgb: Option<u32>,
+    pub cursor_rgb: Option<u32>,
+    pub palette_overrides: Vec<(u8, u32)>,
+}
 
-#[derive(Clone, Copy)]
-pub(super) enum Event {
-    Osc,
+impl ColorSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.foreground_rgb.is_none()
+            && self.background_rgb.is_none()
+            && self.cursor_rgb.is_none()
+            && self.palette_overrides.is_empty()
+    }
+
+    fn sanitized(self) -> Self {
+        let mut by_index = [None; 256];
+        for (index, rgb) in self.palette_overrides {
+            if rgb <= 0x00ff_ffff {
+                by_index[usize::from(index)] = Some(rgb);
+            }
+        }
+        let palette_overrides: Vec<(u8, u32)> = by_index
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, rgb)| rgb.map(|rgb| (index as u8, rgb)))
+            .collect();
+        Self {
+            foreground_rgb: self.foreground_rgb.filter(|&rgb| rgb <= 0x00ff_ffff),
+            background_rgb: self.background_rgb.filter(|&rgb| rgb <= 0x00ff_ffff),
+            cursor_rgb: self.cursor_rgb.filter(|&rgb| rgb <= 0x00ff_ffff),
+            palette_overrides,
+        }
+    }
+}
+
+/// Serializable representation of [`ColorStack`] across daemon handoffs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColorStackHandoff {
+    pub depth: u8,
+    pub slots: Vec<(u8, ColorSnapshot)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorStackCommand {
+    Push(Option<u8>),
+    Pop(Option<u8>),
+    Report,
     Reset,
 }
 
-#[derive(Default)]
-pub(super) struct DynamicColors {
-    framer: OscFramer<ColorCommand>,
-    base_colors: Option<TerminalColors>,
-    foreground_rgb: Option<u32>,
-    background_rgb: Option<u32>,
-    cursor_rgb: Option<u32>,
-    palette_overrides: [Option<u32>; 16],
-}
-
-enum ColorCommand {
-    SetForeground(u32),
-    SetBackground(u32),
-    SetCursor(u32),
-    SetPalette(usize, u32),
-    ResetForeground,
-    ResetBackground,
-    ResetCursor,
-    ResetPalette(Option<usize>),
-}
-
-impl DynamicColors {
-    pub(super) fn from_handoff(
-        base_colors: Option<TerminalColors>,
-        effective_colors: Option<TerminalColors>,
-    ) -> Self {
-        let mut colors = Self {
-            base_colors: base_colors.clone(),
-            ..Default::default()
-        };
-        if let Some(effective) = effective_colors {
-            if effective.foreground_rgb != base_colors.as_ref().and_then(|base| base.foreground_rgb)
-            {
-                colors.foreground_rgb = effective.foreground_rgb;
-            }
-            if effective.background_rgb != base_colors.as_ref().and_then(|base| base.background_rgb)
-            {
-                colors.background_rgb = effective.background_rgb;
-            }
-            if effective.cursor_rgb != base_colors.as_ref().and_then(|base| base.cursor_rgb) {
-                colors.cursor_rgb = effective.cursor_rgb;
-            }
-            if effective.ansi_palette.len() == 16 {
-                let base_palette = base_colors
-                    .as_ref()
-                    .filter(|base| base.ansi_palette.len() == 16)
-                    .map_or(DEFAULT_ANSI_PALETTE_16.as_slice(), |base| {
-                        base.ansi_palette.as_slice()
-                    });
-                for (index, rgb) in effective.ansi_palette.into_iter().enumerate() {
-                    if rgb != base_palette[index] {
-                        colors.palette_overrides[index] = Some(rgb);
-                    }
-                }
-            }
-        }
-        colors
-    }
-
-    pub(super) fn base_colors(&self) -> Option<TerminalColors> {
-        self.base_colors.clone()
-    }
-
-    pub(super) fn set_base_colors(&mut self, colors: &TerminalColors) {
-        self.base_colors = Some(colors.clone());
-    }
-
-    pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
-        let osc = matches!(event, Some(Event::Osc));
-        let (prefix, suffix) = self.framer.advance(bytes, osc, |body| {
-            let raw = std::str::from_utf8(body).ok()?;
-            parse_color_command(raw)
-        });
-        if let Some(cmd) = prefix {
-            self.apply(cmd);
-        }
-        if let Some(cmd) = suffix {
-            self.apply(cmd);
-        }
-        if matches!(event, Some(Event::Reset)) {
-            self.framer.reset();
-            self.foreground_rgb = None;
-            self.background_rgb = None;
-            self.cursor_rgb = None;
-            self.palette_overrides = [None; 16];
-        }
-    }
-
-    pub(super) fn effective_colors(&self) -> Option<TerminalColors> {
-        let has_palette = self.palette_overrides.iter().any(Option::is_some);
-        if self.foreground_rgb.is_none()
-            && self.background_rgb.is_none()
-            && self.cursor_rgb.is_none()
-            && !has_palette
-        {
+impl ColorStackCommand {
+    pub(in crate::sgr) fn from_csi(
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        c: char,
+    ) -> Option<Self> {
+        if ignore || intermediates != b"#" {
             return None;
         }
-        let ansi_palette = if has_palette {
-            let base = self
-                .base_colors
-                .as_ref()
-                .filter(|colors| colors.ansi_palette.len() == 16)
-                .map_or(DEFAULT_ANSI_PALETTE_16.as_slice(), |colors| {
-                    colors.ansi_palette.as_slice()
-                });
-            (0..16)
-                .map(|index| self.palette_overrides[index].unwrap_or(base[index]))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Some(TerminalColors {
-            foreground_rgb: self
-                .foreground_rgb
-                .or_else(|| self.base_colors.as_ref().and_then(|c| c.foreground_rgb)),
-            background_rgb: self
-                .background_rgb
-                .or_else(|| self.base_colors.as_ref().and_then(|c| c.background_rgb)),
-            ansi_palette,
-            dark_mode: self.base_colors.as_ref().and_then(|c| c.dark_mode),
-            cursor_rgb: self
-                .cursor_rgb
-                .or_else(|| self.base_colors.as_ref().and_then(|c| c.cursor_rgb)),
-        })
-    }
-
-    fn apply(&mut self, command: ColorCommand) {
-        match command {
-            ColorCommand::SetForeground(rgb) => self.foreground_rgb = Some(rgb),
-            ColorCommand::SetBackground(rgb) => self.background_rgb = Some(rgb),
-            ColorCommand::SetCursor(rgb) => self.cursor_rgb = Some(rgb),
-            ColorCommand::SetPalette(index, rgb) => {
-                if let Some(slot) = self.palette_overrides.get_mut(index) {
-                    *slot = Some(rgb);
-                }
-            }
-            ColorCommand::ResetForeground => self.foreground_rgb = None,
-            ColorCommand::ResetBackground => self.background_rgb = None,
-            ColorCommand::ResetCursor => self.cursor_rgb = None,
-            ColorCommand::ResetPalette(Some(index)) => {
-                if let Some(slot) = self.palette_overrides.get_mut(index) {
-                    *slot = None;
-                }
-            }
-            ColorCommand::ResetPalette(None) => self.palette_overrides = [None; 16],
-        }
-    }
-}
-
-fn parse_color_command(raw: &str) -> Option<ColorCommand> {
-    if let Some(spec) = raw.strip_prefix("10;") {
-        return (spec != "?")
-            .then(|| parse_osc_rgb(spec))
-            .flatten()
-            .map(ColorCommand::SetForeground);
-    }
-    if let Some(spec) = raw.strip_prefix("11;") {
-        return (spec != "?")
-            .then(|| parse_osc_rgb(spec))
-            .flatten()
-            .map(ColorCommand::SetBackground);
-    }
-    if let Some(spec) = raw.strip_prefix("12;") {
-        return (spec != "?")
-            .then(|| parse_osc_rgb(spec))
-            .flatten()
-            .map(ColorCommand::SetCursor);
-    }
-    if let Some(rest) = raw.strip_prefix("4;") {
-        let (index, spec) = rest.split_once(';')?;
-        let index: usize = index.parse().ok()?;
-        if index >= 16 || spec == "?" {
-            return None;
-        }
-        return parse_osc_rgb(spec).map(|rgb| ColorCommand::SetPalette(index, rgb));
-    }
-    if raw == "110" || raw.starts_with("110;") {
-        return Some(ColorCommand::ResetForeground);
-    }
-    if raw == "111" || raw.starts_with("111;") {
-        return Some(ColorCommand::ResetBackground);
-    }
-    if raw == "112" || raw.starts_with("112;") {
-        return Some(ColorCommand::ResetCursor);
-    }
-    if raw == "104" {
-        return Some(ColorCommand::ResetPalette(None));
-    }
-    if let Some(rest) = raw.strip_prefix("104;") {
-        if rest.is_empty() {
-            return Some(ColorCommand::ResetPalette(None));
-        }
-        let index: usize = rest.parse().ok()?;
-        return (index < 16).then_some(ColorCommand::ResetPalette(Some(index)));
-    }
-    None
-}
-
-fn parse_osc_rgb(spec: &str) -> Option<u32> {
-    if let Some(rgb) = spec.strip_prefix("rgb:") {
-        let mut parts = rgb.split('/');
-        let r = scale_channel(parts.next()?)?;
-        let g = scale_channel(parts.next()?)?;
-        let b = scale_channel(parts.next()?)?;
-        if parts.next().is_some() {
-            return None;
-        }
-        return Some((r << 16) | (g << 8) | b);
-    }
-    if let Some(hex) = spec.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return match hex.len() {
-            3 => {
-                let r = u32::from_str_radix(&hex[0..1], 16).ok()? * 0x11;
-                let g = u32::from_str_radix(&hex[1..2], 16).ok()? * 0x11;
-                let b = u32::from_str_radix(&hex[2..3], 16).ok()? * 0x11;
-                Some((r << 16) | (g << 8) | b)
-            }
-            6 => u32::from_str_radix(hex, 16).ok(),
-            12 => {
-                let r = u32::from_str_radix(&hex[0..4], 16).ok()? >> 8;
-                let g = u32::from_str_radix(&hex[4..8], 16).ok()? >> 8;
-                let b = u32::from_str_radix(&hex[8..12], 16).ok()? >> 8;
-                Some((r << 16) | (g << 8) | b)
-            }
+        match c {
+            'P' => parse_optional_stack_slot(params).map(Self::Push),
+            'Q' => parse_optional_stack_slot(params).map(Self::Pop),
+            'R' => is_empty_or_zero_param(params).then_some(Self::Report),
             _ => None,
-        };
+        }
     }
-    None
+
+    pub(in crate::sgr) fn from_osc(params: &[&[u8]]) -> Option<Self> {
+        match params {
+            [b"30001"] | [b"30001", b""] => Some(Self::Push(None)),
+            [b"30101"] | [b"30101", b""] => Some(Self::Pop(None)),
+            _ => None,
+        }
+    }
 }
 
-fn scale_channel(hex: &str) -> Option<u32> {
-    if !(1..=4).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// Bounded 10-slot terminal color stack supporting XTerm CSI and Kitty OSC sequences.
+pub(crate) struct ColorStack {
+    slots: [Option<ColorSnapshot>; MAX_COLOR_STACK_DEPTH],
+    depth: usize,
+}
+
+impl Default for ColorStack {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            depth: 0,
+        }
+    }
+}
+
+impl ColorStack {
+    pub(crate) fn push(&mut self, slot: Option<u8>, snapshot: ColorSnapshot) {
+        match slot {
+            None => {
+                if self.depth < MAX_COLOR_STACK_DEPTH {
+                    self.slots[self.depth] = Some(snapshot);
+                    self.depth += 1;
+                } else {
+                    self.slots.rotate_left(1);
+                    self.slots[MAX_COLOR_STACK_DEPTH - 1] = Some(snapshot);
+                }
+            }
+            Some(slot) if (1..=MAX_COLOR_STACK_DEPTH as u8).contains(&slot) => {
+                self.slots[usize::from(slot - 1)] = Some(snapshot);
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub(crate) fn pop(&mut self, slot: Option<u8>) -> Option<ColorSnapshot> {
+        match slot {
+            None => {
+                if self.depth == 0 {
+                    return None;
+                }
+                self.depth -= 1;
+                self.slots[self.depth].take()
+            }
+            Some(slot) if (1..=MAX_COLOR_STACK_DEPTH as u8).contains(&slot) => {
+                self.slots[usize::from(slot - 1)].clone()
+            }
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn format_report(&self) -> String {
+        format!("\x1b[{}#Q", self.depth)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.slots = std::array::from_fn(|_| None);
+        self.depth = 0;
+    }
+
+    pub(crate) fn export_handoff(&self) -> ColorStackHandoff {
+        let slots = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                entry
+                    .as_ref()
+                    .map(|snapshot| (index as u8, snapshot.clone()))
+            })
+            .collect();
+        ColorStackHandoff {
+            depth: self.depth as u8,
+            slots,
+        }
+    }
+
+    pub(crate) fn from_handoff(handoff: ColorStackHandoff) -> Self {
+        let mut stack = Self {
+            depth: usize::from(handoff.depth).min(MAX_COLOR_STACK_DEPTH),
+            ..Self::default()
+        };
+        for (slot, snapshot) in handoff.slots {
+            if let Some(target) = stack.slots.get_mut(usize::from(slot)) {
+                *target = Some(snapshot.sanitized());
+            }
+        }
+        stack
+    }
+}
+
+fn parse_optional_stack_slot(params: &vte::Params) -> Option<Option<u8>> {
+    let mut iter = params.iter();
+    let Some(group) = iter.next() else {
+        return Some(None);
+    };
+    if iter.next().is_some() {
         return None;
     }
-    let value = u32::from_str_radix(hex, 16).ok()?;
-    Some(match hex.len() {
-        1 => value * 0x11,
-        2 => value,
-        3 => value >> 4,
-        4 => value >> 8,
-        _ => unreachable!(),
-    })
+    match *group {
+        [0] => Some(None),
+        [slot] if slot >= 1 && usize::from(slot) <= MAX_COLOR_STACK_DEPTH => Some(Some(slot as u8)),
+        _ => None,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_non_ascii_utf8_and_signed_osc_colors_without_panic() {
-        assert_eq!(parse_osc_rgb("#한"), None);
-        assert_eq!(parse_osc_rgb("#한한한한"), None);
-        assert_eq!(parse_osc_rgb("#+12345"), None);
-        assert_eq!(parse_osc_rgb("rgb:+f/+f/+f"), None);
-        assert_eq!(parse_osc_rgb("#1a2b3c"), Some(0x1a2b3c));
-        assert_eq!(parse_osc_rgb("#abc"), Some(0xaabbcc));
+fn is_empty_or_zero_param(params: &vte::Params) -> bool {
+    let mut iter = params.iter();
+    match iter.next() {
+        None => true,
+        Some([0]) => iter.next().is_none(),
+        Some(_) => false,
     }
 }

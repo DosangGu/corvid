@@ -842,6 +842,7 @@ pub(super) async fn attach(
                 corvid_protocol::DEFAULT_TERMINAL_BACKGROUND_RGB,
             )),
             cursor_rgb: None,
+            extended_palette: Vec::new(),
         });
     let id = link.send(Body::Attach(request.clone())).await?;
     let reply = timeout(COMMAND_TIMEOUT, link.receive()).await??;
