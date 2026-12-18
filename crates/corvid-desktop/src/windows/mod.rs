@@ -898,6 +898,13 @@ impl DesktopWindows {
         self.apply_registry_effects(effects, cx);
     }
 
+    pub(crate) fn endpoint_for_host(
+        &self,
+        host_id: Uuid,
+    ) -> Option<corvid_client::ControlEndpoint> {
+        self.0.host_router.endpoint_for_host(host_id)
+    }
+
     pub(crate) fn register_discovered_host(
         &self,
         destination: Destination,

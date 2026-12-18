@@ -27,10 +27,20 @@ pub(crate) fn named_layout(
     named_layout_with_resumes(layout, titles, &std::collections::HashMap::new())
 }
 
+#[cfg(test)]
 pub(crate) fn named_layout_with_resumes(
     layout: &Layout,
     titles: &std::collections::HashMap<Uuid, String>,
     resumes: &std::collections::HashMap<Uuid, corvid_protocol::wire::ProgramResumeInfo>,
+) -> Projection {
+    named_layout_with_metadata(layout, titles, resumes, &std::collections::HashMap::new())
+}
+
+pub(crate) fn named_layout_with_metadata(
+    layout: &Layout,
+    titles: &std::collections::HashMap<Uuid, String>,
+    resumes: &std::collections::HashMap<Uuid, corvid_protocol::wire::ProgramResumeInfo>,
+    saved_snapshots: &std::collections::HashMap<Uuid, u64>,
 ) -> Projection {
     let workspaces = layout
         .workspaces
@@ -42,7 +52,14 @@ pub(crate) fn named_layout_with_resumes(
                 .enumerate()
                 .map(|(index, tab)| {
                     let mut nodes = Vec::new();
-                    flatten(&tab.root, &mut nodes, titles, resumes, &mut 0);
+                    flatten(
+                        &tab.root,
+                        &mut nodes,
+                        titles,
+                        resumes,
+                        saved_snapshots,
+                        &mut 0,
+                    );
                     TabState {
                         tab_id: tab.id.to_string(),
                         label: tab.display_name(index, titles),
@@ -66,6 +83,7 @@ fn flatten(
     nodes: &mut Vec<LayoutNodeState>,
     titles: &std::collections::HashMap<Uuid, String>,
     resumes: &std::collections::HashMap<Uuid, corvid_protocol::wire::ProgramResumeInfo>,
+    saved_snapshots: &std::collections::HashMap<Uuid, u64>,
     ordinal: &mut usize,
 ) -> u32 {
     let index = nodes.len();
@@ -74,6 +92,7 @@ fn flatten(
         Node::Pane { id, .. } => {
             nodes[index].title = corvid_core::layout::pane_name(*id, *ordinal, titles);
             nodes[index].resume_info = resumes.get(id).cloned();
+            nodes[index].saved_snapshot_unix_secs = saved_snapshots.get(id).copied();
             *ordinal += 1;
             NodeBody::PaneId(id.to_string())
         }
@@ -84,7 +103,7 @@ fn flatten(
             };
             let children = children
                 .iter()
-                .map(|child| flatten(child, nodes, titles, resumes, ordinal))
+                .map(|child| flatten(child, nodes, titles, resumes, saved_snapshots, ordinal))
                 .collect();
             NodeBody::Split(SplitState {
                 axis: axis as i32,

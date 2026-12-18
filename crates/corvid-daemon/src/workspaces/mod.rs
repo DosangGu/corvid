@@ -270,10 +270,15 @@ impl Workspaces {
         snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
     ) -> Self {
         let initial_resumes = metadata.pane_resume_summaries();
-        let publication = Publication::seed(projection::named_layout_with_resumes(
+        let saved_snapshots = snapshots
+            .as_deref()
+            .map(crate::sync::cold_snapshots::ColdSnapshotManager::saved_timestamps)
+            .unwrap_or_default();
+        let publication = Publication::seed(projection::named_layout_with_metadata(
             &metadata.layout(),
             &HashMap::new(),
             &initial_resumes,
+            &saved_snapshots,
         ));
         Self {
             registry: RegistryActor::start(Registry {
@@ -1155,6 +1160,7 @@ impl Workspaces {
                     ))
                     .await;
                     let completed_at = Instant::now();
+                    let mut any_saved = false;
                     for (pane, version, saved) in results {
                         if let Some(state) = states.get_mut(&pane) {
                             state.last_attempt = completed_at;
@@ -1162,12 +1168,85 @@ impl Workspaces {
                                 state.saved_version = version;
                                 state.last_saved = completed_at;
                                 state.first_dirty = completed_at;
+                                any_saved = true;
                             }
                         }
+                    }
+                    if any_saved {
+                        workspaces.republish_layout().await;
                     }
                 }
             }
         })
+    }
+
+    pub(crate) async fn republish_layout(&self) {
+        let _ = self
+            .registry
+            .request(|registry| {
+                let projection = registry.layout_projection();
+                registry.publish(vec![projection]);
+            })
+            .await;
+    }
+
+    pub(crate) async fn get_snapshot_policy(
+        &self,
+    ) -> Result<corvid_protocol::wire::SnapshotPolicyState, ProtocolFault> {
+        let snapshots = self.snapshots.clone().ok_or_else(|| {
+            ProtocolFault::new("UnsupportedCapability", "cold snapshots are unavailable")
+        })?;
+        crate::runtime::executor::blocking(move || snapshots.policy_state())
+            .await
+            .map_err(|error| ProtocolFault::new("Internal", &error.to_string()))
+    }
+
+    pub(crate) async fn set_snapshot_policy(
+        &self,
+        config: corvid_protocol::wire::SnapshotPolicyConfig,
+    ) -> Result<corvid_protocol::wire::SnapshotPolicyState, ProtocolFault> {
+        let snapshots = self.snapshots.clone().ok_or_else(|| {
+            ProtocolFault::new("UnsupportedCapability", "cold snapshots are unavailable")
+        })?;
+        let next = crate::sync::cold_snapshots::policy_from_wire(&config);
+        let result = crate::runtime::executor::blocking(move || -> Result<_, ProtocolFault> {
+            if snapshots.locked_off() && next.enabled {
+                return Err(ProtocolFault::new(
+                    "ColdSnapshotsLocked",
+                    snapshots
+                        .locked_reason()
+                        .unwrap_or("cold snapshot persistence is locked off"),
+                ));
+            }
+            snapshots
+                .set_policy(next)
+                .map_err(|error| ProtocolFault::new("Internal", &error.to_string()))?;
+            Ok(snapshots.policy_state())
+        })
+        .await
+        .map_err(|error| ProtocolFault::new("Internal", &error.to_string()))??;
+        self.republish_layout().await;
+        Ok(result)
+    }
+
+    pub(crate) async fn clear_snapshots(
+        &self,
+        pane_id: Option<Uuid>,
+    ) -> Result<corvid_protocol::wire::SnapshotsCleared, ProtocolFault> {
+        let snapshots = self.snapshots.clone().ok_or_else(|| {
+            ProtocolFault::new("UnsupportedCapability", "cold snapshots are unavailable")
+        })?;
+        let cleared = crate::runtime::executor::blocking(move || match pane_id {
+            Some(id) => snapshots.clear_pane(id),
+            None => snapshots.clear_all(),
+        })
+        .await
+        .map_err(|error| ProtocolFault::new("Internal", &error.to_string()))?
+        .map_err(|error| ProtocolFault::new("Internal", &error.to_string()))?;
+        if cleared.removed_count > 0 {
+            self.republish_layout().await;
+        }
+        Ok(cleared)
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
@@ -1308,7 +1387,12 @@ impl Registry {
 
     fn layout_projection_for(&self, layout: &Layout) -> Projection {
         let resumes = self.metadata.pane_resume_summaries();
-        projection::named_layout_with_resumes(layout, &self.titles, &resumes)
+        let saved_snapshots = self
+            .snapshots
+            .as_deref()
+            .map(crate::sync::cold_snapshots::ColdSnapshotManager::saved_timestamps)
+            .unwrap_or_default();
+        projection::named_layout_with_metadata(layout, &self.titles, &resumes, &saved_snapshots)
     }
 
     fn layout_projection(&self) -> Projection {

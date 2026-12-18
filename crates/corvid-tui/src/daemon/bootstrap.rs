@@ -99,6 +99,8 @@ pub(crate) fn foreground(
     state: &Path,
     autostarted: bool,
     no_auto_restore: bool,
+    persist_snapshots: bool,
+    no_persist_snapshots: bool,
 ) -> Result<u32> {
     let mut args = vec![
         OsString::from("daemon"),
@@ -112,6 +114,12 @@ pub(crate) fn foreground(
     }
     if no_auto_restore {
         args.push("--no-auto-restore".into());
+    }
+    if persist_snapshots {
+        args.push("--persist-snapshots".into());
+    }
+    if no_persist_snapshots {
+        args.push("--no-persist-snapshots".into());
     }
     forward_cli(args)
 }

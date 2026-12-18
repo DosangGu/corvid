@@ -1016,6 +1016,7 @@ mod tests {
                     nodes: vec![LayoutNodeState {
                         title: "Claude pane".into(),
                         resume_info: None,
+                        saved_snapshot_unix_secs: None,
                         body: Some(Node::PaneId(pane_id.clone())),
                     }],
                 }],

@@ -391,6 +391,7 @@ mod tests {
                                     arg_count: 3,
                                     osc_7577: true,
                                 }),
+                                saved_snapshot_unix_secs: None,
                                 body: Some(NodeBody::PaneId(empty_resumable_pane.to_string())),
                             },
                             LayoutNodeState {
@@ -471,6 +472,7 @@ mod tests {
                             title: "Claude".into(),
                             body: Some(NodeBody::PaneId(pane_id.to_string())),
                             resume_info: None,
+                            saved_snapshot_unix_secs: None,
                         }],
                         ..Default::default()
                     }],

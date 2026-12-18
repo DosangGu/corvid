@@ -66,6 +66,7 @@ pub const RESUME_ATTACH_CAPABILITY: &str = "attach.resume.v1";
 pub const ATTACH_RECOVERY_CAPABILITY: &str = "attach.recovery.v1";
 /// Native OSC 7577 Program Resume Protocol support (per-PTY token, verified persistence, and restore).
 pub const PROGRAM_RESUME_CAPABILITY: &str = "program_resume.v1";
+pub const COLD_SNAPSHOT_CAPABILITY: &str = "cold_snapshot.v1";
 pub const CLIPBOARD_WRITE_CAPABILITY: &str = "clipboard_write.v1";
 pub const CLIPBOARD_WRITE_MAX_BYTES: usize = 64 * 1024;
 

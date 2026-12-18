@@ -172,6 +172,7 @@ mod tests {
                             title: "Inner".into(),
                             body: Some(NodeBody::PaneId(pane_id.to_string())),
                             resume_info: None,
+                            saved_snapshot_unix_secs: None,
                         }],
                     }],
                 })),
