@@ -1440,6 +1440,7 @@ impl Client<'_> {
             if let Ok(grid) = Grid::read(preview.viewport.context("pane preview has no size")?) {
                 let mut parser = Decoder::new(grid.rows, grid.cols);
                 parser.process(&frame.ansi);
+                parser.set_wrapped_rows(&header.wrapped_rows);
                 let screen = Arc::new(parser.screen().clone());
                 let pane_id = preview.pane_id;
                 self.shared.publish_pane_preview(pane_id, screen);
@@ -1484,16 +1485,18 @@ impl Client<'_> {
         };
         if let Some(deferred) = self.deferred_view_publish.take() {
             self.parser.process(&frame.ansi);
+            self.parser.set_wrapped_rows(&header.wrapped_rows);
             let screen = Arc::new(self.parser.screen().clone());
             self.publish_view_with_screen(screen, meta);
             if deferred.finish_deck_focus {
                 self.finish_deck_focus(true);
             }
         } else {
-            self.shared.apply_ansi(
+            self.shared.apply_ansi_with_wrapped_rows(
                 self.selected.pane_id.clone(),
                 &mut self.parser,
                 &frame.ansi,
+                &header.wrapped_rows,
                 meta,
             );
         }

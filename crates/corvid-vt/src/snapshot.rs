@@ -33,6 +33,14 @@ impl ScreenSnapshot {
         self.0
     }
 
+    pub fn wrapped_rows(&self) -> Vec<u32> {
+        self.0.wrapped_rows()
+    }
+
+    pub fn set_wrapped_rows(&mut self, wrapped_rows: &[u32]) {
+        self.0.set_wrapped_rows(wrapped_rows);
+    }
+
     pub fn clipped(&self, clip: Viewport) -> Self {
         let mut screen = self.0.clone();
         screen.clip(clip.rows, clip.cols);

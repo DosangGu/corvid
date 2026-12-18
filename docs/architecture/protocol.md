@@ -281,7 +281,8 @@ limited to 4 MiB, including kind, header length, header, and ANSI bytes; its hea
 at most 16 KiB and must fit inside the outer frame. Check the role-specific length limit
 before allocating the payload. RenderHeader contains HostId, ServerEpoch, ClientId, view
 revision, render generation, frame ID, optional base-frame ID (absent for a full redraw),
-and ANSI byte length. Check the inner/outer lengths agree before emitting any ANSI.
+ANSI byte length, and optional per-frame terminal mode/layout metadata (such as
+`wrapped_rows`). Check the inner/outer lengths agree before emitting any ANSI.
 Apply the §7 redraw, generation, and target-validation rules before emitting a frame.
 
 Control and companion-presentation streams use kind 1 only. Each has a role-specific set of body types and operations. Use ordinary Protobuf encode/decode within a frame, without adding a

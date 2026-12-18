@@ -40,6 +40,7 @@ fn render() -> RenderFrame {
             image_placements: Vec::new(),
             dnd_accept_mimes: Vec::new(),
             sgr_pixels_mouse: None,
+            wrapped_rows: Vec::new(),
         },
         ansi,
     }
@@ -150,6 +151,43 @@ async fn validates_render_length_and_does_not_release_partial_ansi() {
     let mut payload = (header.len() as u32).to_be_bytes().to_vec();
     payload.extend(header);
     payload.extend(mismatch.ansi);
+    let mut bytes = FRAME_PREAMBLE.to_vec();
+    bytes.extend(framed(2, &payload));
+    let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.next_frame().await,
+        Err(FrameError::RenderHeader)
+    ));
+}
+
+#[compio::test]
+async fn round_trips_and_validates_render_header_wrapped_rows() {
+    let make_frame = |wrapped_rows| {
+        let mut frame = render();
+        frame.header.wrapped_rows = wrapped_rows;
+        frame
+    };
+    let mut bytes = Vec::new();
+    let mut writer = CompioFrameWriter::start(&mut bytes, FrameRole::TuiOutput)
+        .await
+        .unwrap();
+    writer.render(make_frame(vec![0, 2])).await.unwrap();
+
+    let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.next_frame().await.unwrap(),
+        Some(Frame::Render(make_frame(vec![0, 2])))
+    );
+
+    let invalid = make_frame(vec![1, 1]);
+    let header = invalid.header.encode_to_vec();
+    let mut payload = (header.len() as u32).to_be_bytes().to_vec();
+    payload.extend(header);
+    payload.extend(invalid.ansi);
     let mut bytes = FRAME_PREAMBLE.to_vec();
     bytes.extend(framed(2, &payload));
     let mut reader = CompioFrameReader::start(bytes.as_slice(), FrameRole::TuiOutput)

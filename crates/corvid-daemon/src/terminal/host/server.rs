@@ -572,6 +572,8 @@ impl Host {
                 let size = self.session.screen.viewport();
                 response.cols = size.cols.get().into();
                 response.rows = size.rows.get().into();
+                let snapshot = self.session.screen.snapshot()?;
+                response.wrapped_rows = snapshot.wrapped_rows();
                 response.bytes = self.session.screen.redraw(size)?.into_bytes();
             }
             operation @ (Operation::History | Operation::ShellHistory) => {
@@ -604,7 +606,9 @@ impl Host {
                 response.sgr_pixels_mouse = Some(self.session.screen.sgr_pixels_mouse());
                 response.image_placements = self.session.screen.image_placements()?;
                 response.dnd_accept_mimes = self.session.screen.dnd_accept_mimes();
-                self.previous = Some(self.session.screen.snapshot()?);
+                let snapshot = self.session.screen.snapshot()?;
+                response.wrapped_rows = snapshot.wrapped_rows();
+                self.previous = Some(snapshot);
             }
             Operation::SetKittyGraphics => {
                 self.session

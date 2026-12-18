@@ -947,4 +947,31 @@ mod tests {
         assert!(LinkHover::update(&mut hover, &updated, grid, None, (0, 2)));
         assert!(hover.as_ref().unwrap().link.is_none());
     }
+
+    #[test]
+    fn resolves_wrapped_links_on_cup_decoded_screens_via_wrapped_rows() {
+        let grid = Grid::new(3, 16);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process(b"\x1b[1;1Hhttps://example.\x1b[2;1Htest/wrapped/url");
+        assert!(!parser.screen().row_wrapped(0));
+
+        parser.set_wrapped_rows(&[0]);
+        assert!(parser.screen().row_wrapped(0));
+        assert_eq!(
+            url_at(parser.screen(), grid, false, (0, 4)).as_deref(),
+            Some("https://example.test/wrapped/url")
+        );
+        assert_eq!(
+            url_at(parser.screen(), grid, false, (1, 8)).as_deref(),
+            Some("https://example.test/wrapped/url")
+        );
+
+        parser.set_wrapped_rows(&[]);
+        assert!(!parser.screen().row_wrapped(0));
+        assert_eq!(
+            url_at(parser.screen(), grid, false, (0, 4)).as_deref(),
+            Some("https://example/")
+        );
+        assert_eq!(url_at(parser.screen(), grid, false, (1, 8)), None);
+    }
 }

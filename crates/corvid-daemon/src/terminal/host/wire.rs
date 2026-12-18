@@ -173,6 +173,8 @@ pub(in crate::terminal) struct Response {
     pub(super) snapshot_uncompressed_bytes: u64,
     #[prost(bool, tag = "45")]
     pub(super) snapshot_includes_kitty: bool,
+    #[prost(uint32, repeated, tag = "46")]
+    pub(super) wrapped_rows: Vec<u32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

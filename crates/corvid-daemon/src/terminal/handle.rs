@@ -123,12 +123,15 @@ pub(crate) enum Event {
     DisconnectOthers,
 }
 
+pub(crate) type PreviewFrame = (Viewport, Vec<u8>, Vec<u32>);
+
 pub(crate) struct Render {
     pub(crate) route: InputRoute,
     pub(crate) generation: u64,
     pub(crate) frame_id: u64,
     pub(crate) base_frame_id: Option<u64>,
     pub(crate) meta: corvid_protocol::TerminalFrameMeta,
+    pub(crate) wrapped_rows: Vec<u32>,
     pub(crate) ansi: Vec<u8>,
 }
 
@@ -151,7 +154,7 @@ pub(super) enum Command {
     Thaw(InputRoute, oneshot::Sender<Reply<InputRoute>>),
     Activate(InputRoute, TuiViewport, oneshot::Sender<Reply<()>>),
     Resume(InputRoute),
-    Preview(oneshot::Sender<Reply<(Viewport, Vec<u8>)>>),
+    Preview(oneshot::Sender<Reply<PreviewFrame>>),
     PreviewSnapshot(oneshot::Sender<Reply<(Viewport, Arc<ScreenSnapshot>)>>),
     History(
         InputRoute,
@@ -316,7 +319,7 @@ impl TerminalHandle {
         timeout_reply(receive).await
     }
 
-    pub(crate) async fn preview(&self) -> Reply<(Viewport, Vec<u8>)> {
+    pub(crate) async fn preview(&self) -> Reply<PreviewFrame> {
         let (send, receive) = oneshot::channel();
         self.commands
             .try_send(Command::Preview(send))
