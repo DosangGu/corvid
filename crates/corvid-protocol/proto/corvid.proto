@@ -927,6 +927,8 @@ message RenderHeader {
   repeated string dnd_accept_mimes = 18;
   // Whether DEC Mode 1016 SGR-Pixels mouse reporting is active.
   optional bool sgr_pixels_mouse = 19;
+  // Sorted 0-based visible row indices that soft-wrapped into the next row.
+  repeated uint32 wrapped_rows = 20;
 }
 
 message TerminalDndRequest {

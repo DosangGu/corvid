@@ -371,6 +371,40 @@ fn renders_wrapped_rows_and_diffs_inside_a_larger_outer_tty() {
 }
 
 #[test]
+fn preserves_wrapped_rows_trailing_spaces_and_wide_spacers_across_render_round_trip() {
+    let viewport = Viewport::new(6, 10).unwrap();
+    let mut inner = terminal(6, 10);
+    inner.process(b"abcdefghi\r\n").unwrap();
+    inner.process(b"hello world\r\n").unwrap();
+    inner.process(b"\x1b[44mhello world\x1b[0m\r\n").unwrap();
+    inner.process("abcde한f\r\n".as_bytes()).unwrap();
+    inner.process("abcd\x1b[44m \x1b[0m한f".as_bytes()).unwrap();
+
+    let snapshot = inner.snapshot().unwrap();
+    assert_eq!(snapshot.wrapped_rows(), vec![0, 2, 4, 6, 8]);
+    let expected = "abcdefghi\nhello world\nhello world\nabcde한f\nabcd 한f";
+    assert_eq!(snapshot.contents(), expected);
+
+    let frame = inner.render(None, viewport, None).unwrap();
+    let mut client = Decoder::new(viewport.rows, viewport.cols);
+    client.process(frame.as_bytes());
+    client.set_wrapped_rows(&snapshot.wrapped_rows());
+    assert_eq!(client.screen().contents(), expected);
+    assert_eq!(client.screen().wrapped_rows(), vec![0, 2, 4, 6, 8]);
+
+    inner.process(b"\x1b[1;1Hshort\x1b[K").unwrap();
+    let next_snapshot = inner.snapshot().unwrap();
+    let diff = inner.render(Some(&snapshot), viewport, None).unwrap();
+    client.process(diff.as_bytes());
+    client.set_wrapped_rows(&next_snapshot.wrapped_rows());
+    assert!(!client.screen().row_wrapped(0));
+    assert_eq!(
+        client.screen().contents(),
+        "short\nghi\nhello world\nhello world\nabcde한f\nabcd 한f"
+    );
+}
+
+#[test]
 fn scroll_regions_and_erase_preserve_unaffected_rows() {
     let mut terminal = terminal(8, 4);
     terminal

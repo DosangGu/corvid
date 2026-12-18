@@ -309,17 +309,18 @@ impl Worker {
         bump_version(&self.screen_version);
     }
 
-    fn preview(&mut self) -> Reply<(Viewport, Vec<u8>)> {
+    fn preview(&mut self) -> Reply<super::handle::PreviewFrame> {
         let running = self
             .terminal
             .as_mut()
             .filter(|terminal| terminal.is_viewable())
             .ok_or_else(terminal_fault)?;
-        let (viewport, ansi) = running.session.preview().map_err(|_| terminal_fault())?;
+        let (viewport, ansi, wrapped_rows) =
+            running.session.preview().map_err(|_| terminal_fault())?;
         if ansi.len() > MAX_ANSI {
             return Err(terminal_fault());
         }
-        Ok((viewport, ansi))
+        Ok((viewport, ansi, wrapped_rows))
     }
 
     fn preview_snapshot(&mut self) -> Reply<(Viewport, Arc<ScreenSnapshot>)> {

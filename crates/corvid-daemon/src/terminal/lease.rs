@@ -671,6 +671,21 @@ impl Lease {
         }
 
         anyhow::ensure!(ansi.len() <= MAX_ANSI, "render payload exceeds frame limit");
+        let wrapped_rows = match &painted {
+            LastFrame::Terminal(Some(snapshot)) => super::backend::sanitize_wrapped_rows(
+                snapshot.wrapped_rows(),
+                self.viewport.content().rows.get(),
+            ),
+            LastFrame::Terminal(None) => super::backend::sanitize_wrapped_rows(
+                terminal.session.rendered_wrapped_rows(),
+                self.viewport.content().rows.get(),
+            ),
+            LastFrame::Naming
+            | LastFrame::Commands(_)
+            | LastFrame::History
+            | LastFrame::Notice
+            | LastFrame::Composition => Vec::new(),
+        };
         let frame_id = self.frame_id.checked_add(1).ok_or_else(overloaded)?;
         let render = Render {
             route: self.route,
@@ -678,6 +693,7 @@ impl Lease {
             frame_id,
             base_frame_id: self.previous.as_ref().map(|_| self.frame_id),
             meta,
+            wrapped_rows,
             ansi: ansi.into_bytes(),
         };
         self.events

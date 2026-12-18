@@ -28,6 +28,7 @@ pub(in crate::terminal) struct Client {
     pub(in crate::terminal) paste_pending: bool,
     pub(in crate::terminal) retained: bool,
     pub(in crate::terminal) rendered_meta: corvid_protocol::TerminalFrameMeta,
+    pub(in crate::terminal) rendered_wrapped_rows: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -283,6 +284,7 @@ impl Client {
             paste_pending: false,
             retained: false,
             rendered_meta: corvid_protocol::TerminalFrameMeta::default(),
+            rendered_wrapped_rows: Vec::new(),
         };
         let response = client.call(Request {
             operation: Operation::Hello as i32,
@@ -562,16 +564,21 @@ impl Client {
             image_placements: response.image_placements,
             dnd_accept_mimes: response.dnd_accept_mimes,
         };
+        self.rendered_wrapped_rows = response.wrapped_rows;
         Ok(String::from_utf8(response.bytes)?)
     }
 
-    pub(in crate::terminal) fn preview(&mut self) -> Result<(Viewport, Vec<u8>)> {
+    pub(in crate::terminal) fn preview(&mut self) -> Result<(Viewport, Vec<u8>, Vec<u32>)> {
         let response = self.command(Operation::Preview, Vec::new())?;
         ensure!(
             !response.rejected,
             "terminal host could not render a preview"
         );
-        Ok((viewport(response.cols, response.rows)?, response.bytes))
+        Ok((
+            viewport(response.cols, response.rows)?,
+            response.bytes,
+            response.wrapped_rows,
+        ))
     }
 
     pub(in crate::terminal) fn export_cold_snapshot(

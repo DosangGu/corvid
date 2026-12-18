@@ -106,6 +106,7 @@ impl super::TuiConnection<'_> {
             image_placements: render.meta.image_placements,
             dnd_accept_mimes: render.meta.dnd_accept_mimes,
             sgr_pixels_mouse: Some(render.meta.sgr_pixels_mouse),
+            wrapped_rows: render.wrapped_rows,
         };
         let frame = RenderFrame {
             header,
@@ -154,7 +155,8 @@ impl super::TuiConnection<'_> {
         version: u64,
     ) -> Result<()> {
         self.pane_stream.mark_sent(pane_id, version);
-        let Ok(Ok((viewport, ansi))) = timeout(Duration::from_millis(150), handle.preview()).await
+        let Ok(Ok((viewport, ansi, wrapped_rows))) =
+            timeout(Duration::from_millis(150), handle.preview()).await
         else {
             return Ok(());
         };
@@ -177,6 +179,7 @@ impl super::TuiConnection<'_> {
             image_placements: Vec::new(),
             dnd_accept_mimes: Vec::new(),
             sgr_pixels_mouse: None,
+            wrapped_rows,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

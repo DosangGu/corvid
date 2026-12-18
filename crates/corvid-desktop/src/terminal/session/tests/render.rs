@@ -25,6 +25,16 @@ fn preview_snapshot_allows_publication_during_rendering() {
         actions,
         size,
     };
+    shared.edit(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.selected = Some(ViewSelection {
+            pane_id: "pane".into(),
+            ..Default::default()
+        });
+        ui.connected = true;
+        ui.changing = false;
+        Changed::View
+    });
     let mut parser = Decoder::new(grid.rows, grid.cols);
     parser.process(b"before");
     let screen = Arc::new(parser.screen().clone());
@@ -1348,4 +1358,62 @@ fn publish_resize_revision_preserves_view_epoch_and_accepts_compatible_revisions
     assert!(!session.matches_view(initial_epoch, 5));
     assert!(!session.matches_view(next_epoch, 7));
     assert!(session.matches_view(next_epoch, 8));
+}
+
+#[test]
+fn apply_ansi_with_wrapped_rows_preserves_wrap_for_selection() {
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime().unwrap()));
+    let (actions, _) = mpsc::channel(1);
+    let grid = Grid::new(3, 16);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+    shared.edit(|state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.selected = Some(ViewSelection {
+            pane_id: "pane".into(),
+            ..Default::default()
+        });
+        ui.connected = true;
+        ui.changing = false;
+        Changed::View
+    });
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+
+    shared.apply_ansi_with_wrapped_rows(
+        "pane".into(),
+        &mut parser,
+        b"\x1b[1;1Hhttps://example.\x1b[2;1Htest/wrapped",
+        &[0],
+        FrameModes {
+            alternate_screen: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        session.screen("pane", |screen| (screen.row_wrapped(0), screen.contents())),
+        Some((true, "https://example.test/wrapped".into()))
+    );
+    assert_eq!(
+        session.screen("pane", |screen| screen.contents_between(0, 8, 1, 12)),
+        Some("example.test/wrapped".into())
+    );
+
+    shared.apply_ansi_with_wrapped_rows(
+        "pane".into(),
+        &mut parser,
+        b"\x1b[1;1Hshort\x1b[K",
+        &[],
+        FrameModes {
+            alternate_screen: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        session.screen("pane", |screen| (screen.row_wrapped(0), screen.contents())),
+        Some((false, "short\ntest/wrapped".into()))
+    );
 }

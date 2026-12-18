@@ -269,13 +269,26 @@ impl Backend {
         }
     }
 
-    pub(super) fn preview(&mut self) -> Result<(Viewport, Vec<u8>)> {
+    pub(super) fn preview(&mut self) -> Result<(Viewport, Vec<u8>, Vec<u32>)> {
         match self {
             Self::Local(session) => {
                 let viewport = session.screen.viewport();
-                Ok((viewport, session.screen.redraw(viewport)?.into_bytes()))
+                let snapshot = session.screen.snapshot()?;
+                let wrapped = sanitize_wrapped_rows(snapshot.wrapped_rows(), viewport.rows.get());
+                Ok((
+                    viewport,
+                    session.screen.redraw(viewport)?.into_bytes(),
+                    wrapped,
+                ))
             }
-            Self::Hosted(client) => client.preview(),
+            Self::Hosted(client) => {
+                let (viewport, bytes, wrapped) = client.preview()?;
+                Ok((
+                    viewport,
+                    bytes,
+                    sanitize_wrapped_rows(wrapped, viewport.rows.get()),
+                ))
+            }
         }
     }
 
@@ -286,11 +299,10 @@ impl Backend {
                 Ok((viewport, Arc::new(session.screen.snapshot()?)))
             }
             Self::Hosted(client) => {
-                let (viewport, bytes) = client.preview()?;
-                Ok((
-                    viewport,
-                    Arc::new(ScreenSnapshot::from_ansi(viewport, &bytes, None)),
-                ))
+                let (viewport, bytes, wrapped) = client.preview()?;
+                let mut snapshot = ScreenSnapshot::from_ansi(viewport, &bytes, None);
+                snapshot.set_wrapped_rows(&sanitize_wrapped_rows(wrapped, viewport.rows.get()));
+                Ok((viewport, Arc::new(snapshot)))
             }
         }
     }
@@ -329,6 +341,17 @@ impl Backend {
         match self {
             Self::Local(session) => session.screen.frame_meta(),
             Self::Hosted(client) => client.rendered_meta.clone(),
+        }
+    }
+
+    pub(super) fn rendered_wrapped_rows(&self) -> Vec<u32> {
+        match self {
+            Self::Local(session) => session
+                .screen
+                .snapshot()
+                .map(|snapshot| snapshot.wrapped_rows())
+                .unwrap_or_default(),
+            Self::Hosted(client) => client.rendered_wrapped_rows.clone(),
         }
     }
 
@@ -424,5 +447,51 @@ impl Backend {
             Self::Local(session) => session.stop(),
             Self::Hosted(client) => client.command(Operation::Stop, Vec::new()).ok()?.status(),
         }
+    }
+}
+
+pub(super) fn sanitize_wrapped_rows(rows: Vec<u32>, row_limit: u16) -> Vec<u32> {
+    let limit = u32::from(row_limit);
+    let mut sanitized = Vec::with_capacity(
+        rows.len()
+            .min(corvid_protocol::TERMINAL_RENDER_MAX_WRAPPED_ROWS),
+    );
+    let mut previous: Option<u32> = None;
+    for row in rows {
+        if row >= limit || previous.is_some_and(|prev| row <= prev) {
+            continue;
+        }
+        sanitized.push(row);
+        previous = Some(row);
+        if sanitized.len() == corvid_protocol::TERMINAL_RENDER_MAX_WRAPPED_ROWS {
+            break;
+        }
+    }
+    sanitized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_wrapped_rows;
+
+    #[test]
+    fn sanitize_wrapped_rows_enforces_order_bounds_and_limit() {
+        assert_eq!(sanitize_wrapped_rows(vec![0, 2, 4], 5), vec![0, 2, 4]);
+        assert_eq!(
+            sanitize_wrapped_rows(vec![1, 1, 0, 3, 2, 5, 6], 5),
+            vec![1, 3]
+        );
+        let over_limit: Vec<u32> =
+            (0..=(corvid_protocol::TERMINAL_RENDER_MAX_WRAPPED_ROWS as u32 + 10)).collect();
+        let sanitized = sanitize_wrapped_rows(over_limit, u16::MAX);
+        assert_eq!(
+            sanitized.len(),
+            corvid_protocol::TERMINAL_RENDER_MAX_WRAPPED_ROWS
+        );
+        assert_eq!(sanitized.first().copied(), Some(0));
+        assert_eq!(
+            sanitized.last().copied(),
+            Some((corvid_protocol::TERMINAL_RENDER_MAX_WRAPPED_ROWS - 1) as u32)
+        );
     }
 }

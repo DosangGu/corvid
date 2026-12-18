@@ -484,6 +484,7 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn apply_ansi(
         &self,
         pane_id: String,
@@ -493,6 +494,21 @@ impl Shared {
     ) {
         self.apply_frame(pane_id, meta, || {
             parser.process(ansi);
+            parser.screen().clone()
+        });
+    }
+
+    pub(super) fn apply_ansi_with_wrapped_rows(
+        &self,
+        pane_id: String,
+        parser: &mut Decoder,
+        ansi: &[u8],
+        wrapped_rows: &[u32],
+        meta: corvid_protocol::TerminalFrameMeta,
+    ) {
+        self.apply_frame(pane_id, meta, || {
+            parser.process(ansi);
+            parser.set_wrapped_rows(wrapped_rows);
             parser.screen().clone()
         });
     }

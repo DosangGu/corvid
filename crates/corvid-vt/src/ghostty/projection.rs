@@ -112,12 +112,17 @@ impl Projection {
         while let Some((index, row)) = rows.next_dirty() {
             let wrapped = row.raw_row()?.is_wrapped()?;
             let row_has_hyperlink = row.raw_row()?.has_hyperlink()?;
+            let mut has_spacer_head = false;
             let mut cells = self.cells.update(row)?;
             let mut line: Vec<FrameCell> = Vec::with_capacity(columns);
             let mut last_link: Option<Arc<Hyperlink>> = None;
             while let Some(cell) = cells.next() {
                 let col = line.len() as u16;
                 let raw = cell.raw_cell()?;
+                if wrapped && usize::from(col) + 1 == columns && raw.wide()? == CellWide::SpacerHead
+                {
+                    has_spacer_head = true;
+                }
                 let has_hyperlink = row_has_hyperlink && raw.has_hyperlink()?;
                 let tag = raw.content_tag()?;
                 let codepoint = raw.codepoint()?;
@@ -180,6 +185,9 @@ impl Projection {
                 }
                 text.retain(|ch| !ch.is_control() && !is_bidi_control(ch));
                 line.push(FrameCell::new(&text, cell_width(raw)?, style).with_hyperlink(hyperlink));
+            }
+            if wrapped {
+                preserve_wrapped_trailing_spaces(&mut line, has_spacer_head);
             }
             self.screen.replace_row(index, line, wrapped);
         }
@@ -293,6 +301,26 @@ fn cell_width(cell: Cell) -> Result<Width> {
         CellWide::SpacerTail => Width::Continuation,
         CellWide::Narrow | CellWide::SpacerHead => Width::Single,
     })
+}
+
+fn preserve_wrapped_trailing_spaces(line: &mut [FrameCell], has_spacer_head: bool) {
+    let trailing_end = if has_spacer_head {
+        line.len().saturating_sub(1)
+    } else {
+        line.len()
+    };
+    let mut start = trailing_end;
+    while start > 0 {
+        let cell = &line[start - 1];
+        if cell.has_contents() || cell.is_wide_continuation() {
+            break;
+        }
+        start -= 1;
+    }
+    for cell in &mut line[start..trailing_end] {
+        *cell = FrameCell::new(" ", cell.width, cell.style)
+            .with_hyperlink(cell.hyperlink_arc().cloned());
+    }
 }
 
 fn coalesce_image_placements(

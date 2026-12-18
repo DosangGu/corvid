@@ -42,6 +42,10 @@ impl Decoder {
     pub fn screen(&self) -> &Screen {
         &self.state.screen
     }
+
+    pub fn set_wrapped_rows(&mut self, wrapped_rows: &[u32]) {
+        self.state.screen.set_wrapped_rows(wrapped_rows);
+    }
 }
 
 struct DecodeState {
@@ -612,5 +616,21 @@ mod tests {
         dec.state.wrap = false;
         dec.state.print('한');
         assert_eq!(dec.screen().cursor_position(), (0, u16::MAX));
+    }
+
+    #[test]
+    fn syncs_soft_wrapped_rows_across_cup_positioned_frames() {
+        let mut dec = decoder(3, 4);
+        dec.process(b"\x1b[1;1Habcd\x1b[2;1Hef");
+        assert!(!dec.screen().row_wrapped(0));
+        dec.set_wrapped_rows(&[0]);
+        assert!(dec.screen().row_wrapped(0));
+        assert_eq!(dec.screen().wrapped_rows(), vec![0]);
+        assert_eq!(dec.screen().contents_between(0, 0, 1, 2), "abcdef");
+
+        dec.set_wrapped_rows(&[]);
+        assert!(!dec.screen().row_wrapped(0));
+        assert!(dec.screen().wrapped_rows().is_empty());
+        assert_eq!(dec.screen().contents_between(0, 0, 1, 2), "abcd\nef");
     }
 }

@@ -108,6 +108,7 @@ pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
 pub const TERMINAL_IMAGE_MAX_PLACEMENTS: usize = 256;
+pub const TERMINAL_RENDER_MAX_WRAPPED_ROWS: usize = 512;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TerminalFrameMeta {

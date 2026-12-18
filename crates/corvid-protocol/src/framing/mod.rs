@@ -142,7 +142,38 @@ fn as_envelope(frame: Option<Frame>) -> Result<Option<Envelope>, FrameError> {
 }
 
 #[cfg(feature = "compio")]
+const _: () = assert!(
+    crate::TERMINAL_IMAGE_MAX_PLACEMENTS
+        + crate::dnd::MAX_DND_MIMES
+        + crate::TERMINAL_RENDER_MAX_WRAPPED_ROWS
+        <= preflight::MAX_REPEATED_FIELDS
+);
+
+#[cfg(feature = "compio")]
+fn valid_wrapped_rows(rows: &[u32], row_limit: Option<u32>) -> bool {
+    if rows.len() > crate::TERMINAL_RENDER_MAX_WRAPPED_ROWS {
+        return false;
+    }
+    let mut previous: Option<u32> = None;
+    for &row in rows {
+        if row > u32::from(u16::MAX)
+            || row_limit.is_some_and(|limit| row >= limit)
+            || previous.is_some_and(|prev| row <= prev)
+        {
+            return false;
+        }
+        previous = Some(row);
+    }
+    true
+}
+
+#[cfg(feature = "compio")]
 fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), FrameError> {
+    let preview_rows = header
+        .preview
+        .as_ref()
+        .and_then(|preview| preview.viewport.as_ref())
+        .map(|viewport| viewport.rows);
     if header.ansi_bytes as usize != ansi_len
         || !valid_id(&header.host_id)
         || !valid_id(&header.server_epoch)
@@ -163,6 +194,7 @@ fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), Fra
             .iter()
             .any(|mime| !crate::dnd::valid_dnd_mime(mime))
         || header.image_placements.len() > crate::TERMINAL_IMAGE_MAX_PLACEMENTS
+        || !valid_wrapped_rows(&header.wrapped_rows, preview_rows)
     {
         return Err(FrameError::RenderHeader);
     }
@@ -205,5 +237,54 @@ mod tests {
         ));
         header.image_placements.pop();
         assert!(check_render_header(&header, 0).is_ok());
+    }
+
+    #[test]
+    fn check_render_header_validates_wrapped_rows() {
+        let base_header = || RenderHeader {
+            host_id: "h".into(),
+            server_epoch: "e".into(),
+            client_id: "c".into(),
+            render_generation: 1,
+            frame_id: 1,
+            ansi_bytes: 0,
+            ..Default::default()
+        };
+
+        let mut valid = base_header();
+        valid.wrapped_rows = vec![0, 2, 5];
+        assert!(check_render_header(&valid, 0).is_ok());
+
+        for bad in [
+            vec![1, 1],
+            vec![2, 1],
+            vec![u32::from(u16::MAX) + 1],
+            (0..=crate::TERMINAL_RENDER_MAX_WRAPPED_ROWS as u32).collect(),
+        ] {
+            let mut header = base_header();
+            header.wrapped_rows = bad;
+            assert!(matches!(
+                check_render_header(&header, 0),
+                Err(FrameError::RenderHeader)
+            ));
+        }
+
+        let mut preview = base_header();
+        preview.preview = Some(crate::wire::PanePreviewFrame {
+            pane_id: "pane".into(),
+            viewport: Some(crate::wire::Viewport {
+                rows: 4,
+                cols: 10,
+                cell_width_px: None,
+                cell_height_px: None,
+            }),
+        });
+        preview.wrapped_rows = vec![0, 3];
+        assert!(check_render_header(&preview, 0).is_ok());
+        preview.wrapped_rows = vec![4];
+        assert!(matches!(
+            check_render_header(&preview, 0),
+            Err(FrameError::RenderHeader)
+        ));
     }
 }

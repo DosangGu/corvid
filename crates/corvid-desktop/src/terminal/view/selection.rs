@@ -577,4 +577,32 @@ mod tests {
             application: true
         }));
     }
+
+    #[test]
+    fn copies_daemon_cup_rendered_wrapped_rows_without_spurious_newlines() {
+        let grid = Grid::new(4, 10);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process(b"\x1b[1;1Hhttps://ex\x1b[2;1Hample.com/\x1b[3;1Hnext line");
+        parser.set_wrapped_rows(&[0]);
+
+        let select_span = |parser: &corvid_protocol::ansi_screen::Decoder, end_row| {
+            let mut selection = Selection::live(
+                DisplayedScreen {
+                    screen: Arc::new(parser.screen().clone()),
+                    history: false,
+                },
+                (0, 0),
+                None,
+            );
+            selection.dragging = false;
+            selection.drag_to_live((end_row, 9), true);
+            selection.text()
+        };
+
+        assert_eq!(select_span(&parser, 1), "https://example.com/");
+        assert_eq!(select_span(&parser, 2), "https://example.com/\nnext line");
+
+        parser.set_wrapped_rows(&[]);
+        assert_eq!(select_span(&parser, 1), "https://ex\nample.com/");
+    }
 }

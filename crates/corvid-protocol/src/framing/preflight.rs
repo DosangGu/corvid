@@ -5,7 +5,7 @@ use prost::encoding::{WireType, decode_key, decode_varint};
 use crate::framing::FrameError;
 
 const MAX_DEPTH: usize = 32;
-const MAX_REPEATED_FIELDS: usize = 1024;
+pub(crate) const MAX_REPEATED_FIELDS: usize = 1024;
 
 struct Field {
     tag: u32,

@@ -235,8 +235,31 @@ impl Screen {
     }
 
     pub fn set_row_wrapped(&mut self, row: u16, wrapped: bool) {
-        if let Some(row) = self.rows.get_mut(usize::from(row)) {
+        if let Some(row) = self.rows.get_mut(usize::from(row))
+            && row.wrapped != wrapped
+        {
             Arc::make_mut(row).wrapped = wrapped;
+        }
+    }
+
+    pub fn wrapped_rows(&self) -> Vec<u32> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.wrapped.then_some(index as u32))
+            .collect()
+    }
+
+    pub fn set_wrapped_rows(&mut self, wrapped_rows: &[u32]) {
+        for row in &mut self.rows {
+            if row.wrapped {
+                Arc::make_mut(row).wrapped = false;
+            }
+        }
+        for &index in wrapped_rows {
+            if let Ok(row) = u16::try_from(index) {
+                self.set_row_wrapped(row, true);
+            }
         }
     }
 
