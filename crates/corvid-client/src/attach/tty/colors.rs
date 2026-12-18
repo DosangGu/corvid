@@ -6,7 +6,7 @@ use corvid_protocol::wire::TerminalColors;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TtyProbe {
     pub(crate) colors: Option<TerminalColors>,
     pub(crate) kitty_graphics: bool,
@@ -131,6 +131,7 @@ async fn probe_unix_tty() -> TtyProbe {
             ansi_palette: Vec::new(),
             dark_mode: parsed.bg.map(corvid_protocol::terminal_colors_is_dark_rgb),
             cursor_rgb: None,
+            extended_palette: Vec::new(),
         }),
         kitty_graphics: parsed.kitty_graphics,
         kitty_keyboard: parsed.kitty_keyboard,

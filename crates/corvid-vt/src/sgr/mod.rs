@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 mod clipboard;
-mod colors;
+pub(crate) mod colors;
 mod context;
 mod dnd;
 mod framer;
@@ -12,7 +12,7 @@ mod program_status;
 mod shell_markers;
 mod user_vars;
 use clipboard::Clipboard;
-use colors::{DynamicColors, Event as ColorEvent};
+use colors::{ColorStackCommand, ColorStackHandoff};
 use context::{ContextStack, Event as ContextEvent};
 use dnd::{DndState, Event as DndEvent};
 use notifications::{Event as NotificationEvent, Notifications};
@@ -26,8 +26,7 @@ use user_vars::{Event as UserVarEvent, UserVars};
 pub struct NormalizerHandoff {
     pub program_status: Option<corvid_protocol::wire::ProgramStatus>,
     pub execution_context: Option<corvid_protocol::wire::ExecutionContext>,
-    pub base_colors: Option<corvid_protocol::wire::TerminalColors>,
-    pub effective_colors: Option<corvid_protocol::wire::TerminalColors>,
+    pub color_stack: ColorStackHandoff,
     pub pointer_shape: Option<corvid_protocol::wire::PointerShape>,
     pub user_vars: Vec<corvid_protocol::wire::UserVar>,
     pub dnd_accept_mimes: Vec<String>,
@@ -42,12 +41,12 @@ pub(super) struct Normalizer {
     program_resumes: ProgramResumes,
     notifications: Notifications,
     context: ContextStack,
-    colors: DynamicColors,
     pointer: PointerStack,
     user_vars: UserVars,
     dnd: DndState,
     pending_st_marker: Option<ShellMarker>,
     pending_st_dir: Option<corvid_protocol::wire::ReportedDirectory>,
+    pending_st_color_stack: Option<ColorStackCommand>,
 }
 
 pub(super) enum Output<'a> {
@@ -55,6 +54,7 @@ pub(super) enum Output<'a> {
     Reply(&'a [u8]),
     Directory(corvid_protocol::wire::ReportedDirectory),
     ShellMarker(ShellMarker),
+    ColorStack(ColorStackCommand),
     ExecutionContextChanged(Option<corvid_protocol::wire::ExecutionContext>),
 }
 
@@ -65,10 +65,14 @@ impl Normalizer {
             ..Default::default()
         };
         while !bytes.is_empty() {
-            if self.pending_st_marker.is_some() || self.pending_st_dir.is_some() {
+            if self.pending_st_marker.is_some()
+                || self.pending_st_dir.is_some()
+                || self.pending_st_color_stack.is_some()
+            {
                 let (first, rest) = bytes.split_at(1);
                 let pending_marker = self.pending_st_marker.take();
                 let pending_dir = self.pending_st_dir.take();
+                let pending_color_stack = self.pending_st_color_stack.take();
                 self.parser.advance(&mut sgr, first);
                 self.advance_sidecars(first, &mut sgr, &mut emit);
                 if first == b"\\" {
@@ -78,42 +82,43 @@ impl Normalizer {
                     if let Some(marker) = pending_marker {
                         emit(Output::ShellMarker(marker));
                     }
-                }
-                if let Some((dir, awaiting_st)) = sgr.reported_directory.take() {
-                    if awaiting_st {
-                        self.pending_st_dir = Some(dir);
-                    } else {
-                        emit(Output::Directory(dir));
+                    if let Some(cmd) = pending_color_stack {
+                        emit(Output::ColorStack(cmd));
                     }
                 }
-                if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
-                    if awaiting_st {
-                        self.pending_st_marker = Some(marker);
-                    } else {
-                        emit(Output::ShellMarker(marker));
-                    }
-                }
+                self.flush_sgr_outputs(&mut sgr, &mut emit);
                 bytes = rest;
                 continue;
             }
             let consumed = self.parser.advance_until_terminated(&mut sgr, bytes);
             let (chunk, rest) = bytes.split_at(consumed);
             self.advance_sidecars(chunk, &mut sgr, &mut emit);
-            if let Some((dir, awaiting_st)) = sgr.reported_directory.take() {
-                if awaiting_st {
-                    self.pending_st_dir = Some(dir);
-                } else {
-                    emit(Output::Directory(dir));
-                }
-            }
-            if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
-                if awaiting_st {
-                    self.pending_st_marker = Some(marker);
-                } else {
-                    emit(Output::ShellMarker(marker));
-                }
-            }
+            self.flush_sgr_outputs(&mut sgr, &mut emit);
             bytes = rest;
+        }
+    }
+
+    fn flush_sgr_outputs(&mut self, sgr: &mut Sgr, emit: &mut impl FnMut(Output<'_>)) {
+        if let Some((dir, awaiting_st)) = sgr.reported_directory.take() {
+            if awaiting_st {
+                self.pending_st_dir = Some(dir);
+            } else {
+                emit(Output::Directory(dir));
+            }
+        }
+        if let Some((marker, awaiting_st)) = sgr.shell_marker.take() {
+            if awaiting_st {
+                self.pending_st_marker = Some(marker);
+            } else {
+                emit(Output::ShellMarker(marker));
+            }
+        }
+        if let Some((cmd, awaiting_st)) = sgr.color_stack.take() {
+            if awaiting_st {
+                self.pending_st_color_stack = Some(cmd);
+            } else {
+                emit(Output::ColorStack(cmd));
+            }
         }
     }
 
@@ -134,7 +139,6 @@ impl Normalizer {
         if self.context.advance(chunk, sgr.context_event.take()) {
             emit(Output::ExecutionContextChanged(self.context.snapshot()));
         }
-        self.colors.advance(chunk, sgr.color_event.take());
         self.pointer.advance(chunk, sgr.pointer_event.take());
         self.user_vars.advance(chunk, sgr.user_var_event.take());
         self.dnd.advance(chunk, sgr.dnd_event.take());
@@ -197,14 +201,6 @@ impl Normalizer {
         self.context.snapshot()
     }
 
-    pub(super) fn set_base_colors(&mut self, colors: &corvid_protocol::wire::TerminalColors) {
-        self.colors.set_base_colors(colors);
-    }
-
-    pub(super) fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
-        self.colors.effective_colors()
-    }
-
     pub(super) fn pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
         self.pointer.current()
     }
@@ -242,8 +238,7 @@ impl Normalizer {
         NormalizerHandoff {
             program_status: self.programs.summary(),
             execution_context: self.context.snapshot(),
-            base_colors: self.colors.base_colors(),
-            effective_colors: self.colors.effective_colors(),
+            color_stack: ColorStackHandoff::default(),
             pointer_shape: self.pointer.current(),
             user_vars: self.user_vars.snapshot(),
             dnd_accept_mimes: self.dnd.accept_mimes(),
@@ -256,7 +251,6 @@ impl Normalizer {
             programs: Programs::from_summary(handoff.program_status),
             program_resumes: ProgramResumes::from_handoff(handoff.program_resume),
             context: ContextStack::from_snapshot(handoff.execution_context),
-            colors: DynamicColors::from_handoff(handoff.base_colors, handoff.effective_colors),
             pointer: PointerStack::from_current(handoff.pointer_shape),
             user_vars: UserVars::from_snapshot(handoff.user_vars),
             dnd: DndState::from_accept_mimes(handoff.dnd_accept_mimes),
@@ -273,17 +267,21 @@ struct Sgr {
     program_event: Option<Event>,
     notification_event: Option<NotificationEvent>,
     context_event: Option<ContextEvent>,
-    color_event: Option<ColorEvent>,
     pointer_event: Option<PointerEvent>,
     user_var_event: Option<UserVarEvent>,
     dnd_event: Option<DndEvent>,
     program_resume_event: Option<ProgramResumeEventKind>,
     shell_marker: Option<(ShellMarker, bool)>,
     reported_directory: Option<(corvid_protocol::wire::ReportedDirectory, bool)>,
+    color_stack: Option<(ColorStackCommand, bool)>,
 }
 
 impl vte::Perform for Sgr {
     fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, c: char) {
+        if let Some(command) = ColorStackCommand::from_csi(params, intermediates, ignore, c) {
+            self.color_stack = Some((command, false));
+            return;
+        }
         if c != 'm' || ignore || !intermediates.is_empty() {
             return;
         }
@@ -324,14 +322,6 @@ impl vte::Perform for Sgr {
         };
         self.notification_event = matches!(params, [b"99", ..]).then_some(NotificationEvent::Osc);
         self.context_event = matches!(params, [b"3008", ..]).then_some(ContextEvent::Osc);
-        self.color_event = matches!(
-            params,
-            [
-                b"10" | b"11" | b"12" | b"4" | b"110" | b"111" | b"112" | b"104",
-                ..
-            ]
-        )
-        .then_some(ColorEvent::Osc);
         self.pointer_event = matches!(params, [b"22", ..]).then_some(PointerEvent::Osc);
         self.user_var_event =
             matches!(params, [b"1337", rest, ..] if rest.starts_with(b"SetUserVar="))
@@ -339,6 +329,9 @@ impl vte::Perform for Sgr {
         self.dnd_event = matches!(params, [b"72", ..]).then_some(DndEvent::Osc);
         self.program_resume_event =
             matches!(params, [b"7577", ..]).then_some(ProgramResumeEventKind::Osc);
+        if let Some(command) = ColorStackCommand::from_osc(params) {
+            self.color_stack = Some((command, !bell_terminated));
+        }
         if let Some(dir) = shell_markers::cwd_from_osc(params) {
             self.reported_directory = Some((dir, !bell_terminated));
         } else if let Some(marker) = ShellMarker::from_osc(params) {
@@ -351,12 +344,12 @@ impl vte::Perform for Sgr {
             self.program_event = Some(Event::Reset);
             self.notification_event = Some(NotificationEvent::Reset);
             self.context_event = Some(ContextEvent::Reset);
-            self.color_event = Some(ColorEvent::Reset);
             self.pointer_event = Some(PointerEvent::Reset);
             self.user_var_event = Some(UserVarEvent::Reset);
             self.dnd_event = Some(DndEvent::Reset);
             self.program_resume_event = Some(ProgramResumeEventKind::Reset);
             self.shell_marker = Some((ShellMarker::Reset, false));
+            self.color_stack = Some((ColorStackCommand::Reset, false));
         }
     }
 
@@ -366,13 +359,13 @@ impl vte::Perform for Sgr {
             || self.program_event.is_some()
             || self.notification_event.is_some()
             || self.context_event.is_some()
-            || self.color_event.is_some()
             || self.pointer_event.is_some()
             || self.user_var_event.is_some()
             || self.dnd_event.is_some()
             || self.program_resume_event.is_some()
             || self.shell_marker.is_some()
             || self.reported_directory.is_some()
+            || self.color_stack.is_some()
     }
 }
 

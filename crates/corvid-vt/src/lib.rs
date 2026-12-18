@@ -14,6 +14,7 @@ mod snapshot;
 pub use corvid_protocol::ansi_screen::Width as CellWidth;
 pub use ghostty::GhosttyHandoffMeta;
 pub use sgr::NormalizerHandoff;
+pub use sgr::colors::{ColorSnapshot, ColorStackHandoff, MAX_COLOR_STACK_DEPTH};
 pub use sgr::program_resume::{
     MAX_PROGRAM_RESUME_ARGV, PROGRAM_RESUME_TOKEN_ENV, ProgramResumeEvent, ProgramResumeHandoff,
     ProgramResumeRecord, format_program_resume_osc,
@@ -79,6 +80,7 @@ pub enum VtEvent {
 pub struct TerminalScreen {
     engine: ghostty::Ghostty,
     sgr: sgr::Normalizer,
+    color_stack: sgr::colors::ColorStack,
     base_kitty_graphics_policy: KittyGraphicsPolicy,
     local_hostname: Option<String>,
 }
@@ -88,6 +90,7 @@ impl TerminalScreen {
         Ok(Self {
             engine: ghostty::Ghostty::new(viewport)?,
             sgr: sgr::Normalizer::default(),
+            color_stack: sgr::colors::ColorStack::default(),
             base_kitty_graphics_policy: KittyGraphicsPolicy::disabled(),
             local_hostname: None,
         })
@@ -99,20 +102,24 @@ impl TerminalScreen {
     ) -> Result<TerminalHandoff> {
         let mut engine = self.engine.export_snapshot(snapshot_writer)?;
         engine.kitty_graphics_policy = self.base_kitty_graphics_policy;
-        let sidecar = self.sgr.export_handoff();
+        let mut sidecar = self.sgr.export_handoff();
+        sidecar.color_stack = self.color_stack.export_handoff();
         Ok(TerminalHandoff { engine, sidecar })
     }
 
     pub fn from_handoff(
         snapshot_reader: impl std::io::Read,
-        handoff: TerminalHandoff,
+        mut handoff: TerminalHandoff,
     ) -> Result<Self> {
         let base_kitty_graphics_policy = handoff.engine.kitty_graphics_policy;
         let engine = ghostty::Ghostty::from_snapshot(snapshot_reader, handoff.engine)?;
+        let color_stack =
+            sgr::colors::ColorStack::from_handoff(std::mem::take(&mut handoff.sidecar.color_stack));
         let sgr = sgr::Normalizer::from_handoff(handoff.sidecar);
         let mut screen = Self {
             engine,
             sgr,
+            color_stack,
             base_kitty_graphics_policy,
             local_hostname: None,
         };
@@ -152,6 +159,34 @@ impl TerminalScreen {
                 sgr::Output::ShellMarker(marker) => {
                     self.engine.record_marker(marker);
                 }
+                sgr::Output::ColorStack(command) => {
+                    result = match command {
+                        sgr::colors::ColorStackCommand::Push(slot) => self
+                            .engine
+                            .snapshot_color_overrides()
+                            .map(|snapshot| self.color_stack.push(slot, snapshot)),
+                        sgr::colors::ColorStackCommand::Pop(slot) => {
+                            if let Some(snapshot) = self.color_stack.pop(slot) {
+                                self.engine.apply_color_overrides(&snapshot)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        sgr::colors::ColorStackCommand::Report => {
+                            let reply = self.color_stack.format_report();
+                            if replies.len() + reply.len() > MAX_REPLY_BYTES {
+                                Err(anyhow::anyhow!("terminal query reply limit exceeded"))
+                            } else {
+                                replies.extend_from_slice(reply.as_bytes());
+                                Ok(())
+                            }
+                        }
+                        sgr::colors::ColorStackCommand::Reset => {
+                            self.color_stack.reset();
+                            self.engine.reset_dynamic_colors()
+                        }
+                    };
+                }
                 sgr::Output::ExecutionContextChanged(ctx) => {
                     let effective = effective_kitty_graphics_policy(
                         self.base_kitty_graphics_policy,
@@ -177,12 +212,11 @@ impl TerminalScreen {
         &mut self,
         colors: &corvid_protocol::wire::TerminalColors,
     ) -> Result<Vec<u8>> {
-        self.sgr.set_base_colors(colors);
         Ok(self.engine.set_colors(colors)?.unwrap_or_default().to_vec())
     }
 
     pub fn effective_colors(&self) -> Option<corvid_protocol::wire::TerminalColors> {
-        self.sgr.effective_colors()
+        self.engine.effective_colors()
     }
 
     pub fn pointer_shape(&self) -> Option<corvid_protocol::wire::PointerShape> {
