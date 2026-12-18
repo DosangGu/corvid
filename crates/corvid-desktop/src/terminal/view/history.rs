@@ -24,10 +24,18 @@ pub(super) struct History {
     selected_mark: Option<(usize, Option<String>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SearchHit {
+    start_row: usize,
+    start_byte: usize,
+    end_row: usize,
+    end_byte: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Search {
     query: String,
-    hit: Option<(usize, usize)>,
+    hit: Option<SearchHit>,
 }
 
 impl History {
@@ -330,22 +338,15 @@ impl History {
         let mut screen = parser.screen().clone();
         let visible_rows = rows.min(snapshot.lines.len().saturating_sub(top));
         for row in 0..visible_rows {
-            if snapshot
-                .wrapped_rows
-                .binary_search(&((top + row) as u32))
-                .is_ok()
-            {
+            if is_wrapped_row(snapshot, top + row) {
                 screen.set_row_wrapped(row as u16, true);
             }
         }
-        let hit = self.search.as_ref().and_then(|search| {
-            let (row, byte) = search.hit?;
-            let visible = row.checked_sub(top).filter(|row| *row < rows)? as u16;
-            let line = &snapshot.lines[row];
-            let start = columns(&line[..byte]);
-            let end = start.saturating_add(columns(&search.query).max(1));
-            Some((visible, start)..(visible, end))
-        });
+        let hit = self
+            .search
+            .as_ref()
+            .and_then(|search| search.hit)
+            .and_then(|hit| hit_visible_range(snapshot, hit, top, rows));
         Some((screen, hit))
     }
 
@@ -376,27 +377,155 @@ impl History {
         else {
             return;
         };
+        let query = search.query.as_str();
         let mut boundary = None;
         let mut closest = None;
-        for (row, line) in snapshot.lines.iter().enumerate() {
-            for (byte, _) in line.match_indices(search.query.as_str()) {
-                let hit = (row, byte);
-                if reverse {
-                    boundary = Some(hit);
-                    if search.hit.is_none_or(|current| hit < current) {
-                        closest = Some(hit);
-                    }
-                } else {
-                    boundary.get_or_insert(hit);
-                    if search.hit.is_none_or(|current| hit > current) {
-                        closest.get_or_insert(hit);
-                    }
+        let mut joined = String::new();
+        let mut row_ends = Vec::new();
+        let mut row = 0;
+
+        while row < snapshot.lines.len() {
+            let first_row = row;
+            let mut last_row = row;
+            while last_row + 1 < snapshot.lines.len() && is_wrapped_row(snapshot, last_row) {
+                last_row += 1;
+            }
+            row = last_row + 1;
+
+            if first_row == last_row {
+                for (byte, matched) in snapshot.lines[first_row].match_indices(query) {
+                    let candidate = SearchHit {
+                        start_row: first_row,
+                        start_byte: byte,
+                        end_row: first_row,
+                        end_byte: byte + matched.len(),
+                    };
+                    record_search_candidate(
+                        candidate,
+                        search.hit,
+                        reverse,
+                        &mut boundary,
+                        &mut closest,
+                    );
                 }
+                continue;
+            }
+
+            join_logical_line(
+                &snapshot.lines,
+                first_row,
+                last_row,
+                &mut joined,
+                &mut row_ends,
+            );
+            for (joined_start, matched) in joined.match_indices(query) {
+                let candidate =
+                    resolve_joined_hit(first_row, &row_ends, joined_start, matched.len());
+                record_search_candidate(
+                    candidate,
+                    search.hit,
+                    reverse,
+                    &mut boundary,
+                    &mut closest,
+                );
             }
         }
+
         search.hit = closest.or(boundary);
-        if let Some((row, _)) = search.hit {
-            self.nav.top = row.saturating_sub(2);
+        if let Some(hit) = search.hit {
+            self.nav.top = hit.start_row.saturating_sub(2);
+        }
+    }
+}
+
+fn is_wrapped_row(snapshot: &TerminalHistory, row: usize) -> bool {
+    u32::try_from(row)
+        .ok()
+        .is_some_and(|index| snapshot.wrapped_rows.binary_search(&index).is_ok())
+}
+
+fn hit_visible_range(
+    snapshot: &TerminalHistory,
+    hit: SearchHit,
+    top: usize,
+    rows: usize,
+) -> Option<CellRange> {
+    let start_line = snapshot.lines.get(hit.start_row)?;
+    let end_line = snapshot.lines.get(hit.end_row)?;
+    let start_col = columns(start_line.get(..hit.start_byte)?);
+    let mut end_col = columns(end_line.get(..hit.end_byte)?);
+    if hit.start_row == hit.end_row && end_col <= start_col {
+        end_col = start_col.saturating_add(1);
+    }
+    let start = (hit.start_row, start_col);
+    let end = (hit.end_row, end_col);
+    let bottom = top.saturating_add(rows);
+    if end <= (top, 0) || start >= (bottom, 0) {
+        return None;
+    }
+    let vis_start = if start.0 < top {
+        (0, 0)
+    } else {
+        ((start.0 - top) as u16, start.1)
+    };
+    let vis_end = if end.0 >= bottom {
+        (rows as u16, 0)
+    } else {
+        ((end.0 - top) as u16, end.1)
+    };
+    (vis_start < vis_end).then_some(vis_start..vis_end)
+}
+
+fn join_logical_line(
+    lines: &[String],
+    first_row: usize,
+    last_row: usize,
+    joined: &mut String,
+    row_ends: &mut Vec<usize>,
+) {
+    joined.clear();
+    row_ends.clear();
+    for line in &lines[first_row..=last_row] {
+        joined.push_str(line);
+        row_ends.push(joined.len());
+    }
+}
+
+fn resolve_joined_hit(
+    first_row: usize,
+    row_ends: &[usize],
+    joined_start: usize,
+    matched_len: usize,
+) -> SearchHit {
+    let joined_end = joined_start + matched_len;
+    let start_idx = row_ends.partition_point(|&end| end <= joined_start);
+    let end_idx = row_ends.partition_point(|&end| end < joined_end);
+    let start_base = start_idx.checked_sub(1).map_or(0, |prev| row_ends[prev]);
+    let end_base = end_idx.checked_sub(1).map_or(0, |prev| row_ends[prev]);
+    SearchHit {
+        start_row: first_row + start_idx,
+        start_byte: joined_start - start_base,
+        end_row: first_row + end_idx,
+        end_byte: joined_end - end_base,
+    }
+}
+
+fn record_search_candidate(
+    candidate: SearchHit,
+    current: Option<SearchHit>,
+    reverse: bool,
+    boundary: &mut Option<SearchHit>,
+    closest: &mut Option<SearchHit>,
+) {
+    if reverse {
+        *boundary = Some(candidate);
+        if current.is_none_or(|hit| candidate < hit) {
+            *closest = Some(candidate);
+        }
+    } else {
+        boundary.get_or_insert(candidate);
+        if current.is_none_or(|hit| candidate > hit) {
+            closest.get_or_insert(candidate);
         }
     }
 }
@@ -468,16 +597,12 @@ pub(super) fn contents_between(
         0,
         cols.get(),
     );
-    if snapshot
-        .wrapped_rows
-        .binary_search(&(first_row as u32))
-        .is_err()
-    {
+    if !is_wrapped_row(snapshot, first_row) {
         text.push('\n');
     }
     for row in (first_row + 1)..last_row {
         text.push_str(&snapshot.lines[row]);
-        if snapshot.wrapped_rows.binary_search(&(row as u32)).is_err() {
+        if !is_wrapped_row(snapshot, row) {
             text.push('\n');
         }
     }
@@ -621,12 +746,262 @@ mod tests {
             2,
         );
         history.edit_query(Some("hello"));
-        assert_eq!(history.search.as_ref().unwrap().hit, Some((2, 0)));
+        assert_eq!(
+            history.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 2,
+                start_byte: 0,
+                end_row: 2,
+                end_byte: 5,
+            })
+        );
         history.find(false);
         let (_, hit) = history.screen(Grid::new(2, 30)).unwrap();
         assert_eq!(hit, Some((0, 5)..(0, 10)));
         history.find(true);
-        assert_eq!(history.search.as_ref().unwrap().hit, Some((2, 0)));
+        assert_eq!(
+            history.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 2,
+                start_byte: 0,
+                end_row: 2,
+                end_byte: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn searches_across_soft_wrapped_rows_but_not_across_real_newlines() {
+        let lines = vec!["/Users/dev/pro".to_owned(), "ject/corvid/rs".to_owned()];
+
+        // Soft-wrapped logical line matches across row boundary and highlights both rows.
+        let mut wrapped = History::new(true);
+        wrapped.loaded(
+            Ok(TerminalHistory {
+                columns: 14,
+                lines: lines.clone(),
+                wrapped_rows: vec![0],
+                ..Default::default()
+            }),
+            4,
+        );
+        wrapped.edit_query(Some("project/corvid"));
+        assert_eq!(
+            wrapped.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 0,
+                start_byte: 11,
+                end_row: 1,
+                end_byte: 11,
+            })
+        );
+        assert!(!wrapped.title("").contains("no matches"));
+        let (_, hit) = wrapped.screen(Grid::new(4, 14)).unwrap();
+        assert_eq!(hit, Some((0, 11)..(1, 11)));
+
+        // Identical text separated by an actual newline must not match.
+        let mut hard_newline = History::new(true);
+        hard_newline.loaded(
+            Ok(TerminalHistory {
+                columns: 14,
+                lines,
+                wrapped_rows: Vec::new(),
+                ..Default::default()
+            }),
+            4,
+        );
+        hard_newline.edit_query(Some("project/corvid"));
+        assert_eq!(hard_newline.search.as_ref().unwrap().hit, None);
+        assert!(hard_newline.title("").contains("no matches"));
+        let (_, hit) = hard_newline.screen(Grid::new(4, 14)).unwrap();
+        assert_eq!(hit, None);
+    }
+
+    #[test]
+    fn clips_multi_row_wrapped_search_highlights_to_viewport() {
+        let mut history = History::new(true);
+        history.loaded(
+            Ok(TerminalHistory {
+                columns: 8,
+                lines: vec![
+                    "preface".into(),
+                    "xxalpha_".into(),
+                    "middle_1".into(),
+                    "middle_2".into(),
+                    "art_omga".into(),
+                    "trailer".into(),
+                    "footer!".into(),
+                ],
+                wrapped_rows: vec![1, 2, 3],
+                ..Default::default()
+            }),
+            2,
+        );
+        history.edit_query(Some("alpha_middle_1middle_2art"));
+        assert_eq!(
+            history.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 1,
+                start_byte: 2,
+                end_row: 4,
+                end_byte: 3,
+            })
+        );
+
+        // Find placed top = 0; with height 2 only rows 0..2 are visible, clipping row 2+ at bottom.
+        let (_, bottom_clipped) = history.screen(Grid::new(2, 8)).unwrap();
+        assert_eq!(bottom_clipped, Some((1, 2)..(2, 0)));
+
+        // Scroll to rows 2..4: match starts before row 2 and ends after row 3, so both ends clip.
+        history.scroll(2, 2);
+        assert_eq!(history.top(2), 2);
+        let (_, middle_clipped) = history.screen(Grid::new(2, 8)).unwrap();
+        assert_eq!(middle_clipped, Some((0, 0)..(2, 0)));
+
+        // Scroll to rows 3..5: start clips at top (0, 0), end sits on visible row 1 col 3.
+        history.scroll(1, 2);
+        assert_eq!(history.top(2), 3);
+        let (_, top_clipped) = history.screen(Grid::new(2, 8)).unwrap();
+        assert_eq!(top_clipped, Some((0, 0)..(1, 3)));
+
+        // Scroll below the match (rows 5..7) -> highlight is completely offscreen.
+        history.scroll(2, 2);
+        assert_eq!(history.top(2), 5);
+        let (_, offscreen) = history.screen(Grid::new(2, 8)).unwrap();
+        assert_eq!(offscreen, None);
+    }
+
+    #[test]
+    fn handles_wrapped_wide_chars_edge_boundaries_empty_middle_rows_and_vt_round_trip() {
+        // Real Ghostty VT screen wrapping a wide Korean char at the right edge into row 1.
+        let mut vt =
+            corvid_vt::TerminalScreen::new(corvid_core::Viewport::new(6, 4).unwrap()).unwrap();
+        vt.process(b"abcde\xed\x95\x9cf_x").unwrap();
+        let snapshot = vt.history().unwrap();
+        assert_eq!(snapshot.wrapped_rows, vec![0]);
+
+        let mut vt_history = History::new(true);
+        vt_history.loaded(Ok(snapshot), 4);
+        vt_history.edit_query(Some("de한f"));
+        let expected_hit = SearchHit {
+            start_row: 0,
+            start_byte: 3,
+            end_row: 1,
+            end_byte: 4,
+        };
+        assert_eq!(vt_history.search.as_ref().unwrap().hit, Some(expected_hit));
+        let (_, range) = vt_history.screen(Grid::new(4, 6)).unwrap();
+        assert_eq!(range, Some((0, 3)..(1, 3)));
+
+        // Match ending exactly at the edge of row 0 must stop at row 0 rather than spilling to row 1.
+        vt_history.search = Some(Search::default());
+        vt_history.edit_query(Some("abcde"));
+        assert_eq!(
+            vt_history.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 0,
+                start_byte: 0,
+                end_row: 0,
+                end_byte: 5,
+            })
+        );
+        let (_, edge_range) = vt_history.screen(Grid::new(4, 6)).unwrap();
+        assert_eq!(edge_range, Some((0, 0)..(0, 5)));
+
+        // Empty intermediate wrapped row resolves start/end byte offsets without panicking.
+        let mut gapped = History::new(true);
+        gapped.loaded(
+            Ok(TerminalHistory {
+                columns: 8,
+                lines: vec!["foo".into(), String::new(), "bar".into()],
+                wrapped_rows: vec![0, 1],
+                ..Default::default()
+            }),
+            3,
+        );
+        gapped.edit_query(Some("foobar"));
+        assert_eq!(
+            gapped.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 0,
+                start_byte: 0,
+                end_row: 2,
+                end_byte: 3,
+            })
+        );
+        gapped.search = Some(Search::default());
+        gapped.edit_query(Some("bar"));
+        assert_eq!(
+            gapped.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 2,
+                start_byte: 0,
+                end_row: 2,
+                end_byte: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn cycles_forward_and_reverse_through_multiple_wrapped_and_single_row_hits() {
+        let mut history = History::new(true);
+        history.loaded(
+            Ok(TerminalHistory {
+                columns: 10,
+                lines: vec!["ab__tok_ab".into(), "__tok_en".into(), "d__tok".into()],
+                wrapped_rows: vec![0, 1],
+                ..Default::default()
+            }),
+            3,
+        );
+        history.edit_query(Some("tok"));
+        let hits = [
+            SearchHit {
+                start_row: 0,
+                start_byte: 4,
+                end_row: 0,
+                end_byte: 7,
+            },
+            SearchHit {
+                start_row: 1,
+                start_byte: 2,
+                end_row: 1,
+                end_byte: 5,
+            },
+            SearchHit {
+                start_row: 2,
+                start_byte: 3,
+                end_row: 2,
+                end_byte: 6,
+            },
+        ];
+        // Reverse initial find picks newest match.
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[2]));
+        history.find(true);
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[1]));
+        history.find(true);
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[0]));
+        history.find(true);
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[2]));
+
+        // Forward find wraps cleanly from newest -> oldest -> middle.
+        history.find(false);
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[0]));
+        history.find(false);
+        assert_eq!(history.search.as_ref().unwrap().hit, Some(hits[1]));
+
+        // Cross-row hit inside the same logical line ("tok_ab__tok") also cycles cleanly.
+        history.search = Some(Search::default());
+        history.edit_query(Some("ab__tok"));
+        assert_eq!(
+            history.search.as_ref().unwrap().hit,
+            Some(SearchHit {
+                start_row: 0,
+                start_byte: 8,
+                end_row: 1,
+                end_byte: 5,
+            })
+        );
     }
 
     #[test]
