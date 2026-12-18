@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
 
 use anyhow::Result;
