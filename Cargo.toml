@@ -6,6 +6,8 @@ members = [
     "crates/corvid-daemon",
     "crates/corvid-desktop",
     "crates/corvid-extension-host",
+    "crates/corvid-ghostty-vt",
+    "crates/corvid-ghostty-vt-sys",
     "crates/corvid-hub",
     "crates/corvid-plugin-sdk",
     "crates/corvid-protocol",
@@ -23,6 +25,8 @@ default-members = [
     "crates/corvid-core",
     "crates/corvid-daemon",
     "crates/corvid-extension-host",
+    "crates/corvid-ghostty-vt",
+    "crates/corvid-ghostty-vt-sys",
     "crates/corvid-hub",
     "crates/corvid-plugin-sdk",
     "crates/corvid-protocol",
@@ -30,6 +34,7 @@ default-members = [
     "plugins/agent-deck",
     "plugins/ai-agents",
 ]
+exclude = ["tools/ghostty-bindgen"]
 resolver = "3"
 
 [workspace.package]
@@ -53,6 +58,7 @@ async-io = "=2.6.0"
 async-lock = "=3.5.0"
 async-process = "=2.5.0"
 base64 = "=0.23.1"
+bitflags = "=2.13.2"
 clap = { version = "4.6", features = ["derive"] }
 compio-io = { version = "=0.10.1", features = ["compat"] }
 compio = { version = "=0.19.2", default-features = false, features = ["runtime", "time", "macros", "io-uring", "polling"] }
@@ -61,6 +67,8 @@ corvid-client = { path = "crates/corvid-client", version = "=0.21.0" }
 corvid-core = { path = "crates/corvid-core", version = "=0.21.0" }
 corvid-daemon = { path = "crates/corvid-daemon", version = "=0.21.0" }
 corvid-extension-host = { path = "crates/corvid-extension-host", version = "=0.21.0" }
+corvid-ghostty-vt = { path = "crates/corvid-ghostty-vt", version = "=0.21.0" }
+corvid-ghostty-vt-sys = { path = "crates/corvid-ghostty-vt-sys", version = "=0.21.0" }
 corvid-hub = { path = "crates/corvid-hub", version = "=0.21.0" }
 corvid-plugin-sdk = { path = "crates/corvid-plugin-sdk", version = "=0.21.0" }
 corvid-protocol = { path = "crates/corvid-protocol", version = "=0.21.0", default-features = false }
@@ -76,16 +84,17 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 futures-channel = "=0.3.34"
 futures-lite = "=2.7.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
-ghostty-vt = { version = "=0.9.0", default-features = false }
 glob = "0.3"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false }
 hex = "=0.4.3"
 icu_properties = "=2.4.0"
 image = { version = "0.25", default-features = false }
+int-enum = "=1.3.0"
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 libc = "=0.2.191"
 nix = { version = "0.32.0", default-features = false }
+png = "=0.18.1"
 portable-pty = "=0.9.0"
 prost = "=0.14.6"
 prost-build = "=0.14.6"

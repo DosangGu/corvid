@@ -2,19 +2,19 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use corvid_core::Viewport;
+use corvid_ghostty_vt::render::{
+    CellIterator, CursorVisualStyle, ImageIterator, ImageLayer, KittyPlacementKind, RenderState,
+    RowIterator,
+};
+use corvid_ghostty_vt::screen::{Cell, CellContentTag, CellWide, GridRef};
+use corvid_ghostty_vt::style::{Style, StyleColor, Underline};
+use corvid_ghostty_vt::terminal::{Mode, Point, PointCoordinate, Terminal};
 use corvid_protocol::TERMINAL_IMAGE_MAX_PLACEMENTS;
 use corvid_protocol::ansi_screen::{
     Cell as FrameCell, Color, Cursor, CursorShape, Hyperlink, MAX_HYPERLINK_URI_BYTES, Screen,
     Style as FrameStyle, UnderlineStyle, Width, sanitize_hyperlink,
 };
 use corvid_protocol::wire::{ImageLayer as WireImageLayer, TerminalImagePlacement};
-use ghostty_vt::render::{
-    CellIterator, CursorVisualStyle, ImageIterator, ImageLayer, KittyPlacementKind, RenderState,
-    RowIterator,
-};
-use ghostty_vt::screen::{Cell, CellContentTag, CellWide, GridRef};
-use ghostty_vt::style::{Style, StyleColor, Underline};
-use ghostty_vt::terminal::{Mode, Point, PointCoordinate, Terminal};
 
 use super::super::is_bidi_control;
 use super::MAX_CELL_CODEPOINTS;
@@ -231,7 +231,7 @@ pub(super) fn read_hyperlink(
             return Ok(None);
         }
         Ok(len) => len,
-        Err(ghostty_vt::Error::OutOfSpace { required }) => {
+        Err(corvid_ghostty_vt::Error::OutOfSpace { required }) => {
             if required > MAX_HYPERLINK_URI_BYTES {
                 *last_link = None;
                 return Ok(None);

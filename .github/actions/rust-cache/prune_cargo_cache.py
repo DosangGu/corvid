@@ -118,15 +118,17 @@ def prune_ghostty_vt_sys_out(build_dir):
             if candidate.exists():
                 freed += remove_entry(candidate)
 
-    v2_dir = build_dir / "ghostty-vt-sys"
-    if v2_dir.is_dir():
-        for hash_dir in v2_dir.iterdir():
-            if hash_dir.is_dir():
-                clean_hash_dir(hash_dir)
+    for name in ("corvid-ghostty-vt-sys", "ghostty-vt-sys"):
+        v2_dir = build_dir / name
+        if v2_dir.is_dir():
+            for hash_dir in v2_dir.iterdir():
+                if hash_dir.is_dir():
+                    clean_hash_dir(hash_dir)
 
-    for entry in build_dir.iterdir():
-        if entry.is_dir() and entry.name.startswith("ghostty-vt-sys-"):
-            clean_hash_dir(entry)
+        prefix = f"{name}-"
+        for entry in build_dir.iterdir():
+            if entry.is_dir() and entry.name.startswith(prefix):
+                clean_hash_dir(entry)
 
     return freed
 

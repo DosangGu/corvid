@@ -2,8 +2,8 @@ use std::io::{self, Write};
 
 use anyhow::Result;
 use corvid_core::Viewport;
-use ghostty_vt::screen::CellContentTag;
-use ghostty_vt::terminal::{Point, PointCoordinate, Terminal};
+use corvid_ghostty_vt::screen::CellContentTag;
+use corvid_ghostty_vt::terminal::{Point, PointCoordinate, Terminal};
 use unicode_width::UnicodeWidthChar;
 
 const GHOSTSNP_ENVELOPE_LEN: usize = 10;

@@ -9,6 +9,8 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-daemon/`: PTYs and daemon services.
 - `crates/corvid-client/`: IPC and TTY client.
 - `crates/corvid-core/`: domain types.
+- `crates/corvid-ghostty-vt-sys/`: raw FFI bindings and pinned `libghostty-vt` build/link crate.
+- `crates/corvid-ghostty-vt/`: safe Rust wrapper for `libghostty-vt` used by `corvid-vt`.
 - `crates/corvid-vt/`: virtual terminal wrapper and sidecar OSC framers.
 - `crates/corvid-hub/`: local plugin Hub JSON/NDJSON bridge.
 - `crates/corvid-extension-host/`: plugin process host and permissions.
