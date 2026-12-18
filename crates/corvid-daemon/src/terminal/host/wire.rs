@@ -33,6 +33,7 @@ pub(in crate::terminal) enum Operation {
     ExportHandoff = 17,
     CommitMigrate = 18,
     AbortMigrate = 19,
+    ExportColdSnapshot = 20,
 }
 
 #[derive(Clone, Message, PartialEq)]
@@ -69,6 +70,10 @@ pub(super) struct Request {
     pub(super) allow_file_transfer: bool,
     #[prost(bool, tag = "16")]
     pub(super) fence: bool,
+    #[prost(bool, tag = "17")]
+    pub(super) include_kitty_images: bool,
+    #[prost(uint64, tag = "18")]
+    pub(super) max_snapshot_bytes: u64,
 }
 
 #[derive(Message)]
@@ -164,6 +169,10 @@ pub(in crate::terminal) struct Response {
     pub(in crate::terminal) host_pid: Option<u32>,
     #[prost(message, repeated, tag = "43")]
     pub(in crate::terminal) program_resume_events: Vec<ProgramResumeEventWire>,
+    #[prost(uint64, tag = "44")]
+    pub(super) snapshot_uncompressed_bytes: u64,
+    #[prost(bool, tag = "45")]
+    pub(super) snapshot_includes_kitty: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

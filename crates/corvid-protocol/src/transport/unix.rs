@@ -121,6 +121,67 @@ impl RuntimeDir {
     }
 
     pub fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        let Some((file, metadata)) = self.open_private_file_for_read(name)? else {
+            return Ok(None);
+        };
+        ensure!(metadata.len() <= max_bytes, "{name} exceeds its size limit");
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= max_bytes,
+            "{name} exceeds its size limit"
+        );
+        Ok(Some(bytes))
+    }
+
+    pub fn read_private_file_prefix(
+        &self,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let Some((file, metadata)) = self.open_private_file_for_read(name)? else {
+            return Ok(None);
+        };
+        let total_len = metadata.len();
+        let mut bytes = Vec::new();
+        file.take(max_bytes).read_to_end(&mut bytes)?;
+        Ok(Some((bytes, total_len)))
+    }
+
+    pub fn remove_private_file(&self, name: &str) -> Result<bool> {
+        validate_private_file_name(name)?;
+        match rustix::fs::unlinkat(&self.directory, name, rustix::fs::AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("removing {name}")),
+        }
+    }
+
+    pub fn list_private_file_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.path)
+            .with_context(|| format!("listing {}", self.path.display()))?
+        {
+            let entry = entry?;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".corvid-") || validate_private_file_name(&name).is_err() {
+                continue;
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    fn open_private_file_for_read(&self, name: &str) -> Result<Option<(File, Metadata)>> {
         let _ = self.private_file_path(name)?;
         let fd = match openat(
             &self.directory,
@@ -137,15 +198,7 @@ impl RuntimeDir {
         self.check_private_file(name, &metadata)?;
         #[cfg(target_os = "macos")]
         macos_acl::check_private(file.as_fd(), name)?;
-        ensure!(metadata.len() <= max_bytes, "{name} exceeds its size limit");
-        let mut bytes = Vec::new();
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= max_bytes,
-            "{name} exceeds its size limit"
-        );
-        Ok(Some(bytes))
+        Ok(Some((file, metadata)))
     }
 
     pub fn replace_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {

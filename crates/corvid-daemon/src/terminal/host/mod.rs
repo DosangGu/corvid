@@ -28,6 +28,26 @@ const VERSION: u32 = 1;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MIGRATE_SOCKET: &str = "migrate.sock";
+pub(super) const COLD_EXPORT_FILE: &str = "cold-export.tmp";
+pub(super) const COLD_SEED_ENV: &str = "CORVID_COLD_SNAPSHOT_SEED";
+pub(super) const COLD_SEED_BANNER_ENV: &str = "CORVID_COLD_SNAPSHOT_BANNER";
+pub(super) const COLD_SEED_MAX_BYTES_ENV: &str = "CORVID_COLD_SNAPSHOT_MAX_BYTES";
+pub(super) const COLD_SEED_KITTY_ENV: &str = "CORVID_COLD_SNAPSHOT_KITTY";
+
+pub(super) fn cold_seed_file_name(id: Uuid) -> String {
+    format!("cold-seed-{}.gz", id.simple())
+}
+
+pub(super) fn remove_cold_seed_env(command: &mut portable_pty::CommandBuilder) {
+    for key in [
+        COLD_SEED_ENV,
+        COLD_SEED_BANNER_ENV,
+        COLD_SEED_MAX_BYTES_ENV,
+        COLD_SEED_KITTY_ENV,
+    ] {
+        command.env_remove(key);
+    }
+}
 
 fn directory(root: &Path, id: Uuid) -> PathBuf {
     root.join(format!("p-{:012x}", id.as_u128() >> 80))

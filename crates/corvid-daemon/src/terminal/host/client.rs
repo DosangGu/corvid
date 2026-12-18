@@ -99,26 +99,34 @@ fn retire_host_copies(root: &Path) -> Result<()> {
 struct SpawnedHostGuard {
     child: Option<Child>,
     directory: PathBuf,
+    seed_cleanup: Option<(PathBuf, String)>,
     armed: bool,
 }
 
 impl SpawnedHostGuard {
-    fn new(child: Child, directory: PathBuf) -> Self {
+    fn new(child: Child, directory: PathBuf, seed_cleanup: Option<(PathBuf, String)>) -> Self {
         Self {
             child: Some(child),
             directory,
+            seed_cleanup,
             armed: true,
         }
     }
 
     fn disarm(&mut self) -> Option<Child> {
         self.armed = false;
+        self.seed_cleanup = None;
         self.child.take()
     }
 }
 
 impl Drop for SpawnedHostGuard {
     fn drop(&mut self) {
+        if let Some((root, seed_name)) = self.seed_cleanup.take()
+            && let Ok(dir) = crate::runtime::platform::StateDirectory::open(&root)
+        {
+            let _ = dir.remove_private_file(&seed_name);
+        }
         if !self.armed {
             return;
         }
@@ -166,8 +174,21 @@ impl Client {
         id: Uuid,
         command: CommandBuilder,
         size: Viewport,
+        cold_seed: Option<&crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<Self> {
+        struct SeedFileCleanup(Option<(PathBuf, String)>);
+        impl Drop for SeedFileCleanup {
+            fn drop(&mut self) {
+                if let Some((root, seed_name)) = self.0.take()
+                    && let Ok(root_dir) = crate::runtime::platform::StateDirectory::open(&root)
+                {
+                    let _ = root_dir.remove_private_file(&seed_name);
+                }
+            }
+        }
+
         let directory = directory(&config.root, id);
+        let mut seed_cleanup = SeedFileCleanup(None);
         let mut helper = Command::new(&config.executable);
         helper
             .arg(COMMAND)
@@ -182,6 +203,26 @@ impl Client {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(seed) = cold_seed {
+            let seed_name = super::cold_seed_file_name(id);
+            if let Ok(root_dir) = crate::runtime::platform::StateDirectory::open(&config.root)
+                && root_dir
+                    .replace_private_file(&seed_name, &seed.gzip_payload)
+                    .is_ok()
+            {
+                helper.env(super::COLD_SEED_ENV, &seed_name);
+                helper.env(super::COLD_SEED_BANNER_ENV, &seed.banner_label);
+                helper.env(
+                    super::COLD_SEED_MAX_BYTES_ENV,
+                    seed.max_uncompressed_bytes.to_string(),
+                );
+                helper.env(
+                    super::COLD_SEED_KITTY_ENV,
+                    if seed.kitty_policy.enabled { "1" } else { "0" },
+                );
+                seed_cleanup.0 = Some((config.root.clone(), seed_name));
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::process::CommandExt;
@@ -203,8 +244,14 @@ impl Client {
             helper.creation_flags(0x0000_0008 | 0x0000_0200);
         }
         let child = helper.spawn().context("starting terminal host")?;
-        let mut guard = SpawnedHostGuard::new(child, directory);
+        let handed_cleanup = seed_cleanup.0.take();
+        let mut guard = SpawnedHostGuard::new(child, directory, handed_cleanup.clone());
         let client = Self::connect(&config.root, id, true)?;
+        if let Some((root, seed_name)) = handed_cleanup
+            && let Ok(root_dir) = crate::runtime::platform::StateDirectory::open(&root)
+        {
+            let _ = root_dir.remove_private_file(&seed_name);
+        }
         if let Some(mut child) = guard.disarm() {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -343,7 +390,7 @@ impl Client {
                 });
             }
             let spawned = helper.spawn().context("spawning adopted terminal host")?;
-            guard = Some(SpawnedHostGuard::new(spawned, new_dir.clone()));
+            guard = Some(SpawnedHostGuard::new(spawned, new_dir.clone(), None));
             drop(host_sock);
 
             let raw_fds: Vec<_> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
@@ -527,6 +574,45 @@ impl Client {
         Ok((viewport(response.cols, response.rows)?, response.bytes))
     }
 
+    pub(in crate::terminal) fn export_cold_snapshot(
+        &mut self,
+        host_root: &Path,
+        include_kitty_images: bool,
+        max_compressed_bytes: u64,
+    ) -> Result<crate::sync::cold_snapshots::ExportedColdSnapshot> {
+        let host_dir = directory(host_root, self.host_id);
+        let dir = crate::runtime::platform::StateDirectory::open(&host_dir)?;
+        struct ExportCleanup<'a> {
+            dir: &'a crate::runtime::platform::StateDirectory,
+        }
+        impl Drop for ExportCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.dir.remove_private_file(super::COLD_EXPORT_FILE);
+            }
+        }
+        let _cleanup = ExportCleanup { dir: &dir };
+        let response = self.call(Request {
+            operation: Operation::ExportColdSnapshot as i32,
+            include_kitty_images,
+            max_snapshot_bytes: max_compressed_bytes,
+            ..Default::default()
+        })?;
+        ensure!(
+            !response.rejected,
+            "terminal host rejected cold snapshot export"
+        );
+        let gzip_payload = dir
+            .read_private_file(super::COLD_EXPORT_FILE, max_compressed_bytes)?
+            .context("missing cold snapshot export payload")?;
+        Ok(crate::sync::cold_snapshots::ExportedColdSnapshot {
+            gzip_payload,
+            cols: u16::try_from(response.cols)?,
+            rows: u16::try_from(response.rows)?,
+            uncompressed_bytes: response.snapshot_uncompressed_bytes,
+            includes_kitty_images: response.snapshot_includes_kitty,
+        })
+    }
+
     fn call(&mut self, request: Request) -> Result<Response> {
         let response = self.connection.call(request)?;
         self.paste_pending = response.paste_pending;
@@ -553,7 +639,13 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
         .map(OsString::from),
     );
     keys.into_iter()
-        .filter(|key| key != corvid_vt::PROGRAM_RESUME_TOKEN_ENV)
+        .filter(|key| {
+            key != corvid_vt::PROGRAM_RESUME_TOKEN_ENV
+                && key != super::COLD_SEED_ENV
+                && key != super::COLD_SEED_BANNER_ENV
+                && key != super::COLD_SEED_MAX_BYTES_ENV
+                && key != super::COLD_SEED_KITTY_ENV
+        })
         .filter_map(|key| {
             command
                 .get_env(&key)

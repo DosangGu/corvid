@@ -104,7 +104,44 @@ pub fn run_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     if !cwd.is_empty() {
         command.cwd(cwd);
     }
-    compio::runtime::Runtime::new()?.block_on(serve(&path, id, command, size))
+    let cold_seed = load_cold_seed_from_env(&path);
+    compio::runtime::Runtime::new()?.block_on(serve(&path, id, command, size, cold_seed))
+}
+
+fn load_cold_seed_from_env(
+    host_dir: &Path,
+) -> Option<crate::sync::cold_snapshots::ColdSnapshotSeed> {
+    let name = std::env::var(super::COLD_SEED_ENV).ok()?;
+    let root = host_dir.parent()?;
+    let allow_kitty = std::env::var(super::COLD_SEED_KITTY_ENV)
+        .ok()
+        .is_some_and(|val| val == "1");
+    let max_uncompressed_bytes = std::env::var(super::COLD_SEED_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|val| val.parse::<u64>().ok())
+        .unwrap_or(16 * 1024 * 1024)
+        .min(48 * 1024 * 1024);
+    let banner_label = std::env::var(super::COLD_SEED_BANNER_ENV)
+        .ok()
+        .map(|val| corvid_core::layout::clean_title(&val))
+        .unwrap_or_default();
+
+    let dir = crate::runtime::platform::StateDirectory::open(root).ok()?;
+    let max_compressed = crate::sync::cold_snapshots::max_compressed_bytes(allow_kitty);
+    let payload = dir.read_private_file(&name, max_compressed).ok().flatten();
+    let _ = dir.remove_private_file(&name);
+    let gzip_payload = payload?;
+    let kitty_policy = if allow_kitty {
+        corvid_vt::KittyGraphicsPolicy::remote()
+    } else {
+        corvid_vt::KittyGraphicsPolicy::disabled()
+    };
+    Some(crate::sync::cold_snapshots::ColdSnapshotSeed {
+        gzip_payload,
+        max_uncompressed_bytes,
+        kitty_policy,
+        banner_label,
+    })
 }
 
 fn numeric_arg<T: std::str::FromStr>(args: &mut impl Iterator<Item = OsString>) -> Result<T> {
@@ -171,13 +208,19 @@ pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> 
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<()> {
+async fn serve(
+    path: &Path,
+    id: Uuid,
+    command: CommandBuilder,
+    size: Viewport,
+    cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
+) -> Result<()> {
     let mut dir_guard = HostDirGuard::new(path);
     let runtime = RuntimeDir::create(path)?;
     let instance = runtime.lock_instance()?;
     dir_guard.arm();
     let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost).await?;
-    let mut host = Host::new(path, id, command, size)?;
+    let mut host = Host::new(path, id, command, size, cold_seed)?;
     let result = serve_unix_loop(&listener, &mut host).await;
     dir_guard.set_armed(!host.retain && !host.commit_exit);
     result
@@ -209,13 +252,19 @@ async fn serve_unix_loop(
 }
 
 #[cfg(windows)]
-async fn serve(path: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<()> {
+async fn serve(
+    path: &Path,
+    id: Uuid,
+    command: CommandBuilder,
+    size: Viewport,
+    cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
+) -> Result<()> {
     let mut dir_guard = HostDirGuard::new(path);
     let runtime = StateDirectory::create_all(path)?;
     let _instance = runtime.lock_instance()?;
     dir_guard.arm();
     let listener = crate::runtime::platform::Listener::bind(&runtime, DaemonPipe::TerminalHost)?;
-    let mut host = Host::new(path, id, command, size)?;
+    let mut host = Host::new(path, id, command, size, cold_seed)?;
     let result = loop {
         let stream = match host.wait(listener.accept()).await {
             Ok(stream) => stream,
@@ -252,11 +301,17 @@ struct Host {
 }
 
 impl Host {
-    fn new(host_dir: &Path, id: Uuid, command: CommandBuilder, size: Viewport) -> Result<Self> {
+    fn new(
+        host_dir: &Path,
+        id: Uuid,
+        command: CommandBuilder,
+        size: Viewport,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
+    ) -> Result<Self> {
         Ok(Self {
             id,
             host_dir: host_dir.to_path_buf(),
-            session: TerminalSession::start(command, size)?,
+            session: TerminalSession::start_with_cold_snapshot(command, size, cold_seed)?,
             previous: None,
             exit: None,
             failure: None,
@@ -619,6 +674,19 @@ impl Host {
                     self.migrating = false;
                 }
             }
+            Operation::ExportColdSnapshot => {
+                let exported = crate::sync::cold_snapshots::compress_cold_snapshot(
+                    &self.session.screen,
+                    request.include_kitty_images,
+                    request.max_snapshot_bytes,
+                )?;
+                let dir = crate::runtime::platform::StateDirectory::open(&self.host_dir)?;
+                dir.replace_private_file(super::COLD_EXPORT_FILE, &exported.gzip_payload)?;
+                response.cols = exported.cols.into();
+                response.rows = exported.rows.into();
+                response.snapshot_uncompressed_bytes = exported.uncompressed_bytes;
+                response.snapshot_includes_kitty = exported.includes_kitty_images;
+            }
         }
         Ok(())
     }
@@ -791,7 +859,7 @@ mod tests {
         cmd.args(["-c", "echo BEFORE; exec sleep 30"]);
         let size = Viewport::new(40, 10).unwrap();
 
-        let mut host = Host::new(&host_dir, id, cmd, size).unwrap();
+        let mut host = Host::new(&host_dir, id, cmd, size, None).unwrap();
         host.session
             .screen
             .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy::local())
@@ -927,5 +995,141 @@ mod tests {
 
         assert!(screen2.snapshot().unwrap().contents().contains("BEFORE"));
         assert!(pty2.stop().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_exports_and_restores_cold_snapshot() {
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let host_dir = root.path().join("host-1");
+        let dir = crate::runtime::platform::StateDirectory::create_all(&host_dir).unwrap();
+        let id = Uuid::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "echo HOST_BEFORE_REBOOT; exec sleep 10"]);
+        let size = Viewport::new(80, 10).unwrap();
+
+        let mut host = Host::new(&host_dir, id, cmd, size, None).unwrap();
+        host.session
+            .screen
+            .set_kitty_graphics_policy(corvid_vt::KittyGraphicsPolicy::local())
+            .unwrap();
+        host.session.resize_with_cell_size(size, 8, 16).unwrap();
+        host.session
+            .screen
+            .process(b"\x1b_Gi=9,a=T,f=32,s=1,v=1,c=1,r=1;/wAA/w==\x1b\\")
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            host.advance().unwrap();
+            if host
+                .session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("HOST_BEFORE_REBOOT")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            host.session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("HOST_BEFORE_REBOOT")
+        );
+
+        let stripped_resp = host.handle(Request {
+            operation: Operation::ExportColdSnapshot as i32,
+            include_kitty_images: false,
+            max_snapshot_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        });
+        assert!(!stripped_resp.rejected);
+        assert!(!stripped_resp.snapshot_includes_kitty);
+        let stripped_gzip = dir
+            .read_private_file(super::super::COLD_EXPORT_FILE, 4 * 1024 * 1024)
+            .unwrap()
+            .expect("stripped cold export payload");
+        let _ = dir.remove_private_file(super::super::COLD_EXPORT_FILE);
+
+        let raw_stripped =
+            crate::sync::cold_snapshots::decompress_cold_snapshot(&stripped_gzip, 16 * 1024 * 1024)
+                .unwrap();
+        let screen_stripped = corvid_vt::TerminalScreen::from_cold_snapshot(
+            std::io::Cursor::new(raw_stripped),
+            size,
+            corvid_vt::KittyGraphicsPolicy::local(),
+            None,
+        )
+        .unwrap();
+        assert!(screen_stripped.image_placements().unwrap().is_empty());
+
+        let kitty_resp = host.handle(Request {
+            operation: Operation::ExportColdSnapshot as i32,
+            include_kitty_images: true,
+            max_snapshot_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        });
+        assert!(!kitty_resp.rejected);
+        assert!(kitty_resp.snapshot_includes_kitty);
+        let kitty_gzip = dir
+            .read_private_file(super::super::COLD_EXPORT_FILE, 8 * 1024 * 1024)
+            .unwrap()
+            .expect("kitty cold export payload");
+        let _ = dir.remove_private_file(super::super::COLD_EXPORT_FILE);
+
+        let raw_kitty =
+            crate::sync::cold_snapshots::decompress_cold_snapshot(&kitty_gzip, 48 * 1024 * 1024)
+                .unwrap();
+        let screen_kitty = corvid_vt::TerminalScreen::from_cold_snapshot(
+            std::io::Cursor::new(raw_kitty),
+            size,
+            corvid_vt::KittyGraphicsPolicy::local(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(screen_kitty.image_placements().unwrap().len(), 1);
+        drop(host);
+
+        let seed = crate::sync::cold_snapshots::ColdSnapshotSeed {
+            gzip_payload: stripped_gzip,
+            max_uncompressed_bytes: 16 * 1024 * 1024,
+            kitty_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
+            banner_label: "2026-12-18 09:00 UTC".to_owned(),
+        };
+        let host_dir2 = root.path().join("host-2");
+        let _dir2 = crate::runtime::platform::StateDirectory::create_all(&host_dir2).unwrap();
+        let id2 = Uuid::new_v4();
+        let mut cmd2 = CommandBuilder::new("/bin/sh");
+        cmd2.args(["-c", "echo HOST_AFTER_REBOOT; exec sleep 10"]);
+
+        let mut host2 = Host::new(&host_dir2, id2, cmd2, size, Some(seed)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            host2.advance().unwrap();
+            if host2
+                .session
+                .screen
+                .snapshot()
+                .unwrap()
+                .contents()
+                .contains("HOST_AFTER_REBOOT")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let history = host2.session.screen.history().unwrap().lines.join("\n");
+        assert!(history.contains("HOST_BEFORE_REBOOT"), "history: {history}");
+        assert!(
+            history.contains("Restored scrollback"),
+            "history: {history}"
+        );
+        assert!(history.contains("HOST_AFTER_REBOOT"), "history: {history}");
     }
 }

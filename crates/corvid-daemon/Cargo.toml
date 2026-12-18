@@ -34,10 +34,13 @@ corvid-hub.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen", "compio"] }
 corvid-vt.workspace = true
 dunce.workspace = true
+flate2.workspace = true
+hex.workspace = true
 portable-pty.workspace = true
 prost.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true

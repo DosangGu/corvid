@@ -1,0 +1,1208 @@
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, ensure};
+use corvid_vt::{KittyGraphicsPolicy, TerminalScreen};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::runtime::platform::StateDirectory;
+
+const SNAPSHOT_DIR: &str = "snapshots";
+const POLICY_FILE: &str = "snapshot_policy.json";
+const POLICY_SCHEMA_VERSION: u32 = 1;
+const MAX_POLICY_BYTES: u64 = 4096;
+
+const FILE_MAGIC: &[u8; 8] = b"CVDSNAP1";
+const FILE_SCHEMA_VERSION: u32 = 1;
+const FILE_PREFIX_LEN: usize = 12;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const EXTENSION: &str = ".csnp";
+
+const DEFAULT_TTL_HOURS: u32 = 168;
+const MIN_TTL_HOURS: u32 = 1;
+const MAX_TTL_HOURS: u32 = 720;
+
+const DEFAULT_MAX_COMPRESSED_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_COMPRESSED_KITTY_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_MAX_UNCOMPRESSED_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_MAX_UNCOMPRESSED_KITTY_BYTES: u64 = 48 * 1024 * 1024;
+
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 60;
+const MIN_CHECKPOINT_INTERVAL_SECS: u64 = 15;
+const MAX_CHECKPOINT_INTERVAL_SECS: u64 = 3600;
+pub(crate) const IDLE_DEBOUNCE: Duration = Duration::from_secs(4);
+pub(crate) const MAX_DIRTY_STALENESS: Duration = Duration::from_secs(300);
+pub(crate) const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const PERSIST_ENV_VAR: &str = "CORVID_PERSIST_SNAPSHOTS";
+
+/// Boot-time override resolved from CLI flags and `CORVID_PERSIST_SNAPSHOTS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColdSnapshotBootOverride {
+    /// Respect the persisted `snapshot_policy.json` (which defaults to disabled).
+    #[default]
+    Inherit,
+    /// Hard-disable disk snapshots regardless of persisted policy or runtime RPCs.
+    ForceOff,
+    /// Enable disk snapshots by default at startup (while respecting bounds/TTL settings).
+    ForceOn,
+}
+
+impl ColdSnapshotBootOverride {
+    pub fn from_env() -> Self {
+        std::env::var(PERSIST_ENV_VAR)
+            .ok()
+            .and_then(|raw| parse_bool_flag(&raw))
+            .map_or(Self::Inherit, |enabled| {
+                if enabled {
+                    Self::ForceOn
+                } else {
+                    Self::ForceOff
+                }
+            })
+    }
+
+    pub fn from_cli_and_env(persist: bool, no_persist: bool) -> Self {
+        if no_persist {
+            Self::ForceOff
+        } else if persist {
+            Self::ForceOn
+        } else {
+            Self::from_env()
+        }
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ColdSnapshotPolicy {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) include_kitty_images: bool,
+    #[serde(default = "default_ttl_hours")]
+    pub(crate) ttl_hours: u32,
+    #[serde(default = "default_max_total_bytes")]
+    pub(crate) max_total_bytes: u64,
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub(crate) checkpoint_interval_secs: u64,
+}
+
+impl Default for ColdSnapshotPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_kitty_images: false,
+            ttl_hours: default_ttl_hours(),
+            max_total_bytes: default_max_total_bytes(),
+            checkpoint_interval_secs: default_checkpoint_interval_secs(),
+        }
+    }
+}
+
+impl ColdSnapshotPolicy {
+    pub(crate) fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            include_kitty_images: self.include_kitty_images,
+            ttl_hours: self.ttl_hours.clamp(MIN_TTL_HOURS, MAX_TTL_HOURS),
+            max_total_bytes: self.max_total_bytes.clamp(MIN_TOTAL_BYTES, MAX_TOTAL_BYTES),
+            checkpoint_interval_secs: self
+                .checkpoint_interval_secs
+                .clamp(MIN_CHECKPOINT_INTERVAL_SECS, MAX_CHECKPOINT_INTERVAL_SECS),
+        }
+    }
+}
+
+fn default_ttl_hours() -> u32 {
+    DEFAULT_TTL_HOURS
+}
+
+fn default_max_total_bytes() -> u64 {
+    DEFAULT_MAX_TOTAL_BYTES
+}
+
+fn default_checkpoint_interval_secs() -> u64 {
+    DEFAULT_CHECKPOINT_INTERVAL_SECS
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPolicy {
+    schema_version: u32,
+    #[serde(flatten)]
+    policy: ColdSnapshotPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ColdSnapshotHeader {
+    schema_version: u32,
+    host_id: String,
+    pane_id: Uuid,
+    saved_unix_secs: u64,
+    expires_unix_secs: u64,
+    cols: u16,
+    rows: u16,
+    uncompressed_bytes: u64,
+    includes_kitty_images: bool,
+    owner_uid: Option<u32>,
+    ghostty_compat_version: String,
+    sha256: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ColdSnapshotSeed {
+    pub(crate) gzip_payload: Vec<u8>,
+    pub(crate) max_uncompressed_bytes: u64,
+    pub(crate) kitty_policy: KittyGraphicsPolicy,
+    pub(crate) banner_label: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ExportedColdSnapshot {
+    pub(crate) gzip_payload: Vec<u8>,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) uncompressed_bytes: u64,
+    pub(crate) includes_kitty_images: bool,
+}
+
+pub(crate) struct ColdSnapshotManager {
+    state_dir: PathBuf,
+    host_id: String,
+    boot_override: ColdSnapshotBootOverride,
+    policy: RwLock<ColdSnapshotPolicy>,
+    io_lock: Mutex<()>,
+}
+
+impl ColdSnapshotManager {
+    pub(crate) fn load(
+        state_dir: &Path,
+        host_id: String,
+        boot_override: ColdSnapshotBootOverride,
+    ) -> Result<Self> {
+        let mut policy = ColdSnapshotPolicy::default();
+        if state_dir.try_exists()? {
+            let dir = StateDirectory::open(state_dir)?;
+            if let Some(bytes) = dir.read_private_file(POLICY_FILE, MAX_POLICY_BYTES)? {
+                if let Ok(stored) = serde_json::from_slice::<StoredPolicy>(&bytes)
+                    && stored.schema_version == POLICY_SCHEMA_VERSION
+                {
+                    policy = stored.policy.normalized();
+                } else {
+                    eprintln!("corvid daemon: ignoring incompatible {POLICY_FILE}");
+                }
+            }
+        }
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+            host_id,
+            boot_override,
+            policy: RwLock::new(policy),
+            io_lock: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn locked_off(&self) -> bool {
+        self.boot_override == ColdSnapshotBootOverride::ForceOff || running_as_root()
+    }
+
+    pub(crate) fn effective_policy(&self) -> (ColdSnapshotPolicy, bool) {
+        let mut policy = *self.policy.read().expect("cold snapshot policy lock");
+        if self.locked_off() {
+            policy.enabled = false;
+            return (policy, true);
+        }
+        if self.boot_override == ColdSnapshotBootOverride::ForceOn {
+            policy.enabled = true;
+        }
+        (policy, false)
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.effective_policy().0.enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy(&self, next: ColdSnapshotPolicy) -> Result<ColdSnapshotPolicy> {
+        let next = next.normalized();
+        ensure!(
+            !self.locked_off() || !next.enabled,
+            "cold snapshot persistence is locked off on this daemon"
+        );
+        let stored = StoredPolicy {
+            schema_version: POLICY_SCHEMA_VERSION,
+            policy: next,
+        };
+        let bytes = serde_json::to_vec_pretty(&stored)?;
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let dir = StateDirectory::create_all(&self.state_dir)?;
+        dir.replace_private_file(POLICY_FILE, &bytes)?;
+        *self.policy.write().expect("cold snapshot policy lock") = next;
+        drop(_guard);
+        if !next.enabled {
+            let _ = self.clear_all();
+        }
+        Ok(self.effective_policy().0)
+    }
+
+    pub(crate) fn save_exported(
+        &self,
+        pane_id: Uuid,
+        exported: &ExportedColdSnapshot,
+    ) -> Result<()> {
+        let (policy, _) = self.effective_policy();
+        if !policy.enabled {
+            return Ok(());
+        }
+        let max_compressed = max_compressed_bytes(exported.includes_kitty_images);
+        let max_uncompressed = max_uncompressed_bytes(exported.includes_kitty_images);
+        ensure!(
+            exported.gzip_payload.len() as u64 <= max_compressed
+                && exported.uncompressed_bytes <= max_uncompressed,
+            "cold snapshot exceeds per-pane bounds"
+        );
+
+        let now = now_unix_secs();
+        let header = ColdSnapshotHeader {
+            schema_version: FILE_SCHEMA_VERSION,
+            host_id: self.host_id.clone(),
+            pane_id,
+            saved_unix_secs: now,
+            expires_unix_secs: now.saturating_add(u64::from(policy.ttl_hours) * 3600),
+            cols: exported.cols,
+            rows: exported.rows,
+            uncompressed_bytes: exported.uncompressed_bytes,
+            includes_kitty_images: exported.includes_kitty_images,
+            owner_uid: current_owner_uid(),
+            ghostty_compat_version: corvid_vt::GHOSTTY_COMPAT_VERSION.to_owned(),
+            sha256: sha256_hex(&exported.gzip_payload),
+        };
+        let header_bytes = serde_json::to_vec(&header)?;
+        ensure!(
+            header_bytes.len() <= MAX_HEADER_BYTES,
+            "cold snapshot header exceeds limit"
+        );
+
+        let mut blob =
+            Vec::with_capacity(FILE_PREFIX_LEN + header_bytes.len() + exported.gzip_payload.len());
+        blob.extend_from_slice(FILE_MAGIC);
+        blob.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&header_bytes);
+        blob.extend_from_slice(&exported.gzip_payload);
+
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let (latest_policy, _) = self.effective_policy();
+        if !latest_policy.enabled {
+            return Ok(());
+        }
+        let dir = StateDirectory::create_all(&self.snapshots_dir())?;
+        dir.replace_private_file(&file_name(pane_id), &blob)?;
+        self.prune_with_dir(&dir, None, Some(pane_id), latest_policy.max_total_bytes);
+        Ok(())
+    }
+
+    pub(crate) fn load_for_restore(&self, pane_id: Uuid) -> Option<ColdSnapshotSeed> {
+        self.load_for_restore_at(pane_id, now_unix_secs())
+    }
+
+    fn load_for_restore_at(&self, pane_id: Uuid, now_secs: u64) -> Option<ColdSnapshotSeed> {
+        let (policy, _) = self.effective_policy();
+        if !policy.enabled {
+            return None;
+        }
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let snapshots_dir = self.snapshots_dir();
+        if !snapshots_dir.try_exists().ok()? {
+            return None;
+        }
+        let dir = StateDirectory::open(&snapshots_dir).ok()?;
+        let name = file_name(pane_id);
+        let max_blob = max_file_bytes(true);
+        let bytes = match dir.read_private_file(&name, max_blob) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(_) => {
+                let _ = dir.remove_private_file(&name);
+                return None;
+            }
+        };
+        let Ok((header, gzip_payload)) = parse_blob(&bytes) else {
+            let _ = dir.remove_private_file(&name);
+            return None;
+        };
+        if !self.header_valid(&header, Some(pane_id), now_secs)
+            || sha256_hex(gzip_payload) != header.sha256
+        {
+            let _ = dir.remove_private_file(&name);
+            return None;
+        }
+        let allow_kitty = policy.include_kitty_images && header.includes_kitty_images;
+        let kitty_policy = if allow_kitty {
+            KittyGraphicsPolicy::remote()
+        } else {
+            KittyGraphicsPolicy::disabled()
+        };
+        Some(ColdSnapshotSeed {
+            gzip_payload: gzip_payload.to_vec(),
+            max_uncompressed_bytes: max_uncompressed_bytes(header.includes_kitty_images),
+            kitty_policy,
+            banner_label: format_utc_timestamp(header.saved_unix_secs),
+        })
+    }
+
+    pub(crate) fn remove_pane(&self, pane_id: Uuid) {
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let dir_path = self.snapshots_dir();
+        if !dir_path.try_exists().unwrap_or(false) {
+            return;
+        }
+        if let Ok(dir) = StateDirectory::open(&dir_path) {
+            let _ = dir.remove_private_file(&file_name(pane_id));
+        }
+    }
+
+    pub(crate) fn clear_all(&self) -> Result<usize> {
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let dir_path = self.snapshots_dir();
+        if !dir_path.try_exists()? {
+            return Ok(0);
+        }
+        let dir = StateDirectory::open(&dir_path)?;
+        let mut removed = 0usize;
+        for name in dir.list_private_file_names()? {
+            if name.ends_with(EXTENSION) && dir.remove_private_file(&name)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn gc_on_startup(&self, valid_panes: &HashSet<Uuid>) {
+        let (policy, _) = self.effective_policy();
+        if !policy.enabled {
+            let _ = self.clear_all();
+            return;
+        }
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        let dir_path = self.snapshots_dir();
+        if !dir_path.try_exists().unwrap_or(false) {
+            return;
+        }
+        if let Ok(dir) = StateDirectory::open(&dir_path) {
+            self.prune_with_dir(&dir, Some(valid_panes), None, policy.max_total_bytes);
+        }
+    }
+
+    fn prune_with_dir(
+        &self,
+        dir: &StateDirectory,
+        valid_panes: Option<&HashSet<Uuid>>,
+        keep_pane: Option<Uuid>,
+        max_total_bytes: u64,
+    ) {
+        self.prune_with_dir_at(
+            dir,
+            valid_panes,
+            keep_pane,
+            max_total_bytes,
+            now_unix_secs(),
+        );
+    }
+
+    fn prune_with_dir_at(
+        &self,
+        dir: &StateDirectory,
+        valid_panes: Option<&HashSet<Uuid>>,
+        keep_pane: Option<Uuid>,
+        max_total_bytes: u64,
+        now_secs: u64,
+    ) {
+        let Ok(names) = dir.list_private_file_names() else {
+            return;
+        };
+        struct Entry {
+            name: String,
+            pane_id: Uuid,
+            saved_unix_secs: u64,
+            file_bytes: u64,
+        }
+        let mut valid = Vec::new();
+        let mut total_bytes = 0u64;
+        for name in names {
+            let Some(expected_pane) = parse_file_pane_id(&name) else {
+                if name.ends_with(EXTENSION) {
+                    let _ = dir.remove_private_file(&name);
+                }
+                continue;
+            };
+            if valid_panes.is_some_and(|panes| !panes.contains(&expected_pane)) {
+                let _ = dir.remove_private_file(&name);
+                continue;
+            }
+            let Ok(Some((prefix, total_len))) =
+                dir.read_private_file_prefix(&name, (FILE_PREFIX_LEN + MAX_HEADER_BYTES) as u64)
+            else {
+                let _ = dir.remove_private_file(&name);
+                continue;
+            };
+            let Ok((header, _)) = parse_header_prefix(&prefix) else {
+                let _ = dir.remove_private_file(&name);
+                continue;
+            };
+            if !self.header_valid(&header, Some(expected_pane), now_secs)
+                || total_len > max_file_bytes(header.includes_kitty_images)
+            {
+                let _ = dir.remove_private_file(&name);
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(total_len);
+            valid.push(Entry {
+                name,
+                pane_id: header.pane_id,
+                saved_unix_secs: header.saved_unix_secs,
+                file_bytes: total_len,
+            });
+        }
+        if total_bytes <= max_total_bytes {
+            return;
+        }
+        valid.sort_by_key(|entry| (entry.saved_unix_secs, entry.pane_id));
+        for entry in valid {
+            if total_bytes <= max_total_bytes {
+                break;
+            }
+            if keep_pane == Some(entry.pane_id) {
+                continue;
+            }
+            if dir.remove_private_file(&entry.name).unwrap_or(false) {
+                total_bytes = total_bytes.saturating_sub(entry.file_bytes);
+            }
+        }
+    }
+
+    fn header_valid(
+        &self,
+        header: &ColdSnapshotHeader,
+        expected_pane: Option<Uuid>,
+        now_secs: u64,
+    ) -> bool {
+        header.schema_version == FILE_SCHEMA_VERSION
+            && header.host_id == self.host_id
+            && expected_pane.is_none_or(|pane| header.pane_id == pane)
+            && owner_uid_matches(header.owner_uid)
+            && now_secs <= header.expires_unix_secs
+            && header.uncompressed_bytes <= max_uncompressed_bytes(header.includes_kitty_images)
+            && header.ghostty_compat_version == corvid_vt::GHOSTTY_COMPAT_VERSION
+    }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        self.state_dir.join(SNAPSHOT_DIR)
+    }
+}
+
+pub(crate) fn compress_cold_snapshot(
+    screen: &TerminalScreen,
+    include_kitty_images: bool,
+    max_compressed_bytes: u64,
+) -> Result<ExportedColdSnapshot> {
+    let limit = max_compressed_bytes.min(max_compressed_bytes_cap(include_kitty_images));
+    let mut encoder = GzEncoder::new(LimitWriter::new(Vec::new(), limit), Compression::fast());
+    let export = screen.export_cold_snapshot(&mut encoder, include_kitty_images)?;
+    let writer = encoder.finish()?;
+    let gzip_payload = writer.into_inner();
+    ensure!(
+        export.uncompressed_bytes <= max_uncompressed_bytes(export.includes_kitty_images),
+        "cold snapshot uncompressed size exceeds limit"
+    );
+    Ok(ExportedColdSnapshot {
+        gzip_payload,
+        cols: export.cols,
+        rows: export.rows,
+        uncompressed_bytes: export.uncompressed_bytes,
+        includes_kitty_images: export.includes_kitty_images,
+    })
+}
+
+pub(crate) fn decompress_cold_snapshot(
+    gzip_payload: &[u8],
+    max_uncompressed: u64,
+) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(io::Cursor::new(gzip_payload));
+    let mut out = Vec::new();
+    decoder
+        .take(max_uncompressed.saturating_add(1))
+        .read_to_end(&mut out)?;
+    ensure!(
+        out.len() as u64 <= max_uncompressed,
+        "decompressed cold snapshot exceeds limit"
+    );
+    Ok(out)
+}
+
+pub(crate) fn max_compressed_bytes(include_kitty_images: bool) -> u64 {
+    if include_kitty_images {
+        DEFAULT_MAX_COMPRESSED_KITTY_BYTES
+    } else {
+        DEFAULT_MAX_COMPRESSED_TEXT_BYTES
+    }
+}
+
+fn max_compressed_bytes_cap(include_kitty_images: bool) -> u64 {
+    max_compressed_bytes(include_kitty_images)
+}
+
+fn max_uncompressed_bytes(include_kitty_images: bool) -> u64 {
+    if include_kitty_images {
+        DEFAULT_MAX_UNCOMPRESSED_KITTY_BYTES
+    } else {
+        DEFAULT_MAX_UNCOMPRESSED_TEXT_BYTES
+    }
+}
+
+fn max_file_bytes(include_kitty_images: bool) -> u64 {
+    (FILE_PREFIX_LEN + MAX_HEADER_BYTES) as u64 + max_compressed_bytes(include_kitty_images)
+}
+
+fn file_name(pane_id: Uuid) -> String {
+    format!("{pane_id}{EXTENSION}")
+}
+
+fn parse_file_pane_id(name: &str) -> Option<Uuid> {
+    let raw = name.strip_suffix(EXTENSION)?;
+    Uuid::parse_str(raw).ok()
+}
+
+fn parse_header_prefix(bytes: &[u8]) -> Result<(ColdSnapshotHeader, usize)> {
+    ensure!(
+        bytes.len() >= FILE_PREFIX_LEN && &bytes[..FILE_MAGIC.len()] == FILE_MAGIC,
+        "invalid cold snapshot magic"
+    );
+    let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    ensure!(
+        header_len > 0 && header_len <= MAX_HEADER_BYTES,
+        "invalid cold snapshot header length"
+    );
+    let header_end = FILE_PREFIX_LEN + header_len;
+    ensure!(bytes.len() >= header_end, "truncated cold snapshot header");
+    let header: ColdSnapshotHeader = serde_json::from_slice(&bytes[FILE_PREFIX_LEN..header_end])?;
+    Ok((header, header_end))
+}
+
+fn parse_blob(bytes: &[u8]) -> Result<(ColdSnapshotHeader, &[u8])> {
+    let (header, header_end) = parse_header_prefix(bytes)?;
+    Ok((header, &bytes[header_end..]))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn current_owner_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn owner_uid_matches(owner_uid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        owner_uid == Some(nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        owner_uid.is_none()
+    }
+}
+
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn format_utc_timestamp(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
+
+struct LimitWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W> LimitWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for LimitWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::other("snapshot size overflow"))?;
+        if next > self.limit {
+            return Err(io::Error::other("cold snapshot exceeds size limit"));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_core::Viewport;
+
+    fn test_state_dir() -> (tempfile::TempDir, PathBuf) {
+        #[cfg(unix)]
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        (root, state)
+    }
+
+    #[test]
+    fn formats_utc_timestamps_accurately() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00 UTC");
+        // 2026-12-18 07:10:00 UTC
+        assert_eq!(format_utc_timestamp(1_797_577_800), "2026-12-18 07:10 UTC");
+    }
+
+    #[test]
+    fn default_policy_is_opt_in_disabled_and_force_off_blocks_enabling() {
+        let (_root, state) = test_state_dir();
+        StateDirectory::create_all(&state).unwrap();
+        let manager =
+            ColdSnapshotManager::load(&state, "host-1".into(), ColdSnapshotBootOverride::Inherit)
+                .unwrap();
+        assert!(!manager.is_enabled());
+
+        let screen = TerminalScreen::new(Viewport::new(40, 6).unwrap()).unwrap();
+        let exported = compress_cold_snapshot(&screen, false, 1024 * 1024).unwrap();
+        let pane_id = Uuid::new_v4();
+        manager.save_exported(pane_id, &exported).unwrap();
+        assert!(!state.join("snapshots").exists());
+
+        let locked =
+            ColdSnapshotManager::load(&state, "host-1".into(), ColdSnapshotBootOverride::ForceOff)
+                .unwrap();
+        assert!(!locked.is_enabled());
+        assert!(locked.effective_policy().1);
+        assert!(
+            locked
+                .set_policy(ColdSnapshotPolicy {
+                    enabled: true,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn round_trips_compress_save_load_and_purges_on_disable_or_corruption() {
+        let (_root, state) = test_state_dir();
+        let manager =
+            ColdSnapshotManager::load(&state, "host-1".into(), ColdSnapshotBootOverride::Inherit)
+                .unwrap();
+        manager
+            .set_policy(ColdSnapshotPolicy {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(manager.is_enabled());
+
+        let pane_id = Uuid::new_v4();
+        let mut screen = TerminalScreen::new(Viewport::new(80, 8).unwrap()).unwrap();
+        screen.process(b"saved-output-line\r\n").unwrap();
+        let exported =
+            compress_cold_snapshot(&screen, false, DEFAULT_MAX_COMPRESSED_TEXT_BYTES).unwrap();
+        manager.save_exported(pane_id, &exported).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_path = state.join("snapshots").join(file_name(pane_id));
+            let mode = std::fs::metadata(file_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let seed = manager.load_for_restore(pane_id).expect("saved seed");
+        let raw =
+            decompress_cold_snapshot(&seed.gzip_payload, seed.max_uncompressed_bytes).unwrap();
+        let restored = TerminalScreen::from_cold_snapshot(
+            io::Cursor::new(raw),
+            Viewport::new(80, 8).unwrap(),
+            seed.kitty_policy,
+            Some(&seed.banner_label),
+        )
+        .unwrap();
+        let text = restored.snapshot().unwrap().contents();
+        assert!(text.contains("saved-output-line"));
+        assert!(text.contains("Restored scrollback"));
+
+        // Tampering with payload invalidates checksum and removes the bad file (fail-open).
+        let snap_dir = StateDirectory::open(&state.join("snapshots")).unwrap();
+        let mut tampered = snap_dir
+            .read_private_file(&file_name(pane_id), max_file_bytes(false))
+            .unwrap()
+            .unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        snap_dir
+            .replace_private_file(&file_name(pane_id), &tampered)
+            .unwrap();
+        assert!(manager.load_for_restore(pane_id).is_none());
+        assert!(!state.join("snapshots").join(file_name(pane_id)).exists());
+
+        // Re-save and verify disabling immediately purges files.
+        manager.save_exported(pane_id, &exported).unwrap();
+        assert!(state.join("snapshots").join(file_name(pane_id)).exists());
+        manager
+            .set_policy(ColdSnapshotPolicy {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!state.join("snapshots").join(file_name(pane_id)).exists());
+    }
+
+    #[test]
+    fn gc_removes_expired_orphaned_and_oldest_over_quota_files() {
+        let (_root, state) = test_state_dir();
+        let manager =
+            ColdSnapshotManager::load(&state, "host-1".into(), ColdSnapshotBootOverride::ForceOn)
+                .unwrap();
+
+        let dir = StateDirectory::create_all(&state.join("snapshots")).unwrap();
+        let keep_valid = Uuid::new_v4();
+        let old_valid = Uuid::new_v4();
+        let expired_valid = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let wrong_host = Uuid::new_v4();
+
+        let big_payload = vec![0x41u8; 3 * 1024 * 1024];
+        let small_payload = vec![0x42u8; 64];
+        let now = 1_797_577_800u64;
+
+        let write_entry = |pane_id: Uuid, host: &str, saved: u64, expires: u64, payload: &[u8]| {
+            let hdr = ColdSnapshotHeader {
+                schema_version: FILE_SCHEMA_VERSION,
+                host_id: host.to_owned(),
+                pane_id,
+                saved_unix_secs: saved,
+                expires_unix_secs: expires,
+                cols: 80,
+                rows: 24,
+                uncompressed_bytes: 128,
+                includes_kitty_images: false,
+                owner_uid: current_owner_uid(),
+                ghostty_compat_version: corvid_vt::GHOSTTY_COMPAT_VERSION.to_owned(),
+                sha256: sha256_hex(payload),
+            };
+            let hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+            let mut blob = Vec::new();
+            blob.extend_from_slice(FILE_MAGIC);
+            blob.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&hdr_bytes);
+            blob.extend_from_slice(payload);
+            dir.replace_private_file(&file_name(pane_id), &blob)
+                .unwrap();
+        };
+
+        write_entry(old_valid, "host-1", now - 200, now + 1000, &big_payload);
+        write_entry(keep_valid, "host-1", now - 10, now + 1000, &big_payload);
+        write_entry(expired_valid, "host-1", now - 500, now - 1, &small_payload);
+        write_entry(orphan, "host-1", now - 10, now + 1000, &small_payload);
+        write_entry(
+            wrong_host,
+            "other-host",
+            now - 10,
+            now + 1000,
+            &small_payload,
+        );
+
+        let valid_panes: HashSet<Uuid> = [keep_valid, old_valid, expired_valid, wrong_host]
+            .into_iter()
+            .collect();
+        manager.prune_with_dir_at(&dir, Some(&valid_panes), None, MIN_TOTAL_BYTES, now);
+
+        let snap_path = state.join("snapshots");
+        assert!(snap_path.join(file_name(keep_valid)).exists());
+        assert!(!snap_path.join(file_name(old_valid)).exists());
+        assert!(!snap_path.join(file_name(expired_valid)).exists());
+        assert!(!snap_path.join(file_name(orphan)).exists());
+        assert!(!snap_path.join(file_name(wrong_host)).exists());
+    }
+
+    #[cfg(unix)]
+    mod unix_e2e_tests {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use corvid_core::layout::{Axis, CloseTarget, Layout, Location};
+
+        use super::*;
+        use crate::runtime::executor::time::{sleep, timeout};
+        use crate::sync::metadata;
+        use crate::terminal::{Keymap, Launch, TuiViewport};
+        use crate::workspaces::{AttachTarget, Workspaces};
+
+        fn shell_target(work_dir: &Path, existing: Option<Location>, script: &str) -> AttachTarget {
+            AttachTarget {
+                terminal_id: None,
+                workspace: existing.map(|loc| loc.workspace),
+                tab: existing.map(|loc| loc.tab),
+                pane: existing.map(|loc| loc.pane),
+                new_workspace: None,
+                workspace_directory: None,
+                fallback_directory: Some(work_dir.to_path_buf()),
+                new_tab: None,
+                keymap: Keymap::default(),
+                viewport: TuiViewport {
+                    outer: Viewport::new(80, 24).unwrap(),
+                    status_bar: false,
+                    cell_width_px: 0,
+                    cell_height_px: 0,
+                },
+                launch: Some(Launch {
+                    argv: vec![
+                        std::ffi::OsString::from("/bin/sh"),
+                        std::ffi::OsString::from("-c"),
+                        std::ffi::OsString::from_vec(script.as_bytes().to_vec()),
+                    ],
+                    cwd: Some(work_dir.to_path_buf()),
+                    use_shell_env: false,
+                    ..Default::default()
+                }),
+                take_over: false,
+                expected_terminal: None,
+                resume_token: None,
+                issue_resume_token: false,
+                offer_recovery: false,
+                terminal_colors: None,
+            }
+        }
+
+        async fn wait_for_history_line(
+            active: &crate::workspaces::Active,
+            needle: &str,
+        ) -> Vec<String> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let history = active
+                    .terminal
+                    .history(active.route, false)
+                    .await
+                    .expect("read terminal history");
+                if history.lines.iter().any(|line| line.contains(needle)) {
+                    return history.lines;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for '{needle}' in terminal history: {:?}",
+                    history.lines
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        #[compio::test]
+        async fn cold_restart_restores_scrollback_and_divider() {
+            let (root, state) = test_state_dir();
+            let work_dir = root.path().join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let loc = {
+                let directory = StateDirectory::create_all(&state).unwrap();
+                let lock = directory.lock_storage().unwrap();
+                let (mut view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+                let manager = Arc::new(
+                    ColdSnapshotManager::load(
+                        &state,
+                        "host-1".into(),
+                        ColdSnapshotBootOverride::ForceOn,
+                    )
+                    .unwrap(),
+                );
+                let workspaces = Workspaces::new_with_cold_snapshots(
+                    metadata.clone(),
+                    Some(Arc::clone(&manager)),
+                );
+
+                let active = workspaces
+                    .attach(
+                        Uuid::new_v4(),
+                        shell_target(
+                            &work_dir,
+                            None,
+                            "printf 'BEFORE_REBOOT_MARKER\\n'; sleep 10",
+                        ),
+                        None,
+                    )
+                    .await
+                    .expect("attach Boot 1");
+                let loc = active.location;
+                wait_for_history_line(&active, "BEFORE_REBOOT_MARKER").await;
+
+                workspaces
+                    .flush_cold_snapshots(Duration::from_secs(10))
+                    .await;
+                assert!(
+                    timeout(Duration::from_secs(5), view.wait_saved())
+                        .await
+                        .unwrap()
+                );
+
+                drop(active);
+                workspaces.shutdown().await.unwrap();
+                drop(workspaces);
+                drop(metadata);
+                drop(view);
+                timeout(Duration::from_secs(5), store_task.finish())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                loc
+            };
+
+            let snap_file = state.join("snapshots").join(file_name(loc.pane));
+            assert!(snap_file.exists(), "expected cold snapshot file on disk");
+            let mode = std::fs::metadata(&snap_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Boot 2: reload layout & snapshots and start a fresh PTY in the same saved pane.
+            let directory = StateDirectory::create_all(&state).unwrap();
+            let lock = directory.lock_storage().unwrap();
+            let (_view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+            let manager = Arc::new(
+                ColdSnapshotManager::load(
+                    &state,
+                    "host-1".into(),
+                    ColdSnapshotBootOverride::ForceOn,
+                )
+                .unwrap(),
+            );
+            let valid_panes: HashSet<Uuid> = metadata
+                .layout()
+                .locations()
+                .map(|location| location.pane)
+                .collect();
+            manager.gc_on_startup(&valid_panes);
+            assert!(snap_file.exists(), "GC must keep valid pane snapshot");
+
+            let workspaces = Workspaces::new_with_cold_snapshots(metadata, Some(manager));
+            let active = workspaces
+                .attach(
+                    Uuid::new_v4(),
+                    shell_target(
+                        &work_dir,
+                        Some(loc),
+                        "printf 'AFTER_REBOOT_MARKER\\n'; sleep 10",
+                    ),
+                    None,
+                )
+                .await
+                .expect("attach Boot 2");
+            let lines = wait_for_history_line(&active, "AFTER_REBOOT_MARKER").await;
+            let joined = lines.join("\n");
+            assert!(joined.contains("BEFORE_REBOOT_MARKER"), "history: {joined}");
+            assert!(joined.contains("Restored scrollback"), "history: {joined}");
+            assert!(joined.contains("AFTER_REBOOT_MARKER"), "history: {joined}");
+            assert!(
+                joined.find("BEFORE_REBOOT_MARKER").unwrap()
+                    < joined.find("Restored scrollback").unwrap()
+            );
+            assert!(
+                joined.find("Restored scrollback").unwrap()
+                    < joined.find("AFTER_REBOOT_MARKER").unwrap()
+            );
+
+            drop(active);
+            workspaces.shutdown().await.unwrap();
+            drop(workspaces);
+            timeout(Duration::from_secs(5), store_task.finish())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[compio::test]
+        async fn closing_pane_removes_saved_cold_snapshot() {
+            let (root, state) = test_state_dir();
+            let work_dir = root.path().join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let directory = StateDirectory::create_all(&state).unwrap();
+            let lock = directory.lock_storage().unwrap();
+            let (_view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+            let mut layout = Layout::empty_terminal();
+            let pane_a = layout.primary().unwrap();
+            let pane_b = layout.split_pane(pane_a, Axis::Vertical).unwrap();
+            metadata.update(Arc::new(layout));
+
+            let manager = Arc::new(
+                ColdSnapshotManager::load(
+                    &state,
+                    "host-1".into(),
+                    ColdSnapshotBootOverride::ForceOn,
+                )
+                .unwrap(),
+            );
+            let workspaces = Workspaces::new_with_cold_snapshots(metadata, Some(manager));
+
+            let active = workspaces
+                .attach(
+                    Uuid::new_v4(),
+                    shell_target(
+                        &work_dir,
+                        Some(pane_b),
+                        "printf 'CLOSE_TEST_LINE\\n'; sleep 10",
+                    ),
+                    None,
+                )
+                .await
+                .expect("attach pane");
+            wait_for_history_line(&active, "CLOSE_TEST_LINE").await;
+
+            workspaces
+                .flush_cold_snapshots(Duration::from_secs(10))
+                .await;
+            let snap_file = state.join("snapshots").join(file_name(pane_b.pane));
+            assert!(
+                snap_file.exists(),
+                "snapshot must exist before closing pane"
+            );
+
+            workspaces
+                .close(&active, CloseTarget::Pane(pane_b))
+                .await
+                .expect("close pane");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while snap_file.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for closed pane snapshot removal"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+
+            drop(active);
+            workspaces.shutdown().await.unwrap();
+            drop(workspaces);
+            timeout(Duration::from_secs(5), store_task.finish())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[compio::test]
+        async fn default_inherit_policy_writes_no_cold_snapshots() {
+            let (root, state) = test_state_dir();
+            let work_dir = root.path().join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let directory = StateDirectory::create_all(&state).unwrap();
+            let lock = directory.lock_storage().unwrap();
+            let (_view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+            let manager = Arc::new(
+                ColdSnapshotManager::load(
+                    &state,
+                    "host-1".into(),
+                    ColdSnapshotBootOverride::Inherit,
+                )
+                .unwrap(),
+            );
+            let workspaces = Workspaces::new_with_cold_snapshots(metadata, Some(manager));
+
+            let active = workspaces
+                .attach(
+                    Uuid::new_v4(),
+                    shell_target(&work_dir, None, "printf 'OPT_IN_OFF_LINE\\n'; sleep 10"),
+                    None,
+                )
+                .await
+                .expect("attach pane");
+            wait_for_history_line(&active, "OPT_IN_OFF_LINE").await;
+
+            workspaces
+                .flush_cold_snapshots(Duration::from_secs(10))
+                .await;
+            drop(active);
+            workspaces.shutdown().await.unwrap();
+            drop(workspaces);
+            timeout(Duration::from_secs(5), store_task.finish())
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(!state.join("snapshots").exists());
+        }
+    }
+}

@@ -29,11 +29,12 @@ pub async fn run_with_options(
     autostarted: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    return crate::runtime::executor::run_with_policy(
+    return crate::runtime::executor::run_with_options(
         runtime_path,
         state_path,
         autostarted,
         crate::AutoRestorePolicy::from_env(),
+        crate::ColdSnapshotBootOverride::from_env(),
         shutdown,
     )
     .await;
@@ -44,6 +45,7 @@ pub(crate) async fn serve_daemon(
     state_path: &Path,
     autostarted: bool,
     auto_restore: crate::AutoRestorePolicy,
+    cold_snapshots: crate::ColdSnapshotBootOverride,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let runtime = StateDirectory::create_all(runtime_path)?;
@@ -54,8 +56,19 @@ pub(crate) async fn serve_daemon(
     let control_pipe = Listener::bind(&runtime, DaemonPipe::Control)?;
     let client_pipe = Listener::bind(&runtime, DaemonPipe::Client)?;
     let (metadata, updates, saver) = metadata::start(state, lock)?;
-    let epoch = uuid::Uuid::parse_str(&identity.epoch).unwrap_or_else(|_| uuid::Uuid::new_v4());
-    let workspaces = Workspaces::new_with_epoch(updates, epoch);
+    let snapshot_manager = Arc::new(crate::sync::cold_snapshots::ColdSnapshotManager::load(
+        state_path,
+        identity.host_id.clone(),
+        cold_snapshots,
+    )?);
+    let valid_panes: std::collections::HashSet<uuid::Uuid> = updates
+        .layout()
+        .locations()
+        .map(|location| location.pane)
+        .collect();
+    snapshot_manager.gc_on_startup(&valid_panes);
+    let workspaces =
+        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)));
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime_path)?
     } else {
@@ -82,6 +95,7 @@ pub(crate) async fn serve_daemon(
                 .await;
         })
     });
+    let snapshot_loop = workspaces.spawn_cold_snapshot_loop();
     let upgrade_pipe = if autostarted {
         Some(Listener::bind(&runtime, DaemonPipe::Upgrade)?)
     } else {
@@ -89,6 +103,7 @@ pub(crate) async fn serve_daemon(
     };
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
+    let mut preserving_terminals = false;
     corvid_async::pin!(shutdown);
 
     {
@@ -112,6 +127,7 @@ pub(crate) async fn serve_daemon(
                         handoff::prepare(runtime_path, &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
                     };
                     if request.respond(state_path, prepare).await.unwrap_or(false) {
+                        preserving_terminals = preserve;
                         break;
                     }
                     let _ = handoff::cancel(runtime_path, &identity, &workspaces).await;
@@ -158,6 +174,7 @@ pub(crate) async fn serve_daemon(
     drop(upgrade_pipe);
     drop(control_pipe);
     drop(client_pipe);
+    snapshot_loop.cancel().await;
     if let Some(task) = auto_restore_task.take() {
         task.cancel().await;
     }
@@ -170,6 +187,11 @@ pub(crate) async fn serve_daemon(
     crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, clients.shutdown())
         .await
         .context("client peer shutdown timed out")?;
+    if !preserving_terminals && snapshot_manager.is_enabled() {
+        workspaces
+            .flush_cold_snapshots(crate::sync::cold_snapshots::SHUTDOWN_FLUSH_TIMEOUT)
+            .await;
+    }
     workspaces.shutdown().await?;
     drop(workspaces);
     crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())

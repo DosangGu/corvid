@@ -46,6 +46,7 @@ use crate::workspaces::Workspaces;
 
 #[cfg(windows)]
 pub use runtime::windows::{run, run_with_options};
+pub use sync::cold_snapshots::ColdSnapshotBootOverride;
 
 /// Startup policy controlling automatic restoration of saved empty panes when
 /// the daemon starts without retaining live terminals (e.g. after a crash or OS reboot).
@@ -85,11 +86,32 @@ pub async fn run_native_with_policy(
     auto_restore: AutoRestorePolicy,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    run_native_with_options(
+        runtime_path,
+        state_path,
+        autostarted,
+        auto_restore,
+        ColdSnapshotBootOverride::from_env(),
+        shutdown,
+    )
+    .await
+}
+
+/// Run the daemon on the current Compio runtime with explicit startup policies.
+pub async fn run_native_with_options(
+    runtime_path: &std::path::Path,
+    state_path: &std::path::Path,
+    autostarted: bool,
+    auto_restore: AutoRestorePolicy,
+    cold_snapshots: ColdSnapshotBootOverride,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()> {
     serve_daemon(
         runtime_path,
         state_path,
         autostarted,
         auto_restore,
+        cold_snapshots,
         shutdown,
     )
     .await
@@ -115,6 +137,7 @@ async fn serve_daemon(
     state_path: &Path,
     autostarted: bool,
     auto_restore: AutoRestorePolicy,
+    cold_snapshots: ColdSnapshotBootOverride,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let runtime = RuntimeDir::create(runtime_path)?;
@@ -130,8 +153,19 @@ async fn serve_daemon(
     } else {
         None
     };
-    let epoch = uuid::Uuid::parse_str(&identity.epoch).unwrap_or_else(|_| uuid::Uuid::new_v4());
-    let workspaces = Workspaces::new_with_epoch(updates, epoch);
+    let snapshot_manager = Arc::new(sync::cold_snapshots::ColdSnapshotManager::load(
+        state_path,
+        identity.host_id.clone(),
+        cold_snapshots,
+    )?);
+    let valid_panes: std::collections::HashSet<uuid::Uuid> = updates
+        .layout()
+        .locations()
+        .map(|location| location.pane)
+        .collect();
+    snapshot_manager.gc_on_startup(&valid_panes);
+    let workspaces =
+        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)));
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime.path())?
     } else {
@@ -158,6 +192,7 @@ async fn serve_daemon(
                 .await;
         })
     });
+    let snapshot_loop = workspaces.spawn_cold_snapshot_loop();
     let mut controls = PeerTasks::new();
     let mut clients = PeerTasks::new();
     let incoming_upgrade = upgrade::listen(upgrade_socket.as_ref(), &identity);
@@ -168,6 +203,7 @@ async fn serve_daemon(
     // operation can discard the peer it has already accepted.
     let mut incoming_control = std::pin::pin!(control_socket.accept());
     let mut incoming_client = std::pin::pin!(client_socket.accept());
+    let mut preserving_terminals = false;
 
     loop {
         corvid_async::select! {
@@ -183,6 +219,7 @@ async fn serve_daemon(
                     handoff::prepare(runtime.path(), &identity, &workspaces, metadata.clone(), &mut clients, preserve).await
                 };
                 if request.respond(state_path, prepare).await.unwrap_or(false) {
+                    preserving_terminals = preserve;
                     break;
                 }
                 let _ = handoff::cancel(runtime.path(), &identity, &workspaces).await;
@@ -215,6 +252,7 @@ async fn serve_daemon(
             }
         }
     }
+    snapshot_loop.cancel().await;
     if let Some(task) = auto_restore_task.take() {
         task.cancel().await;
     }
@@ -227,6 +265,11 @@ async fn serve_daemon(
     crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, clients.shutdown())
         .await
         .context("client peer shutdown timed out")?;
+    if !preserving_terminals && snapshot_manager.is_enabled() {
+        workspaces
+            .flush_cold_snapshots(sync::cold_snapshots::SHUTDOWN_FLUSH_TIMEOUT)
+            .await;
+    }
     workspaces.shutdown().await?;
     drop(workspaces);
     crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, saver.finish())

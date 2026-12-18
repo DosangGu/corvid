@@ -52,21 +52,23 @@ mod native {
         autostarted: bool,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
-        run_with_policy(
+        run_with_options(
             runtime_path,
             state_path,
             autostarted,
             crate::AutoRestorePolicy::from_env(),
+            crate::ColdSnapshotBootOverride::from_env(),
             shutdown,
         )
         .await
     }
 
-    pub(crate) async fn run_with_policy(
+    pub(crate) async fn run_with_options(
         runtime_path: &Path,
         state_path: &Path,
         autostarted: bool,
         auto_restore: crate::AutoRestorePolicy,
+        cold_snapshots: crate::ColdSnapshotBootOverride,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
         let runtime_path = runtime_path.to_owned();
@@ -80,11 +82,12 @@ mod native {
                 let result = Runtime::new()
                     .map_err(anyhow::Error::from)
                     .and_then(|executor| {
-                        let result = executor.block_on(crate::run_native_with_policy(
+                        let result = executor.block_on(crate::run_native_with_options(
                             &runtime_path,
                             &state_path,
                             autostarted,
                             auto_restore,
+                            cold_snapshots,
                             async move {
                                 let _ = stopped.await;
                             },
@@ -127,7 +130,7 @@ pub(crate) use native::PeerTasks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use native::run;
 #[cfg(windows)]
-pub(crate) use native::run_with_policy;
+pub(crate) use native::run_with_options;
 
 use anyhow::Result;
 use std::future::Future;

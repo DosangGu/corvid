@@ -46,12 +46,36 @@ pub fn run_foreground_with_policy(
     autostarted: bool,
     auto_restore: crate::AutoRestorePolicy,
 ) -> Result<()> {
+    run_foreground_with_options(
+        runtime,
+        state,
+        autostarted,
+        auto_restore,
+        crate::ColdSnapshotBootOverride::from_env(),
+    )
+}
+
+/// Serve a runtime with explicit startup policies.
+pub fn run_foreground_with_options(
+    runtime: &Path,
+    state: &Path,
+    autostarted: bool,
+    auto_restore: crate::AutoRestorePolicy,
+    cold_snapshots: crate::ColdSnapshotBootOverride,
+) -> Result<()> {
     let executor = compio::runtime::Runtime::new()?;
     executor.block_on(async {
         let (stop, stopped) = corvid_async::oneshot::channel::<()>();
-        let daemon = crate::serve_daemon(runtime, state, autostarted, auto_restore, async move {
-            let _ = stopped.await;
-        });
+        let daemon = crate::serve_daemon(
+            runtime,
+            state,
+            autostarted,
+            auto_restore,
+            cold_snapshots,
+            async move {
+                let _ = stopped.await;
+            },
+        );
         let mut daemon = std::pin::pin!(daemon);
         let signal = async {
             #[cfg(unix)]

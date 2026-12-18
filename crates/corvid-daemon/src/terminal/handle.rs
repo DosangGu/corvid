@@ -164,6 +164,11 @@ pub(super) enum Command {
         oneshot::Sender<Reply<()>>,
     ),
     Retain(bool, oneshot::Sender<Reply<Option<RetainedTerminal>>>),
+    ExportColdSnapshot {
+        include_kitty_images: bool,
+        max_compressed_bytes: u64,
+        reply: oneshot::Sender<Reply<Option<crate::sync::cold_snapshots::ExportedColdSnapshot>>>,
+    },
     Restart(
         Option<std::path::PathBuf>,
         Option<Launch>,
@@ -289,6 +294,26 @@ impl TerminalHandle {
 
     pub(crate) fn screen_version(&self) -> watch::Receiver<u64> {
         self.screen_version.subscribe()
+    }
+
+    pub(crate) fn screen_version_current(&self) -> u64 {
+        *self.screen_version.subscribe().borrow()
+    }
+
+    pub(crate) async fn export_cold_snapshot(
+        &self,
+        include_kitty_images: bool,
+        max_compressed_bytes: u64,
+    ) -> Reply<Option<crate::sync::cold_snapshots::ExportedColdSnapshot>> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .try_send(Command::ExportColdSnapshot {
+                include_kitty_images,
+                max_compressed_bytes,
+                reply: send,
+            })
+            .map_err(|_| overloaded())?;
+        timeout_reply(receive).await
     }
 
     pub(crate) async fn preview(&self) -> Reply<(Viewport, Vec<u8>)> {

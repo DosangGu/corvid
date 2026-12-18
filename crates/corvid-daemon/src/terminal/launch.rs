@@ -40,6 +40,7 @@ pub(crate) struct LaunchScope {
     pub(crate) probes: Arc<ProbeBudget>,
     pub(crate) host: Option<HostConfig>,
     pub(crate) plugins: crate::plugins::PluginBridge,
+    pub(crate) snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -118,6 +119,7 @@ impl TerminalProcess {
         viewport: Viewport,
         scope: &LaunchScope,
         id: Uuid,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<(Backend, Self, bool)> {
         let shell = launch.argv.is_empty();
         let launcher = if let Some(first) = launch.argv.first() {
@@ -147,7 +149,7 @@ impl TerminalProcess {
             None
         };
         let command = launch.into_command(launcher);
-        let session = Backend::start(scope.host.as_ref(), id, command, viewport)?;
+        let session = Backend::start(scope.host.as_ref(), id, command, viewport, cold_seed)?;
         let process = Self::started(&session, scope, id);
         Ok((session, process, shell))
     }
