@@ -283,7 +283,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for("drag-ready", lambda: drag_ready.is_file() and drag_ready.read_text() == "ready", desktop)
     time.sleep(0.15)
     ui.clear_clipboard()
-    ui.drag(window, 10, 54, 340, 54)
+    ui.drag(window, 4, 48, 340, 48)
     wait_for_clipboard("DRAG_SELECT_94821", "drag selection did not copy target text", copy=True)
 
     print("CHECK alternate-screen wheel protocols (cursor & mouse SGR)", flush=True)

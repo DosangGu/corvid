@@ -738,7 +738,7 @@ def verify_workspace_ui(command, directory):
         terminal.expect(cursor_right)
         show_marker(terminal, "top", "PANE", setup="export CORVID_TEST_PANE=top; ")
         terminal.send(b"\x1dpd")
-        terminal.expect(rb"\x1b\[15;50H" + "├".encode() + rb"\x1b\[15;51H" + "─".encode())
+        terminal.expect(rb"\x1b\[15;50H" + "├─".encode())
         show_marker(terminal, "bottom", "PANE", setup="export CORVID_TEST_PANE=bottom; ")
 
         # Mouse coordinates are relative to the outer screen. This is inside the left pane.
@@ -925,7 +925,8 @@ def verify_workspace_ui(command, directory):
         deadline = time.monotonic() + 5
         while (remaining := workspace_panes()) != [left_pane, top_pane]:
             assert time.monotonic() < deadline, remaining
-            time.sleep(0.02)
+            # Drain unread redraws so the outer PTY cannot stall key reads.
+            terminal.read_output(0.02)
         terminal.expect(cursor_visible)
         send_line(terminal, 'printf "PANE-CLOSED-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"PANE-CLOSED-top")

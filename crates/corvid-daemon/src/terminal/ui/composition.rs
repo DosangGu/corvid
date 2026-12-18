@@ -347,6 +347,7 @@ impl Composition {
         });
         let has_divider = |x: usize, y: usize| divider[y * cols + x];
         let mut current_color = "";
+        let mut cursor: Option<(usize, usize)> = None;
         for y in 0..rows {
             for x in 0..cols {
                 if !has_divider(x, y) {
@@ -369,13 +370,15 @@ impl Composition {
                 } else {
                     "\x1b[0;2m"
                 };
-                let style = if color == current_color {
-                    ""
-                } else {
+                if cursor != Some((x, y)) {
+                    let _ = write!(ansi, "\x1b[{};{}H", y + 1, x + 1);
+                }
+                if color != current_color {
+                    ansi.push_str(color);
                     current_color = color;
-                    color
-                };
-                let _ = write!(ansi, "\x1b[{};{}H{style}{glyph}", y + 1, x + 1);
+                }
+                ansi.push(glyph);
+                cursor = Some((x + 1, y));
             }
         }
     }
