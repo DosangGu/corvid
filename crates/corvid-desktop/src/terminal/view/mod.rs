@@ -1064,6 +1064,7 @@ impl Render for TerminalView {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .p(ui_px(TERMINAL_PADDING))
                     .child(surface)
                     .when_some(link_preview, |this, preview| {
                         this.child(
@@ -1116,6 +1117,8 @@ impl Render for TerminalView {
             )
     }
 }
+
+const TERMINAL_PADDING: f32 = 4.;
 
 fn terminal_surface(background: u32) -> Div {
     div()
@@ -1174,7 +1177,13 @@ pub(crate) fn preview(
         },
     )
     .size_full();
-    terminal_surface(surface_bg).child(div().flex_1().min_h_0().child(canvas))
+    terminal_surface(surface_bg).child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .p(ui_px(TERMINAL_PADDING))
+            .child(canvas),
+    )
 }
 
 fn notification_scope_and_target(
