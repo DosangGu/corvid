@@ -79,6 +79,11 @@ message Envelope {
     RestartTerminal restart_terminal = 150;
     TerminalRestarted terminal_restarted = 151;
     FocusViewTerminal focus_view_terminal = 152;
+    GetSnapshotPolicy get_snapshot_policy = 153;
+    SnapshotPolicyState snapshot_policy_state = 154;
+    SetSnapshotPolicy set_snapshot_policy = 155;
+    ClearSnapshots clear_snapshots = 156;
+    SnapshotsCleared snapshots_cleared = 157;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -408,6 +413,8 @@ message LayoutNodeState {
   string title = 3;
   // Sanitized summary of a persisted resumable program/session for this pane.
   ProgramResumeInfo resume_info = 5;
+  // Unix timestamp (seconds) of the latest saved cold snapshot for this pane.
+  optional uint64 saved_snapshot_unix_secs = 6;
   oneof body {
     string pane_id = 1;
     SplitState split = 2;
@@ -1378,4 +1385,37 @@ message SendPluginNotification {
 message DismissPluginNotification {
   string plugin_id = 1;
   string notification_id = 2;
+}
+
+message GetSnapshotPolicy {}
+
+message SnapshotPolicyConfig {
+  bool enabled = 1;
+  bool include_kitty_images = 2;
+  uint32 ttl_hours = 3;
+  uint64 max_total_bytes = 4;
+  uint64 checkpoint_interval_secs = 5;
+}
+
+message SnapshotPolicyState {
+  SnapshotPolicyConfig policy = 1;
+  bool locked_off = 2;
+  optional string locked_reason = 3;
+  uint32 stored_panes = 4;
+  uint64 stored_bytes = 5;
+  optional uint64 oldest_saved_unix_secs = 6;
+  optional uint64 newest_saved_unix_secs = 7;
+}
+
+message SetSnapshotPolicy {
+  SnapshotPolicyConfig policy = 1;
+}
+
+message ClearSnapshots {
+  optional string pane_id = 1;
+}
+
+message SnapshotsCleared {
+  uint32 removed_count = 1;
+  uint64 freed_bytes = 2;
 }

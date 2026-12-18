@@ -74,6 +74,33 @@ validation; tokens and active `OSC 7577` records survive `RIS` (`ESC c`) and
 transfer privately across `live_migrate.v1` terminal-host upgrades. See
 [Native OSC Policy & OSC 7577](osc-policy.md).
 
+#### Opt-in cold scrollback snapshots (`ghostty_vt::snapshot`)
+
+Cold terminal scrollback persistence across reboots and cold daemon restarts is
+**disabled by default** and configured per daemon via
+`state_dir/snapshot_policy.json`. When opted in (and not locked off by root
+execution, `--no-persist-snapshots`, or `CORVID_PERSIST_SNAPSHOTS=off`),
+`corvidd` periodically checkpoints dirty live terminals (4 s idle debounce,
+300 s max staleness, 15–3600 s interval, default 60 s) and flushes live panes
+on cold shutdown (2 s budget; skipped when terminals hand off live during
+`daemon_upgrade.v1`).
+
+Each saved pane writes an owner-private `state_dir/snapshots/<pane_uuid>.csnp`
+blob (`CVDSNAP1` JSON header + gzip-compressed `ghostty_vt::snapshot` payload)
+verified by `host_id`, `pane_id`, owner UID, TTL (default 168 h, range
+1–720 h), `ghostty_compat_version`, and SHA-256 digest. Kitty graphics image
+data is stripped unless explicitly opted in; per-pane caps bound compressed
+(4 MiB text / 8 MiB Kitty) and uncompressed sizes (16 MiB / 48 MiB), while
+LRU eviction keeps total disk usage within the configured budget (default
+64 MiB, range 4–512 MiB).
+
+When a previously saved pane next opens a shell or resumes cleanly without a
+live terminal, the snapshot seeds the new VT screen once and inserts an explicit
+`─── Restored scrollback (saved YYYY-MM-DD HH:MM UTC) ───` divider before child
+output (`─── Restored scrollback (session ended) ───` when viewing a snapshot
+whose child has ended). Disabling snapshots, closing a pane, exceeding the TTL
+or quota, or failing validation immediately deletes the corresponding file(s).
+
 ### 7.2 Rendering and recovery
 
 Each ClientId has its own renderer, viewport, previous frame, cursor/mode tracking,

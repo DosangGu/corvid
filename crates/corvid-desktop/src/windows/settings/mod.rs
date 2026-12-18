@@ -16,7 +16,7 @@ mod appearance_page;
 mod connections;
 mod notifications;
 mod shortcuts;
-mod terminal;
+pub(crate) mod terminal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
@@ -38,6 +38,7 @@ pub(crate) struct SettingsView {
     pub(super) update: Entity<DesktopUpdate>,
     pub(super) origin: Option<WorkspaceOrigin>,
     pub(super) notification_feedback: Option<String>,
+    cold_snapshots: terminal::ColdSnapshotPanelState,
 }
 
 impl SettingsView {
@@ -98,16 +99,16 @@ impl SettingsView {
         }
         let _origin_sub = origin.as_ref().and_then(|o| o.view.upgrade()).map(|ws| {
             cx.observe(&ws, |view, _, cx| {
-                if matches!(
-                    view.page,
-                    SettingsPage::Connections | SettingsPage::Terminal
-                ) {
+                if view.page == SettingsPage::Terminal {
+                    view.refresh_cold_snapshot_settings(false, cx);
+                    cx.notify();
+                } else if view.page == SettingsPage::Connections {
                     cx.notify();
                 }
             })
         });
         window.focus(&focus, cx);
-        Self {
+        let mut view = Self {
             page,
             focus,
             alias_input,
@@ -117,7 +118,12 @@ impl SettingsView {
             update,
             origin,
             notification_feedback: None,
+            cold_snapshots: terminal::ColdSnapshotPanelState::default(),
+        };
+        if page == SettingsPage::Terminal {
+            view.refresh_cold_snapshot_settings(false, cx);
         }
+        view
     }
 
     pub(super) fn live_origin(&self) -> Option<WorkspaceOrigin> {
@@ -151,15 +157,18 @@ impl SettingsView {
         }
         self._origin_sub = origin.as_ref().and_then(|o| o.view.upgrade()).map(|ws| {
             cx.observe(&ws, |view, _, cx| {
-                if matches!(
-                    view.page,
-                    SettingsPage::Connections | SettingsPage::Terminal
-                ) {
+                if view.page == SettingsPage::Terminal {
+                    view.refresh_cold_snapshot_settings(false, cx);
+                    cx.notify();
+                } else if view.page == SettingsPage::Connections {
                     cx.notify();
                 }
             })
         });
         self.origin = origin;
+        if page == SettingsPage::Terminal {
+            self.refresh_cold_snapshot_settings(false, cx);
+        }
         cx.notify();
     }
 
@@ -249,6 +258,9 @@ impl Render for SettingsView {
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
                                 view.page = page;
+                                if page == SettingsPage::Terminal {
+                                    view.refresh_cold_snapshot_settings(false, cx);
+                                }
                                 window.focus(&view.focus, cx);
                                 cx.notify();
                             },

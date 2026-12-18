@@ -192,13 +192,16 @@ during Hello. Peer authentication follows §8.1.
 | `ListClients`, `ListWorkspaces` | Host-scoped inventories from one revision, with current locations/evidence; no terminal text |
 | `SnapshotWatch` | Atomic snapshot plus changes after its barrier (§9) |
 | `GetSnapshot` | Consistent one-shot snapshot (`Workspace`, `Tab`, `Pane`, `TerminalState`, `AttentionState`, `Client`); must not be followed by a separate unguarded Subscribe |
+| `GetSnapshotPolicy`, `SetSnapshotPolicy`, `ClearSnapshots` | Query/update opt-in cold scrollback policy and purge saved pane snapshots (`cold_snapshot.v1`) |
 | `FocusViewTerminal` | Exact existing-client selection targeting a live `terminal_id` |
 | `AcknowledgeAttention` | Idempotent acknowledgment by AttentionId, scoped to the named run/epoch |
 | `RegisterClientBinding`, `UnregisterClientBinding` | Explicit single-use pairing or removal of one controller/client association; no input rights |
 | `Ping` | Link health only |
 | Companion `ListHosts` | Configured endpoints and their remote identities/status; one daemon does not enumerate other hosts |
 
-Snapshots include host/epoch/sequence, workspace trees, terminals and run-location
+Snapshots include host/epoch/sequence, workspace trees (with pane-only optional
+`saved_snapshot_unix_secs` timestamps from `cold_snapshot.v1`; split nodes with a
+timestamp fail validation with `ResyncRequired`), terminals and run-location
 mappings, current/historical run observations, requests/attention metadata, clients and
 lease ownership, relevant binding revisions, and capabilities/collection health.
 They exclude PTY bytes, prompts, answer contents, credentials, and pairing secrets.
@@ -209,7 +212,8 @@ Errors have `code`, safe `message`, `retryable`, and optional structured `detail
 Use stable codes: `ProtocolMismatch`, `UnsupportedCapability`, `InvalidMessage`,
 `MessageTooLarge`, `Unauthorized`, `HostMismatch`, `EpochMismatch`, `DaemonUnavailable`,
 `NoAttachedClient`, `AmbiguousClient`, `TargetGone`, `StaleBinding`, `WriterRequired`,
-`WorkspaceBusy`, `InputBusy`, `ResyncRequired`, `LimitExceeded`, `Timeout`.
+`WorkspaceBusy`, `InputBusy`, `ResyncRequired`, `LimitExceeded`, `Timeout`,
+`ColdSnapshotsLocked`.
 Companion-local errors include `LocalTerminalUnavailable` and `ConnectionRequired`.
 An error never triggers an automatic replacement target or interactive connection.
 

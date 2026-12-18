@@ -174,6 +174,10 @@ fn validate_tree<'a>(nodes: &'a [LayoutNodeState], ids: &mut BTreeSet<&'a str>) 
             )?,
             Some(NodeBody::Split(split)) => {
                 require(
+                    node.saved_snapshot_unix_secs.is_none(),
+                    "split node cannot carry snapshot metadata",
+                )?;
+                require(
                     matches!(
                         SplitAxis::try_from(split.axis),
                         Ok(SplitAxis::Horizontal | SplitAxis::Vertical)

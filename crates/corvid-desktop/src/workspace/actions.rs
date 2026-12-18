@@ -155,6 +155,55 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn clear_pane_cold_snapshot(&mut self, pane_id: uuid::Uuid, cx: &mut Context<Self>) {
+        if !self.clearing_snapshots.insert(pane_id) {
+            return;
+        }
+        let Some((endpoint, _)) = self.current_daemon_endpoint() else {
+            self.clearing_snapshots.remove(&pane_id);
+            return;
+        };
+        cx.notify();
+
+        let (send, receive) = oneshot::channel();
+        if let Err(error) = crate::connection::inventory_runtime::start(
+            "corvid-desktop-clear-snapshot",
+            move || async move {
+                let outcome = match crate::connection::inventory_runtime::timeout(
+                    Duration::from_secs(10),
+                    endpoint.clear_snapshots(Some(pane_id)),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(|error| format!("{error:#}")),
+                    Err(_) => Err(String::from("Timed out clearing saved scrollback.")),
+                };
+                let _ = send.send(outcome);
+            },
+        ) {
+            self.clearing_snapshots.remove(&pane_id);
+            self.set_error(format!("Failed to clear saved scrollback: {error}"), cx);
+            return;
+        }
+
+        cx.spawn(async move |view, cx| {
+            let outcome = receive.await;
+            let _ = view.update(cx, |view, cx| {
+                view.clearing_snapshots.remove(&pane_id);
+                match outcome {
+                    Ok(Ok(_)) => cx.notify(),
+                    Ok(Err(message)) => {
+                        view.set_error(format!("Failed to clear saved scrollback: {message}"), cx);
+                    }
+                    Err(_) => {
+                        view.set_error(String::from("Snapshot clear request was canceled."), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn disconnect_others(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone().filter(|session| {
             let ui = session.ui();

@@ -15,12 +15,12 @@ use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::windows::{DaemonPipe, StateDirectory};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attach, AttachRole, Detach, GetCapabilities, GetHost, HostInfo, LaunchCommand, Ping,
-    SnapshotWatch, Viewport,
+    Attach, AttachRole, Detach, FrameApplied, GetCapabilities, GetHost, HostInfo, LaunchCommand,
+    Ping, ReadTerminalHistory, SnapshotWatch, Viewport,
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, CLIPBOARD_WRITE_CAPABILITY, FRAME_PREAMBLE, Frame, FrameRole, PROTOCOL_MAJOR,
-    PeerRole, check_hello_result, hello,
+    PeerRole, TERMINAL_HISTORY_CAPABILITY, check_hello_result, decode_envelope, hello,
 };
 use uuid::Uuid;
 
@@ -663,4 +663,381 @@ async fn plain_tui_falls_back_to_default_runtime_when_saved_runtime_is_unreachab
         String::from_utf8_lossy(&output.stderr)
     );
     drop(custom_daemon);
+}
+
+#[compio::test]
+async fn cold_snapshots_cli_and_hosted_daemon_round_trip() {
+    let temporary = temp_fixture_dir().unwrap();
+    let runtime = temporary.path().join("runtime");
+    let state = temporary.path().join("state");
+
+    let mut first_cmd = command(&runtime);
+    first_cmd
+        .args(["daemon", "--state-dir"])
+        .arg(&state)
+        .arg("--autostarted");
+    let mut first_daemon = common::wait_for_daemon(first_cmd.spawn().unwrap(), &runtime).await;
+
+    let initial: serde_json::Value = timeout(WAIT, run_snapshots_json(&runtime, &["status"]))
+        .await
+        .unwrap();
+    assert_eq!(initial["enabled"], serde_json::json!(false));
+    assert_eq!(initial["stored_panes"], serde_json::json!(0));
+
+    let enabled: serde_json::Value = timeout(
+        WAIT,
+        run_snapshots_json(
+            &runtime,
+            &[
+                "enable",
+                "--ttl-hours",
+                "48",
+                "--checkpoint-interval-secs",
+                "15",
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enabled["enabled"], serde_json::json!(true));
+    assert_eq!(enabled["ttl_hours"], serde_json::json!(48));
+    assert_eq!(enabled["checkpoint_interval_secs"], serde_json::json!(15));
+
+    #[cfg(not(windows))]
+    let first_argv = vec![
+        b"/bin/sh".to_vec(),
+        b"-c".to_vec(),
+        b"printf 'HOSTED_SNAPSHOT_MARKER\\n'; sleep 30".to_vec(),
+    ];
+    #[cfg(windows)]
+    let first_argv = vec![
+        b"powershell.exe".to_vec(),
+        b"-NoLogo".to_vec(),
+        b"-NoProfile".to_vec(),
+        b"-Command".to_vec(),
+        b"[Console]::WriteLine('HOSTED_SNAPSHOT_' + 'MARKER'); Start-Sleep -Seconds 60".to_vec(),
+    ];
+
+    let selection = timeout(WAIT, async {
+        let (mut relay, mut writer, mut reader, session, attached) =
+            attach_relay(&runtime, None, first_argv, "first-attach").await;
+        let selection = attached
+            .selection
+            .expect("first attach should report view selection");
+        let mut route = attached.route_token.expect("missing initial route token");
+        wait_for_rendered_marker(
+            &mut writer,
+            &mut reader,
+            &session,
+            &mut route,
+            b"HOSTED_SNAPSHOT_MARKER",
+        )
+        .await;
+        writer
+            .envelope(&session.envelope(Some("detach".into()), Body::Detach(Detach {})))
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        assert!(relay.status().await.unwrap().success());
+        selection
+    })
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(first_daemon.id()).unwrap();
+        assert_ne!(unsafe { nix::libc::kill(pid, nix::libc::SIGTERM) }, -1);
+        let first_exit = timeout(WAIT, first_daemon.status()).await.unwrap().unwrap();
+        assert!(first_exit.success(), "first daemon exit: {first_exit}");
+    }
+    #[cfg(windows)]
+    {
+        let endpoint = corvid_client::ControlEndpoint::Local(runtime.clone());
+        timeout(WAIT, async {
+            loop {
+                if let Ok(snap) = endpoint.current_snapshot(None).await
+                    && pane_saved_snapshot_unix_secs(snap.snapshot(), &selection.pane_id).is_some()
+                {
+                    break;
+                }
+                corvid_async::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap();
+        first_daemon.kill().unwrap();
+        let _ = timeout(WAIT, first_daemon.status()).await;
+    }
+
+    let mut second_cmd = command(&runtime);
+    second_cmd
+        .args(["daemon", "--state-dir"])
+        .arg(&state)
+        .arg("--autostarted");
+    let mut second_daemon = common::wait_for_daemon(second_cmd.spawn().unwrap(), &runtime).await;
+
+    let endpoint = corvid_client::ControlEndpoint::Local(runtime.clone());
+    let after_restart = timeout(WAIT, endpoint.current_snapshot(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let saved_secs = pane_saved_snapshot_unix_secs(after_restart.snapshot(), &selection.pane_id);
+    assert!(
+        saved_secs.is_some(),
+        "expected saved_snapshot_unix_secs on pane {} after cold restart",
+        selection.pane_id
+    );
+
+    let after_status: serde_json::Value = timeout(WAIT, run_snapshots_json(&runtime, &["status"]))
+        .await
+        .unwrap();
+    assert_eq!(after_status["stored_panes"], serde_json::json!(1));
+    assert!(after_status["stored_bytes"].as_u64().unwrap_or(0) > 0);
+
+    #[cfg(not(windows))]
+    let second_argv = vec![
+        b"/bin/sh".to_vec(),
+        b"-c".to_vec(),
+        b"printf 'HOSTED_AFTER_REBOOT\\n'; sleep 30".to_vec(),
+    ];
+    #[cfg(windows)]
+    let second_argv = vec![
+        b"powershell.exe".to_vec(),
+        b"-NoLogo".to_vec(),
+        b"-NoProfile".to_vec(),
+        b"-Command".to_vec(),
+        b"[Console]::WriteLine('HOSTED_AFTER_' + 'REBOOT'); Start-Sleep -Seconds 30".to_vec(),
+    ];
+
+    timeout(WAIT, async {
+        let (mut relay, mut writer, mut reader, session, attached) =
+            attach_relay(&runtime, Some(&selection), second_argv, "second-attach").await;
+        let mut route = attached.route_token.expect("missing resumed route token");
+        wait_for_rendered_marker(
+            &mut writer,
+            &mut reader,
+            &session,
+            &mut route,
+            b"HOSTED_AFTER_REBOOT",
+        )
+        .await;
+        writer
+            .envelope(&session.envelope(
+                Some("history".into()),
+                Body::ReadTerminalHistory(ReadTerminalHistory {
+                    expected_view_revision: Some(route.view_revision),
+                    shell_only: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        let history = loop {
+            match reader.next_frame().await.unwrap().unwrap() {
+                Frame::Structured(payload) => {
+                    let env = decode_envelope(&payload).unwrap();
+                    if env.request_id.as_deref() == Some("history") {
+                        let Some(Body::TerminalHistory(history)) = env.body else {
+                            panic!("unexpected history reply: {:?}", env.body);
+                        };
+                        break history;
+                    }
+                }
+                Frame::Render(_) => {}
+            }
+        };
+        let joined = history.lines.join("\n");
+        assert!(
+            joined.contains("HOSTED_SNAPSHOT_MARKER"),
+            "missing pre-reboot marker in history: {joined}"
+        );
+        assert!(
+            joined.contains("Restored scrollback"),
+            "missing divider in history: {joined}"
+        );
+        assert!(
+            joined.contains("HOSTED_AFTER_REBOOT"),
+            "missing post-reboot marker in history: {joined}"
+        );
+
+        writer
+            .envelope(&session.envelope(Some("detach-2".into()), Body::Detach(Detach {})))
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        assert!(relay.status().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+
+    let cleared: serde_json::Value = timeout(
+        WAIT,
+        run_snapshots_json(&runtime, &["clear", "--pane", &selection.pane_id]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["removed_count"], serde_json::json!(1));
+    assert!(cleared["freed_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let disabled: serde_json::Value = timeout(WAIT, run_snapshots_json(&runtime, &["disable"]))
+        .await
+        .unwrap();
+    assert_eq!(disabled["enabled"], serde_json::json!(false));
+    assert_eq!(disabled["stored_panes"], serde_json::json!(0));
+
+    let after_clear = timeout(WAIT, endpoint.current_snapshot(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        pane_saved_snapshot_unix_secs(after_clear.snapshot(), &selection.pane_id).is_none(),
+        "saved_snapshot_unix_secs should clear after clearing snapshot and disabling policy"
+    );
+
+    second_daemon.kill().unwrap();
+    let _ = second_daemon.status().await;
+}
+
+async fn run_snapshots_json(runtime: &Path, args: &[&str]) -> serde_json::Value {
+    let mut cmd = command(runtime);
+    cmd.arg("snapshots").args(args).arg("--json");
+    let output = cmd.output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "corvid snapshots {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+async fn attach_relay(
+    runtime: &Path,
+    selection: Option<&corvid_protocol::wire::ViewSelection>,
+    argv: Vec<Vec<u8>>,
+    request_id: &str,
+) -> (
+    async_process::Child,
+    corvid_protocol::CompioFrameWriter<common::RelayPipe>,
+    corvid_protocol::CompioFrameReader<common::RelayPipe>,
+    corvid_protocol::Session,
+    corvid_protocol::wire::Attached,
+) {
+    let mut relay_cmd = command(runtime);
+    relay_cmd.arg("terminal-relay");
+    let (relay, mut writer, mut reader) =
+        spawn_relay(relay_cmd, FrameRole::StructuredOnly, FrameRole::TuiOutput)
+            .await
+            .unwrap();
+    let greeting = hello(
+        format!("{request_id}-hello"),
+        None,
+        vec![
+            "attach.v1".into(),
+            "render.v1".into(),
+            TERMINAL_HISTORY_CAPABILITY.into(),
+        ],
+    );
+    writer.envelope(&greeting).await.unwrap();
+    let session = check_hello_result(
+        &greeting,
+        &reader.next_envelope().await.unwrap().unwrap(),
+        PeerRole::Tui,
+    )
+    .unwrap();
+    let request = session.envelope(
+        Some(request_id.into()),
+        Body::Attach(Attach {
+            workspace_id: selection.map(|sel| sel.workspace_id.clone()),
+            tab_id: selection.map(|sel| sel.tab_id.clone()),
+            pane_id: selection.map(|sel| sel.pane_id.clone()),
+            viewport: Some(Viewport {
+                rows: 24,
+                cols: 80,
+                cell_width_px: None,
+                cell_height_px: None,
+            }),
+            terminal_capabilities: vec!["legacy_vt.v1".into(), TERMINAL_HISTORY_CAPABILITY.into()],
+            requested_role: AttachRole::Writer as i32,
+            launch: Some(LaunchCommand {
+                argv,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+    writer.envelope(&request).await.unwrap();
+    let reply = reader.next_envelope().await.unwrap().unwrap();
+    let Some(Body::Attached(attached)) = reply.body else {
+        panic!("expected Attached response, got {:?}", reply.body);
+    };
+    (relay, writer, reader, session, attached)
+}
+
+async fn wait_for_rendered_marker(
+    writer: &mut corvid_protocol::CompioFrameWriter<common::RelayPipe>,
+    reader: &mut corvid_protocol::CompioFrameReader<common::RelayPipe>,
+    session: &corvid_protocol::Session,
+    route: &mut corvid_protocol::wire::RouteToken,
+    marker: &[u8],
+) {
+    let mut rendered = Vec::new();
+    loop {
+        match reader.next_frame().await.unwrap().unwrap() {
+            Frame::Render(frame) => {
+                rendered.extend_from_slice(&frame.ansi);
+                let applied = FrameApplied {
+                    render_generation: frame.header.render_generation,
+                    frame_id: frame.header.frame_id,
+                };
+                writer
+                    .envelope(&session.envelope(
+                        Some(format!("applied-{}", frame.header.frame_id)),
+                        Body::FrameApplied(applied),
+                    ))
+                    .await
+                    .unwrap();
+                if rendered.windows(marker.len()).any(|w| w == marker) {
+                    break;
+                }
+            }
+            Frame::Structured(payload) => {
+                let env = decode_envelope(&payload).unwrap();
+                session.validate_scope(&env).unwrap();
+                match env.body {
+                    Some(Body::ViewChanged(view)) => {
+                        route.view_revision = view.view_revision;
+                    }
+                    Some(Body::Error(error)) => {
+                        panic!(
+                            "relay error before marker: {} {}",
+                            error.code, error.message
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn pane_saved_snapshot_unix_secs(
+    snapshot: &corvid_protocol::snapshot::Snapshot,
+    pane_id: &str,
+) -> Option<u64> {
+    use corvid_protocol::wire::layout_node_state::Body as NodeBody;
+    use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
+
+    snapshot.entities().find_map(|entity| match &entity.body {
+        Some(EntityBody::Workspace(ws)) => ws
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.nodes.iter())
+            .find_map(|node| match &node.body {
+                Some(NodeBody::PaneId(id)) if id == pane_id => node.saved_snapshot_unix_secs,
+                _ => None,
+            }),
+        _ => None,
+    })
 }

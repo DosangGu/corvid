@@ -58,6 +58,7 @@ fn workspace() -> SnapshotEntity {
                 nodes: vec![LayoutNodeState {
                     title: String::new(),
                     resume_info: None,
+                    saved_snapshot_unix_secs: None,
                     body: Some(NodeBody::PaneId("pane".into())),
                 }],
             }],
@@ -354,4 +355,84 @@ fn terminal_exit_status_accepts_valid_signals_and_rejects_invalid_ones() {
             .unwrap_err();
         assert_eq!(fault.code, "ResyncRequired");
     }
+}
+
+#[test]
+fn rejects_saved_snapshot_unix_secs_on_split_node_and_accepts_on_pane() {
+    use corvid_protocol::wire::{SplitAxis, SplitState};
+
+    let session = session();
+    let mut cache = ready(&session);
+
+    let pane_update = SnapshotDelta {
+        upsert: vec![SnapshotEntity {
+            body: Some(EntityBody::Workspace(WorkspaceState {
+                workspace_id: "workspace".into(),
+                label: "Example".into(),
+                tabs: vec![TabState {
+                    manual_name: None,
+                    tab_id: "tab".into(),
+                    label: "Example tab".into(),
+                    nodes: vec![LayoutNodeState {
+                        title: String::new(),
+                        resume_info: None,
+                        saved_snapshot_unix_secs: Some(1_797_577_800),
+                        body: Some(NodeBody::PaneId("pane".into())),
+                    }],
+                }],
+            })),
+        }],
+        remove: Vec::new(),
+    };
+    assert!(
+        cache
+            .apply(event(&session, BASE + 1, Body::SnapshotDelta(pane_update)))
+            .unwrap()
+    );
+
+    let invalid_split = SnapshotDelta {
+        upsert: vec![SnapshotEntity {
+            body: Some(EntityBody::Workspace(WorkspaceState {
+                workspace_id: "workspace".into(),
+                label: "Example".into(),
+                tabs: vec![TabState {
+                    manual_name: None,
+                    tab_id: "tab".into(),
+                    label: "Example tab".into(),
+                    nodes: vec![
+                        LayoutNodeState {
+                            title: String::new(),
+                            resume_info: None,
+                            saved_snapshot_unix_secs: Some(1_797_577_800),
+                            body: Some(NodeBody::Split(SplitState {
+                                axis: SplitAxis::Horizontal as i32,
+                                children: vec![1, 2],
+                            })),
+                        },
+                        LayoutNodeState {
+                            title: String::new(),
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                            body: Some(NodeBody::PaneId("pane-a".into())),
+                        },
+                        LayoutNodeState {
+                            title: String::new(),
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                            body: Some(NodeBody::PaneId("pane-b".into())),
+                        },
+                    ],
+                }],
+            })),
+        }],
+        remove: Vec::new(),
+    };
+    let fault = cache
+        .apply(event(
+            &session,
+            BASE + 2,
+            Body::SnapshotDelta(invalid_split),
+        ))
+        .unwrap_err();
+    assert_eq!(fault.code, "ResyncRequired");
 }

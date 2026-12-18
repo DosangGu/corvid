@@ -261,6 +261,13 @@ impl WorkspaceView {
                         let restore_error = restore_result
                             .and_then(|result| result.error.as_ref())
                             .map(|error| error.message.clone());
+                        let saved_snapshot_unix_secs = tab
+                            .nodes
+                            .get(index)
+                            .and_then(|node| node.saved_snapshot_unix_secs);
+                        let snapshot_pane_id = uuid::Uuid::parse_str(pane).ok();
+                        let clearing_snapshot = snapshot_pane_id
+                            .is_some_and(|id| self.clearing_snapshots.contains(&id));
                         let restore_label = tab
                             .nodes
                             .get(index)
@@ -289,6 +296,16 @@ impl WorkspaceView {
                                 .flex_1()
                                 .items_center()
                                 .justify_center()
+                                .when(!live, |panel| {
+                                    panel.when_some(saved_snapshot_unix_secs, |panel, saved_secs| {
+                                        let stamp = crate::windows::settings::terminal::format_utc_timestamp(saved_secs);
+                                        panel.child(pill_badge(
+                                            format!("Saved scrollback ({stamp})"),
+                                            theme.active_surface,
+                                            theme.muted,
+                                        ))
+                                    })
+                                })
                                 .when_some(restore_error, |panel, error| {
                                     panel.child(
                                         div()
@@ -330,7 +347,31 @@ impl WorkspaceView {
                                             view.select(target.clone(), !live, window, cx);
                                         },
                                     )),
-                                ),
+                                )
+                                .when(!live && !ui.changing && saved_snapshot_unix_secs.is_some(), |panel| {
+                                    if clearing_snapshot {
+                                        panel.child(
+                                            div()
+                                                .text_size(ui_px(12.))
+                                                .text_color(rgb(theme.muted))
+                                                .child("Clearing saved scrollback..."),
+                                        )
+                                    } else if let Some(pane_uuid) = snapshot_pane_id {
+                                        panel.child(
+                                            button(
+                                                SharedString::from(format!("clear-snapshot-{pane}")),
+                                                "Clear saved scrollback",
+                                                false,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.clear_pane_cold_snapshot(pane_uuid, cx);
+                                            })),
+                                        )
+                                    } else {
+                                        panel
+                                    }
+                                }),
                         )
                     })
                     .when(highlighted, |leaf| {

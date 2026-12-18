@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
@@ -189,6 +189,7 @@ pub(crate) struct ColdSnapshotManager {
     host_id: String,
     boot_override: ColdSnapshotBootOverride,
     policy: RwLock<ColdSnapshotPolicy>,
+    saved_index: RwLock<HashMap<Uuid, (u64, u64)>>,
     io_lock: Mutex<()>,
 }
 
@@ -211,11 +212,15 @@ impl ColdSnapshotManager {
                 }
             }
         }
+        if boot_override == ColdSnapshotBootOverride::ForceOn {
+            policy.enabled = true;
+        }
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             host_id,
             boot_override,
             policy: RwLock::new(policy),
+            saved_index: RwLock::new(HashMap::new()),
             io_lock: Mutex::new(()),
         })
     }
@@ -224,14 +229,21 @@ impl ColdSnapshotManager {
         self.boot_override == ColdSnapshotBootOverride::ForceOff || running_as_root()
     }
 
+    pub(crate) fn locked_reason(&self) -> Option<&'static str> {
+        if running_as_root() {
+            Some("Running as root disables disk snapshot persistence.")
+        } else if self.boot_override == ColdSnapshotBootOverride::ForceOff {
+            Some("Disabled by daemon startup flag or CORVID_PERSIST_SNAPSHOTS.")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn effective_policy(&self) -> (ColdSnapshotPolicy, bool) {
         let mut policy = *self.policy.read().expect("cold snapshot policy lock");
         if self.locked_off() {
             policy.enabled = false;
             return (policy, true);
-        }
-        if self.boot_override == ColdSnapshotBootOverride::ForceOn {
-            policy.enabled = true;
         }
         (policy, false)
     }
@@ -240,7 +252,50 @@ impl ColdSnapshotManager {
         self.effective_policy().0.enabled
     }
 
-    #[cfg(test)]
+    pub(crate) fn saved_timestamps(&self) -> HashMap<Uuid, u64> {
+        self.saved_index
+            .read()
+            .expect("cold snapshot index lock")
+            .iter()
+            .map(|(pane, (saved_secs, _))| (*pane, *saved_secs))
+            .collect()
+    }
+
+    pub(crate) fn policy_state(&self) -> corvid_protocol::wire::SnapshotPolicyState {
+        let (policy, locked_off) = self.effective_policy();
+        let locked_reason = self.locked_reason().map(str::to_owned);
+        if policy.enabled {
+            let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+            let dir_path = self.snapshots_dir();
+            if dir_path.try_exists().unwrap_or(false)
+                && let Ok(dir) = StateDirectory::open(&dir_path)
+            {
+                self.prune_with_dir(&dir, None, None, policy.max_total_bytes);
+            } else {
+                self.saved_index
+                    .write()
+                    .expect("cold snapshot index lock")
+                    .clear();
+            }
+        }
+        let index = self.saved_index.read().expect("cold snapshot index lock");
+        let stored_panes = u32::try_from(index.len()).unwrap_or(u32::MAX);
+        let stored_bytes = index
+            .values()
+            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+        let oldest_saved_unix_secs = index.values().map(|(ts, _)| *ts).min();
+        let newest_saved_unix_secs = index.values().map(|(ts, _)| *ts).max();
+        corvid_protocol::wire::SnapshotPolicyState {
+            policy: Some(policy_to_wire(policy)),
+            locked_off,
+            locked_reason,
+            stored_panes,
+            stored_bytes,
+            oldest_saved_unix_secs,
+            newest_saved_unix_secs,
+        }
+    }
+
     pub(crate) fn set_policy(&self, next: ColdSnapshotPolicy) -> Result<ColdSnapshotPolicy> {
         let next = next.normalized();
         ensure!(
@@ -338,20 +393,38 @@ impl ColdSnapshotManager {
         let max_blob = max_file_bytes(true);
         let bytes = match dir.read_private_file(&name, max_blob) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return None,
+            Ok(None) => {
+                self.saved_index
+                    .write()
+                    .expect("cold snapshot index lock")
+                    .remove(&pane_id);
+                return None;
+            }
             Err(_) => {
                 let _ = dir.remove_private_file(&name);
+                self.saved_index
+                    .write()
+                    .expect("cold snapshot index lock")
+                    .remove(&pane_id);
                 return None;
             }
         };
         let Ok((header, gzip_payload)) = parse_blob(&bytes) else {
             let _ = dir.remove_private_file(&name);
+            self.saved_index
+                .write()
+                .expect("cold snapshot index lock")
+                .remove(&pane_id);
             return None;
         };
         if !self.header_valid(&header, Some(pane_id), now_secs)
             || sha256_hex(gzip_payload) != header.sha256
         {
             let _ = dir.remove_private_file(&name);
+            self.saved_index
+                .write()
+                .expect("cold snapshot index lock")
+                .remove(&pane_id);
             return None;
         }
         let allow_kitty = policy.include_kitty_images && header.includes_kitty_images;
@@ -370,6 +443,10 @@ impl ColdSnapshotManager {
 
     pub(crate) fn remove_pane(&self, pane_id: Uuid) {
         let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        self.saved_index
+            .write()
+            .expect("cold snapshot index lock")
+            .remove(&pane_id);
         let dir_path = self.snapshots_dir();
         if !dir_path.try_exists().unwrap_or(false) {
             return;
@@ -379,20 +456,70 @@ impl ColdSnapshotManager {
         }
     }
 
-    pub(crate) fn clear_all(&self) -> Result<usize> {
+    pub(crate) fn clear_pane(
+        &self,
+        pane_id: Uuid,
+    ) -> Result<corvid_protocol::wire::SnapshotsCleared> {
         let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        self.saved_index
+            .write()
+            .expect("cold snapshot index lock")
+            .remove(&pane_id);
         let dir_path = self.snapshots_dir();
         if !dir_path.try_exists()? {
-            return Ok(0);
+            return Ok(corvid_protocol::wire::SnapshotsCleared {
+                removed_count: 0,
+                freed_bytes: 0,
+            });
         }
         let dir = StateDirectory::open(&dir_path)?;
-        let mut removed = 0usize;
+        let name = file_name(pane_id);
+        let file_bytes = dir
+            .read_private_file_prefix(&name, 0)
+            .ok()
+            .flatten()
+            .map_or(0, |(_, total_len)| total_len);
+        let removed = dir.remove_private_file(&name)?;
+        Ok(corvid_protocol::wire::SnapshotsCleared {
+            removed_count: u32::from(removed),
+            freed_bytes: if removed { file_bytes } else { 0 },
+        })
+    }
+
+    pub(crate) fn clear_all(&self) -> Result<corvid_protocol::wire::SnapshotsCleared> {
+        let _guard = self.io_lock.lock().expect("cold snapshot io lock");
+        self.saved_index
+            .write()
+            .expect("cold snapshot index lock")
+            .clear();
+        let dir_path = self.snapshots_dir();
+        if !dir_path.try_exists()? {
+            return Ok(corvid_protocol::wire::SnapshotsCleared {
+                removed_count: 0,
+                freed_bytes: 0,
+            });
+        }
+        let dir = StateDirectory::open(&dir_path)?;
+        let mut removed_count = 0u32;
+        let mut freed_bytes = 0u64;
         for name in dir.list_private_file_names()? {
-            if name.ends_with(EXTENSION) && dir.remove_private_file(&name)? {
-                removed += 1;
+            if !name.ends_with(EXTENSION) {
+                continue;
+            }
+            let file_bytes = dir
+                .read_private_file_prefix(&name, 0)
+                .ok()
+                .flatten()
+                .map_or(0, |(_, total_len)| total_len);
+            if dir.remove_private_file(&name)? {
+                removed_count = removed_count.saturating_add(1);
+                freed_bytes = freed_bytes.saturating_add(file_bytes);
             }
         }
-        Ok(removed)
+        Ok(corvid_protocol::wire::SnapshotsCleared {
+            removed_count,
+            freed_bytes,
+        })
     }
 
     pub(crate) fn gc_on_startup(&self, valid_panes: &HashSet<Uuid>) {
@@ -481,21 +608,28 @@ impl ColdSnapshotManager {
                 file_bytes: total_len,
             });
         }
-        if total_bytes <= max_total_bytes {
-            return;
+        if total_bytes > max_total_bytes {
+            valid.sort_by_key(|entry| (entry.saved_unix_secs, entry.pane_id));
+            let mut evicted = HashSet::new();
+            for entry in &valid {
+                if total_bytes <= max_total_bytes {
+                    break;
+                }
+                if keep_pane == Some(entry.pane_id) {
+                    continue;
+                }
+                if dir.remove_private_file(&entry.name).unwrap_or(false) {
+                    total_bytes = total_bytes.saturating_sub(entry.file_bytes);
+                    evicted.insert(entry.pane_id);
+                }
+            }
+            valid.retain(|entry| !evicted.contains(&entry.pane_id));
         }
-        valid.sort_by_key(|entry| (entry.saved_unix_secs, entry.pane_id));
-        for entry in valid {
-            if total_bytes <= max_total_bytes {
-                break;
-            }
-            if keep_pane == Some(entry.pane_id) {
-                continue;
-            }
-            if dir.remove_private_file(&entry.name).unwrap_or(false) {
-                total_bytes = total_bytes.saturating_sub(entry.file_bytes);
-            }
-        }
+        let rebuilt: HashMap<Uuid, (u64, u64)> = valid
+            .into_iter()
+            .map(|entry| (entry.pane_id, (entry.saved_unix_secs, entry.file_bytes)))
+            .collect();
+        *self.saved_index.write().expect("cold snapshot index lock") = rebuilt;
     }
 
     fn header_valid(
@@ -515,6 +649,31 @@ impl ColdSnapshotManager {
 
     fn snapshots_dir(&self) -> PathBuf {
         self.state_dir.join(SNAPSHOT_DIR)
+    }
+}
+
+pub(crate) fn policy_from_wire(
+    config: &corvid_protocol::wire::SnapshotPolicyConfig,
+) -> ColdSnapshotPolicy {
+    ColdSnapshotPolicy {
+        enabled: config.enabled,
+        include_kitty_images: config.include_kitty_images,
+        ttl_hours: config.ttl_hours,
+        max_total_bytes: config.max_total_bytes,
+        checkpoint_interval_secs: config.checkpoint_interval_secs,
+    }
+    .normalized()
+}
+
+pub(crate) fn policy_to_wire(
+    policy: ColdSnapshotPolicy,
+) -> corvid_protocol::wire::SnapshotPolicyConfig {
+    corvid_protocol::wire::SnapshotPolicyConfig {
+        enabled: policy.enabled,
+        include_kitty_images: policy.include_kitty_images,
+        ttl_hours: policy.ttl_hours,
+        max_total_bytes: policy.max_total_bytes,
+        checkpoint_interval_secs: policy.checkpoint_interval_secs,
     }
 }
 
@@ -819,7 +978,25 @@ mod tests {
         assert!(manager.load_for_restore(pane_id).is_none());
         assert!(!state.join("snapshots").join(file_name(pane_id)).exists());
 
-        // Re-save and verify disabling immediately purges files.
+        // Re-save and verify policy_state / clear_pane / disabling purges files cleanly.
+        manager.save_exported(pane_id, &exported).unwrap();
+        let policy_state = manager.policy_state();
+        assert_eq!(policy_state.stored_panes, 1);
+        assert!(policy_state.stored_bytes > 0);
+        assert!(policy_state.oldest_saved_unix_secs.is_some());
+        assert_eq!(
+            manager.saved_timestamps().get(&pane_id).copied(),
+            policy_state.oldest_saved_unix_secs
+        );
+
+        let cleared_other = manager.clear_pane(Uuid::new_v4()).unwrap();
+        assert_eq!(cleared_other.removed_count, 0);
+        assert_eq!(cleared_other.freed_bytes, 0);
+        let cleared_pane = manager.clear_pane(pane_id).unwrap();
+        assert_eq!(cleared_pane.removed_count, 1);
+        assert_eq!(cleared_pane.freed_bytes, policy_state.stored_bytes);
+        assert_eq!(manager.policy_state().stored_panes, 0);
+
         manager.save_exported(pane_id, &exported).unwrap();
         assert!(state.join("snapshots").join(file_name(pane_id)).exists());
         manager
@@ -829,6 +1006,20 @@ mod tests {
             })
             .unwrap();
         assert!(!state.join("snapshots").join(file_name(pane_id)).exists());
+        assert_eq!(manager.policy_state().stored_panes, 0);
+
+        // ForceOn initializes enabled=true at load time but can be turned off at runtime.
+        let force_on =
+            ColdSnapshotManager::load(&state, "host-1".into(), ColdSnapshotBootOverride::ForceOn)
+                .unwrap();
+        assert!(force_on.is_enabled());
+        force_on
+            .set_policy(ColdSnapshotPolicy {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!force_on.is_enabled());
     }
 
     #[test]

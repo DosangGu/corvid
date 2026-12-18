@@ -13,7 +13,7 @@ use overlays::{naming, navigation, switcher, workspace_creation};
 
 pub use lifetime::Lifetime;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use crate::config::shortcuts;
 use crate::connection::ssh_hosts;
 use crate::terminal::session::{AttachTarget, Connection, Destination, Inventory, Session, Ui};
 use crate::terminal::view::{PendingPanePointer, TerminalView, preview};
-use crate::ui::widgets::{button, button_frame};
+use crate::ui::widgets::{button, button_frame, pill_badge};
 use crate::windows::{DesktopWindows, WindowLaunch};
 use corvid_async::{oneshot, watch};
 
@@ -91,6 +91,7 @@ pub struct WorkspaceView {
     synced_ui: Option<Ui>,
     pending_pane_pointer: Option<(ViewSelection, PendingPanePointer)>,
     pane_hover: layout::PaneHoverState,
+    clearing_snapshots: HashSet<uuid::Uuid>,
     tab_bar: tab_bar::TabBar,
     preferred_tabs: HashMap<String, String>,
     preferred_panes: HashMap<String, String>,
@@ -178,6 +179,7 @@ impl WorkspaceView {
             synced_ui: None,
             pending_pane_pointer: None,
             pane_hover: layout::PaneHoverState::default(),
+            clearing_snapshots: HashSet::new(),
             tab_bar: tab_bar::TabBar::default(),
             preferred_tabs: HashMap::new(),
             preferred_panes: HashMap::new(),
@@ -281,6 +283,50 @@ impl WorkspaceView {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn is_direct_mode(&self) -> bool {
+        self.destination
+            .as_ref()
+            .is_some_and(Destination::is_direct)
+            || self.session.as_ref().is_some_and(|s| s.ui().direct_mode)
+    }
+
+    pub(crate) fn current_daemon_endpoint(&self) -> Option<(ControlEndpoint, String)> {
+        if self.is_direct_mode() {
+            return None;
+        }
+        let ui = self.session.as_ref().map(Session::ui);
+        let endpoint = ui
+            .as_ref()
+            .and_then(|ui| ui.endpoint.clone())
+            .or_else(|| {
+                let host_id = ui
+                    .as_ref()
+                    .and_then(|ui| ui.host_id.as_deref())
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())?;
+                self.windows.endpoint_for_host(host_id)
+            })
+            .or_else(|| match self.destination.as_ref() {
+                None | Some(Destination::Local) => corvid_client::runtime_path(None)
+                    .ok()
+                    .map(ControlEndpoint::Local),
+                Some(Destination::Ssh(alias)) => SshAlias::new(alias.as_str().to_owned())
+                    .ok()
+                    .map(ControlEndpoint::Ssh),
+                #[cfg(windows)]
+                Some(Destination::Wsl(distro)) => Some(ControlEndpoint::Wsl(distro.clone())),
+                _ => None,
+            })?;
+        let label = match &endpoint {
+            ControlEndpoint::Local(_) => String::from("Local daemon"),
+            ControlEndpoint::Ssh(alias) => format!("SSH ({})", alias.as_str()),
+            #[cfg(windows)]
+            ControlEndpoint::Wsl(distro) => format!("WSL ({})", distro.as_str()),
+            #[cfg(not(windows))]
+            ControlEndpoint::Wsl(_) => String::from("WSL daemon"),
+        };
+        Some((endpoint, label))
     }
 
     pub(crate) fn toggle_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {

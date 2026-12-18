@@ -4,7 +4,10 @@ mod daemon;
 mod platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use cli::{hub as hub_cli, plugin as plugin_cli, update, workspace as workspace_cli};
+use cli::{
+    hub as hub_cli, plugin as plugin_cli, snapshots as snapshots_cli, update,
+    workspace as workspace_cli,
+};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use daemon::retirement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -105,6 +108,9 @@ enum Command {
     Hub(hub_cli::Options),
     /// List, install, enable, disable, or remove Corvid plugins.
     Plugin(plugin_cli::Options),
+    /// Inspect or configure opt-in cold scrollback snapshot persistence.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Snapshots(snapshots_cli::Options),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(flatten)]
     Platform(cli::PlatformCommand),
@@ -280,6 +286,8 @@ pub fn run() -> ExitCode {
         Some(Command::Update(options)) => update::run(options),
         Some(Command::Hub(options)) => hub_cli::run(options),
         Some(Command::Plugin(options)) => plugin_cli::run(options),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Some(Command::Snapshots(options)) => snapshots_cli::run(options, daemon_runtime),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Some(Command::Platform(command)) => cli::dispatch(command, daemon_runtime, started),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -925,6 +925,7 @@ mod tests {
                     nodes: vec![LayoutNodeState {
                         title: "Agent".into(),
                         resume_info: None,
+                        saved_snapshot_unix_secs: None,
                         body: Some(Node::PaneId(pane_id.to_string())),
                     }],
                 }],

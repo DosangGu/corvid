@@ -1,6 +1,7 @@
 pub(crate) mod directory_picker;
 pub(crate) mod hub;
 pub(crate) mod plugin;
+pub(crate) mod snapshots;
 pub(crate) mod update;
 pub(crate) mod workspace;
 
@@ -98,6 +99,12 @@ pub(crate) enum PlatformCommand {
         /// Disable automatic restoration of saved sessions on daemon startup.
         #[arg(long)]
         no_auto_restore: bool,
+        /// Persist opt-in cold terminal snapshots across reboots and cold daemon restarts.
+        #[arg(long, conflicts_with = "no_persist_snapshots")]
+        persist_snapshots: bool,
+        /// Disable persistent cold terminal snapshots regardless of saved policy.
+        #[arg(long)]
+        no_persist_snapshots: bool,
     },
     /// Start the background daemon if needed without attaching a terminal.
     EnsureDaemon {
@@ -222,10 +229,19 @@ pub(crate) fn dispatch(
             state_dir,
             autostarted,
             no_auto_restore,
+            persist_snapshots,
+            no_persist_snapshots,
         } => {
             let runtime = runtime_path(runtime_dir)?;
             let state = state_path(state_dir)?;
-            crate::daemon::bootstrap::foreground(&runtime, &state, autostarted, no_auto_restore)
+            crate::daemon::bootstrap::foreground(
+                &runtime,
+                &state,
+                autostarted,
+                no_auto_restore,
+                persist_snapshots,
+                no_persist_snapshots,
+            )
         }
         PlatformCommand::Control {
             stdio: false,

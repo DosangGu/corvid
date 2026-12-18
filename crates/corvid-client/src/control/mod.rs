@@ -2,10 +2,13 @@ use anyhow::{Context, Result, bail, ensure};
 use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AcknowledgeAttention, ConnectionStatus, Envelope, GetCapabilities, GetConnectionStatus,
-    GetHost, HelloResult, HostInfo,
+    AcknowledgeAttention, ClearSnapshots, ConnectionStatus, Envelope, GetCapabilities,
+    GetConnectionStatus, GetHost, GetSnapshotPolicy, HelloResult, HostInfo, SetSnapshotPolicy,
+    SnapshotPolicyConfig, SnapshotPolicyState, SnapshotsCleared,
 };
-use corvid_protocol::{CAPABILITY_QUERY, COMMAND_TIMEOUT, ProtocolFault, Session};
+use corvid_protocol::{
+    CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, ProtocolFault, Session,
+};
 use uuid::Uuid;
 
 use crate::transport::endpoint::{ControlConnection, ControlEndpoint};
@@ -48,6 +51,52 @@ impl ControlEndpoint {
         {
             Body::ConnectionStatus(status) => Ok(status),
             _ => bail!("unexpected response to GetConnectionStatus"),
+        }
+    }
+
+    pub async fn snapshot_policy(&self) -> Result<SnapshotPolicyState> {
+        match self
+            .request(
+                Body::GetSnapshotPolicy(GetSnapshotPolicy {}),
+                COLD_SNAPSHOT_CAPABILITY,
+            )
+            .await?
+        {
+            Body::SnapshotPolicyState(state) => Ok(state),
+            _ => bail!("unexpected response to GetSnapshotPolicy"),
+        }
+    }
+
+    pub async fn set_snapshot_policy(
+        &self,
+        policy: SnapshotPolicyConfig,
+    ) -> Result<SnapshotPolicyState> {
+        match self
+            .request(
+                Body::SetSnapshotPolicy(SetSnapshotPolicy {
+                    policy: Some(policy),
+                }),
+                COLD_SNAPSHOT_CAPABILITY,
+            )
+            .await?
+        {
+            Body::SnapshotPolicyState(state) => Ok(state),
+            _ => bail!("unexpected response to SetSnapshotPolicy"),
+        }
+    }
+
+    pub async fn clear_snapshots(&self, pane_id: Option<Uuid>) -> Result<SnapshotsCleared> {
+        match self
+            .request(
+                Body::ClearSnapshots(ClearSnapshots {
+                    pane_id: pane_id.map(|id| id.to_string()),
+                }),
+                COLD_SNAPSHOT_CAPABILITY,
+            )
+            .await?
+        {
+            Body::SnapshotsCleared(cleared) => Ok(cleared),
+            _ => bail!("unexpected response to ClearSnapshots"),
         }
     }
 

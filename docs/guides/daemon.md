@@ -427,6 +427,35 @@ does not retry failures; `--retry` explicitly retries them. An ordinary shell ca
 still be opened in a failed pane. A running terminal is never replaced by restore or
 retry.
 
+### Persist opt-in cold scrollback snapshots
+
+By default, terminal scrollback lives only in memory and clears across OS reboots
+or cold daemon exits. To opt in to disk-backed cold scrollback snapshots across
+reboots for a daemon (disabled when running as `root` or Direct Mode):
+
+```sh
+corvid snapshots status
+corvid snapshots enable --ttl-hours 168 --max-total-mb 64 --checkpoint-interval-secs 60
+corvid snapshots disable          # disables persistence and purges saved files
+corvid snapshots clear            # clears all saved snapshots without changing policy
+corvid snapshots clear --pane PANE_ID
+```
+
+Pass `--json` to any `corvid snapshots` subcommand for machine-readable output.
+Supported `enable` options:
+
+- `--ttl-hours N` (`1..=720`, default `168` = 7 days)
+- `--max-total-mb N` (`4..=512`, default `64` MiB across all saved panes)
+- `--checkpoint-interval-secs N` (`15..=3600`, default `60` s)
+- `--kitty-images` / `--no-kitty-images` (stripped by default)
+
+Daemon startup also honors `--persist-snapshots` (initializes `enabled = true` on
+boot while remaining mutable at runtime), `--no-persist-snapshots` (locks
+persistence off until restarted without the flag), and
+`CORVID_PERSIST_SNAPSHOTS=1|0|true|false|on|off|yes|no`. Desktop users can
+toggle the same policy in **Settings -> Terminal** or clear an individual
+unstarted pane's saved scrollback from the empty-pane overlay.
+
 ## Response Notifications over SSH
 
 Run `corvid` in an interactive SSH session, or start it with

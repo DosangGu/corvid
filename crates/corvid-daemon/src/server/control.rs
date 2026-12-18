@@ -18,9 +18,10 @@ use corvid_protocol::wire::{
     WorkspaceInfo, WorkspaceList,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, COMMAND_TIMEOUT, FrameRole, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PeerRole, ProtocolFault, REMOTE_SERVICE_BUS_CAPABILITY, Session,
-    WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
+    CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, FrameRole,
+    MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault,
+    REMOTE_SERVICE_BUS_CAPABILITY, Session, WORKSPACE_MEDIATION_CAPABILITY,
+    accept_hello_with_compatibility,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +34,7 @@ const CAPABILITIES: &[&str] = &[
     "list_clients.v1",
     SNAPSHOT_CAPABILITY,
     WATCH_CAPABILITY,
+    COLD_SNAPSHOT_CAPABILITY,
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     REMOTE_SERVICE_BUS_CAPABILITY,
@@ -129,6 +131,36 @@ impl Control<'_> {
             }
             Ok(Body::ListWorkspaces(_)) => Body::WorkspaceList(inventory(self.metadata)),
             Ok(Body::ListClients(_)) => Body::ClientList(self.workspaces.clients().await),
+            Ok(Body::GetSnapshotPolicy(_)) => match self.workspaces.get_snapshot_policy().await {
+                Ok(state) => Body::SnapshotPolicyState(state),
+                Err(fault) => Body::Error(fault.into_wire()),
+            },
+            Ok(Body::SetSnapshotPolicy(req)) => match &req.policy {
+                Some(policy) => match self.workspaces.set_snapshot_policy(*policy).await {
+                    Ok(state) => Body::SnapshotPolicyState(state),
+                    Err(fault) => Body::Error(fault.into_wire()),
+                },
+                None => Body::Error(
+                    ProtocolFault::new("InvalidMessage", "missing snapshot policy configuration")
+                        .into_wire(),
+                ),
+            },
+            Ok(Body::ClearSnapshots(req)) => {
+                match req
+                    .pane_id
+                    .as_deref()
+                    .map(uuid::Uuid::parse_str)
+                    .transpose()
+                {
+                    Ok(pane_id) => match self.workspaces.clear_snapshots(pane_id).await {
+                        Ok(cleared) => Body::SnapshotsCleared(cleared),
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    },
+                    Err(_) => Body::Error(
+                        ProtocolFault::new("InvalidMessage", "invalid pane_id").into_wire(),
+                    ),
+                }
+            }
             Ok(body @ Body::AcknowledgeAttention(_)) => {
                 match self.controller(&request, body).await {
                     Ok(body) => body,
@@ -588,5 +620,104 @@ mod tests {
         );
         assert!(negotiated_capabilities(&with_cap).mediation);
         assert!(negotiated_capabilities(&with_cap).remote_service_bus);
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn cold_snapshot_control_rpcs_get_set_and_clear() {
+        use corvid_protocol::wire::SnapshotPolicyConfig;
+        use std::sync::Arc;
+
+        assert!(CAPABILITIES.contains(&COLD_SNAPSHOT_CAPABILITY));
+
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let runtime_dir = root.path().join("runtime");
+        let state_dir = root.path().join("state");
+        let state = corvid_protocol::unix::RuntimeDir::create_all(&state_dir).unwrap();
+        let identity = Identity::load(&state).unwrap();
+        let lock = state.lock_storage().unwrap();
+        let (view, metadata, store_task) = crate::sync::metadata::start(state, lock).unwrap();
+        let manager = Arc::new(
+            crate::sync::cold_snapshots::ColdSnapshotManager::load(
+                &state_dir,
+                identity.host_id.clone(),
+                crate::ColdSnapshotBootOverride::Inherit,
+            )
+            .unwrap(),
+        );
+        let workspaces = Arc::new(Workspaces::new_with_cold_snapshots(
+            metadata,
+            Some(Arc::clone(&manager)),
+        ));
+
+        let (ready_tx, ready_rx) = corvid_async::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        let ctl_runtime = runtime_dir.clone();
+        let ctl_host_id = identity.host_id;
+        let ctl_epoch = identity.epoch;
+        let view_clone = view.clone();
+        let ws_clone = Arc::clone(&workspaces);
+        let server = compio::runtime::spawn(async move {
+            let runtime_sock_dir = corvid_protocol::unix::RuntimeDir::create(&ctl_runtime).unwrap();
+            let instance = runtime_sock_dir.lock_instance().unwrap();
+            let listener = crate::runtime::platform::bind(
+                &instance,
+                corvid_protocol::unix::SocketRole::Control,
+            )
+            .await
+            .unwrap();
+            let _ = ready_tx.send(());
+            loop {
+                let accept = std::pin::pin!(listener.accept());
+                let stop = std::pin::pin!(stop_rx.recv());
+                match corvid_async::select! {
+                    res = accept => res,
+                    _ = stop => break,
+                } {
+                    Ok(Some(stream)) => {
+                        let id = Identity {
+                            host_id: ctl_host_id.clone(),
+                            epoch: ctl_epoch.clone(),
+                        };
+                        let view = view_clone.clone();
+                        let ws = Arc::clone(&ws_clone);
+                        compio::runtime::spawn(async move {
+                            let _ = serve(stream, &id, &view, &ws).await;
+                        })
+                        .detach();
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+        ready_rx.await.unwrap();
+
+        let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir);
+        let initial = endpoint.snapshot_policy().await.unwrap();
+        assert!(!initial.policy.as_ref().unwrap().enabled);
+        assert_eq!(initial.stored_panes, 0);
+
+        let updated = endpoint
+            .set_snapshot_policy(SnapshotPolicyConfig {
+                enabled: true,
+                include_kitty_images: false,
+                ttl_hours: 48,
+                max_total_bytes: 8 * 1024 * 1024,
+                checkpoint_interval_secs: 30,
+            })
+            .await
+            .unwrap();
+        assert!(updated.policy.as_ref().unwrap().enabled);
+        assert_eq!(updated.policy.as_ref().unwrap().ttl_hours, 48);
+
+        let cleared = endpoint.clear_snapshots(None).await.unwrap();
+        assert_eq!(cleared.removed_count, 0);
+
+        let _ = stop_tx.send(()).await;
+        let _ = server.await;
+        workspaces.shutdown().await.unwrap();
+        drop(workspaces);
+        drop(view);
+        let _ = store_task.finish().await;
     }
 }
