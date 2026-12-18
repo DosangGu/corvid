@@ -160,13 +160,49 @@ pub const DEFAULT_ANSI_PALETTE_16: [u32; 16] = [
     0xffa0a5, 0x23d18b, 0xf5f543, 0x9ccbff, 0xd670d6, 0x29b8db, 0xffffff,
 ];
 
+/// Returns the full 256-color palette derived from optional 16-entry ANSI base colors.
+pub fn default_palette_256(ansi_16: Option<&[u32]>) -> [u32; 256] {
+    let mut palette = [0u32; 256];
+    let base_16 = ansi_16
+        .filter(|colors| colors.len() == 16)
+        .unwrap_or(&DEFAULT_ANSI_PALETTE_16);
+    palette[..16].copy_from_slice(base_16);
+    let levels = [0u32, 95, 135, 175, 215, 255];
+    for (offset, slot) in palette[16..232].iter_mut().enumerate() {
+        let r = levels[offset / 36];
+        let g = levels[(offset / 6) % 6];
+        let b = levels[offset % 6];
+        *slot = (r << 16) | (g << 8) | b;
+    }
+    for (offset, slot) in palette[232..256].iter_mut().enumerate() {
+        let gray = 8 + (offset as u32) * 10;
+        *slot = (gray << 16) | (gray << 8) | gray;
+    }
+    palette
+}
+
 pub fn valid_terminal_colors(colors: &wire::TerminalColors) -> bool {
-    colors.foreground_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
+    let valid_base = colors.foreground_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && colors.background_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && colors.cursor_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && (colors.ansi_palette.is_empty()
             || (colors.ansi_palette.len() == 16
-                && colors.ansi_palette.iter().all(|&rgb| rgb <= 0x00ff_ffff)))
+                && colors.ansi_palette.iter().all(|&rgb| rgb <= 0x00ff_ffff)));
+    if !valid_base || colors.extended_palette.len() > 240 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    for entry in &colors.extended_palette {
+        if !(16..=255).contains(&entry.index) || entry.rgb > 0x00ff_ffff {
+            return false;
+        }
+        let slot = &mut seen[entry.index as usize];
+        if *slot {
+            return false;
+        }
+        *slot = true;
+    }
+    true
 }
 
 pub fn terminal_colors_is_dark_rgb(rgb: u32) -> bool {
@@ -267,6 +303,10 @@ mod tests {
             ansi_palette: DEFAULT_ANSI_PALETTE_16.to_vec(),
             dark_mode: Some(true),
             cursor_rgb: Some(0xff8800),
+            extended_palette: vec![wire::PaletteOverride {
+                index: 196,
+                rgb: 0x112233,
+            }],
         };
         assert!(valid_terminal_colors(&valid));
         assert!(!valid_terminal_colors(&wire::TerminalColors {
@@ -293,6 +333,58 @@ mod tests {
             ..Default::default()
         };
         assert!(!valid_terminal_colors(&bad_palette_len));
+
+        assert!(!valid_terminal_colors(&wire::TerminalColors {
+            extended_palette: vec![wire::PaletteOverride {
+                index: 15,
+                rgb: 0x112233,
+            }],
+            ..Default::default()
+        }));
+        assert!(!valid_terminal_colors(&wire::TerminalColors {
+            extended_palette: vec![wire::PaletteOverride {
+                index: 256,
+                rgb: 0x112233,
+            }],
+            ..Default::default()
+        }));
+        assert!(!valid_terminal_colors(&wire::TerminalColors {
+            extended_palette: vec![wire::PaletteOverride {
+                index: 196,
+                rgb: 0x0100_0000,
+            }],
+            ..Default::default()
+        }));
+        assert!(!valid_terminal_colors(&wire::TerminalColors {
+            extended_palette: vec![
+                wire::PaletteOverride {
+                    index: 196,
+                    rgb: 0x112233,
+                },
+                wire::PaletteOverride {
+                    index: 196,
+                    rgb: 0x445566,
+                },
+            ],
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn builds_default_256_palette_with_optional_ansi_16() {
+        let defaults = default_palette_256(None);
+        assert_eq!(defaults[..16], DEFAULT_ANSI_PALETTE_16);
+        assert_eq!(defaults[16], 0x000000);
+        assert_eq!(defaults[196], 0xff0000);
+        assert_eq!(defaults[231], 0xffffff);
+        assert_eq!(defaults[232], 0x080808);
+        assert_eq!(defaults[255], 0xeeeeee);
+
+        let custom_16 = [0x123456; 16];
+        let customized = default_palette_256(Some(&custom_16));
+        assert_eq!(customized[..16], custom_16);
+        assert_eq!(customized[196], 0xff0000);
+        assert_eq!(customized[232], 0x080808);
     }
 
     #[test]

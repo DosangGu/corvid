@@ -4,7 +4,7 @@ use corvid_protocol::ansi_screen::{
     Cell, Color, CursorShape, Screen, UnderlineStyle as CellUnderlineStyle,
 };
 use corvid_protocol::{
-    DEFAULT_ANSI_PALETTE_16, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
+    DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB, default_palette_256,
 };
 use gpui::{
     App, Bounds, FontStyle, FontWeight, PathBuilder, Pixels, Point, SharedString, TextRun,
@@ -25,7 +25,7 @@ pub struct PaintColors {
     pub foreground: u32,
     pub dim_foreground: u32,
     pub cursor: Option<u32>,
-    pub palette: [u32; 16],
+    pub palette: [u32; 256],
 }
 
 impl Default for PaintColors {
@@ -35,7 +35,7 @@ impl Default for PaintColors {
             foreground: FOREGROUND,
             dim_foreground: DIM_FOREGROUND,
             cursor: None,
-            palette: DEFAULT_ANSI_PALETTE_16,
+            palette: default_palette_256(None),
         }
     }
 }
@@ -53,12 +53,16 @@ impl PaintColors {
             .and_then(|c| c.foreground_rgb)
             .unwrap_or(base_fg);
         let cursor = override_colors.and_then(|c| c.cursor_rgb);
-        let mut palette = DEFAULT_ANSI_PALETTE_16;
-        if let Some(override_palette) = override_colors
+        let ansi_16 = override_colors
             .map(|c| c.ansi_palette.as_slice())
-            .filter(|p| p.len() == 16)
-        {
-            palette.copy_from_slice(override_palette);
+            .filter(|p| p.len() == 16);
+        let mut palette = default_palette_256(ansi_16);
+        if let Some(colors) = override_colors {
+            for entry in &colors.extended_palette {
+                if (16..=255).contains(&entry.index) && entry.rgb <= 0x00ff_ffff {
+                    palette[entry.index as usize] = entry.rgb;
+                }
+            }
         }
         Self {
             background,
@@ -217,7 +221,7 @@ impl Default for Style {
 }
 
 impl Style {
-    fn from_cell(cell: &Cell, colors: PaintColors) -> Self {
+    fn from_cell(cell: &Cell, colors: &PaintColors) -> Self {
         let mut fg = color(cell.style.fg, colors.foreground, &colors.palette);
         let mut bg = color(cell.style.bg, colors.background, &colors.palette);
         if cell.style.inverse {
@@ -284,7 +288,7 @@ impl Frame {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let mut style = Style::from_cell(cell, colors);
+                let mut style = Style::from_cell(cell, &colors);
                 if selection.is_some_and(|selection| selection.contains(&(row, col))) {
                     style.bg = 0x2e3642;
                     if style.fg == style.bg {
@@ -811,21 +815,11 @@ fn text_run(len: usize, style: Style, family: &SharedString) -> TextRun {
     }
 }
 
-fn color(color: Color, default: u32, palette: &[u32; 16]) -> u32 {
-    let rgb = |r: u8, g: u8, b: u8| u32::from_be_bytes([0, r, g, b]);
+fn color(color: Color, default: u32, palette: &[u32; 256]) -> u32 {
     match color {
         Color::Default => default,
-        Color::Rgb(r, g, b) => rgb(r, g, b),
-        Color::Indexed(index @ 0..=15) => palette[usize::from(index)],
-        Color::Indexed(index @ 16..=231) => {
-            let level = [0, 95, 135, 175, 215, 255];
-            let index = usize::from(index - 16);
-            rgb(level[index / 36], level[index / 6 % 6], level[index % 6])
-        }
-        Color::Indexed(index) => {
-            let gray = 8 + (index - 232) * 10;
-            rgb(gray, gray, gray)
-        }
+        Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Indexed(index) => palette[usize::from(index)],
     }
 }
 
@@ -1001,5 +995,37 @@ mod tests {
         );
         assert!(frame.cursor.is_none());
         assert_eq!(frame.ime_cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn applies_extended_256_palette_overrides_without_clobbering_defaults() {
+        let grid = Grid::new(1, 4);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process(b"\x1b[38;5;196;48;5;232mA\x1b[38;5;197;48;5;233mB");
+
+        let effective = corvid_protocol::wire::TerminalColors {
+            extended_palette: vec![
+                corvid_protocol::wire::PaletteOverride {
+                    index: 196,
+                    rgb: 0x123456,
+                },
+                corvid_protocol::wire::PaletteOverride {
+                    index: 232,
+                    rgb: 0xabcdef,
+                },
+            ],
+            ..Default::default()
+        };
+        let colors = PaintColors::from_effective(BACKGROUND, FOREGROUND, Some(&effective));
+        let frame = Frame::with_colors(parser.screen(), grid, None, colors);
+        let spans: Vec<_> = frame
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.fg, span.style.bg))
+            .collect();
+        assert_eq!(
+            spans,
+            [("A", 0x123456, 0xabcdef), ("B", 0xff005f, 0x121212)]
+        );
     }
 }

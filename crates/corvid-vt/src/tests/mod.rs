@@ -699,6 +699,7 @@ fn answers_osc_10_11_and_4_color_queries_and_updates_with_client_colors() {
             ansi_palette: palette,
             dark_mode: None,
             cursor_rgb: None,
+            extended_palette: Vec::new(),
         })
         .unwrap();
 
@@ -883,6 +884,7 @@ fn tracks_dynamic_osc_10_11_4_writes_and_resets() {
             ansi_palette: vec![0x010203; 16],
             dark_mode: None,
             cursor_rgb: None,
+            extended_palette: Vec::new(),
         })
         .unwrap();
     assert_eq!(terminal.effective_colors(), None);
@@ -891,11 +893,21 @@ fn tracks_dynamic_osc_10_11_4_writes_and_resets() {
         .process(b"\x1b]10;rgb:aa00/bb00/cc00\x07\x1b]11;#112233\x1b\\\x1b]4;1;#ff0000\x07\x1b]12;#ff8800\x07")
         .unwrap();
     let effective = terminal.effective_colors().unwrap();
-    assert_eq!(effective.foreground_rgb, Some(0xaabbcc));
+    assert_eq!(effective.foreground_rgb, Some(0xa9bacb));
     assert_eq!(effective.background_rgb, Some(0x112233));
     assert_eq!(effective.cursor_rgb, Some(0xff8800));
     assert_eq!(effective.ansi_palette[1], 0xff0000);
     assert_eq!(effective.ansi_palette[0], 0x010203);
+    assert_eq!(
+        terminal.process(b"\x1b]10;?\x07").unwrap(),
+        b"\x1b]10;rgb:a9a9/baba/cbcb\x07"
+    );
+
+    terminal.process(b"\x1b]10;rgb:aaaa/bbbb/cccc\x07").unwrap();
+    assert_eq!(
+        terminal.effective_colors().unwrap().foreground_rgb,
+        Some(0xaabbcc)
+    );
 
     let cursor_reply = String::from_utf8(terminal.process(b"\x1b]12;?\x07").unwrap()).unwrap();
     assert!(
@@ -1970,6 +1982,7 @@ fn handoff_clears_synthetic_program_summary_and_preserves_theme_switch() {
         ansi_palette: (0..16).map(|i| i * 0x010101).collect(),
         dark_mode: Some(true),
         cursor_rgb: Some(0xabcdef),
+        extended_palette: Vec::new(),
     };
     source.set_colors(&base).unwrap();
     source
@@ -1997,6 +2010,7 @@ fn handoff_clears_synthetic_program_summary_and_preserves_theme_switch() {
         ansi_palette: (0..16).map(|i| 0x101010 + i).collect(),
         dark_mode: Some(false),
         cursor_rgb: Some(0x123456),
+        extended_palette: Vec::new(),
     };
     restored.set_colors(&next_base).unwrap();
     let eff = restored.effective_colors().unwrap();
@@ -2136,4 +2150,331 @@ fn osc7577_terminal_screen_handles_chunking_limits_resets_and_handoff() {
             }
         )]
     );
+}
+
+#[test]
+fn answers_osc_21_multi_color_queries_sets_and_resets() {
+    let mut screen = terminal(80, 24);
+
+    let initial_reply = String::from_utf8(
+        screen
+            .process(b"\x1b]21;foreground=?;background=?;cursor=?;0=?;196=?\x07")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        initial_reply,
+        "\x1b]21;foreground=rgb:d4/d4/d8;background=rgb:1c/1c/20;cursor=;0=rgb:00/00/00;196=rgb:ff/00/00\x07"
+    );
+
+    // Mixed set, query, and reset in one ST-terminated sequence preserves order and ST terminator.
+    let mixed_reply = String::from_utf8(
+        screen
+            .process(
+                b"\x1b]21;foreground=aliceblue;background=rgbi:0.0/1.0/0.0;cursor=#112233;196=#445566;foreground=?;background=?;cursor=?;196=?;background=;background=?\x1b\\",
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_reply,
+        "\x1b]21;foreground=rgb:f0/f8/ff;background=rgb:00/ff/00;cursor=rgb:11/22/33;196=rgb:44/55/66;background=rgb:1c/1c/20\x1b\\"
+    );
+
+    let effective = screen.effective_colors().unwrap();
+    assert_eq!(effective.foreground_rgb, Some(0xf0f8ff));
+    assert_eq!(effective.background_rgb, None);
+    assert_eq!(effective.cursor_rgb, Some(0x112233));
+    assert!(effective.ansi_palette.is_empty());
+    assert_eq!(
+        effective.extended_palette,
+        vec![corvid_protocol::wire::PaletteOverride {
+            index: 196,
+            rgb: 0x445566,
+        }]
+    );
+
+    // Malformed values and unknown keys are ignored safely without dropping valid overrides.
+    assert!(
+        screen
+            .process(
+                "\x1b]21;foreground=#한;256=#112233;selection_foreground=#abcdef\x07".as_bytes()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(screen.effective_colors(), Some(effective));
+
+    // Resetting all overridden colors clears effective_colors().
+    screen
+        .process(b"\x1b]21;196=;cursor=;foreground=\x07")
+        .unwrap();
+    assert_eq!(screen.effective_colors(), None);
+}
+
+#[test]
+fn pushes_pops_and_reports_color_stack_via_csi_and_kitty_osc() {
+    let mut screen = terminal(80, 24);
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+    assert!(screen.process(b"\x1b[#Q\x1b]30101\x07").unwrap().is_empty());
+    assert_eq!(screen.effective_colors(), None);
+
+    // Push base state (slot 0), then override layer 1, push via Kitty OSC 30001, then override layer 2.
+    screen.process(b"\x1b[#P").unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[1#Q");
+
+    screen
+        .process(b"\x1b]21;foreground=#112233;background=#223344;cursor=#334455;1=#aa0000;196=#00aa00\x07")
+        .unwrap();
+    screen.process(b"\x1b]30001\x07").unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[2#Q");
+
+    screen
+        .process(b"\x1b]10;#fedcba\x07\x1b]11;#654321\x07\x1b]12;#abcdef\x07\x1b]4;1;#0000ff\x07\x1b]21;196=#998877\x1b\\")
+        .unwrap();
+    assert_eq!(
+        screen.snapshot().unwrap().screen().cursor.color,
+        Some((0xab, 0xcd, 0xef))
+    );
+
+    // Pop layer 2 via Kitty OSC 30101 (ST) -> restores layer 1 in queries, render state, and effective_colors().
+    screen.process(b"\x1b]30101\x1b\\").unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[1#Q");
+    assert_eq!(
+        screen.process(b"\x1b]21;foreground=?;background=?;cursor=?;1=?;196=?\x07").unwrap(),
+        b"\x1b]21;foreground=rgb:11/22/33;background=rgb:22/33/44;cursor=rgb:33/44/55;1=rgb:aa/00/00;196=rgb:00/aa/00\x07"
+    );
+    assert_eq!(
+        screen.process(b"\x1b]12;?\x07").unwrap(),
+        b"\x1b]12;rgb:3333/4444/5555\x07"
+    );
+    assert_eq!(
+        screen.snapshot().unwrap().screen().cursor.color,
+        Some((0x33, 0x44, 0x55))
+    );
+    let layer1 = screen.effective_colors().unwrap();
+    assert_eq!(layer1.foreground_rgb, Some(0x112233));
+    assert_eq!(layer1.background_rgb, Some(0x223344));
+    assert_eq!(layer1.cursor_rgb, Some(0x334455));
+    assert_eq!(layer1.ansi_palette[1], 0xaa0000);
+    assert_eq!(
+        layer1.extended_palette,
+        vec![corvid_protocol::wire::PaletteOverride {
+            index: 196,
+            rgb: 0x00aa00,
+        }]
+    );
+
+    // Pop layer 1 via CSI # Q -> restores defaults cleanly.
+    screen.process(b"\x1b[#Q").unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+    assert_eq!(screen.effective_colors(), None);
+    assert_eq!(screen.snapshot().unwrap().screen().cursor.color, None);
+    assert_eq!(
+        screen.process(b"\x1b]21;cursor=?\x07").unwrap(),
+        b"\x1b]21;cursor=\x07"
+    );
+
+    // Verify 10-slot FIFO overflow: push 11 distinct foregrounds (0x01..=0x0b), so 0x01 is evicted.
+    for i in 1u8..=11 {
+        let seq = format!("\x1b]21;foreground=#{i:02x}0000\x07\x1b[#P");
+        screen.process(seq.as_bytes()).unwrap();
+    }
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[10#Q");
+    for expected in (2u8..=11).rev() {
+        screen.process(b"\x1b[#Q").unwrap();
+        let reply =
+            String::from_utf8(screen.process(b"\x1b]21;foreground=?\x07").unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            format!("\x1b]21;foreground=rgb:{expected:02x}/00/00\x07")
+        );
+    }
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+
+    // 1-based explicit slot save/restore (CSI 3 # P / CSI 3 # Q) does not mutate depth or consume slot.
+    screen
+        .process(b"\x1b]21;foreground=#778899\x07\x1b[3#P")
+        .unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+    screen
+        .process(b"\x1b]21;foreground=#000000\x07\x1b[3#Q")
+        .unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+    assert_eq!(
+        screen.process(b"\x1b]21;foreground=?\x07").unwrap(),
+        b"\x1b]21;foreground=rgb:77/88/99\x07"
+    );
+    screen
+        .process(b"\x1b]21;foreground=#000000\x07\x1b[3#Q")
+        .unwrap();
+    assert_eq!(
+        screen.process(b"\x1b]21;foreground=?\x07").unwrap(),
+        b"\x1b]21;foreground=rgb:77/88/99\x07"
+    );
+    assert!(screen.process(b"\x1b[11#P\x1b[11#Q").unwrap().is_empty());
+
+    // Push and pop > 48 overridden palette indices (160 indices) to verify batched OSC 21 restore stays within libghostty-vt's buffer limit.
+    let mut wide_palette_seq = String::new();
+    for idx in 16u8..176u8 {
+        wide_palette_seq.push_str(&format!("\x1b]21;{idx}=#{idx:02x}1122\x07"));
+    }
+    screen.process(wide_palette_seq.as_bytes()).unwrap();
+    screen.process(b"\x1b[#P\x1b]104\x07\x1b[#Q").unwrap();
+    let restored_wide = screen.effective_colors().unwrap();
+    assert_eq!(restored_wide.extended_palette.len(), 160);
+    assert_eq!(
+        restored_wide.extended_palette.first().copied(),
+        Some(corvid_protocol::wire::PaletteOverride {
+            index: 16,
+            rgb: 0x101122,
+        })
+    );
+    assert_eq!(
+        restored_wide.extended_palette.last().copied(),
+        Some(corvid_protocol::wire::PaletteOverride {
+            index: 175,
+            rgb: 0xaf1122,
+        })
+    );
+    assert_eq!(
+        screen.process(b"\x1b]21;175=?\x07").unwrap(),
+        b"\x1b]21;175=rgb:af/11/22\x07"
+    );
+}
+
+#[test]
+fn color_stack_pop_preserves_theme_switch_and_resets_on_ris_but_not_decstr() {
+    let mut screen = terminal(80, 24);
+    let dark = corvid_protocol::wire::TerminalColors {
+        foreground_rgb: Some(0xeeeeee),
+        background_rgb: Some(0x111111),
+        ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+        dark_mode: Some(true),
+        cursor_rgb: None,
+        extended_palette: Vec::new(),
+    };
+    screen.set_colors(&dark).unwrap();
+
+    // App pushes defaults, overrides fg/bg, then user switches to a light theme before pop.
+    screen
+        .process(b"\x1b[#P\x1b]21;foreground=#ff0000;background=#00ff00\x07")
+        .unwrap();
+    let light = corvid_protocol::wire::TerminalColors {
+        foreground_rgb: Some(0x222222),
+        background_rgb: Some(0xfafafa),
+        ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+        dark_mode: Some(false),
+        cursor_rgb: None,
+        extended_palette: Vec::new(),
+    };
+    screen.set_colors(&light).unwrap();
+
+    screen.process(b"\x1b[#Q").unwrap();
+    assert_eq!(screen.effective_colors(), None);
+    assert_eq!(
+        screen
+            .process(b"\x1b]21;foreground=?;background=?\x07")
+            .unwrap(),
+        b"\x1b]21;foreground=rgb:22/22/22;background=rgb:fa/fa/fa\x07"
+    );
+
+    // DECSTR (CSI ! p) resets palette overrides while keeping dynamic colors and color stack.
+    screen
+        .process(
+            b"\x1b[#P\x1b]21;foreground=#abcdef;cursor=#123456;1=#ff0000;196=#00ff00\x07\x1b[!p",
+        )
+        .unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[1#Q");
+    assert_eq!(
+        screen
+            .process(b"\x1b]21;foreground=?;cursor=?;1=?;196=?\x07")
+            .unwrap(),
+        b"\x1b]21;foreground=rgb:ab/cd/ef;cursor=rgb:12/34/56;1=rgb:eb/77/7d;196=rgb:ff/00/00\x07"
+    );
+
+    // RIS (ESC c) clears both the color stack and all dynamic/palette overrides.
+    screen.process(b"\x1bc").unwrap();
+    assert_eq!(screen.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+    assert_eq!(screen.effective_colors(), None);
+    assert_eq!(
+        screen
+            .process(b"\x1b]10;?\x07\x1b]21;cursor=?\x07")
+            .unwrap(),
+        b"\x1b]10;rgb:2222/2222/2222\x07\x1b]21;cursor=\x07"
+    );
+}
+
+#[test]
+fn preserves_osc_21_and_color_stack_fifo_ordering_across_byte_chunks() {
+    let mut screen = terminal(80, 24);
+    let burst =
+        b"\x1b]21;foreground=#102030;foreground=?\x1b\\\x1b]30001\x07\x1b[#R\x1b]30101\x1b\\\x1b[#R\x1b[c";
+    let mut replies = Vec::new();
+    for byte in burst.chunks(1) {
+        replies.extend_from_slice(&screen.process(byte).unwrap());
+    }
+    assert_eq!(
+        String::from_utf8(replies).unwrap(),
+        "\x1b]21;foreground=rgb:10/20/30\x1b\\\x1b[1#Q\x1b[0#Q\x1b[?6c"
+    );
+}
+
+#[test]
+fn handoff_preserves_osc_21_extended_palette_and_color_stack() {
+    let mut source = terminal(80, 24);
+    let base = corvid_protocol::wire::TerminalColors {
+        foreground_rgb: Some(0xd4d4d8),
+        background_rgb: Some(0x1c1c20),
+        ansi_palette: corvid_protocol::DEFAULT_ANSI_PALETTE_16.to_vec(),
+        dark_mode: Some(true),
+        cursor_rgb: Some(0xaaaaaa),
+        extended_palette: Vec::new(),
+    };
+    source.set_colors(&base).unwrap();
+    source
+        .process(
+            b"\x1b[#P\x1b]21;foreground=#123456;cursor=#654321;1=#aa0000;196=#00bbcc\x07\x1b[#P\x1b]21;foreground=#ffffff;232=#112233\x07",
+        )
+        .unwrap();
+
+    let mut snap = Vec::new();
+    let handoff = source.export_handoff(&mut snap).unwrap();
+    let mut restored = TerminalScreen::from_handoff(snap.as_slice(), handoff).unwrap();
+
+    let after_handoff = restored.effective_colors().unwrap();
+    assert_eq!(after_handoff.foreground_rgb, Some(0xffffff));
+    assert_eq!(after_handoff.cursor_rgb, Some(0x654321));
+    assert_eq!(after_handoff.ansi_palette[1], 0xaa0000);
+    assert_eq!(
+        after_handoff.extended_palette,
+        vec![
+            corvid_protocol::wire::PaletteOverride {
+                index: 196,
+                rgb: 0x00bbcc,
+            },
+            corvid_protocol::wire::PaletteOverride {
+                index: 232,
+                rgb: 0x112233,
+            },
+        ]
+    );
+    assert_eq!(restored.process(b"\x1b[#R").unwrap(), b"\x1b[2#Q");
+
+    restored.process(b"\x1b[#Q").unwrap();
+    let popped_once = restored.effective_colors().unwrap();
+    assert_eq!(popped_once.foreground_rgb, Some(0x123456));
+    assert_eq!(popped_once.cursor_rgb, Some(0x654321));
+    assert_eq!(popped_once.ansi_palette[1], 0xaa0000);
+    assert_eq!(
+        popped_once.extended_palette,
+        vec![corvid_protocol::wire::PaletteOverride {
+            index: 196,
+            rgb: 0x00bbcc,
+        }]
+    );
+
+    restored.process(b"\x1b[#Q").unwrap();
+    assert_eq!(restored.effective_colors(), None);
+    assert_eq!(restored.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
 }
