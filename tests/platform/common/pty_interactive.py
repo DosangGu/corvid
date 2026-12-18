@@ -719,6 +719,9 @@ def verify_workspace_ui(command, directory):
 
     pane_hint = rb"\x1b\[30;1H\x1b\[0;7m\x1b\[2KPane "
     cursor_visible = rb"\x1b\[\?25h"
+    cursor_left = rb"\x1b\[(?:[2-9]|[12]\d|30);(?:[1-9]|[1-4]\d)H\x1b\[\?25h"
+    cursor_right = rb"\x1b\[(?:[2-9]|[12]\d|30);(?:5[1-9]|[6-9]\d|100)H\x1b\[\?25h"
+    cursor_top_right = rb"\x1b\[(?:[2-9]|1[0-4]);(?:5[1-9]|[6-9]\d|100)H\x1b\[\?25h"
     launch = [*command, "attach", "--new-workspace", "Workspace UI"]
     with OuterTerminal(launch, cols=100, rows=30) as terminal:
         terminal.expect(rb"Ctrl\+\] commands")
@@ -731,30 +734,31 @@ def verify_workspace_ui(command, directory):
         show_marker(terminal, "left", "PANE", setup="export CORVID_TEST_PANE=left; ")
 
         terminal.send(b"\x1dpr")
-        terminal.expect(b"Pane 2")
+        terminal.expect(rb"\x1b\[2;50H\x1b\[0;2m" + "│".encode())
+        terminal.expect(cursor_right)
         show_marker(terminal, "top", "PANE", setup="export CORVID_TEST_PANE=top; ")
         terminal.send(b"\x1dpd")
-        terminal.expect(b"Pane 3")
+        terminal.expect(rb"\x1b\[15;50H" + "├─".encode())
         show_marker(terminal, "bottom", "PANE", setup="export CORVID_TEST_PANE=bottom; ")
 
         # Mouse coordinates are relative to the outer screen. This is inside the left pane.
         terminal.output.clear()
         terminal.send(b"\x1b[<0;4;5M")
-        terminal.expect(rb"\x1b\[2;1H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_left)
         send_line(terminal, 'printf "FOCUSED-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"FOCUSED-left")
 
         terminal.output.clear()
         terminal.send(b"\x1d\x1b[C")
-        terminal.expect(rb"\x1b\[2;51H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_top_right)
         send_line(terminal, shlex.join((sys.executable, __file__, "--mouse-child", str(mouse_marker))))
         terminal.expect(b"EDITOR-READY")
         terminal.output.clear()
         terminal.send(b"\x1b[<0;5;6M")
-        terminal.expect(rb"\x1b\[2;1H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_left)
         terminal.send(b"\x1b[<0;55;6M")
         terminal.expect(b"APP-MOUSE-RECEIVED")
-        assert mouse_marker.read_bytes() == b"\x1b[<0;5;4M\x1b[<0;5;4m"
+        assert mouse_marker.read_bytes() == b"\x1b[<0;5;5M\x1b[<0;5;5m"
         show_marker(terminal, "top", "PREVIEW")
         terminal.send(b"\x1dd")
         terminal.wait(0)
@@ -804,13 +808,13 @@ def verify_workspace_ui(command, directory):
             terminal.expect(f"WRITABLE-{index}".encode())
         terminal.output.clear()
         terminal.send(b"\x1d?Previous tab\r")
-        terminal.expect(rb"\x1b\[2;51H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_top_right)
         current_tab = terminal.expect(rb"\x1b\[1;(\d+)H\x1b\[0;1;36m\[1 ").group(1)
         terminal.send(b"\x1d?Next tab\r")
         terminal.expect(rb"\[2 ")
         terminal.output.clear()
         terminal.send(b"\x1b[<0;" + current_tab + b";1M")
-        terminal.expect(rb"\x1b\[2;51H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_top_right)
         terminal.output.clear()
         terminal.send(b"\x1dtl")
         terminal.expect(rb"\x1b\[1;\d+H\x1b\[0;1;7m2 hello")
@@ -848,12 +852,14 @@ def verify_workspace_ui(command, directory):
 
         terminal.output.clear()
         terminal.send(b"\x1dp")
+        terminal.expect(rb"\x1b\[0;1;7m " + "› Pane 2".encode())
         terminal.expect(pane_hint + b"2")
         for key, number in (
             (b"j", b"3"), (b"k", b"2"), (b"h", b"1"), (b"l", b"2"), (b"\x1b[B", b"3"),
         ):
             terminal.output.clear()
             terminal.send(key)
+            terminal.expect(rb"\x1b\[0;1;7m " + "› Pane ".encode() + number)
             terminal.expect(pane_hint + number)
         terminal.output.clear()
         terminal.send(b"\x1b")
@@ -871,7 +877,7 @@ def verify_workspace_ui(command, directory):
         terminal.expect(b"SELECTED-bottom")
         terminal.output.clear()
         terminal.send(b"\x1d\x1b[A")
-        terminal.expect(rb"\x1b\[2;51H\x1b\[0;1;36m" + "● ".encode())
+        terminal.expect(cursor_top_right)
 
         # Resizing can reflow retained output, so check it after the reattach assertions.
         terminal.output.clear()
@@ -887,8 +893,8 @@ def verify_workspace_ui(command, directory):
         terminal.resize(100, 30)
         restored_split = (
             rb"\x1b\[\?6l\x1b\[r\x1b\[\?7l\x1b\[\?25l\x1b\[0m\x1b\[1;1H\x1b\[0m(?s:.*?)"
-            rb"\x1b\[2;51H\x1b\[0;1;36m" + "● ".encode()
-            + rb"(?s:.*?)" + cursor_visible
+            rb"\x1b\[2;50H\x1b\[0;2m" + "│".encode()
+            + rb"(?s:.*?)" + cursor_top_right
         )
         # The narrow viewport cannot draw the right-hand pane at column 51.
         # A complete restored frame follows the resize's new input route.
@@ -919,7 +925,8 @@ def verify_workspace_ui(command, directory):
         deadline = time.monotonic() + 5
         while (remaining := workspace_panes()) != [left_pane, top_pane]:
             assert time.monotonic() < deadline, remaining
-            time.sleep(0.02)
+            # Drain unread redraws so the outer PTY cannot stall key reads.
+            terminal.read_output(0.02)
         terminal.expect(cursor_visible)
         send_line(terminal, 'printf "PANE-CLOSED-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"PANE-CLOSED-top")

@@ -142,7 +142,9 @@ connections leave the saved selection intact.
 
 The top row shows the workspace and tabs, with the current tab in brackets.
 The active pane takes the remaining space in a single-pane tab. Split tabs
-show pane titles, a marker for the active pane, and read-only terminal previews.
+separate panes with box-drawing dividers without per-pane title bars, subtly
+dim inactive panes, and highlight the targeted pane and adjacent dividers during
+pane mode (`Ctrl+] p`).
 A click in the layout selects the pane or tab under the pointer. A terminal
 application that enables mouse reporting can receive pane-relative clicks.
 Narrow terminals keep the active terminal visible.

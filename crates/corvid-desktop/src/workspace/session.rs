@@ -350,6 +350,7 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.pane_hover.clear();
             self.synced_ui = None;
             self.terminal = None;
             self.pending_preview_tab = None;
@@ -376,6 +377,7 @@ impl WorkspaceView {
         self.clear_error();
         self.terminal = None;
         self.selected = None;
+        self.pane_hover.clear();
         self.synced_ui = None;
         self.pending_preview_tab = None;
         self.pending_select = None;
@@ -508,6 +510,7 @@ impl WorkspaceView {
         self.dismissed_restore_errors.clear();
         self.terminal = None;
         self.selected = None;
+        self.pane_hover.clear();
         self.synced_ui = None;
         self.pending_preview_tab = None;
         self.pending_select = None;
@@ -628,6 +631,7 @@ impl WorkspaceView {
             }
             self.naming = None;
             self.selected = None;
+            self.pane_hover.clear();
             self.synced_ui = None;
             self.terminal = None;
             self.pending_select = None;
