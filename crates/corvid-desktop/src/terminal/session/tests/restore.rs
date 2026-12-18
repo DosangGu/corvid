@@ -782,3 +782,42 @@ async fn run_sole_pane_clean_exit_fixture(root: &Path) -> Result<()> {
     })
     .await
 }
+
+#[test]
+fn fresh_default_opens_workspace_despite_stale_saved_view() -> Result<()> {
+    isolated_fixture(
+        "terminal::session::tests::restore::fresh_default_opens_workspace_despite_stale_saved_view",
+        run_fresh_default_fixture,
+    )
+}
+
+async fn run_fresh_default_fixture(root: &Path) -> Result<()> {
+    let state = root.join("desktop");
+    with_daemon(root, async |runtime| {
+        let attached = AttachedSession::start(&state)?;
+        let _initial = wait_view(&attached.session, |ui| ui.selected.is_some()).await?;
+        attached.detach().await?;
+        wait_for_client_release(runtime).await?;
+        Ok(())
+    })
+    .await?;
+
+    with_daemon(root, async |runtime| {
+        let store = ViewStore::new(state.join("desktop-view"));
+        let attached = AttachedSession::with_target(&state, store, AttachTarget::FreshDefault)?;
+        let ui = wait_view(&attached.session, |ui| ui.selected.is_some()).await?;
+        ensure!(ui.connected);
+        ensure!(!ui.restore_unavailable);
+        ensure!(ui.selected.is_some());
+        ensure!(
+            ui.inventory
+                .as_ref()
+                .is_some_and(|inventory| !inventory.workspaces.is_empty()),
+            "FreshDefault should open a fresh workspace"
+        );
+        attached.detach().await?;
+        wait_for_client_release(runtime).await?;
+        Ok(())
+    })
+    .await
+}

@@ -68,8 +68,10 @@ Open the workspace picker with the host/workspace button or `Ctrl+]` then `w`. I
 groups workspaces under Local, configured SSH aliases, and installed WSL
 distributions. Connections already known to Desktop appear alongside configured
 ones. Expand a machine to look up its workspaces through a read-only connection
-to its running Corvid daemon. **Open terminal…** uses the normal connection and
-setup flow when there are no workspaces to select.
+to its running Corvid daemon. Use **Direct** on a machine row to open a direct
+terminal without a daemon, use **+** to create a new daemon workspace (starting
+or installing the daemon if needed), or select **Corvid daemon** when no
+workspaces exist to start, install, or open the daemon directly.
 
 Desktop watches up to eight detached hosts for session and agent changes. If a
 watch loses the connection, Desktop marks its last workspace list **Cached**.

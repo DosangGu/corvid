@@ -127,7 +127,12 @@ pub(in crate::workspace) fn start(
             match result {
                 Ok((endpoint, link)) if host.as_deref().is_none_or(|host| host == link.session().host_id) => {
                     let host = link.session().host_id.clone();
-                    let ready = Prepared { endpoint: endpoint.clone(), host: host.clone(), supports_directory: true };
+                    let ready = Prepared {
+                        endpoint: endpoint.clone(),
+                        host: host.clone(),
+                        epoch: link.session().server_epoch.clone(),
+                        supports_directory: true,
+                    };
                     if updates.send(Update::Ready(ready)).is_ok() {
                         browse(endpoint, host, link, &mut pending, &updates).await;
                     }
@@ -141,7 +146,7 @@ pub(in crate::workspace) fn start(
                     } else if daemon_prompt::has_fault(&error, "AuthenticationRequired") {
                         "Check the SSH alias and key in your OpenSSH configuration, then try again.".into()
                     } else {
-                        error.to_string()
+                        format!("{error:#}")
                     };
                     let _ = updates.send(Update::SetupFailed(detail));
                 }
