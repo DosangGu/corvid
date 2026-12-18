@@ -162,10 +162,12 @@ impl Worker {
                             "pane already has a terminal",
                         ))
                     } else {
+                        let cold_seed = load_cold_seed(&self.scope);
                         Running::spawn(
                             launch,
                             Viewport::new(112, 26).expect("valid restore size"),
                             &self.scope,
+                            cold_seed,
                         )
                         .map(|terminal| {
                             let id = terminal.id;
@@ -261,6 +263,17 @@ impl Worker {
             Command::Retain(retain, reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.retain(retain));
+                }
+            }
+            Command::ExportColdSnapshot {
+                include_kitty_images,
+                max_compressed_bytes,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(
+                        self.export_cold_snapshot(include_kitty_images, max_compressed_bytes),
+                    );
                 }
             }
             Command::Restart(cwd, launch_override, reply) => {
@@ -384,6 +397,25 @@ impl Worker {
         }
     }
 
+    fn export_cold_snapshot(
+        &mut self,
+        include_kitty_images: bool,
+        max_compressed_bytes: u64,
+    ) -> Reply<Option<crate::sync::cold_snapshots::ExportedColdSnapshot>> {
+        if self.retaining {
+            return Ok(None);
+        }
+        let Some(terminal) = self.terminal.as_mut().filter(|t| t.is_viewable()) else {
+            return Ok(None);
+        };
+        let host_root = self.scope.host.as_ref().map(|host| host.root.as_path());
+        terminal
+            .session
+            .export_cold_snapshot(host_root, include_kitty_images, max_compressed_bytes)
+            .map(Some)
+            .map_err(|_| terminal_fault())
+    }
+
     fn retain(&mut self, retain: bool) -> Reply<Option<RetainedTerminal>> {
         if !retain && !self.retaining {
             return Ok(None);
@@ -461,12 +493,15 @@ impl Worker {
             self.set_phase(PHASE_RESTART_STOP);
             old.stop_session();
         }
+        if let Some(snapshots) = &self.scope.snapshots {
+            snapshots.remove_pane(self.scope.location.pane);
+        }
         self.set_phase(PHASE_RESTART_SPAWN);
         let launch = launch_override.unwrap_or_else(|| Launch {
             cwd,
             ..Default::default()
         });
-        let spawned = Running::spawn(launch, viewport, &self.scope).map_err(|error| {
+        let spawned = Running::spawn(launch, viewport, &self.scope, None).map_err(|error| {
             self.live.store(false, Ordering::Release);
             self.revoke();
             ProtocolFault::new("TerminalUnavailable", &error.to_string())
@@ -531,14 +566,15 @@ impl Worker {
             }
             (None, Some(launch)) => {
                 let display_label = launch.display_label.clone();
-                self.terminal = Some(Running::spawn(launch, content, &self.scope).map_err(
-                    |error| {
+                let cold_seed = load_cold_seed(&self.scope);
+                self.terminal = Some(
+                    Running::spawn(launch, content, &self.scope, cold_seed).map_err(|error| {
                         ProtocolFault::new(
                             "TerminalStartFailed",
                             &spawn_error_message(display_label.as_deref(), &error),
                         )
-                    },
-                )?);
+                    })?,
+                );
                 self.live.store(true, Ordering::Release);
                 self.bump_screen_version();
             }
@@ -1402,12 +1438,18 @@ impl Running {
         }
     }
 
-    fn spawn(launch: Launch, viewport: Viewport, scope: &LaunchScope) -> Result<Self> {
+    fn spawn(
+        launch: Launch,
+        viewport: Viewport,
+        scope: &LaunchScope,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
+    ) -> Result<Self> {
         let id = Uuid::new_v4();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session, process, shell) = {
             let cwd = launch.cwd.clone();
-            let (session, process, shell) = TerminalProcess::spawn(launch, viewport, scope, id)?;
+            let (session, process, shell) =
+                TerminalProcess::spawn(launch, viewport, scope, id, cold_seed)?;
             let location = scope.location;
             let host_version = session.host_version();
             let host_outdated = session.host_outdated();
@@ -1424,7 +1466,10 @@ impl Running {
         #[cfg(windows)]
         let (session, shell) = {
             let shell = launch.argv.is_empty();
-            (Self::start_native(launch, viewport, scope, id)?, shell)
+            (
+                Self::start_native(launch, viewport, scope, id, cold_seed)?,
+                shell,
+            )
         };
         Ok(Self {
             id,
@@ -1454,10 +1499,11 @@ impl Running {
         viewport: Viewport,
         scope: &LaunchScope,
         id: Uuid,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<Backend> {
         let cwd = launch.cwd.clone();
         let command = launch.into_command()?;
-        let session = Backend::start(scope.host.as_ref(), id, command, viewport);
+        let session = Backend::start(scope.host.as_ref(), id, command, viewport, cold_seed);
         if let Ok(ref started) = session {
             let location = scope.location;
             let host_version = started.host_version();
@@ -1648,4 +1694,11 @@ fn bump_version(screen_version: &watch::Sender<u64>) {
     screen_version.send_modify(|version| {
         *version = version.wrapping_add(1);
     });
+}
+
+fn load_cold_seed(scope: &LaunchScope) -> Option<crate::sync::cold_snapshots::ColdSnapshotSeed> {
+    scope
+        .snapshots
+        .as_ref()?
+        .load_for_restore(scope.location.pane)
 }

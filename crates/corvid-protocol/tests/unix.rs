@@ -164,3 +164,37 @@ fn rejects_macos_extended_acls_on_private_paths() {
     assert!(status.success());
     assert!(RuntimeDir::open(&dir).is_err());
 }
+
+#[test]
+fn lists_peeks_prefix_and_removes_private_files_safely() {
+    let parent = test_parent();
+    let dir = path(&parent);
+    let runtime = RuntimeDir::create_all(&dir).unwrap();
+
+    runtime
+        .replace_private_file("a.csnp", b"HEADER-BODY-123")
+        .unwrap();
+    runtime.replace_private_file("b.csnp", b"SECOND").unwrap();
+    fs::write(dir.join(".corvid-temp"), b"ignore").unwrap();
+
+    let mut listed = runtime.list_private_file_names().unwrap();
+    listed.sort();
+    assert_eq!(listed, vec!["a.csnp", "b.csnp"]);
+
+    assert_eq!(
+        runtime.read_private_file_prefix("a.csnp", 6).unwrap(),
+        Some((b"HEADER".to_vec(), 15))
+    );
+    assert_eq!(
+        runtime.read_private_file_prefix("missing", 6).unwrap(),
+        None
+    );
+
+    assert!(runtime.remove_private_file("a.csnp").unwrap());
+    assert!(!runtime.remove_private_file("a.csnp").unwrap());
+    assert!(runtime.remove_private_file("../escape").is_err());
+    assert!(runtime.read_private_file_prefix("sub/file", 6).is_err());
+
+    let remaining = runtime.list_private_file_names().unwrap();
+    assert_eq!(remaining, vec!["b.csnp"]);
+}

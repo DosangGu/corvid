@@ -1,3 +1,4 @@
+mod cold_snapshot;
 mod commands;
 mod history;
 mod projection;
@@ -28,6 +29,10 @@ use ghostty_vt::terminal::{
 #[cfg(target_os = "linux")]
 use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 
+pub use self::cold_snapshot::ColdSnapshotExport;
+use self::cold_snapshot::{
+    COLD_RESTORE_SANITIZE_SEQ, CountingWriter, KittyStripWriter, append_restored_divider,
+};
 use self::commands::{CommandTracker, ResolvedCommand};
 use self::projection::{Projection, cell_style, read_hyperlink};
 use super::MAX_REPLY_BYTES;
@@ -93,10 +98,7 @@ impl Ghostty {
         })?;
         let kitty_graphics_policy = crate::KittyGraphicsPolicy::disabled();
         configure_terminal_runtime(&mut terminal, kitty_graphics_policy)?;
-        terminal.set_color_scheme(Some(ColorScheme::Dark));
-        terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
-        terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
-        terminal.set_default_color_palette(Some(default_palette(None)))?;
+        apply_default_colors(&mut terminal)?;
         terminal.resize(viewport.cols.get(), viewport.rows.get(), 0, 0)?;
         Ok(Self {
             commands: CommandTracker::default(),
@@ -145,7 +147,7 @@ impl Ghostty {
     ) -> Result<Self> {
         let mut decoder = ghostty_vt::snapshot::Decoder::new(reader)?;
         decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
-        decoder.set_retain_continuation(true)?;
+        decoder.set_retain_continuation(false)?;
         let mut terminal = decoder.decode()?;
         configure_terminal_runtime(&mut terminal, meta.kitty_graphics_policy)?;
         if meta.cell_width_px > 0 && meta.cell_height_px > 0 {
@@ -183,6 +185,80 @@ impl Ghostty {
             viewport: meta.viewport,
             title: meta.title,
             reported_directory: meta.reported_directory,
+        })
+    }
+
+    pub(super) fn export_cold_snapshot(
+        &self,
+        writer: &mut dyn std::io::Write,
+        include_kitty_images: bool,
+    ) -> Result<ColdSnapshotExport> {
+        let keep_kitty = include_kitty_images && self.kitty_graphics_policy.enabled;
+        let uncompressed_bytes = if keep_kitty {
+            let mut counting = CountingWriter::new(writer);
+            ghostty_vt::snapshot::encode_to(&self.terminal, &mut counting)?;
+            counting.written_bytes()
+        } else {
+            let mut strip = KittyStripWriter::new(writer);
+            ghostty_vt::snapshot::encode_to(&self.terminal, &mut strip)?;
+            strip.written_bytes()
+        };
+        Ok(ColdSnapshotExport {
+            uncompressed_bytes,
+            cols: self.viewport.cols.get(),
+            rows: self.viewport.rows.get(),
+            includes_kitty_images: keep_kitty,
+        })
+    }
+
+    pub(super) fn from_cold_snapshot(
+        reader: impl std::io::Read,
+        viewport: Viewport,
+        kitty_graphics_policy: crate::KittyGraphicsPolicy,
+        banner_label: Option<&str>,
+    ) -> Result<Self> {
+        let mut decoder = ghostty_vt::snapshot::Decoder::new(reader)?;
+        decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
+        decoder.set_retain_continuation(false)?;
+        let mut terminal = decoder.decode()?;
+        configure_terminal_runtime(&mut terminal, kitty_graphics_policy)?;
+        apply_default_colors(&mut terminal)?;
+        terminal.vt_write(COLD_RESTORE_SANITIZE_SEQ);
+        let _ = terminal.events().count();
+        let old_cols = terminal.cols()?;
+        let old_rows = terminal.rows()?;
+        let cell_width_px = terminal.width_px().unwrap_or(0) / u32::from(old_cols.max(1));
+        let cell_height_px = terminal.height_px().unwrap_or(0) / u32::from(old_rows.max(1));
+        if old_cols != viewport.cols.get() || old_rows != viewport.rows.get() {
+            terminal.resize(
+                viewport.cols.get(),
+                viewport.rows.get(),
+                cell_width_px,
+                cell_height_px,
+            )?;
+            let _ = terminal.events().count();
+        }
+        append_restored_divider(&mut terminal, viewport, banner_label)?;
+        Ok(Self {
+            commands: CommandTracker::default(),
+            terminal,
+            surface: OnceCell::new(),
+            projection: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            compression: Some(IdleCompression::new(Instant::now())),
+            prompt_phase: None,
+            render_hold_since: None,
+            pending_bell: false,
+            last_bell: None,
+            pending_notifications: Vec::new(),
+            kitty_graphics_policy,
+            current_dark_mode: Some(true),
+            base_colors: None,
+            cell_width_px,
+            cell_height_px,
+            viewport,
+            title: String::new(),
+            reported_directory: None,
         })
     }
 
@@ -874,6 +950,14 @@ fn encode_png_buffer(
     let encoder = image::codecs::png::PngEncoder::new(&mut out);
     encoder.write_image(data, width, height, color.into())?;
     Ok(out)
+}
+
+fn apply_default_colors(terminal: &mut Terminal) -> Result<()> {
+    terminal.set_color_scheme(Some(ColorScheme::Dark));
+    terminal.set_default_fg_color(Some(rgb_color(DEFAULT_TERMINAL_FOREGROUND_RGB)))?;
+    terminal.set_default_bg_color(Some(rgb_color(DEFAULT_TERMINAL_BACKGROUND_RGB)))?;
+    terminal.set_default_color_palette(Some(default_palette(None)))?;
+    Ok(())
 }
 
 fn configure_terminal_runtime(

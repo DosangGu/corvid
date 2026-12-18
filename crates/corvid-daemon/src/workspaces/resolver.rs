@@ -572,6 +572,7 @@ mod title_tests {
             retired: Vec::new(),
             restores: HashMap::new(),
             program_resumes: ProgramResumeTracker::default(),
+            snapshots: None,
         };
         let old = View {
             location: initial,
@@ -643,6 +644,7 @@ mod title_tests {
             retired: Vec::new(),
             restores: HashMap::new(),
             program_resumes: ProgramResumeTracker::default(),
+            snapshots: None,
         };
         let old = View {
             location: initial,
@@ -707,6 +709,7 @@ mod title_tests {
             retired: Vec::new(),
             restores: HashMap::new(),
             program_resumes: ProgramResumeTracker::default(),
+            snapshots: None,
         };
         let old = View {
             location: initial,

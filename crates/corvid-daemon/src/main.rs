@@ -28,6 +28,12 @@ mod cli {
         /// Disable automatic restoration of saved sessions on daemon startup.
         #[arg(long, global = true)]
         no_auto_restore: bool,
+        /// Persist opt-in cold terminal snapshots across reboots and cold daemon restarts.
+        #[arg(long, global = true, conflicts_with = "no_persist_snapshots")]
+        persist_snapshots: bool,
+        /// Disable persistent cold terminal snapshots regardless of saved policy.
+        #[arg(long, global = true)]
+        no_persist_snapshots: bool,
         #[command(subcommand)]
         command: Option<Command>,
     }
@@ -99,7 +105,17 @@ mod cli {
                 } else {
                     corvid_daemon::AutoRestorePolicy::from_env()
                 };
-                command::run_foreground_with_policy(&runtime, &state, options.autostarted, policy)
+                let cold_snapshots = corvid_daemon::ColdSnapshotBootOverride::from_cli_and_env(
+                    options.persist_snapshots,
+                    options.no_persist_snapshots,
+                );
+                command::run_foreground_with_options(
+                    &runtime,
+                    &state,
+                    options.autostarted,
+                    policy,
+                    cold_snapshots,
+                )
             }
             Some(Command::EnsureDaemon {
                 #[cfg(windows)]

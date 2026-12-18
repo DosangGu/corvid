@@ -24,12 +24,25 @@ pub(super) struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub(super) fn start(mut command: CommandBuilder, viewport: Viewport) -> Result<Self> {
-        let mut screen = TerminalScreen::new(viewport)?;
+    pub(super) fn start_with_cold_snapshot(
+        mut command: CommandBuilder,
+        viewport: Viewport,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
+    ) -> Result<Self> {
+        let mut screen = match cold_seed {
+            Some(seed) => match restore_cold_screen(viewport, &seed) {
+                Ok(screen) => screen,
+                Err(error) => {
+                    eprintln!("corvid daemon: ignoring invalid cold snapshot: {error:#}");
+                    TerminalScreen::new(viewport)?
+                }
+            },
+            None => TerminalScreen::new(viewport)?,
+        };
         let _ = screen.set_local_hostname(super::launch::local_hostname().map(str::to_owned));
-        // Never inherit an outer terminal's OSC 7577 token; each PTY gets its
-        // own fresh cryptographic token unless running with elevated privileges.
+        // Never inherit an outer terminal's OSC 7577 token or internal cold-snapshot seed vars.
         command.env_remove(corvid_vt::PROGRAM_RESUME_TOKEN_ENV);
+        super::host::remove_cold_seed_env(&mut command);
         if should_issue_program_resume_token() {
             let token = generate_program_resume_token();
             command.env(corvid_vt::PROGRAM_RESUME_TOKEN_ENV, &token);
@@ -188,6 +201,22 @@ impl TerminalSession {
     }
 }
 
+fn restore_cold_screen(
+    viewport: Viewport,
+    seed: &crate::sync::cold_snapshots::ColdSnapshotSeed,
+) -> Result<TerminalScreen> {
+    let raw = crate::sync::cold_snapshots::decompress_cold_snapshot(
+        &seed.gzip_payload,
+        seed.max_uncompressed_bytes,
+    )?;
+    TerminalScreen::from_cold_snapshot(
+        std::io::Cursor::new(raw),
+        viewport,
+        seed.kitty_policy,
+        Some(&seed.banner_label),
+    )
+}
+
 fn should_issue_program_resume_token() -> bool {
     #[cfg(unix)]
     {
@@ -258,7 +287,12 @@ mod tests {
             CommandBuilder::new(system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
         command.cwd(&system_root);
         command.args(["-NoLogo", "-NoProfile"]);
-        let mut session = TerminalSession::start(command, Viewport::new(80, 24).unwrap()).unwrap();
+        let mut session = TerminalSession::start_with_cold_snapshot(
+            command,
+            Viewport::new(80, 24).unwrap(),
+            None,
+        )
+        .unwrap();
         wait_for(&mut session, "the initial PowerShell prompt", |session| {
             session
                 .screen

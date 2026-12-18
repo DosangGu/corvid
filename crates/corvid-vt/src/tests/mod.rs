@@ -2478,3 +2478,172 @@ fn handoff_preserves_osc_21_extended_palette_and_color_stack() {
     assert_eq!(restored.effective_colors(), None);
     assert_eq!(restored.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
 }
+
+#[test]
+fn cold_snapshot_round_trips_styled_scrollback_and_emits_divider() {
+    let mut source = terminal(72, 6);
+    for line in 0..10 {
+        let msg = format!("\x1b[38;2;255;128;64mline-{line}\x1b[0m\r\n");
+        source.process(msg.as_bytes()).unwrap();
+    }
+    let mut bytes = Vec::new();
+    let export = source.export_cold_snapshot(&mut bytes, false).unwrap();
+    assert_eq!(export.cols, 72);
+    assert_eq!(export.rows, 6);
+    assert_eq!(export.uncompressed_bytes, bytes.len() as u64);
+    assert!(!export.includes_kitty_images);
+
+    let target_viewport = Viewport::new(72, 8).unwrap();
+    let mut restored = TerminalScreen::from_cold_snapshot(
+        bytes.as_slice(),
+        target_viewport,
+        crate::KittyGraphicsPolicy::disabled(),
+        Some("2026-12-18 07:10 UTC"),
+    )
+    .unwrap();
+    restored.process(b"new-shell$ ready\r\n").unwrap();
+
+    let history = restored.history().unwrap();
+    let text = history.lines.join("\n");
+    assert!(text.contains("line-0"));
+    assert!(text.contains("line-9"));
+    assert!(text.contains("Restored scrollback (saved 2026-12-18 07:10 UTC"));
+    assert!(text.contains("new-shell$ ready"));
+    assert!(text.find("line-9").unwrap() < text.find("Restored scrollback").unwrap());
+    assert!(text.find("Restored scrollback").unwrap() < text.find("new-shell$ ready").unwrap());
+}
+
+#[test]
+fn cold_snapshot_exits_alt_screen_and_clears_sticky_modes_and_continuation() {
+    let mut source = terminal(80, 10);
+    source.process(b"primary-line-before-tui\r\n").unwrap();
+    // Enable sticky dead-process states: alt-screen, mouse tracking, focus events,
+    // bracketed paste, Kitty keyboard flags, color stack push, and leave a CSI incomplete.
+    source
+        .process(
+            b"\x1b[#P\x1b]21;foreground=#112233\x07\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?2026h\x1b[>15u\x1b[?1hALT-SCREEN\x1b[38;2;200",
+        )
+        .unwrap();
+    assert!(source.alternate_screen());
+    assert!(source.bracketed_paste());
+    assert_ne!(source.kitty_keyboard_flags(), 0);
+    assert_eq!(source.process(b"\x1b[#R").unwrap(), b"\x1b[1#Q");
+
+    let mut bytes = Vec::new();
+    source.export_cold_snapshot(&mut bytes, false).unwrap();
+
+    let mut restored = TerminalScreen::from_cold_snapshot(
+        bytes.as_slice(),
+        Viewport::new(80, 10).unwrap(),
+        crate::KittyGraphicsPolicy::disabled(),
+        None,
+    )
+    .unwrap();
+    assert!(!restored.alternate_screen());
+    assert!(!restored.bracketed_paste());
+    assert_eq!(restored.kitty_keyboard_flags(), 0);
+    assert!(!restored.focus_events());
+    assert_eq!(
+        restored.mouse_tracking(),
+        corvid_protocol::wire::MouseTrackingMode::None
+    );
+    assert_eq!(restored.process(b"\x1b[#R").unwrap(), b"\x1b[0#Q");
+
+    restored.process(b"fresh-prompt$ ").unwrap();
+    let visible = restored.snapshot().unwrap().contents();
+    assert!(visible.contains("primary-line-before-tui"));
+    assert!(visible.contains("Restored scrollback (session ended)"));
+    assert!(visible.contains("fresh-prompt$"));
+    assert!(!visible.contains("ALT-SCREEN"));
+}
+
+#[test]
+fn cold_snapshot_strips_kitty_images_when_disabled_and_keeps_when_enabled() {
+    let mut source = terminal(40, 6);
+    source
+        .set_kitty_graphics_policy(crate::KittyGraphicsPolicy::local())
+        .unwrap();
+    source
+        .resize_with_cell_size(Viewport::new(40, 6).unwrap(), 8, 16)
+        .unwrap();
+    source
+        .process(b"img:\x1b_Gi=7,a=T,f=32,s=1,v=1,c=1,r=1;/wAA/w==\x1b\\\r\n")
+        .unwrap();
+    assert_eq!(source.image_placements().unwrap().len(), 1);
+
+    let mut stripped = Vec::new();
+    let export_stripped = source.export_cold_snapshot(&mut stripped, false).unwrap();
+    assert!(!export_stripped.includes_kitty_images);
+
+    let restored_stripped = TerminalScreen::from_cold_snapshot(
+        stripped.as_slice(),
+        Viewport::new(40, 6).unwrap(),
+        crate::KittyGraphicsPolicy::local(),
+        None,
+    )
+    .unwrap();
+    assert!(restored_stripped.image_placements().unwrap().is_empty());
+
+    let mut kept = Vec::new();
+    let export_kept = source.export_cold_snapshot(&mut kept, true).unwrap();
+    assert!(export_kept.includes_kitty_images);
+    assert!(kept.len() > stripped.len());
+
+    let restored_kept = TerminalScreen::from_cold_snapshot(
+        kept.as_slice(),
+        Viewport::new(40, 6).unwrap(),
+        crate::KittyGraphicsPolicy::local(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored_kept.image_placements().unwrap().len(), 1);
+}
+
+#[test]
+fn cold_snapshot_empty_screen_skips_divider_and_narrow_viewport_fits_single_line() {
+    let source = terminal(80, 10);
+    let mut empty_bytes = Vec::new();
+    source
+        .export_cold_snapshot(&mut empty_bytes, false)
+        .unwrap();
+    let empty_restored = TerminalScreen::from_cold_snapshot(
+        empty_bytes.as_slice(),
+        Viewport::new(80, 10).unwrap(),
+        crate::KittyGraphicsPolicy::disabled(),
+        Some("2026-12-18 07:10 UTC"),
+    )
+    .unwrap();
+    assert!(
+        empty_restored
+            .snapshot()
+            .unwrap()
+            .contents()
+            .trim()
+            .is_empty()
+    );
+
+    let mut non_empty = terminal(24, 6);
+    non_empty.process(b"hello\r\n").unwrap();
+    let mut narrow_bytes = Vec::new();
+    non_empty
+        .export_cold_snapshot(&mut narrow_bytes, false)
+        .unwrap();
+    let narrow_restored = TerminalScreen::from_cold_snapshot(
+        narrow_bytes.as_slice(),
+        Viewport::new(18, 6).unwrap(),
+        crate::KittyGraphicsPolicy::disabled(),
+        Some("2026-12-18 07:10 UTC"),
+    )
+    .unwrap();
+    let snap = narrow_restored.snapshot().unwrap();
+    let divider_rows: Vec<_> = (0..6u16)
+        .filter(|&r| {
+            snap.0
+                .row(r)
+                .unwrap()
+                .iter()
+                .any(|c| !c.contents().is_empty())
+        })
+        .collect();
+    assert_eq!(divider_rows.len(), 2);
+}

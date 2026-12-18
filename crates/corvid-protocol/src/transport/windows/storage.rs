@@ -177,6 +177,55 @@ impl StateDirectory {
         Ok(Some(bytes))
     }
 
+    pub fn read_private_file_prefix(
+        &self,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let path = self.file_path(name)?;
+        let Some(file) = self.open_existing(name, &path, GENERIC_READ)? else {
+            return Ok(None);
+        };
+        let total_len = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        file.take(max_bytes).read_to_end(&mut bytes)?;
+        Ok(Some((bytes, total_len)))
+    }
+
+    pub fn remove_private_file(&self, name: &str) -> Result<bool> {
+        let path = self.file_path(name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("removing private Windows state file {name}"))
+            }
+        }
+    }
+
+    pub fn list_private_file_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in
+            fs::read_dir(&self.path).with_context(|| format!("listing {}", self.path.display()))?
+        {
+            let entry = entry?;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".corvid-") || self.file_path(&name).is_err() {
+                continue;
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
     pub fn replace_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let destination = self.file_path(name)?;
         drop(self.open_existing(name, &destination, FILE_READ_ATTRIBUTES | READ_CONTROL)?);

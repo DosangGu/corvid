@@ -12,7 +12,7 @@ pub mod shell;
 mod snapshot;
 
 pub use corvid_protocol::ansi_screen::Width as CellWidth;
-pub use ghostty::GhosttyHandoffMeta;
+pub use ghostty::{ColdSnapshotExport, GhosttyHandoffMeta};
 pub use sgr::NormalizerHandoff;
 pub use sgr::colors::{ColorSnapshot, ColorStackHandoff, MAX_COLOR_STACK_DEPTH};
 pub use sgr::program_resume::{
@@ -125,6 +125,36 @@ impl TerminalScreen {
         };
         screen.sync_effective_kitty_policy(screen.sgr.execution_context().as_ref())?;
         Ok(screen)
+    }
+
+    pub fn export_cold_snapshot(
+        &self,
+        writer: &mut dyn std::io::Write,
+        include_kitty_images: bool,
+    ) -> Result<ColdSnapshotExport> {
+        self.engine
+            .export_cold_snapshot(writer, include_kitty_images)
+    }
+
+    pub fn from_cold_snapshot(
+        reader: impl std::io::Read,
+        viewport: Viewport,
+        kitty_graphics_policy: KittyGraphicsPolicy,
+        banner_label: Option<&str>,
+    ) -> Result<Self> {
+        let engine = ghostty::Ghostty::from_cold_snapshot(
+            reader,
+            viewport,
+            kitty_graphics_policy,
+            banner_label,
+        )?;
+        Ok(Self {
+            engine,
+            sgr: sgr::Normalizer::default(),
+            color_stack: sgr::colors::ColorStack::default(),
+            base_kitty_graphics_policy: kitty_graphics_policy,
+            local_hostname: None,
+        })
     }
 
     pub fn title(&self) -> &str {

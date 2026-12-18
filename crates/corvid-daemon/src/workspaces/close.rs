@@ -346,6 +346,26 @@ impl Registry {
         if titles_changed {
             self.metadata.publish_display(&self.titles);
         }
+        if let Some(snapshots) = self.snapshots.clone()
+            && !panes.is_empty()
+        {
+            let closed_panes: Vec<Uuid> = panes.into_iter().collect();
+            if compio::runtime::Runtime::try_current().is_some() {
+                crate::runtime::executor::spawn(async move {
+                    let _ = crate::runtime::executor::blocking(move || {
+                        for pane in closed_panes {
+                            snapshots.remove_pane(pane);
+                        }
+                    })
+                    .await;
+                })
+                .detach();
+            } else {
+                for pane in closed_panes {
+                    snapshots.remove_pane(pane);
+                }
+            }
+        }
         any_retired
     }
 

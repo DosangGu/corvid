@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::screen::ScreenSnapshot;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use corvid_core::Viewport;
 use corvid_protocol::wire::{TerminalHistory, WheelEncoding};
 use portable_pty::{CommandBuilder, ExitStatus};
@@ -39,15 +39,20 @@ impl Backend {
         id: Uuid,
         command: CommandBuilder,
         viewport: Viewport,
+        cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<Self> {
         if let Some(host) = host {
             return Ok(Self::Hosted(Box::new(Client::start(
-                host, id, command, viewport,
+                host,
+                id,
+                command,
+                viewport,
+                cold_seed.as_ref(),
             )?)));
         }
-        Ok(Self::Local(Box::new(TerminalSession::start(
-            command, viewport,
-        )?)))
+        Ok(Self::Local(Box::new(
+            TerminalSession::start_with_cold_snapshot(command, viewport, cold_seed)?,
+        )))
     }
 
     pub(super) fn recover(
@@ -334,6 +339,25 @@ impl Backend {
         match self {
             Self::Local(session) => session.set_colors(&colors),
             Self::Hosted(client) => client.set_colors(colors),
+        }
+    }
+
+    pub(super) fn export_cold_snapshot(
+        &mut self,
+        host_root: Option<&Path>,
+        include_kitty_images: bool,
+        max_compressed_bytes: u64,
+    ) -> Result<crate::sync::cold_snapshots::ExportedColdSnapshot> {
+        match self {
+            Self::Local(session) => crate::sync::cold_snapshots::compress_cold_snapshot(
+                &session.screen,
+                include_kitty_images,
+                max_compressed_bytes,
+            ),
+            Self::Hosted(client) => {
+                let root = host_root.context("missing terminal host root")?;
+                client.export_cold_snapshot(root, include_kitty_images, max_compressed_bytes)
+            }
         }
     }
 

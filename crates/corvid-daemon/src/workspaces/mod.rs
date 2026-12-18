@@ -12,7 +12,7 @@ pub(crate) mod scm_pr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::runtime::executor::Task;
 use crate::runtime::executor::time::timeout;
@@ -149,6 +149,7 @@ pub(crate) struct Workspaces {
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
     plugins: crate::plugins::PluginBridge,
+    snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
 }
 
 pub(crate) struct Registry {
@@ -169,6 +170,7 @@ pub(crate) struct Registry {
     retired: Vec<Task>,
     restores: HashMap<Uuid, restore::Attempt>,
     program_resumes: ProgramResumeTracker,
+    snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
 }
 
 struct Client {
@@ -258,7 +260,15 @@ impl Workspaces {
             })
             .await
     }
+    #[cfg(test)]
     pub(crate) fn new(metadata: MetadataUpdates) -> Self {
+        Self::new_with_cold_snapshots(metadata, None)
+    }
+
+    pub(crate) fn new_with_cold_snapshots(
+        metadata: MetadataUpdates,
+        snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
+    ) -> Self {
         let initial_resumes = metadata.pane_resume_summaries();
         let publication = Publication::seed(projection::named_layout_with_resumes(
             &metadata.layout(),
@@ -284,17 +294,15 @@ impl Workspaces {
                 retired: Vec::new(),
                 restores: HashMap::new(),
                 program_resumes: ProgramResumeTracker::default(),
+                snapshots: snapshots.clone(),
             }),
             metadata,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
             plugins: crate::plugins::PluginBridge::default(),
+            snapshots,
         }
-    }
-
-    pub(crate) fn new_with_epoch(metadata: MetadataUpdates, _epoch: Uuid) -> Self {
-        Self::new(metadata)
     }
 
     pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
@@ -400,6 +408,7 @@ impl Workspaces {
             probes: Arc::clone(&self.probes),
             host: self.host.clone(),
             plugins: self.plugins.clone(),
+            snapshots: self.snapshots.clone(),
         }
     }
 
@@ -1011,6 +1020,156 @@ impl Workspaces {
         .await
     }
 
+    pub(crate) async fn flush_cold_snapshots(&self, timeout_budget: Duration) {
+        let Some(snapshots) = self.snapshots.clone() else {
+            return;
+        };
+        let (policy, _) = snapshots.effective_policy();
+        if !policy.enabled {
+            return;
+        }
+        let Ok(targets) = timeout(
+            COMMAND_TIMEOUT.min(timeout_budget),
+            self.registry.request(|registry| {
+                registry
+                    .slots
+                    .iter()
+                    .filter(|(_, slot)| !slot.reserved && slot.terminal.has_live_terminal())
+                    .map(|(pane, slot)| (*pane, slot.terminal.clone()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = timeout(timeout_budget, async {
+            for chunk in targets.chunks(2) {
+                futures_util::future::join_all(chunk.iter().map(|(pane, handle)| {
+                    export_and_save_cold_snapshot(
+                        *pane,
+                        handle.clone(),
+                        Arc::clone(&snapshots),
+                        policy,
+                    )
+                }))
+                .await;
+            }
+        })
+        .await;
+    }
+
+    pub(crate) fn spawn_cold_snapshot_loop(self: &Arc<Self>) -> Task {
+        let workspaces = Arc::clone(self);
+        crate::runtime::executor::spawn(async move {
+            use crate::sync::cold_snapshots::{IDLE_DEBOUNCE, MAX_DIRTY_STALENESS};
+
+            struct PaneState {
+                saved_version: u64,
+                last_seen_version: u64,
+                last_activity: Instant,
+                first_dirty: Instant,
+                last_saved: Instant,
+                last_attempt: Instant,
+            }
+
+            let mut states: HashMap<Uuid, PaneState> = HashMap::new();
+            loop {
+                crate::runtime::executor::time::sleep(Duration::from_secs(5)).await;
+                let Some(snapshots) = workspaces.snapshots.clone() else {
+                    break;
+                };
+                let (policy, _) = snapshots.effective_policy();
+                if !policy.enabled {
+                    states.clear();
+                    continue;
+                }
+                let live_panes: Vec<(Uuid, TerminalHandle, u64)> = workspaces
+                    .registry
+                    .request(|registry| {
+                        registry
+                            .slots
+                            .iter()
+                            .filter(|(_, slot)| !slot.reserved && slot.terminal.has_live_terminal())
+                            .map(|(pane, slot)| {
+                                (
+                                    *pane,
+                                    slot.terminal.clone(),
+                                    slot.terminal.screen_version_current(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .await;
+                let live_ids: std::collections::HashSet<Uuid> =
+                    live_panes.iter().map(|(id, _, _)| *id).collect();
+                states.retain(|pane, _| live_ids.contains(pane));
+
+                let now = Instant::now();
+                let interval = Duration::from_secs(policy.checkpoint_interval_secs);
+                let mut due = Vec::new();
+                for (pane, handle, version) in live_panes {
+                    let state = states.entry(pane).or_insert_with(|| PaneState {
+                        saved_version: 0,
+                        last_seen_version: 0,
+                        last_activity: now,
+                        first_dirty: now,
+                        last_saved: now,
+                        last_attempt: now,
+                    });
+                    if version != state.last_seen_version {
+                        if state.last_seen_version == state.saved_version {
+                            state.first_dirty = now;
+                        }
+                        state.last_seen_version = version;
+                        state.last_activity = now;
+                    }
+                    if version != state.saved_version {
+                        let backoff_elapsed =
+                            now.saturating_duration_since(state.last_attempt) >= interval;
+                        let idle_due = backoff_elapsed
+                            && now.saturating_duration_since(state.last_activity) >= IDLE_DEBOUNCE
+                            && now.saturating_duration_since(state.last_saved) >= interval;
+                        let stale_due = backoff_elapsed
+                            && now.saturating_duration_since(state.first_dirty)
+                                >= interval.max(MAX_DIRTY_STALENESS);
+                        if idle_due || stale_due {
+                            due.push((pane, handle, version));
+                        }
+                    }
+                }
+                for chunk in due.chunks(2) {
+                    let results = futures_util::future::join_all(chunk.iter().map(
+                        |(pane, handle, version)| {
+                            let pane = *pane;
+                            let version = *version;
+                            let handle = handle.clone();
+                            let snapshots = Arc::clone(&snapshots);
+                            async move {
+                                let saved =
+                                    export_and_save_cold_snapshot(pane, handle, snapshots, policy)
+                                        .await;
+                                (pane, version, saved)
+                            }
+                        },
+                    ))
+                    .await;
+                    let completed_at = Instant::now();
+                    for (pane, version, saved) in results {
+                        if let Some(state) = states.get_mut(&pane) {
+                            state.last_attempt = completed_at;
+                            if saved {
+                                state.saved_version = version;
+                                state.last_saved = completed_at;
+                                state.first_dirty = completed_at;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<()> {
         let (slots, mut workers) = timeout(
             COMMAND_TIMEOUT,
@@ -1042,6 +1201,24 @@ impl Workspaces {
                 format!("worker phases: {states:?}")
             })
     }
+}
+
+async fn export_and_save_cold_snapshot(
+    pane_id: Uuid,
+    terminal: TerminalHandle,
+    snapshots: Arc<crate::sync::cold_snapshots::ColdSnapshotManager>,
+    policy: crate::sync::cold_snapshots::ColdSnapshotPolicy,
+) -> bool {
+    let max_bytes = crate::sync::cold_snapshots::max_compressed_bytes(policy.include_kitty_images);
+    let Ok(Some(exported)) = terminal
+        .export_cold_snapshot(policy.include_kitty_images, max_bytes)
+        .await
+    else {
+        return false;
+    };
+    crate::runtime::executor::blocking(move || snapshots.save_exported(pane_id, &exported).is_ok())
+        .await
+        .unwrap_or(false)
 }
 
 fn terminal_host_ended(error: &anyhow::Error) -> bool {
@@ -1837,6 +2014,7 @@ mod observation_tests {
             retired: Vec::new(),
             restores: HashMap::new(),
             program_resumes: ProgramResumeTracker::default(),
+            snapshots: None,
         };
         let terminal_id = Uuid::new_v4();
         registry.terminal_started(terminal_id, location, None, false);
@@ -1943,6 +2121,7 @@ mod restart_tests {
             retired: Vec::new(),
             restores: HashMap::new(),
             program_resumes: ProgramResumeTracker::default(),
+            snapshots: None,
         };
         let old_id = Uuid::new_v4();
         registry.terminal_started(old_id, initial, Some("0.8.2".into()), true);
