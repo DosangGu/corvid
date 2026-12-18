@@ -53,7 +53,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        self.switch_to(Destination::Ssh(alias), AttachTarget::Default, window, cx);
+        self.connect_daemon(Destination::Ssh(alias), window, cx);
     }
 
     pub(super) fn reconnect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -286,6 +286,30 @@ impl WorkspaceView {
 
     pub(super) fn has_live_direct_session(&self, destination: &Destination) -> bool {
         self.live_direct_session(destination).is_some()
+    }
+
+    pub(super) fn connect_daemon(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = destination.with_daemon_mode(true);
+        let target = if self
+            .windows
+            .tracked_host(&destination)
+            .is_some_and(|known| {
+                known.live
+                    && known
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.workspaces.is_empty())
+            }) {
+            AttachTarget::FreshDefault
+        } else {
+            AttachTarget::Default
+        };
+        self.switch_to(destination, target, window, cx);
     }
 
     pub(super) fn connect_direct(
@@ -647,8 +671,19 @@ impl WorkspaceView {
                 ui.endpoint.clone(),
             )
         {
-            self.windows
-                .register_discovered_host(destination, host_id, None, endpoint, None, cx);
+            let epoch = ui
+                .epoch
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok());
+            let inventory = ui.inventory_ready.then(|| ui.inventory.clone()).flatten();
+            self.windows.register_discovered_host(
+                destination,
+                host_id,
+                epoch,
+                endpoint,
+                inventory,
+                cx,
+            );
         }
         if ui.restore_unavailable && ui.selected.is_none() && !self.restore_picker_shown {
             self.restore_picker_shown = true;

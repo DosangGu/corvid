@@ -45,6 +45,7 @@ pub enum AttachTarget {
         mode: Option<corvid_protocol::wire::SessionRestoreMode>,
     },
     Default,
+    FreshDefault,
     Direct {
         workspace_id: Option<String>,
         label: Option<String>,

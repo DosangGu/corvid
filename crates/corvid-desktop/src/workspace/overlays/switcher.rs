@@ -79,6 +79,7 @@ impl Picker {
 enum RowKey {
     Machine(Destination),
     Direct(Destination),
+    Daemon(Destination),
     Workspace {
         destination: Destination,
         host_id: String,
@@ -89,7 +90,9 @@ enum RowKey {
 impl RowKey {
     fn destination(&self) -> &Destination {
         match self {
-            Self::Machine(destination) | Self::Direct(destination) => destination,
+            Self::Machine(destination) | Self::Direct(destination) | Self::Daemon(destination) => {
+                destination
+            }
             Self::Workspace { destination, .. } => destination,
         }
     }
@@ -99,6 +102,7 @@ impl RowKey {
         match self {
             Self::Machine(_) => format!("machine-{machine}"),
             Self::Direct(_) => format!("direct-{machine}"),
+            Self::Daemon(_) => format!("daemon-{machine}"),
             Self::Workspace {
                 host_id,
                 workspace_id,
@@ -108,6 +112,58 @@ impl RowKey {
             }
         }
         .into()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MachineDaemonState {
+    loading: bool,
+    connected_daemon: bool,
+    daemon_live: bool,
+    has_inventory: bool,
+    workspace_count: usize,
+    lookup_error: Option<&'static str>,
+}
+
+fn known_daemon_row_status(state: &MachineDaemonState) -> Option<&'static str> {
+    if state.connected_daemon || state.workspace_count > 0 {
+        return None;
+    }
+    if state.daemon_live {
+        return Some("Running · Open");
+    }
+    if let Some(error) = state.lookup_error {
+        return Some(match error {
+            host_watch::DAEMON_NOT_RUNNING => "Stopped · Start",
+            host_watch::DAEMON_NOT_INSTALLED => "Not installed · Install",
+            other => other,
+        });
+    }
+    state.has_inventory.then_some("Reconnect")
+}
+
+fn expanded_daemon_row_status(state: &MachineDaemonState) -> Option<&'static str> {
+    if state.connected_daemon || state.workspace_count > 0 {
+        return None;
+    }
+    known_daemon_row_status(state).or(Some("Connect"))
+}
+
+fn machine_header_status(state: &MachineDaemonState) -> &'static str {
+    if state.loading {
+        "Loading…"
+    } else if state.connected_daemon {
+        ""
+    } else if state.daemon_live && state.has_inventory && state.workspace_count == 0 {
+        "No workspaces"
+    } else if state.daemon_live {
+        "Live · detached"
+    } else if let Some(error) = state.lookup_error {
+        error
+    } else if state.has_inventory {
+        "Cached"
+    } else {
+        ""
     }
 }
 
@@ -224,6 +280,14 @@ impl WorkspaceView {
                 || current_ui.is_some_and(|ui| ui.changing && !ui.connected)
                 || current_direct_ui.is_some_and(|ui| ui.changing && !ui.connected);
             let live = known.as_ref().is_some_and(|known| known.live);
+            let daemon_state = MachineDaemonState {
+                loading,
+                connected_daemon: current_ui.is_some_and(|ui| ui.connected),
+                daemon_live: live,
+                has_inventory: inventory.is_some(),
+                workspace_count: inventory.map_or(0, |inventory| inventory.workspaces.len()),
+                lookup_error: error,
+            };
             let mut workspaces: Vec<_> = inventory
                 .into_iter()
                 .flat_map(|inventory| &inventory.workspaces)
@@ -231,9 +295,13 @@ impl WorkspaceView {
                 .collect();
             let direct_matches =
                 direct_live && matches_query(&query, &label, Some("Direct terminal"));
+            let daemon_matches_query = matches_query(&query, &label, Some("Corvid daemon"));
+            let known_daemon_matches =
+                known_daemon_row_status(&daemon_state).is_some() && daemon_matches_query;
 
             let machine_matches = matches_query(&query, &label, None);
-            if !machine_matches && workspaces.is_empty() && !direct_matches {
+            if !machine_matches && workspaces.is_empty() && !direct_matches && !known_daemon_matches
+            {
                 continue;
             }
             workspaces.sort_unstable_by(|left, right| {
@@ -244,27 +312,9 @@ impl WorkspaceView {
 
             let expanded = self.machine_expanded(&destination)
                 || (!query.is_empty()
-                    && (!workspaces.is_empty() || direct_matches)
+                    && (!workspaces.is_empty() || direct_matches || known_daemon_matches)
                     && !self.switcher.expanded.contains_key(&destination));
-            let status = if loading {
-                "Loading…"
-            } else if current_ui.is_some_and(|ui| ui.connected)
-                || current_direct_ui.is_some_and(|ui| ui.connected)
-            {
-                ""
-            } else if live && inventory.is_some_and(|inventory| inventory.workspaces.is_empty()) {
-                "No workspaces"
-            } else if live {
-                "Live · detached"
-            } else if let Some(error) =
-                error.filter(|error| !(direct_live && *error == "Corvid daemon is not running"))
-            {
-                error
-            } else if inventory.is_some() {
-                "Cached"
-            } else {
-                ""
-            };
+            let status = machine_header_status(&daemon_state);
             rows.push(Row {
                 key: RowKey::Machine(destination.clone()),
                 title: format!("{} {label}", if expanded { "▾" } else { "▸" }),
@@ -284,6 +334,16 @@ impl WorkspaceView {
                     } else {
                         "Live"
                     },
+                    expanded: false,
+                });
+            }
+            if let Some(daemon_status) = expanded_daemon_row_status(&daemon_state)
+                && daemon_matches_query
+            {
+                rows.push(Row {
+                    key: RowKey::Daemon(destination.clone()),
+                    title: "Corvid daemon".into(),
+                    status: daemon_status,
                     expanded: false,
                 });
             }
@@ -325,7 +385,11 @@ impl WorkspaceView {
         }
     }
 
-    fn load_machine(&mut self, destination: Destination, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn load_machine(
+        &mut self,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) {
         if destination.is_direct() {
             return;
         }
@@ -413,6 +477,10 @@ impl WorkspaceView {
                 self.dismiss_overlay(window, cx);
                 self.connect_direct(destination, window, cx);
             }
+            RowKey::Daemon(destination) => {
+                self.dismiss_overlay(window, cx);
+                self.connect_daemon(destination, window, cx);
+            }
             RowKey::Workspace {
                 destination,
                 host_id,
@@ -433,9 +501,12 @@ impl WorkspaceView {
         self.switcher.expanded.clear();
         let rows = self.picker_rows();
         self.switcher.scroll.scroll_to_top_of_item(0);
-        let index = rows
-            .iter()
-            .position(|row| matches!(row.key, RowKey::Direct(_) | RowKey::Workspace { .. }));
+        let index = rows.iter().position(|row| {
+            matches!(
+                row.key,
+                RowKey::Direct(_) | RowKey::Daemon(_) | RowKey::Workspace { .. }
+            )
+        });
         self.select_row(&rows, index.unwrap_or(0));
     }
 
@@ -635,12 +706,7 @@ impl WorkspaceView {
                 let theme = cx
                     .global::<crate::config::appearance::Appearance>()
                     .palette();
-                let connect = button(
-                    "connect-direct",
-                    if direct_live { "Connected" } else { "Connect" },
-                    direct_active,
-                    theme,
-                );
+                let connect = button("connect-direct", "Direct", direct_active, theme);
                 let add = button("add-workspace", "+", false, theme);
                 row_element
                     .pr(ui_px(4.))
@@ -890,5 +956,118 @@ mod tests {
         assert!(matches_query("dir", "Local", Some("Direct terminal")));
         assert!(matches_query("loc", "Local", Some("Direct terminal")));
         assert!(!matches_query("prod", "Local", Some("Direct terminal")));
+    }
+
+    #[test]
+    fn daemon_row_tracks_its_machine_and_matches_daemon_query() {
+        let daemon_local = RowKey::Daemon(Destination::Local);
+        assert_eq!(daemon_local.destination(), &Destination::Local);
+        assert_eq!(
+            daemon_local.element_id(),
+            SharedString::from("daemon-Local")
+        );
+        assert!(matches_query("dae", "Local", Some("Corvid daemon")));
+        assert!(matches_query("loc", "Local", Some("Corvid daemon")));
+        assert!(!matches_query("prod", "Local", Some("Corvid daemon")));
+    }
+
+    #[test]
+    fn daemon_row_status_covers_known_unprobed_and_workspace_states() {
+        let stopped = MachineDaemonState {
+            lookup_error: Some(host_watch::DAEMON_NOT_RUNNING),
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(known_daemon_row_status(&stopped), Some("Stopped · Start"));
+        assert_eq!(
+            expanded_daemon_row_status(&stopped),
+            Some("Stopped · Start")
+        );
+        assert_eq!(
+            machine_header_status(&stopped),
+            host_watch::DAEMON_NOT_RUNNING
+        );
+
+        let uninstalled = MachineDaemonState {
+            lookup_error: Some(host_watch::DAEMON_NOT_INSTALLED),
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(
+            known_daemon_row_status(&uninstalled),
+            Some("Not installed · Install")
+        );
+        assert_eq!(
+            expanded_daemon_row_status(&uninstalled),
+            Some("Not installed · Install")
+        );
+
+        let auth_error = MachineDaemonState {
+            lookup_error: Some("SSH authentication needs attention"),
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(
+            known_daemon_row_status(&auth_error),
+            Some("SSH authentication needs attention")
+        );
+        assert_eq!(
+            expanded_daemon_row_status(&auth_error),
+            Some("SSH authentication needs attention")
+        );
+
+        let empty_running = MachineDaemonState {
+            daemon_live: true,
+            has_inventory: true,
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(
+            known_daemon_row_status(&empty_running),
+            Some("Running · Open")
+        );
+        assert_eq!(
+            expanded_daemon_row_status(&empty_running),
+            Some("Running · Open")
+        );
+        assert_eq!(machine_header_status(&empty_running), "No workspaces");
+
+        let cached_empty = MachineDaemonState {
+            has_inventory: true,
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(known_daemon_row_status(&cached_empty), Some("Reconnect"));
+        assert_eq!(expanded_daemon_row_status(&cached_empty), Some("Reconnect"));
+        assert_eq!(machine_header_status(&cached_empty), "Cached");
+
+        let unprobed = MachineDaemonState::default();
+        assert_eq!(known_daemon_row_status(&unprobed), None);
+        assert_eq!(expanded_daemon_row_status(&unprobed), Some("Connect"));
+        assert_eq!(machine_header_status(&unprobed), "");
+
+        let loading = MachineDaemonState {
+            loading: true,
+            ..unprobed
+        };
+        assert_eq!(known_daemon_row_status(&loading), None);
+        assert_eq!(expanded_daemon_row_status(&loading), Some("Connect"));
+        assert_eq!(machine_header_status(&loading), "Loading…");
+
+        let with_workspaces = MachineDaemonState {
+            daemon_live: true,
+            has_inventory: true,
+            workspace_count: 2,
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(known_daemon_row_status(&with_workspaces), None);
+        assert_eq!(expanded_daemon_row_status(&with_workspaces), None);
+        assert_eq!(machine_header_status(&with_workspaces), "Live · detached");
+
+        let connected = MachineDaemonState {
+            connected_daemon: true,
+            daemon_live: true,
+            has_inventory: true,
+            workspace_count: 2,
+            ..MachineDaemonState::default()
+        };
+        assert_eq!(known_daemon_row_status(&connected), None);
+        assert_eq!(expanded_daemon_row_status(&connected), None);
+        assert_eq!(machine_header_status(&connected), "");
     }
 }

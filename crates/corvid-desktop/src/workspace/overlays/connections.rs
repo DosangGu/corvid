@@ -72,6 +72,12 @@ impl WorkspaceView {
             )
             .child(
                 div()
+                    .text_size(ui_px(12.))
+                    .text_color(rgb(theme.muted))
+                    .child("Daemon connections. Use Direct in the workspace picker for terminal-only mode."),
+            )
+            .child(
+                div()
                     .id("connection-tree")
                     .flex()
                     .flex_col()
@@ -277,7 +283,7 @@ impl WorkspaceView {
         } else if known.is_some() {
             "Cached · reconnect ›"
         } else {
-            "Connect ›"
+            "Connect daemon ›"
         };
         let connection = destination.clone();
         div()
@@ -373,7 +379,7 @@ impl WorkspaceView {
                                 let connection = connection.clone();
                                 cx.defer(move |cx| {
                                     let _ = terminal.update(cx, |ws, window, cx| {
-                                        ws.switch_to(connection, AttachTarget::Default, window, cx);
+                                        ws.connect_daemon(connection, window, cx);
                                     });
                                 });
                             }))

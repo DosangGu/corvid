@@ -623,7 +623,7 @@ pub(super) async fn attach_session(
             }
             attach(&mut link, grid, resume, request).await?
         }
-        AttachTarget::Default => {
+        AttachTarget::Default | AttachTarget::FreshDefault => {
             let mut request = Attach {
                 terminal_capabilities: vec![DEFAULT_SHELL_CAPABILITY.into()],
                 launch: Some(LaunchCommand::default()),
@@ -656,6 +656,7 @@ pub(super) async fn attach_session(
                 | AttachTarget::Direct { .. } => false,
                 AttachTarget::ResumeAgents { .. } | AttachTarget::Reconnect { .. } => false,
                 AttachTarget::Default
+                | AttachTarget::FreshDefault
                 | AttachTarget::NewWorkspace { .. }
                 | AttachTarget::Agent { .. } => true,
                 AttachTarget::Pane(view, _) | AttachTarget::Takeover { view, .. } =>

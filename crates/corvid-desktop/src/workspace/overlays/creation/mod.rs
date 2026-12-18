@@ -46,9 +46,11 @@ impl Text {
     }
 }
 
+#[derive(Clone)]
 struct Prepared {
     endpoint: ControlEndpoint,
     host: String,
+    epoch: String,
     supports_directory: bool,
 }
 
@@ -427,6 +429,35 @@ impl WorkspaceView {
         self.prepare_folder_host(window, cx);
     }
 
+    fn register_prepared_host(
+        &mut self,
+        destination: Destination,
+        prepared: &Prepared,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(host_id) = uuid::Uuid::parse_str(&prepared.host) else {
+            return;
+        };
+        let epoch = uuid::Uuid::parse_str(&prepared.epoch).ok();
+        let was_tracked_offline = self
+            .windows
+            .tracked_host(&destination)
+            .is_some_and(|tracked| !tracked.live);
+        self.lookup_errors.remove(&destination);
+        self.host_lookups.remove(&destination);
+        self.windows.register_discovered_host(
+            destination.clone(),
+            host_id,
+            epoch,
+            prepared.endpoint.clone(),
+            None,
+            cx,
+        );
+        if was_tracked_offline {
+            self.windows.reconnect_tracked_host(&destination, cx);
+        }
+    }
+
     pub(in crate::workspace) fn cancel_creation(
         &mut self,
         window: &mut Window,
@@ -438,9 +469,17 @@ impl WorkspaceView {
         if draft.creating.is_some() {
             return;
         }
+        let destination = draft.destination.clone();
         if draft.return_to_picker {
             self.creation = None;
             self.switcher_open = true;
+            if self
+                .windows
+                .tracked_host(&destination)
+                .is_none_or(|tracked| !tracked.live)
+            {
+                self.load_machine(destination, cx);
+            }
             if !self.switcher.focus_input(window, cx) {
                 window.focus(&self.setup_focus, cx);
             }
@@ -496,9 +535,15 @@ impl WorkspaceView {
                         let Some(update) = update else { break };
                         if view.update_in(cx, |view, window, cx| {
                             let setup_focus = view.setup_focus.clone();
-                            if let Some(draft) = &mut view.creation {
+                            let newly_prepared = if let Some(draft) = &mut view.creation {
+                                let was_prepared = draft.prepared.is_some();
                                 let prev_field = draft.field;
-                                if draft.update(update) {
+                                let finished = draft.update(update);
+                                let newly_prepared = (!was_prepared)
+                                    .then(|| draft.prepared.clone())
+                                    .flatten()
+                                    .map(|prepared| (draft.destination.clone(), prepared));
+                                if finished {
                                     view.finish_workspace(window, cx);
                                 } else {
                                     draft.sync_inputs(cx);
@@ -507,6 +552,12 @@ impl WorkspaceView {
                                     }
                                 }
                                 cx.notify();
+                                newly_prepared
+                            } else {
+                                None
+                            };
+                            if let Some((destination, prepared)) = newly_prepared {
+                                view.register_prepared_host(destination, &prepared, cx);
                             }
                         }).is_err() {
                             break;
@@ -1051,6 +1102,7 @@ mod tests {
         assert!(!draft.update(Update::Ready(Prepared {
             endpoint: ControlEndpoint::Ssh(alias),
             host: "test-host".into(),
+            epoch: "test-epoch".into(),
             supports_directory: true,
         })));
         (draft, pending)

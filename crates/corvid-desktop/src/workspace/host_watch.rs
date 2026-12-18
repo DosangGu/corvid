@@ -49,7 +49,7 @@ async fn read_inventory(
     } else if let Some(remote) = destination.remote() {
         let platform = remote.probe_platform().await?;
         let daemon = remote.probe_daemon(platform).await?.ok_or_else(|| {
-            corvid_protocol::ProtocolFault::new("RelayUnavailable", "Corvid is not installed")
+            corvid_protocol::ProtocolFault::new("RelayUnavailable", DAEMON_NOT_INSTALLED)
         })?;
         (remote.with_daemon(platform, daemon).endpoint(), None)
     } else {
@@ -66,15 +66,18 @@ async fn read_inventory(
     })
 }
 
+pub(super) const DAEMON_NOT_RUNNING: &str = "Corvid daemon is not running";
+pub(super) const DAEMON_NOT_INSTALLED: &str = "Corvid is not installed";
+
 fn lookup_status(error: &anyhow::Error) -> &'static str {
     if has_fault(error, "HostKeyRequired") || has_fault(error, "AuthenticationRequired") {
         "SSH authentication needs attention"
     } else if has_fault(error, "HostMismatch") {
         "Machine identity changed"
     } else if has_fault(error, "RelayUnavailable") {
-        "Corvid is not installed"
+        DAEMON_NOT_INSTALLED
     } else if has_fault(error, "DaemonUnavailable") || daemon_missing(error) {
-        "Corvid daemon is not running"
+        DAEMON_NOT_RUNNING
     } else {
         "Could not load workspaces"
     }
