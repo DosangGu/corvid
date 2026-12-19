@@ -1,5 +1,10 @@
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
+#[path = "../src/error_format.rs"]
+mod error_format;
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/config/preferences.rs"]
 mod preferences;
 
