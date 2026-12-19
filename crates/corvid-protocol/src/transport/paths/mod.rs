@@ -174,6 +174,17 @@ type Native = MacOs;
 #[cfg(windows)]
 type Native = Windows;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeDirectoryUnavailable;
+
+impl std::fmt::Display for RuntimeDirectoryUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("XDG_RUNTIME_DIR is not set")
+    }
+}
+
+impl std::error::Error for RuntimeDirectoryUnavailable {}
+
 #[cfg(any(test, target_os = "linux"))]
 impl PlatformPaths for Linux {
     const DAEMON_SUBDIR: Option<&'static str> = None;
@@ -194,7 +205,7 @@ impl PlatformPaths for Linux {
     fn default_runtime(inputs: &impl PathInputs) -> Result<RuntimePath> {
         let base = inputs
             .nonempty("XDG_RUNTIME_DIR")
-            .context("set XDG_RUNTIME_DIR or --runtime-dir")?;
+            .ok_or(RuntimeDirectoryUnavailable)?;
         Ok(RuntimePath::direct(base.join("corvid")))
     }
 }

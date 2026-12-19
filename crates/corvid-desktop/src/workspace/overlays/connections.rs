@@ -192,7 +192,7 @@ impl WorkspaceView {
             Some("Reading WSL distributions…".to_owned())
         } else {
             match &self.distributions {
-                Err(error) => Some(error.to_string()),
+                Err(error) => Some(crate::error_format::format_desktop_error(error)),
                 Ok(_) if distributions.is_empty() => {
                     Some("No WSL distributions installed.".to_owned())
                 }

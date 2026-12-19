@@ -4,6 +4,23 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonStartupExited {
+    pub exit_code: u32,
+}
+
+impl std::fmt::Display for DaemonStartupExited {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Corvid daemon exited during startup (exit code {}).",
+            self.exit_code
+        )
+    }
+}
+
+impl std::error::Error for DaemonStartupExited {}
+
 pub mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;

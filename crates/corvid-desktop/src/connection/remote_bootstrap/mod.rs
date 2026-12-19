@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::connection::daemon_prompt::{
     Operation, Prompts, client_too_old, has_fault, needs_upgrade,
 };
+use crate::error_format::format_desktop_error;
 
 const MAX_BINARY: u64 = 32 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024;
@@ -68,7 +69,7 @@ pub async fn connect(
                     .manual_upgrade(
                         host.name(),
                         &format!(
-                            "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}). Update the corvidd installation on PATH using its existing installation method, then reconnect."
+                            "The running Corvid daemon ({running}) is incompatible with this Desktop build (minimum: {min_compatible_version}). This daemon is externally managed on the remote host; update it using its existing installation method, then reconnect."
                         ),
                     )
                     .await;
@@ -99,7 +100,7 @@ pub async fn connect(
                 }
                 Err(error) => {
                     prompts
-                        .manual_upgrade(host.name(), &format!("{error:#}"))
+                        .manual_upgrade(host.name(), &format_desktop_error(&error))
                         .await;
                     return Err(error);
                 }
@@ -146,7 +147,7 @@ pub async fn upgrade_connected(
         prompts
             .manual_upgrade(
                 host.name(),
-                "Update the corvidd installation on PATH using its existing installation method, then reconnect.",
+                "This Corvid daemon is externally managed on the remote host. Update it using its existing installation method, then reconnect.",
             )
             .await;
         return Ok(false);
@@ -191,7 +192,7 @@ async fn connect_daemon(
                 if client_too_old(&error) {
                     if explicit {
                         prompts
-                            .client_upgrade_required(host.name(), &format!("{error:#}"))
+                            .client_upgrade_required(host.name(), &format_desktop_error(&error))
                             .await;
                     }
                     return Err(error);
@@ -210,7 +211,7 @@ async fn connect_daemon(
         if !explicit {
             return Err(ProtocolFault::new(
                 "RelayUnavailable",
-                "install corvid on the remote command PATH",
+                "Corvid is not installed on the remote host",
             )
             .into());
         }
@@ -229,7 +230,7 @@ async fn connect_daemon(
     if client_too_old(&connection_error) {
         if explicit {
             prompts
-                .client_upgrade_required(host.name(), &format!("{connection_error:#}"))
+                .client_upgrade_required(host.name(), &format_desktop_error(&connection_error))
                 .await;
         }
         return Err(connection_error);
@@ -279,7 +280,7 @@ async fn connect_daemon(
             };
             if client_too_old(&error) {
                 prompts
-                    .client_upgrade_required(host.name(), &format!("{error:#}"))
+                    .client_upgrade_required(host.name(), &format_desktop_error(&error))
                     .await;
                 return Err(error);
             }
@@ -290,7 +291,7 @@ async fn connect_daemon(
                 Ok(upgrade) => upgrade,
                 Err(error) => {
                     prompts
-                        .manual_upgrade(host.name(), &format!("{error:#}"))
+                        .manual_upgrade(host.name(), &format_desktop_error(&error))
                         .await;
                     return Err(error);
                 }
@@ -504,7 +505,7 @@ async fn prepare_upgrade(
             daemon,
             DaemonInstallation::Managed | DaemonInstallation::PathCli
         ),
-        "Update the corvidd installation on PATH using its existing installation method, then reconnect."
+        "This Corvid daemon is externally managed on the remote host. Update it using its existing installation method, then reconnect."
     );
     let installed = host.daemon_version(platform, daemon).await?;
     ensure!(

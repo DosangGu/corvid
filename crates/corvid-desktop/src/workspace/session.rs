@@ -49,7 +49,7 @@ impl WorkspaceView {
         let alias = match SshAlias::new(name) {
             Ok(alias) => alias,
             Err(error) => {
-                self.set_error(error.to_string(), cx);
+                self.set_error(crate::error_format::format_desktop_error(&error), cx);
                 return;
             }
         };
@@ -470,7 +470,7 @@ impl WorkspaceView {
         let (session, job, _prompts, _activations) = match result {
             Ok(connection) => connection,
             Err(error) => {
-                let error = format!("{error:#}");
+                let error = crate::error_format::format_desktop_error(&error);
                 self.creation_failed(error.clone(), cx);
                 self.set_error(error, cx);
                 return;
@@ -508,7 +508,7 @@ impl WorkspaceView {
         let connection = match result {
             Ok(connection) => connection,
             Err(error) => {
-                let error = format!("{error:#}");
+                let error = crate::error_format::format_desktop_error(&error);
                 self.creation_failed(error.clone(), cx);
                 self.set_error(error, cx);
                 return;

@@ -73,3 +73,20 @@ Tab reordering updates the daemon's persisted layout and is published through th
 existing workspace watch. Both gestures keep the same tab, pane, terminal, and
 input-route identities. Each move applies immediately, and leaving tab mode ends
 the preview. Desktop negotiates `reorder_tab.v1` on the interactive connection.
+
+## Error Formatting and Presentation Boundaries
+
+Shared crates (`corvid-protocol`, `corvid-client`, `corvid-daemon`, and
+daemon-bootstrap APIs re-exported by `corvid-tui`) must emit structured errors
+or presentation-neutral `ProtocolFault` messages without embedding CLI commands,
+flags, or TUI-only instructions. Keep wire `ProtocolFault.code` values unchanged
+for compatibility.
+
+- Render CLI/TUI command hints exclusively in `corvid-tui`'s top-level CLI
+  formatter (`format_cli_error`), except for hidden Desktop helper subcommands
+  such as `desktop-handoff`.
+- Format all user-visible Desktop errors, banners, toasts, and prompts through
+  `crates/corvid-desktop/src/error_format.rs` (`format_desktop_error`,
+  `format_protocol_fault`, and `sanitize_desktop_message`), translating faults
+  into GUI-appropriate actions and defensively rewriting legacy messages from
+  older daemons.

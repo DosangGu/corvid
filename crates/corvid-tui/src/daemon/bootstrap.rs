@@ -61,8 +61,7 @@ pub struct DaemonExecutableMissing;
 
 impl fmt::Display for DaemonExecutableMissing {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .write_str("The Corvid daemon is missing. Run corvid from a terminal to install it.")
+        formatter.write_str("The Corvid daemon is missing.")
     }
 }
 

@@ -276,7 +276,7 @@ pub fn adjust(scope: Scope, change: Change, window: &mut Window, cx: &mut App) {
             drop(window.prompt(
                 PromptLevel::Warning,
                 "Could not save the appearance settings",
-                Some(&format!("{error:#}")),
+                Some(&crate::error_format::format_desktop_error(&error)),
                 &["OK"],
                 cx,
             ));

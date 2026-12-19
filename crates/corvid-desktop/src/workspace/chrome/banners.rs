@@ -115,7 +115,7 @@ pub(super) fn restore_error_entries(
                 format!(
                     "{} · Pane {ordinal}: {}",
                     corvid_core::layout::clean_title(&tab.label),
-                    corvid_core::layout::clean_title(&error.message)
+                    crate::error_format::sanitize_desktop_message(&error.message)
                 ),
             ))
         })

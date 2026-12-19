@@ -185,7 +185,7 @@ impl Workspaces {
         if !launch {
             return Err(ProtocolFault::new(
                 "NoTerminal",
-                "use corvid attach --new to start a terminal",
+                "no terminal is running in this pane",
             ));
         }
         if registry.slots.len() + registry.retired.len() >= MAX_PTY_WORKERS {

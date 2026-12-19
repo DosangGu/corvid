@@ -347,10 +347,8 @@ async fn start_image_before(
 
 async fn wait_for_daemon(runtime: &Path, child: &DaemonProcess, deadline: Instant) -> Result<()> {
     loop {
-        if let Some(status) = child.exit_code()? {
-            bail!(
-                "Corvid daemon exited during startup ({status}); run corvid daemon in the foreground for details"
-            );
+        if let Some(exit_code) = child.exit_code()? {
+            return Err(super::DaemonStartupExited { exit_code }.into());
         }
         if probe(runtime, deadline).await? {
             return Ok(());

@@ -175,14 +175,22 @@ impl WorkspaceView {
                 )
                 .await
                 {
-                    Ok(result) => result.map_err(|error| format!("{error:#}")),
+                    Ok(result) => {
+                        result.map_err(|error| crate::error_format::format_desktop_error(&error))
+                    }
                     Err(_) => Err(String::from("Timed out clearing saved scrollback.")),
                 };
                 let _ = send.send(outcome);
             },
         ) {
             self.clearing_snapshots.remove(&pane_id);
-            self.set_error(format!("Failed to clear saved scrollback: {error}"), cx);
+            self.set_error(
+                format!(
+                    "Failed to clear saved scrollback: {}",
+                    crate::error_format::format_desktop_error(&error)
+                ),
+                cx,
+            );
             return;
         }
 

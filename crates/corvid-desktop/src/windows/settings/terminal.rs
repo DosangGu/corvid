@@ -151,7 +151,10 @@ impl SettingsView {
                         {
                             Ok(result) => result.map_err(|error| {
                                 let unsupported = is_unsupported_capability_error(&error);
-                                (format!("{error:#}"), unsupported)
+                                (
+                                    crate::error_format::format_desktop_error(&error),
+                                    unsupported,
+                                )
                             }),
                             Err(_) => Err((
                                 String::from("Timed out loading cold snapshot settings."),
@@ -231,7 +234,9 @@ impl SettingsView {
                 )
                 .await
                 {
-                    Ok(result) => result.map_err(|error| format!("{error:#}")),
+                    Ok(result) => {
+                        result.map_err(|error| crate::error_format::format_desktop_error(&error))
+                    }
                     Err(_) => Err(String::from("Timed out saving cold snapshot settings.")),
                 };
                 let _ = send.send(outcome);
@@ -298,7 +303,9 @@ impl SettingsView {
                 )
                 .await
                 {
-                    Ok(result) => result.map_err(|error| format!("{error:#}")),
+                    Ok(result) => {
+                        result.map_err(|error| crate::error_format::format_desktop_error(&error))
+                    }
                     Err(_) => Err(String::from("Timed out clearing saved snapshots.")),
                 };
                 let _ = send.send(outcome);

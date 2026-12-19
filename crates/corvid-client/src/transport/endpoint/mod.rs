@@ -440,7 +440,7 @@ fn relay_failure(diagnostic: &[u8]) -> ProtocolFault {
     {
         ProtocolFault::new(
             "RelayUnavailable",
-            "install corvid on the remote command PATH",
+            "Corvid is not installed on the remote host",
         )
     } else if message.contains("unrecognized subcommand 'terminal-relay'") {
         ProtocolFault::new("UpgradeRequired", "update Corvid on the execution host")
