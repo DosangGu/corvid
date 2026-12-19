@@ -321,7 +321,7 @@ impl DesktopWindows {
             drop(window.prompt(
                 gpui::PromptLevel::Warning,
                 "Could not save the color theme",
-                Some(&format!("{error:#}")),
+                Some(&crate::error_format::format_desktop_error(&error)),
                 &["OK"],
                 cx,
             ));

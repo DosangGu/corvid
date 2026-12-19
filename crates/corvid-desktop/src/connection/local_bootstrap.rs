@@ -11,6 +11,7 @@ use corvid_protocol::{
 };
 
 use crate::connection::daemon_prompt::{Operation, Prompts, client_too_old, needs_upgrade};
+use crate::error_format::{format_desktop_error, sanitize_desktop_message};
 
 static LOCAL_CONNECTION: Mutex<()> = Mutex::new(());
 
@@ -44,7 +45,7 @@ pub async fn connect(
         Err(error) if explicit && client_too_old(&error) => {
             drop(connection_guard);
             prompts
-                .client_upgrade_required("Local", &format!("{error:#}"))
+                .client_upgrade_required("Local", &format_desktop_error(&error))
                 .await;
             return Err(error);
         }
@@ -177,11 +178,14 @@ async fn handoff(runtime: &Path, host: &str, epoch: &str) -> Result<()> {
         .output()
         .await
         .context("starting the daemon handoff helper")?;
-    ensure!(
-        output.status.success(),
-        "Could not upgrade the local Corvid daemon. {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = sanitize_desktop_message(&stderr);
+        if detail.is_empty() {
+            anyhow::bail!("Could not upgrade the local Corvid daemon.");
+        }
+        anyhow::bail!("Could not upgrade the local Corvid daemon. {detail}");
+    }
     Ok(())
 }
 

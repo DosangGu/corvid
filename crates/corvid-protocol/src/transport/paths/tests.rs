@@ -161,7 +161,9 @@ fn runtime_precedence_distinguishes_overrides_from_platform_defaults() {
             env,
             ..Default::default()
         };
-        assert!(Linux::runtime(&inputs, None).is_err());
+        let linux_err = Linux::runtime(&inputs, None).unwrap_err();
+        assert!(linux_err.is::<RuntimeDirectoryUnavailable>());
+        assert!(!linux_err.to_string().contains("--runtime-dir"));
         assert!(MacOs::runtime(&inputs, None).is_err());
         assert!(Windows::runtime(&inputs, None).is_err());
     }

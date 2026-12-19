@@ -33,6 +33,33 @@ use recovery::{
 use tty_ui::TerminalNotificationMode;
 
 pub(super) const INPUT_CHUNK: usize = 8192;
+
+#[derive(Debug)]
+pub struct ViewRestoreFailed {
+    source: anyhow::Error,
+}
+
+impl ViewRestoreFailed {
+    pub fn new(source: anyhow::Error) -> Self {
+        Self { source }
+    }
+
+    pub fn cause(&self) -> &anyhow::Error {
+        &self.source
+    }
+}
+
+impl std::fmt::Display for ViewRestoreFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Cannot restore the previous terminal view.")
+    }
+}
+
+impl std::error::Error for ViewRestoreFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 pub(super) const RESIZE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
@@ -105,13 +132,13 @@ where
                         // A cancelled caller releases the socket and restores terminal mode.
                         corvid_async::select! {
                             result = run() => result,
-                            _ = stopped => bail!("Compio TUI was cancelled"),
+                            _ = stopped => bail!("terminal session was cancelled"),
                         }
                     })
                 });
             let _ = finished.send(outcome);
         })?;
-    result.await.context("Compio TUI worker stopped")?
+    result.await.context("terminal session worker stopped")?
 }
 
 async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u32> {
@@ -159,7 +186,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             connection.session().host_id == saved.host_id.to_string(),
             ProtocolFault::new(
                 "HostMismatch",
-                "the saved TUI connection points to a different host"
+                "the saved connection points to a different host"
             )
         );
         let snapshot = crate::ControlEndpoint::Local(runtime.to_owned())
@@ -168,9 +195,9 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                 &connection.session().server_epoch,
             )
             .await?;
-        let view = saved.resolve(&snapshot).context(
-            "Cannot restore the TUI view; use corvid attach --workspace ID --tab ID --pane ID to select a view"
-        )?;
+        let view = saved
+            .resolve(&snapshot)
+            .map_err(|source| anyhow::Error::from(ViewRestoreFailed::new(source)))?;
         options.workspace = Some(view.workspace_id);
         options.tab = Some(view.tab_id);
         options.pane = Some(view.pane_id);

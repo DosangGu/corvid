@@ -11,6 +11,7 @@ use corvid_extension_host::{
 use gpui::{Context, PromptLevel, Window};
 
 use super::{PluginPage, PluginTargetHost, PluginsView};
+use crate::error_format::format_desktop_error;
 
 impl PluginsView {
     pub(super) fn select_plugin_target(
@@ -47,7 +48,7 @@ impl PluginsView {
                 }
                 Err(error) => {
                     self.state.installed.clear();
-                    self.state.installed_error = Some(format!("{error:#}"));
+                    self.state.installed_error = Some(format_desktop_error(&error));
                 }
             }
             cx.notify();
@@ -97,7 +98,7 @@ impl PluginsView {
                     Err(error) => {
                         view.state.remote_info = None;
                         view.state.installed.clear();
-                        view.state.installed_error = Some(sanitize_display(&format!("{error:#}")));
+                        view.state.installed_error = Some(format_desktop_error(&error));
                     }
                 }
                 cx.notify();
@@ -122,7 +123,7 @@ impl PluginsView {
                         view.state.catalog_error = None;
                     }
                     Err(error) => {
-                        view.state.catalog_error = Some(sanitize_display(&format!("{error:#}")));
+                        view.state.catalog_error = Some(format_desktop_error(&error));
                     }
                 }
                 cx.notify();
@@ -147,8 +148,7 @@ impl PluginsView {
                         view.state.github_search_error = None;
                     }
                     Err(error) => {
-                        view.state.github_search_error =
-                            Some(sanitize_display(&format!("{error:#}")));
+                        view.state.github_search_error = Some(format_desktop_error(&error));
                     }
                 }
                 cx.notify();
@@ -282,8 +282,7 @@ impl PluginsView {
                             }
                         }
                         Err(error) => {
-                            view.state.installed_error =
-                                Some(sanitize_display(&format!("{error:#}")));
+                            view.state.installed_error = Some(format_desktop_error(&error));
                         }
                     }
                     cx.notify();
@@ -330,7 +329,7 @@ impl PluginsView {
                         }
                     }
                     Err(error) => {
-                        view.state.installed_error = Some(format!("{error:#}"));
+                        view.state.installed_error = Some(format_desktop_error(&error));
                     }
                 }
                 cx.notify();
@@ -425,8 +424,7 @@ impl PluginsView {
                             }
                         }
                         Err(error) => {
-                            view.state.installed_error =
-                                Some(sanitize_display(&format!("{error:#}")));
+                            view.state.installed_error = Some(format_desktop_error(&error));
                         }
                     }
                     cx.notify();
@@ -470,7 +468,7 @@ impl PluginsView {
                         }
                     }
                     Err(error) => {
-                        view.state.installed_error = Some(format!("{error:#}"));
+                        view.state.installed_error = Some(format_desktop_error(&error));
                     }
                 }
                 cx.notify();
@@ -490,13 +488,13 @@ impl PluginsView {
         let parsed = match parse_github_repo(&repo) {
             Ok(parsed) => parsed,
             Err(error) => {
-                self.state.catalog_error = Some(format!("{error:#}"));
+                self.state.catalog_error = Some(format_desktop_error(&error));
                 cx.notify();
                 return;
             }
         };
         if let Err(error) = ensure_first_party_github_repo(&parsed) {
-            self.state.catalog_error = Some(format!("{error:#}"));
+            self.state.catalog_error = Some(format_desktop_error(&error));
             cx.notify();
             return;
         }
@@ -519,7 +517,7 @@ impl PluginsView {
             PluginTargetHost::Local => match current_plugin_target() {
                 Ok(t) => t.to_owned(),
                 Err(error) => {
-                    self.state.catalog_error = Some(format!("{error:#}"));
+                    self.state.catalog_error = Some(format_desktop_error(&error));
                     cx.notify();
                     return;
                 }
@@ -551,7 +549,7 @@ impl PluginsView {
                     let _ = view.update(cx, |view, cx| {
                         view.state.busy = false;
                         view.state.status_message = None;
-                        view.state.catalog_error = Some(format!("{error:#}"));
+                        view.state.catalog_error = Some(format_desktop_error(&error));
                         cx.notify();
                     });
                     return;
@@ -654,7 +652,7 @@ impl PluginsView {
                         }
                         Err(error) => {
                             view.state.status_message = None;
-                            view.state.catalog_error = Some(format!("{error:#}"));
+                            view.state.catalog_error = Some(format_desktop_error(&error));
                         }
                     }
                     cx.notify();
@@ -699,8 +697,7 @@ impl PluginsView {
                         }
                         Err(error) => {
                             view.state.status_message = None;
-                            view.state.catalog_error =
-                                Some(sanitize_display(&format!("{error:#}")));
+                            view.state.catalog_error = Some(format_desktop_error(&error));
                         }
                     }
                     cx.notify();

@@ -260,7 +260,7 @@ impl WorkspaceView {
                             .find(|result| result.location.as_ref() == Some(&target));
                         let restore_error = restore_result
                             .and_then(|result| result.error.as_ref())
-                            .map(|error| error.message.clone());
+                            .map(|error| crate::error_format::sanitize_desktop_message(&error.message));
                         let saved_snapshot_unix_secs = tab
                             .nodes
                             .get(index)

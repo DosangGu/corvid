@@ -171,11 +171,16 @@ fn toggle_button(
             NotificationToggle::Failures => next.failures = !next.failures,
             NotificationToggle::Sound => next.sound = !next.sound,
         }
-        view.notification_feedback = view
-            .windows
-            .update_notification_settings(next)
-            .err()
-            .map(|error| format!("Could not save notification preferences: {error:#}"));
+        view.notification_feedback =
+            view.windows
+                .update_notification_settings(next)
+                .err()
+                .map(|error| {
+                    format!(
+                        "Could not save notification preferences: {}",
+                        crate::error_format::format_desktop_error(&error)
+                    )
+                });
         cx.notify();
     }))
 }
@@ -205,7 +210,12 @@ fn actions_card(
                     .windows
                     .update_notification_settings(next)
                     .err()
-                    .map(|error| format!("Could not update pause state: {error:#}"));
+                    .map(|error| {
+                        format!(
+                            "Could not update pause state: {}",
+                            crate::error_format::format_desktop_error(&error)
+                        )
+                    });
                 cx.notify();
             },
         )),
@@ -221,7 +231,10 @@ fn actions_card(
             .on_click(cx.listener(|view, _, _, cx| {
                 view.notification_feedback = Some(match view.windows.send_test_notification() {
                     Ok(()) => "Test notification sent.".to_owned(),
-                    Err(error) => format!("Could not send test notification: {error}"),
+                    Err(error) => format!(
+                        "Could not send test notification: {}",
+                        crate::error_format::sanitize_desktop_message(&error.to_string())
+                    ),
                 });
                 cx.notify();
             })),

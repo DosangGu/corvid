@@ -132,7 +132,7 @@ impl TerminalFonts {
                     drop(window.prompt(
                         PromptLevel::Warning,
                         "Could not save the terminal font",
-                        Some(&format!("{error:#}")),
+                        Some(&crate::error_format::format_desktop_error(&error)),
                         &["OK"],
                         cx,
                     ));
@@ -167,7 +167,7 @@ impl TerminalFonts {
                         drop(window.prompt(
                             PromptLevel::Warning,
                             "Could not save the terminal font",
-                            Some(&format!("{error:#}")),
+                            Some(&crate::error_format::format_desktop_error(&error)),
                             &["OK"],
                             cx,
                         ));
@@ -220,7 +220,7 @@ impl TerminalFonts {
                         drop(window.prompt(
                             PromptLevel::Warning,
                             "Could not save the clipboard setting",
-                            Some(&format!("{error:#}")),
+                            Some(&crate::error_format::format_desktop_error(&error)),
                             &["OK"],
                             cx,
                         ));

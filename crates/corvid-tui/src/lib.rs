@@ -205,6 +205,10 @@ pub fn run() -> ExitCode {
         eprintln!("Could not resume Corvid cleanup: {error:#}");
     }
     let daemon_runtime = options.runtime_dir;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let desktop_handoff = matches!(options.command, Some(Command::DesktopHandoff { .. }));
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let desktop_handoff = false;
 
     let result = match options.command {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -297,11 +301,54 @@ pub fn run() -> ExitCode {
     };
     match result {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(error) if desktop_handoff => {
+            eprintln!("{error:#}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
-            eprintln!("corvid: {error:#}");
+            eprintln!("corvid: {}", format_cli_error(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+fn format_cli_error(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if cause.is::<DaemonExecutableMissing>() {
+            return "The Corvid daemon is missing. Run corvid from a terminal to install it."
+                .to_owned();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(exited) = cause.downcast_ref::<corvid_client::DaemonStartupExited>() {
+            return format!(
+                "Corvid daemon exited during startup ({}); run corvid daemon in the foreground for details",
+                exited.exit_code
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(restore) = cause.downcast_ref::<corvid_client::ViewRestoreFailed>() {
+            return format!(
+                "Cannot restore the TUI view; use corvid attach --workspace ID --tab ID --pane ID to select a view: {:#}",
+                restore.cause()
+            );
+        }
+        if cause.is::<corvid_protocol::paths::RuntimeDirectoryUnavailable>() {
+            return "set XDG_RUNTIME_DIR or --runtime-dir".to_owned();
+        }
+        if let Some(fault) = cause.downcast_ref::<corvid_protocol::ProtocolFault>() {
+            match fault.code.as_str() {
+                "NoTerminal" => {
+                    return format!("{fault} (use corvid attach --new to start a terminal)");
+                }
+                "RelayUnavailable" => {
+                    return format!("{fault} (install corvid on the remote command PATH)");
+                }
+                _ => {}
+            }
+        }
+    }
+    format!("{error:#}")
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -334,4 +381,65 @@ where
     }
     #[cfg(not(windows))]
     corvid_async::task::block_on(start())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_cli_error;
+
+    #[test]
+    fn formats_cli_hints_for_structured_errors_and_faults() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let missing = anyhow::Error::from(super::DaemonExecutableMissing)
+                .context("starting local daemon");
+            let formatted = format_cli_error(&missing);
+            assert!(formatted.starts_with("The Corvid daemon is missing."));
+            assert!(formatted.contains("Run corvid from a terminal to install it."));
+            assert!(
+                super::DaemonExecutableMissing
+                    .to_string()
+                    .starts_with("The Corvid daemon is missing.")
+            );
+
+            let exited = anyhow::Error::from(corvid_client::DaemonStartupExited { exit_code: 42 })
+                .context("starting daemon");
+            assert_eq!(
+                format_cli_error(&exited),
+                "Corvid daemon exited during startup (42); run corvid daemon in the foreground for details"
+            );
+
+            let restore_failed = anyhow::Error::from(corvid_client::ViewRestoreFailed::new(
+                anyhow::anyhow!("pane missing"),
+            ))
+            .context("restoring session");
+            let formatted_restore = format_cli_error(&restore_failed);
+            assert!(formatted_restore.contains(
+                "Cannot restore the TUI view; use corvid attach --workspace ID --tab ID --pane ID to select a view"
+            ));
+            assert!(formatted_restore.contains("pane missing"));
+        }
+
+        let runtime_missing =
+            anyhow::Error::from(corvid_protocol::paths::RuntimeDirectoryUnavailable)
+                .context("resolving runtime");
+        assert_eq!(
+            format_cli_error(&runtime_missing),
+            "set XDG_RUNTIME_DIR or --runtime-dir"
+        );
+
+        let no_terminal = anyhow::Error::from(corvid_protocol::ProtocolFault::new(
+            "NoTerminal",
+            "no terminal is running in this pane",
+        ));
+        assert!(format_cli_error(&no_terminal).contains("use corvid attach --new"));
+
+        let relay_missing = anyhow::Error::from(corvid_protocol::ProtocolFault::new(
+            "RelayUnavailable",
+            "Corvid is not installed on the remote host",
+        ));
+        assert!(
+            format_cli_error(&relay_missing).contains("install corvid on the remote command PATH")
+        );
+    }
 }

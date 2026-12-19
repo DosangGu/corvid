@@ -141,10 +141,7 @@ impl SessionDriver for DaemonDriver {
                 });
         let message = match result {
             Ok(message) => message,
-            Err(error) if ssh_offline => error
-                .downcast_ref::<ProtocolFault>()
-                .map_or_else(|| format!("{error:#}"), |fault| fault.message.clone()),
-            Err(error) => format!("{error:#}"),
+            Err(error) => crate::error_format::format_desktop_error(&error),
         };
         DriverExit {
             closed_view: false,
@@ -399,7 +396,7 @@ pub(super) async fn run(
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            let detail = format!("{error:#}");
+                            let detail = crate::error_format::format_desktop_error(&error);
                             shared.update_ui(move |ui| ui.message = detail);
                         }
                     }
@@ -1116,9 +1113,10 @@ impl Client<'_> {
             match body {
                 Body::TabReordered(_) => {}
                 Body::Error(error) => {
-                    self.shared.update_ui(move |ui| {
-                        ui.message = ProtocolFault::from_wire(&error).to_string()
-                    });
+                    let message = crate::error_format::format_protocol_fault(
+                        &ProtocolFault::from_wire(&error),
+                    );
+                    self.shared.update_ui(move |ui| ui.message = message);
                 }
                 _ => bail!("unexpected tab reorder reply"),
             }
@@ -1140,7 +1138,9 @@ impl Client<'_> {
                 Body::TerminalHistory(_) => {
                     Err("The terminal view changed. Open history again.".into())
                 }
-                Body::Error(error) => Err(ProtocolFault::from_wire(&error).to_string()),
+                Body::Error(error) => Err(crate::error_format::format_protocol_fault(
+                    &ProtocolFault::from_wire(&error),
+                )),
                 _ => bail!("unexpected terminal history reply"),
             };
             let _ = pending.reply.send(result);
@@ -1298,7 +1298,7 @@ impl Client<'_> {
                     self.pending = None;
                 }
                 let fault = ProtocolFault::from_wire(&error);
-                let message = fault.to_string();
+                let message = crate::error_format::format_protocol_fault(&fault);
                 if matched {
                     self.finish_deck_focus(false);
                 }

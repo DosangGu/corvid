@@ -44,7 +44,7 @@ impl Default for State {
                 );
                 Ok(installation)
             })
-            .map_err(|error| format!("{error:#}"));
+            .map_err(|error| crate::error_format::format_desktop_error(&error));
         let cleanup_pending = installation
             .as_ref()
             .ok()
@@ -100,7 +100,7 @@ impl State {
                 self.phase = Phase::Idle;
                 self.error = Some(Failure {
                     summary: "Could not check for updates. Check your connection and try again.",
-                    detail: format!("{error:#}"),
+                    detail: crate::error_format::format_desktop_error(&error),
                 });
             }
         }
@@ -144,7 +144,7 @@ impl State {
                 };
                 self.error = Some(Failure {
                     summary: "Could not apply the update. Try again when you are ready.",
-                    detail: format!("{error:#}"),
+                    detail: crate::error_format::format_desktop_error(&error),
                 });
             }
         }

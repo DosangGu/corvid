@@ -1,4 +1,9 @@
 #[cfg(windows)]
+#[allow(dead_code, unused_imports)]
+#[path = "../src/error_format.rs"]
+mod error_format;
+
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/config/preferences.rs"]
 mod preferences;

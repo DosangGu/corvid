@@ -489,7 +489,7 @@ impl SessionDriver for DirectDriver {
     fn exit_state(&self, result: Result<String>) -> DriverExit {
         let message = match result {
             Ok(message) => message,
-            Err(error) => format!("{error:#}"),
+            Err(error) => crate::error_format::format_desktop_error(&error),
         };
         DriverExit {
             closed_view: true,
@@ -854,7 +854,7 @@ async fn run(
                         Action::Create(target, _) => {
                             if let Err(error) = workspace.create(target) {
                                 shared.update_ui_releasing(reservation.take(), move |ui| {
-                                    ui.message = format!("{error:#}");
+                                    ui.message = crate::error_format::format_desktop_error(&error);
                                 });
                             } else {
                                 workspace.publish_view_releasing(shared, true, reservation.take());

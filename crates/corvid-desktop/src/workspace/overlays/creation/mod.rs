@@ -8,7 +8,7 @@ use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOpt
 
 use super::super::*;
 use super::switcher::machine_label;
-use crate::connection::daemon_prompt::{self, Prompt, Prompts};
+use crate::connection::daemon_prompt::{Prompt, Prompts};
 
 const MAX_PATH: usize = 4096;
 const RECENT_LIMIT: usize = 5;
@@ -522,7 +522,7 @@ impl WorkspaceView {
             Ok(channels) => channels,
             Err(error) => {
                 draft.connecting = false;
-                draft.status = Some(error.to_string());
+                draft.status = Some(crate::error_format::format_desktop_error(&error));
                 cx.notify();
                 return;
             }

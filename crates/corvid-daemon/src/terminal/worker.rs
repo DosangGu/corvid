@@ -582,7 +582,7 @@ impl Worker {
             (None, None) => {
                 return Err(ProtocolFault::new(
                     "NoTerminal",
-                    "use corvid attach --new to start a terminal",
+                    "no terminal is running in this pane",
                 ));
             }
         }

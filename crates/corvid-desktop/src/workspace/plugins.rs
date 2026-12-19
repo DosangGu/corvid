@@ -31,7 +31,10 @@ impl WorkspaceView {
     ) {
         self.dismiss_overlay(window, cx);
         if let Err(err) = self.extensions.authorize_action(plugin_id, origin) {
-            self.set_error(err.to_string(), cx);
+            self.set_error(
+                crate::error_format::sanitize_desktop_message(&err.to_string()),
+                cx,
+            );
             return;
         }
         if let Some(plugin) = self
@@ -47,7 +50,10 @@ impl WorkspaceView {
                 .contains(&corvid_extension_host::PluginKind::UiSurface)
                 && let Err(err) = self.extensions.authorize_surface(plugin_id)
             {
-                self.set_error(err.to_string(), cx);
+                self.set_error(
+                    crate::error_format::sanitize_desktop_message(&err.to_string()),
+                    cx,
+                );
                 return;
             }
             if let Err(err) = self.windows.invoke_external_plugin_action(
@@ -56,7 +62,7 @@ impl WorkspaceView {
                 action_id,
                 cx,
             ) {
-                self.set_error(format!("{err:#}"), cx);
+                self.set_error(crate::error_format::format_desktop_error(&err), cx);
             }
         } else {
             self.set_error(

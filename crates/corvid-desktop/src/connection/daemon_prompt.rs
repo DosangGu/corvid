@@ -62,7 +62,7 @@ impl Prompts {
 
     pub async fn client_upgrade_required(&self, host: &str, detail: &str) {
         self.ask(
-            "Corvid client update required",
+            "Corvid Desktop update required",
             format!("Target: {host}\n\n{detail}\n\nThe daemon will not be downgraded."),
             None,
         )

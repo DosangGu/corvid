@@ -266,7 +266,7 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             windows.new_window(cx, move |error, cx| {
                 let _ = owner.update(cx, |view, cx| {
-                    view.set_error(format!("{error:#}"), cx);
+                    view.set_error(crate::error_format::format_desktop_error(&error), cx);
                 });
             });
         });
@@ -350,7 +350,13 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             if let Err(error) = windows.open_settings(page, Some(origin), cx) {
                 let _ = owner.update(cx, |view, cx| {
-                    view.set_error(format!("Could not open settings window: {error}"), cx);
+                    view.set_error(
+                        format!(
+                            "Could not open settings window: {}",
+                            crate::error_format::format_desktop_error(&error)
+                        ),
+                        cx,
+                    );
                 });
             }
         });
@@ -368,7 +374,13 @@ impl WorkspaceView {
         cx.defer(move |cx| {
             if let Err(error) = windows.open_plugins(Some(origin), cx) {
                 let _ = owner.update(cx, |view, cx| {
-                    view.set_error(format!("Could not open plugins window: {error}"), cx);
+                    view.set_error(
+                        format!(
+                            "Could not open plugins window: {}",
+                            crate::error_format::format_desktop_error(&error)
+                        ),
+                        cx,
+                    );
                 });
             }
         });

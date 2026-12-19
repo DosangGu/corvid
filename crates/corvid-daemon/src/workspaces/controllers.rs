@@ -194,5 +194,8 @@ fn invalid(message: &str) -> ProtocolFault {
 }
 
 pub(super) fn no_client() -> ProtocolFault {
-    ProtocolFault::new("NoAttachedClient", "requested TUI client is unavailable")
+    ProtocolFault::new(
+        "NoAttachedClient",
+        "requested terminal client is unavailable",
+    )
 }
