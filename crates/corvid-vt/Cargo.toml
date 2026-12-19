@@ -17,7 +17,7 @@ anyhow.workspace = true
 base64.workspace = true
 corvid-core.workspace = true
 corvid-protocol = { workspace = true, features = ["ansi-screen"] }
-ghostty-vt = { workspace = true, features = ["kitty-graphics", "png"] }
+corvid-ghostty-vt.workspace = true
 image = { workspace = true, features = ["png"] }
 portable-pty.workspace = true
 sha2.workspace = true

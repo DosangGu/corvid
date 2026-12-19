@@ -1,0 +1,22 @@
+[package]
+name = "corvid-ghostty-vt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme = "README.md"
+keywords = ["ghostty", "terminal", "vt", "libghostty"]
+categories = ["command-line-interface", "api-bindings"]
+description = "Safe Rust API for libghostty-vt used by Corvid"
+publish = ["crates-io"]
+
+[dependencies]
+bitflags.workspace = true
+corvid-ghostty-vt-sys.workspace = true
+int-enum.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true

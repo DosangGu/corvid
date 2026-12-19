@@ -55,7 +55,7 @@ across many PTYs are Phase 1 gates.
 ## libghostty-vt runtime
 
 Issue [#377](https://github.com/DosangGu/corvid/issues/377) tracks the daemon
-engine migration. Source builds of `corvidd` link libghostty-vt 1.0.1. Use Zig
+engine migration. Source builds of `corvidd` link `libghostty-vt` 1.1.0 through the workspace-owned `corvid-ghostty-vt` and `corvid-ghostty-vt-sys` crates (`crates/corvid-ghostty-vt-sys/GHOSTTY.lock`). Use Zig
 0.17.1 on `PATH` for targets that build the library from source.
 
 ```sh
@@ -67,7 +67,7 @@ target/debug/corvidd daemon
 Ghostty owns the PTY text, cursor and input modes, query replies, reflow, and
 history of every new terminal host. On Unix, terminal hosts supporting
 `live_migrate.v1` migrate live during daemon replacement via `SCM_RIGHTS` FD
-passing (`pty_fd`, private unlinked `ghostty_vt::snapshot` file, and Linux
+passing (`pty_fd`, private unlinked `corvid_ghostty_vt::snapshot` file, and Linux
 `pidfd`) into `terminal-host-adopt` (`TerminalPty::Adopted`), preserving the
 running child process, scrollback, and Kitty graphics images. Because an
 adopted non-parent host cannot call `waitpid`, child exit status is reported as

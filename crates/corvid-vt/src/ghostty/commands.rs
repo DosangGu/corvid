@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use corvid_core::Viewport;
+use corvid_ghostty_vt::screen::TrackedGridRef;
+use corvid_ghostty_vt::terminal::{Point, PointCoordinate, PointSpace, Terminal};
 use corvid_protocol::TERMINAL_HISTORY_MAX_COMMANDS;
 use corvid_protocol::wire::{HistoryCommand, HistoryMark};
-use ghostty_vt::screen::TrackedGridRef;
-use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace, Terminal};
 
 use super::super::sgr::ShellMarker;
 use super::history::ColumnOffsets;

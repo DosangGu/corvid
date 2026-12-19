@@ -254,7 +254,7 @@ fn encode_row(
             // Keep ordinary text contiguous and correct known width mismatches.
             if !text.is_ascii() && column < end {
                 let chars: Vec<char> = text.chars().collect();
-                let (_, ghostty_width) = ghostty_vt::unicode::grapheme_width(&chars);
+                let (_, ghostty_width) = corvid_ghostty_vt::unicode::grapheme_width(&chars);
                 if text.width() != width || usize::from(ghostty_width) != width {
                     write!(frame, "\x1b[{};{}H", row + 1, column + 1)?;
                 }

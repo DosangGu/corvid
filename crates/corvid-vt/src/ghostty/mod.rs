@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
+use corvid_ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
+use corvid_ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
+use corvid_ghostty_vt::style::{Palette, RgbColor};
+use corvid_ghostty_vt::terminal::{
+    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
+    PointCoordinate, Terminal,
+};
+#[cfg(target_os = "linux")]
+use corvid_ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 use corvid_protocol::ansi_screen::{Cell as FrameCell, Hyperlink, Screen, Width};
 use corvid_protocol::wire::{
     MouseTrackingMode, PaletteOverride, ReportedDirectory, TerminalColors, TerminalHistory,
@@ -19,15 +28,6 @@ use corvid_protocol::{
     DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB, TERMINAL_HISTORY_MAX_ROWS,
     TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
 };
-use ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
-use ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
-use ghostty_vt::style::{Palette, RgbColor};
-use ghostty_vt::terminal::{
-    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
-    PointCoordinate, Terminal,
-};
-#[cfg(target_os = "linux")]
-use ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 
 pub use self::cold_snapshot::ColdSnapshotExport;
 use self::cold_snapshot::{
@@ -127,7 +127,7 @@ impl Ghostty {
         &self,
         writer: &mut dyn std::io::Write,
     ) -> Result<GhosttyHandoffMeta> {
-        ghostty_vt::snapshot::encode_to(&self.terminal, writer)?;
+        corvid_ghostty_vt::snapshot::encode_to(&self.terminal, writer)?;
         Ok(GhosttyHandoffMeta {
             viewport: self.viewport,
             cell_width_px: self.cell_width_px,
@@ -145,7 +145,7 @@ impl Ghostty {
         reader: impl std::io::Read,
         meta: GhosttyHandoffMeta,
     ) -> Result<Self> {
-        let mut decoder = ghostty_vt::snapshot::Decoder::new(reader)?;
+        let mut decoder = corvid_ghostty_vt::snapshot::Decoder::new(reader)?;
         decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
         decoder.set_retain_continuation(false)?;
         let mut terminal = decoder.decode()?;
@@ -196,11 +196,11 @@ impl Ghostty {
         let keep_kitty = include_kitty_images && self.kitty_graphics_policy.enabled;
         let uncompressed_bytes = if keep_kitty {
             let mut counting = CountingWriter::new(writer);
-            ghostty_vt::snapshot::encode_to(&self.terminal, &mut counting)?;
+            corvid_ghostty_vt::snapshot::encode_to(&self.terminal, &mut counting)?;
             counting.written_bytes()
         } else {
             let mut strip = KittyStripWriter::new(writer);
-            ghostty_vt::snapshot::encode_to(&self.terminal, &mut strip)?;
+            corvid_ghostty_vt::snapshot::encode_to(&self.terminal, &mut strip)?;
             strip.written_bytes()
         };
         Ok(ColdSnapshotExport {
@@ -217,7 +217,7 @@ impl Ghostty {
         kitty_graphics_policy: crate::KittyGraphicsPolicy,
         banner_label: Option<&str>,
     ) -> Result<Self> {
-        let mut decoder = ghostty_vt::snapshot::Decoder::new(reader)?;
+        let mut decoder = corvid_ghostty_vt::snapshot::Decoder::new(reader)?;
         decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
         decoder.set_retain_continuation(false)?;
         let mut terminal = decoder.decode()?;
@@ -789,7 +789,7 @@ impl Ghostty {
                 } else {
                     match reference.graphemes(&mut codepoints) {
                         Ok(count) => codepoints[..count].iter().copied().collect(),
-                        Err(ghostty_vt::Error::OutOfSpace { .. }) => {
+                        Err(corvid_ghostty_vt::Error::OutOfSpace { .. }) => {
                             char::from_u32(cell.codepoint()?).into_iter().collect()
                         }
                         Err(error) => return Err(error.into()),
@@ -970,7 +970,7 @@ fn configure_terminal_runtime(
     // Ghostty prunes whole pages. Keep enough rows to report when the
     // smaller exported history limit truncates a snapshot.
     terminal.set_scrollback_max_lines(Some(TERMINAL_HISTORY_MAX_ROWS * 2))?;
-    terminal.set_default_cursor_style(Some(ghostty_vt::terminal::CursorStyle::Bar))?;
+    terminal.set_default_cursor_style(Some(corvid_ghostty_vt::terminal::CursorStyle::Bar))?;
     terminal.set_glyph_protocol_enabled(false)?;
     terminal.set_apc_max_bytes(Some(4096))?;
     terminal.set_clipboard_write_max_bytes(Some(0))?;

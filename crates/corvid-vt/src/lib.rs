@@ -501,7 +501,7 @@ fn effective_kitty_graphics_policy(
 }
 
 pub fn is_safe_paste(data: &str) -> bool {
-    ghostty_vt::paste::is_safe(data)
+    corvid_ghostty_vt::paste::is_safe(data)
 }
 
 pub fn is_bidi_control(ch: char) -> bool {
