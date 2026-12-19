@@ -31,7 +31,7 @@ pub struct TerminalHandoff {
 
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
-pub const GHOSTTY_COMPAT_VERSION: &str = "1.0.1";
+pub const GHOSTTY_COMPAT_VERSION: &str = corvid_ghostty_vt::GHOSTTY_VERSION;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KittyGraphicsPolicy {
@@ -103,6 +103,8 @@ impl TerminalScreen {
         let mut engine = self.engine.export_snapshot(snapshot_writer)?;
         engine.kitty_graphics_policy = self.base_kitty_graphics_policy;
         let mut sidecar = self.sgr.export_handoff();
+        sidecar.program_status = self.engine.program_status();
+        sidecar.program_resume = self.engine.export_program_resume_handoff();
         sidecar.color_stack = self.color_stack.export_handoff();
         Ok(TerminalHandoff { engine, sidecar })
     }
@@ -112,7 +114,14 @@ impl TerminalScreen {
         mut handoff: TerminalHandoff,
     ) -> Result<Self> {
         let base_kitty_graphics_policy = handoff.engine.kitty_graphics_policy;
-        let engine = ghostty::Ghostty::from_snapshot(snapshot_reader, handoff.engine)?;
+        let program_status = handoff.sidecar.program_status.take();
+        let program_resume = std::mem::take(&mut handoff.sidecar.program_resume);
+        let engine = ghostty::Ghostty::from_snapshot(
+            snapshot_reader,
+            handoff.engine,
+            program_status,
+            program_resume,
+        )?;
         let color_stack =
             sgr::colors::ColorStack::from_handoff(std::mem::take(&mut handoff.sidecar.color_stack));
         let sgr = sgr::Normalizer::from_handoff(handoff.sidecar);
@@ -183,11 +192,11 @@ impl TerminalScreen {
                         replies.extend_from_slice(reply);
                     }
                 }
-                sgr::Output::Directory(dir) => {
-                    self.engine.set_reported_directory(dir);
-                }
                 sgr::Output::ShellMarker(marker) => {
                     self.engine.record_marker(marker);
+                }
+                sgr::Output::ProgramSessionHint(session_id) => {
+                    self.engine.set_program_session_hint(session_id);
                 }
                 sgr::Output::ColorStack(command) => {
                     result = match command {
@@ -235,7 +244,7 @@ impl TerminalScreen {
     }
 
     pub fn configure_clipboard(&mut self, enabled: bool, reset: bool) {
-        self.sgr.configure_clipboard(enabled, reset);
+        self.engine.configure_clipboard(enabled, reset);
     }
 
     pub fn set_colors(
@@ -254,7 +263,7 @@ impl TerminalScreen {
     }
 
     pub fn take_clipboard(&mut self) -> Option<String> {
-        self.sgr.take_clipboard()
+        self.engine.take_clipboard()
     }
 
     pub fn take_notifications(&mut self) -> Vec<corvid_protocol::wire::TerminalNotification> {
@@ -270,25 +279,25 @@ impl TerminalScreen {
     }
 
     pub fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
-        self.sgr.program_status()
+        self.engine.program_status()
     }
 
     pub fn set_program_resume_token(&mut self, token: Option<String>) {
-        self.sgr.set_program_resume_token(token);
+        self.engine.set_program_resume_token(token);
     }
 
     #[cfg(test)]
     pub(crate) fn set_program_resume_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
-        self.sgr.set_program_resume_clock_for_test(now_unix_secs);
+        self.engine.set_program_resume_clock_for_test(now_unix_secs);
     }
 
     pub fn program_resume_records(&self) -> Vec<ProgramResumeRecord> {
-        self.sgr.program_resume_records()
+        self.engine.program_resume_records()
     }
 
     pub fn take_vt_events(&mut self) -> Vec<VtEvent> {
         let transitions = self
-            .sgr
+            .engine
             .take_program_status_transitions()
             .into_iter()
             .map(VtEvent::ProgramStatusChanged);
@@ -298,7 +307,7 @@ impl TerminalScreen {
             .into_iter()
             .map(VtEvent::Notification);
         let resumes = self
-            .sgr
+            .engine
             .take_program_resume_events()
             .into_iter()
             .map(VtEvent::ProgramResume);
@@ -306,7 +315,7 @@ impl TerminalScreen {
     }
 
     pub fn expire_program_status(&mut self) {
-        self.sgr.expire_program_status();
+        self.engine.expire_program_status();
     }
 
     pub fn render_hold_deadline(&self) -> Option<std::time::Instant> {

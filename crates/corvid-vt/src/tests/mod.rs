@@ -48,10 +48,16 @@ fn program_status_prefers_a_blocked_child_and_restores_progress_after_reset() {
 #[test]
 fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries() {
     let mut terminal = terminal(80, 24);
-    assert!(terminal.process(b"\x1b]7501;?\x1b").unwrap().is_empty());
-    let reply = terminal.process(b"\\").unwrap();
+    assert!(terminal.process(b"\x1b]7501;?").unwrap().is_empty());
+    let reply = terminal.process(b"\x1b\\").unwrap();
     assert_eq!(
         reply,
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+    );
+    let mut split_reply = terminal.process(b"\x1b]7501;?\x1b").unwrap();
+    split_reply.extend_from_slice(&terminal.process(b"\\").unwrap());
+    assert_eq!(
+        split_reply,
         b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
     );
     terminal.process(b"\x1b]7501;state=done\x07").unwrap();
@@ -61,7 +67,8 @@ fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries()
     terminal
         .process(b"\x1b]7501;state=blocked:msg=AA==\x07")
         .unwrap();
-    terminal.process(b"\x1b]7501;state=blocked\x1b[0m").unwrap();
+    terminal.process(b"\x1b]7501;state=blocked\x18").unwrap();
+    terminal.process(b"\x1b]7501;state=blocked\x1a").unwrap();
     let oversized = format!("\x1b]7501;state=blocked:msg={}\x07", "A".repeat(4096));
     terminal.process(oversized.as_bytes()).unwrap();
     assert_eq!(terminal.program_status().unwrap().label(), "App finished");
@@ -69,8 +76,14 @@ fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries()
 
 #[test]
 fn program_status_query_replies_in_fifo_order_before_da1() {
-    let expected = format!(
-        "\x1bP>|ghostty 1.0.1 (corvid {})\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c",
+    let expected_st = format!(
+        "\x1bP>|ghostty {} (corvid {})\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c",
+        crate::GHOSTTY_COMPAT_VERSION,
+        env!("CARGO_PKG_VERSION")
+    );
+    let expected_bel = format!(
+        "\x1bP>|ghostty {} (corvid {})\x1b\\\x1b[?0u\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07\x1b[?6c",
+        crate::GHOSTTY_COMPAT_VERSION,
         env!("CARGO_PKG_VERSION")
     );
 
@@ -78,22 +91,30 @@ fn program_status_query_replies_in_fifo_order_before_da1() {
     let st_reply = st_terminal
         .process(b"\x1b[>0q\x1b[?u\x1b]7501;?\x1b\\\x1b[c")
         .unwrap();
-    assert_eq!(st_reply, expected.as_bytes());
+    assert_eq!(st_reply, expected_st.as_bytes());
 
     let mut bel_terminal = terminal(80, 24);
     let bel_reply = bel_terminal
         .process(b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c")
         .unwrap();
-    assert_eq!(bel_reply, expected.as_bytes());
+    assert_eq!(bel_reply, expected_bel.as_bytes());
 
-    let mut split_terminal = terminal(80, 24);
+    let mut mid_split_terminal = terminal(80, 24);
     assert!(
-        split_terminal
-            .process(b"\x1b]7501;?\x1b")
+        mid_split_terminal
+            .process(b"\x1b]7501;")
             .unwrap()
             .is_empty()
     );
-    let split_reply = split_terminal.process(b"\\\x1b[c").unwrap();
+    let mid_split_reply = mid_split_terminal.process(b"?\x1b\\\x1b[c").unwrap();
+    assert_eq!(
+        mid_split_reply,
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c"
+    );
+
+    let mut split_terminal = terminal(80, 24);
+    let mut split_reply = split_terminal.process(b"\x1b]7501;?\x1b").unwrap();
+    split_reply.extend_from_slice(&split_terminal.process(b"\\\x1b[c").unwrap());
     assert_eq!(
         split_reply,
         b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?6c"
@@ -127,10 +148,10 @@ fn ignores_disabled_invalid_and_stale_clipboard_requests() {
     for invalid in [
         &b"\x1b]52;c;?\x07"[..],
         &b"\x1b]52;p;aGVsbG8=\x07"[..],
-        &b"\x1b]52;c;aGVsbG8\x07"[..],
-        &b"\x1b]52;c;aGVs\x00bG8=\x07"[..],
+        &b"\x1b]52;c;!!!\x07"[..],
+        &b"\x1b]52;c;aGVs bG8=\x07"[..],
         &b"\x1b]52;c;aGVsbG8=\x18"[..],
-        &b"\x1b]52;c;aGVsbG8=\x1b[0m"[..],
+        &b"\x1b]52;c;aGVsbG8=\x1a"[..],
         &b"\x1b]52;c;/w==\x07"[..],
         &b"\x1b]52;c;AA==\x07"[..],
         &b"\x1b]52;c;\x07"[..],
@@ -148,6 +169,10 @@ fn ignores_disabled_invalid_and_stale_clipboard_requests() {
     terminal.process(b"\\").unwrap();
     assert!(terminal.take_clipboard().is_none());
     terminal.process(valid).unwrap();
+    assert_eq!(terminal.take_clipboard().as_deref(), Some("hello"));
+
+    // libghostty-vt accepts optional base64 padding per Kitty/OSC 52 spec.
+    terminal.process(b"\x1b]52;c;aGVsbG8\x07").unwrap();
     assert_eq!(terminal.take_clipboard().as_deref(), Some("hello"));
 }
 
@@ -1280,7 +1305,8 @@ fn handles_rate_limited_bell_da2_and_xtversion_queries() {
     assert_eq!(terminal.process(b"\x1b[c").unwrap(), b"\x1b[?6c");
     assert_eq!(terminal.process(b"\x1b[>c").unwrap(), b"\x1b[>1;10;0c");
     let expected_xtversion = format!(
-        "\x1bP>|ghostty 1.0.1 (corvid {})\x1b\\",
+        "\x1bP>|ghostty {} (corvid {})\x1b\\",
+        crate::GHOSTTY_COMPAT_VERSION,
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
@@ -1476,10 +1502,13 @@ fn single_pass_parser_preserves_split_st_markers_and_osc633_cwd() {
     let mut screen = terminal(80, 24);
     assert_eq!(screen.shell_prompt(), None);
 
-    // Split ESC \ across two process() calls for OSC 133;A, OSC 133;C, OSC 1337;SetMark, OSC 133;D.
-    screen.process(b"\x1b]133;A\x1b").unwrap();
-    screen.process(b"\\$ ls\x1b]133;C\x1b").unwrap();
+    // Split OSC 133;A mid-sequence and split ESC \ on OSC 133;C, 1337;SetMark, 133;D.
+    screen.process(b"\x1b]133;").unwrap();
+    assert_eq!(screen.shell_prompt(), None);
+    screen.process(b"A\x1b\\$ ls\x1b]133;").unwrap();
     assert_eq!(screen.shell_prompt(), Some(true));
+    screen.process(b"C\x1b").unwrap();
+    assert_eq!(screen.shell_prompt(), Some(false));
     screen.process(b"\\\r\nout\r\n").unwrap();
     assert_eq!(screen.shell_prompt(), Some(false));
 
@@ -1608,6 +1637,53 @@ fn vt_events_preserve_fast_program_status_transitions_and_coalesce_bursts() {
     assert!(events.len() <= 64);
     assert_eq!(events.first().copied(), Some(ProgramPhase::Blocked as i32));
     assert_eq!(events.last().copied(), Some(ProgramPhase::Done as i32));
+}
+
+#[test]
+fn osc7501_session_hints_work_across_terminators_and_do_not_leak_from_invalid_reports() {
+    use base64::Engine as _;
+
+    let mut screen = terminal(80, 24);
+    screen
+        .process(b"\x1b]7501;state=working:app=claude:session=ses_bel\x07")
+        .unwrap();
+    assert_eq!(
+        screen.program_status().and_then(|s| s.session_id),
+        Some("ses_bel".to_owned())
+    );
+
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode("ses_split_st");
+    let seq = format!("\x1b]7501;state=working:app=codex:session_b64={b64}\x1b\\");
+    let (head, tail) = seq.as_bytes().split_at(seq.len() - 1);
+    screen.process(head).unwrap();
+    screen.process(tail).unwrap();
+    assert_eq!(
+        screen.program_status().and_then(|s| s.session_id),
+        Some("ses_split_st".to_owned())
+    );
+
+    // Invalid report carrying session= must not leak onto the next valid report.
+    screen
+        .process(b"\x1b]7501;id=/bad:state=blocked:session=ses_leak\x07\x1b]7501;state=idle:app=codex\x07")
+        .unwrap();
+    assert_eq!(screen.program_status().and_then(|s| s.session_id), None);
+
+    // Split-ST invalid report must also clear its hint without leaking.
+    screen
+        .process(b"\x1b]7501;id=/bad:state=blocked:session=ses_leak2\x1b")
+        .unwrap();
+    screen
+        .process(b"\\\x1b]7501;state=idle:app=codex\x07")
+        .unwrap();
+    assert_eq!(screen.program_status().and_then(|s| s.session_id), None);
+
+    // Invalid session IDs are dropped while the native OSC 7501 status still applies.
+    screen
+        .process(b"\x1b]7501;state=done:app=codex:session=bad/id\x07")
+        .unwrap();
+    let status = screen.program_status().unwrap();
+    assert_eq!(status.app, "codex");
+    assert_eq!(status.session_id, None);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 Corvid treats terminal OSC (Operating System Command) sequences as a **native runtime responsibility**:
 
-1. **Native-only ingestion**: All OSC parsing, framing, bounding, sanitization, cryptographic verification, and process-ownership checks live exclusively inside `corvid-vt` (single-pass VT/sidecar framers) and `corvid-daemon` (per-PTY workers and coordinator reducers).
+1. **Native-only ingestion**: All OSC parsing, framing, bounding, sanitization, cryptographic verification, and process-ownership checks live exclusively inside `corvid-vt` (`libghostty-vt 1.1.0` native callbacks and `UNKNOWN_SEQUENCE` for SGR colon-RGB, `OSC 7501`, `OSC 9;4`, `OSC 52`, `OSC 133`, `OSC 633`, `OSC 7577`, and `RIS`; slim residual sidecars only for C-ABI-unexposed `OSC 22` stack, `OSC 99`, `OSC 3008`, `OSC 72`, `OSC 1337` `SetUserVar`/`SetMark`/`AddAnnotation`, `CSI # P/Q/R` color stack, and the `OSC 7501` `session=`/`session_b64=` extension hint) and `corvid-daemon` (per-PTY workers and coordinator reducers).
 2. **No plugin-side OSC parsing**: Plugins never attach to `client.sock` or `control.sock`, never see raw PTY byte streams, never parse OSC escape sequences, and never receive per-PTY authentication secrets (`OSC7577_TOKEN`).
 3. **Normalized plugin consumption**: The daemon projects bounded, secret-free, typed OSC state into `Snapshot` (`TerminalState` and `LayoutNodeState.resume_info`). `corvid-hub` extracts and diffs that projection onto `HubTopic::Terminals` (`ListHubTerminals`), `corvid-extension-host` enforces manifest permissions (`read.terminals`, `read.user_vars`, `action.restore_session`), and `corvid-plugin-sdk` + `corvid hub` expose typed DTOs to bundled and user plugins.
 

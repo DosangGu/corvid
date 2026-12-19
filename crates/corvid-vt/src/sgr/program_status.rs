@@ -1,37 +1,21 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use base64::{Engine, engine::general_purpose};
+use corvid_ghostty_vt::terminal::{
+    ProgramStatusKind, ProgramStatusReport, ProgramStatusState, ProgressState,
+};
 use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ProgramWaitKind};
-
-use super::framer::OscFramer;
 
 const RECORD_LIMIT: usize = 64;
 const MAX_TRANSITIONS: usize = 64;
-const QUERY_REPLY: &[u8] =
-    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
-
-#[derive(Clone, Copy)]
-pub(super) enum Event {
-    Osc,
-    Prompt,
-    Reset,
-}
 
 #[derive(Default)]
-pub(super) struct Programs {
-    framer: OscFramer<Command>,
+pub(crate) struct Programs {
     records: Vec<(String, Report)>,
     received_status: bool,
     synthetic_summary: bool,
     last_summary: Option<ProgramStatus>,
     transitions: VecDeque<Option<ProgramStatus>>,
-}
-
-enum Command {
-    Query,
-    Clear(String),
-    Report(String, Report),
-    Progress(Option<Report>),
 }
 
 #[derive(Clone, Copy)]
@@ -63,38 +47,94 @@ struct Report {
 }
 
 impl Programs {
-    pub(super) fn advance(
+    pub(crate) fn apply_program_status(
         &mut self,
-        bytes: &[u8],
-        event: Option<Event>,
-    ) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
-        let osc = matches!(event, Some(Event::Osc));
-        let (prefix_cmd, suffix_cmd) = self.framer.advance(bytes, osc, |body| {
-            let raw = std::str::from_utf8(body).ok()?;
-            if raw.bytes().any(|byte| byte.is_ascii_control()) {
-                return None;
-            }
-            raw.strip_prefix("7501;")
-                .and_then(parse_status)
-                .or_else(|| raw.strip_prefix("9;4;").and_then(parse_progress))
-        });
-        let prefix_reply = prefix_cmd.and_then(|cmd| self.apply(cmd));
-        let suffix_reply = suffix_cmd.and_then(|cmd| self.apply(cmd));
-        match event {
-            Some(Event::Prompt) => self.expire_active(),
-            Some(Event::Reset) => {
-                self.framer.reset();
-                self.records.clear();
-                self.received_status = false;
-                self.synthetic_summary = false;
-                self.record_transition();
-            }
-            Some(Event::Osc) | None => {}
+        report: ProgramStatusReport,
+        session_hint: Option<String>,
+    ) {
+        self.use_7501();
+        if report.state == ProgramStatusState::Clear {
+            let id = report.id;
+            self.records.retain(|(existing, _)| {
+                !id.is_empty()
+                    && existing != &id
+                    && !existing
+                        .strip_prefix(&id)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+            self.record_transition();
+            return;
         }
-        (prefix_reply, suffix_reply)
+        let phase = match report.state {
+            ProgramStatusState::Idle => Phase::Idle,
+            ProgramStatusState::Working => Phase::Working,
+            ProgramStatusState::Blocked => Phase::Blocked,
+            ProgramStatusState::Done => Phase::Done,
+            ProgramStatusState::Error => Phase::Error,
+            ProgramStatusState::Clear => unreachable!(),
+        };
+        let wait = match (phase, report.kind) {
+            (Phase::Blocked, ProgramStatusKind::Permission) => Wait::Permission,
+            (Phase::Blocked, ProgramStatusKind::Question) => Wait::Question,
+            (Phase::Blocked, ProgramStatusKind::Auth) => Wait::Auth,
+            _ => Wait::Unspecified,
+        };
+        let progress = match phase {
+            Phase::Working | Phase::Blocked => report.progress.filter(|&value| value <= 100),
+            _ => None,
+        };
+        self.replace(
+            report.id,
+            Report {
+                phase,
+                wait,
+                progress,
+                app: report.app,
+                title: strip_bidi_controls(&report.title),
+                message: strip_bidi_controls(&report.message),
+                session_id: session_hint,
+            },
+        );
+        self.record_transition();
     }
 
-    pub(super) fn take_transitions(&mut self) -> Vec<Option<ProgramStatus>> {
+    pub(crate) fn apply_progress(&mut self, state: ProgressState, progress: Option<u8>) {
+        if self.received_status {
+            return;
+        }
+        let report = match state {
+            ProgressState::Remove => None,
+            ProgressState::Set => Some((Phase::Working, progress.filter(|&value| value <= 100))),
+            ProgressState::Error => Some((Phase::Error, progress.filter(|&value| value <= 100))),
+            ProgressState::Indeterminate => Some((Phase::Working, None)),
+            ProgressState::Pause => Some((Phase::Blocked, progress.filter(|&value| value <= 100))),
+        };
+        match report {
+            Some((phase, progress)) => self.replace(
+                String::new(),
+                Report {
+                    phase,
+                    wait: Wait::Unspecified,
+                    progress,
+                    app: String::new(),
+                    title: String::new(),
+                    message: String::new(),
+                    session_id: None,
+                },
+            ),
+            None => self.records.clear(),
+        }
+        self.record_transition();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.records.clear();
+        self.received_status = false;
+        self.synthetic_summary = false;
+        self.record_transition();
+    }
+
+    pub(crate) fn take_transitions(&mut self) -> Vec<Option<ProgramStatus>> {
         self.transitions.drain(..).collect()
     }
 
@@ -116,36 +156,6 @@ impl Programs {
         }
     }
 
-    fn apply(&mut self, command: Command) -> Option<&'static [u8]> {
-        match command {
-            Command::Query => return Some(QUERY_REPLY),
-            Command::Clear(id) => {
-                self.use_7501();
-                self.records.retain(|(existing, _)| {
-                    !id.is_empty()
-                        && existing != &id
-                        && !existing
-                            .strip_prefix(&id)
-                            .is_some_and(|suffix| suffix.starts_with('/'))
-                });
-            }
-            Command::Report(id, report) => {
-                self.use_7501();
-                self.replace(id, report);
-            }
-            Command::Progress(report) if !self.received_status => {
-                if let Some(report) = report {
-                    self.replace(String::new(), report);
-                } else {
-                    self.records.clear();
-                }
-            }
-            Command::Progress(_) => {}
-        }
-        self.record_transition();
-        None
-    }
-
     fn use_7501(&mut self) {
         if !self.received_status {
             self.records.clear();
@@ -165,7 +175,7 @@ impl Programs {
         self.records.push((id, report));
     }
 
-    pub(super) fn from_summary(status: Option<ProgramStatus>) -> Self {
+    pub(crate) fn from_summary(status: Option<ProgramStatus>) -> Self {
         let mut programs = Self::default();
         if let Some(status) = status {
             let phase = match ProgramPhase::try_from(status.phase).unwrap_or(ProgramPhase::Idle) {
@@ -206,13 +216,13 @@ impl Programs {
         programs
     }
 
-    pub(super) fn expire_active(&mut self) {
+    pub(crate) fn expire_active(&mut self) {
         self.records
             .retain(|(_, report)| !matches!(report.phase, Phase::Working | Phase::Blocked));
         self.record_transition();
     }
 
-    pub(super) fn summary(&self) -> Option<ProgramStatus> {
+    pub(crate) fn summary(&self) -> Option<ProgramStatus> {
         let (id, report) = self
             .records
             .iter()
@@ -269,11 +279,11 @@ impl Phase {
     }
 }
 
-fn parse_status(raw: &str) -> Option<Command> {
-    if raw == "?" {
-        return Some(Command::Query);
-    }
-    let mut fields = BTreeMap::new();
+/// Extract Corvid's extension `session=` or `session_b64=` hint from an
+/// `OSC 7501` payload (after the `7501;` prefix).
+pub(in crate::sgr) fn parse_osc7501_session(raw: &str) -> Option<String> {
+    let mut raw_session = None;
+    let mut encoded_session = None;
     for pair in raw.split(':') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
@@ -282,92 +292,31 @@ fn parse_status(raw: &str) -> Option<Command> {
         if key.len() > 16 {
             return None;
         }
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.,+/=-".contains(&byte))
+        if value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.,+/=-".contains(&byte))
         {
-            fields.insert(key, value);
+            match key {
+                "session_b64" => encoded_session = Some(value),
+                "session" => raw_session = Some(value),
+                _ => {}
+            }
         }
     }
-    let id = fields.get("id").copied();
-    if id.is_some_and(|id| !valid_id(id)) {
-        return None;
-    }
-    let app = fields.get("app").copied().unwrap_or_default();
-    if app.len() > 32 {
-        return None;
-    }
-    let title = decode_text(fields.get("title").copied().unwrap_or_default(), 256, 192)?;
-    let message = decode_text(fields.get("msg").copied().unwrap_or_default(), 2732, 2048)?;
-    let session_id = if let Some(encoded) = fields.get("session_b64").copied() {
+    if let Some(encoded) = encoded_session {
         let decoded = decode_text(encoded, 384, 256)?;
         valid_session_id(&decoded).then_some(decoded)
-    } else if let Some(raw_session) = fields.get("session").copied() {
+    } else if let Some(raw_session) = raw_session {
         valid_session_id(raw_session).then(|| raw_session.to_owned())
     } else {
         None
-    };
-    let id = id.unwrap_or_default().to_owned();
-    let phase = match *fields.get("state")? {
-        "clear" => return Some(Command::Clear(id)),
-        "idle" => Phase::Idle,
-        "working" => Phase::Working,
-        "blocked" => Phase::Blocked,
-        "done" => Phase::Done,
-        "error" => Phase::Error,
-        _ => return None,
-    };
-    let wait = match (phase, fields.get("kind").copied()) {
-        (Phase::Blocked, Some("permission")) => Wait::Permission,
-        (Phase::Blocked, Some("question")) => Wait::Question,
-        (Phase::Blocked, Some("auth")) => Wait::Auth,
-        _ => Wait::Unspecified,
-    };
-    let progress = match phase {
-        Phase::Working | Phase::Blocked => fields.get("progress").and_then(|value| percent(value)),
-        _ => None,
-    };
-    Some(Command::Report(
-        id,
-        Report {
-            phase,
-            wait,
-            progress,
-            app: if app
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.+".contains(&byte) && byte != b'+')
-            {
-                app.to_owned()
-            } else {
-                String::new()
-            },
-            title,
-            message,
-            session_id,
-        },
-    ))
+    }
 }
 
 fn valid_session_id(id: &str) -> bool {
     (1..=256).contains(&id.len())
         && !id.bytes().any(|byte| {
             byte.is_ascii_control() || byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\')
-        })
-}
-
-fn valid_id(id: &str) -> bool {
-    let parts = id.split('/');
-    id.len() <= 128
-        && parts.clone().count() <= 8
-        && parts.into_iter().all(|part| {
-            (1..=32).contains(&part.len())
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte))
         })
 }
 
@@ -384,36 +333,13 @@ fn decode_text(encoded: &str, encoded_limit: usize, decoded_limit: usize) -> Opt
     if text.len() > decoded_limit || text.chars().any(char::is_control) {
         return None;
     }
-    Some(
-        text.chars()
-            .filter(|ch| !super::super::is_bidi_control(*ch))
-            .collect(),
-    )
+    Some(strip_bidi_controls(&text))
 }
 
-fn percent(value: &str) -> Option<u8> {
-    let value = value.parse::<u8>().ok()?;
-    (value <= 100).then_some(value)
-}
-
-fn parse_progress(value: &str) -> Option<Command> {
-    let (mode, value) = value.split_once(';').unwrap_or((value, ""));
-    let phase = match mode {
-        "0" => return Some(Command::Progress(None)),
-        "1" | "3" => Phase::Working,
-        "2" => Phase::Error,
-        "4" => Phase::Blocked,
-        _ => return None,
-    };
-    Some(Command::Progress(Some(Report {
-        phase,
-        wait: Wait::Unspecified,
-        progress: if mode == "3" { None } else { percent(value) },
-        app: String::new(),
-        title: String::new(),
-        message: String::new(),
-        session_id: None,
-    })))
+fn strip_bidi_controls(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !super::super::is_bidi_control(*ch))
+        .collect()
 }
 
 #[cfg(test)]
@@ -422,31 +348,39 @@ mod tests {
 
     #[test]
     fn parses_osc_7501_session_and_rejects_invalid_ids() {
-        let mut programs = Programs::default();
-        programs.advance(
-            b"\x1b]7501;state=working:app=claude:session=sess-7501\x07",
-            Some(Event::Osc),
+        assert_eq!(
+            parse_osc7501_session("state=working:app=claude:session=sess-7501").as_deref(),
+            Some("sess-7501")
         );
-        let summary = programs.summary().expect("summary");
-        assert_eq!(summary.app, "claude");
-        assert_eq!(summary.session_id.as_deref(), Some("sess-7501"));
 
         let b64 = general_purpose::STANDARD_NO_PAD.encode("sess_b64_99");
-        let mut programs_b64 = Programs::default();
-        programs_b64.advance(
-            format!("\x1b]7501;state=working:app=codex:session_b64={b64}\x07").as_bytes(),
-            Some(Event::Osc),
-        );
         assert_eq!(
-            programs_b64.summary().unwrap().session_id.as_deref(),
+            parse_osc7501_session(&format!("state=working:app=codex:session_b64={b64}")).as_deref(),
             Some("sess_b64_99")
         );
 
-        let mut programs_bad = Programs::default();
-        programs_bad.advance(
-            b"\x1b]7501;state=working:app=claude:session=bad/id\x07",
-            Some(Event::Osc),
+        assert_eq!(
+            parse_osc7501_session("state=working:app=claude:session=bad/id"),
+            None
         );
-        assert_eq!(programs_bad.summary().unwrap().session_id, None);
+
+        let mut programs = Programs::default();
+        programs.apply_program_status(
+            ProgramStatusReport {
+                state: ProgramStatusState::Working,
+                kind: ProgramStatusKind::None,
+                progress: Some(42),
+                id: String::new(),
+                app: "claude".into(),
+                title: String::new(),
+                message: "hi\u{202e}!".into(),
+            },
+            Some("sess-7501".into()),
+        );
+        let summary = programs.summary().expect("summary");
+        assert_eq!(summary.app, "claude");
+        assert_eq!(summary.progress, Some(42));
+        assert_eq!(summary.message, "hi!");
+        assert_eq!(summary.session_id.as_deref(), Some("sess-7501"));
     }
 }

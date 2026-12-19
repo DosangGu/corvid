@@ -7,18 +7,16 @@ pub(crate) enum ShellMarker {
     CommandStart,
     CommandEnd,
     Mark { label: Option<String> },
-    Reset,
+}
+
+pub(crate) enum Osc633Action {
+    Marker(ShellMarker),
+    Directory(corvid_protocol::wire::ReportedDirectory),
 }
 
 impl ShellMarker {
     pub(in crate::sgr) fn from_osc(params: &[&[u8]]) -> Option<Self> {
         Some(match params {
-            [b"133" | b"633", b"A", rest @ ..] => Self::PromptStart {
-                continuation: is_continuation_prompt(rest),
-            },
-            [b"133" | b"633", b"B", ..] => Self::PromptEnd,
-            [b"133" | b"633", b"C", ..] => Self::CommandStart,
-            [b"133" | b"633", b"D", ..] => Self::CommandEnd,
             [b"1337", b"SetMark", ..] => Self::Mark { label: None },
             [b"1337", param, ..] if param.starts_with(b"AddAnnotation=") => {
                 let raw = param.strip_prefix(b"AddAnnotation=").unwrap_or_default();
@@ -31,23 +29,30 @@ impl ShellMarker {
     }
 }
 
-pub(in crate::sgr) fn cwd_from_osc(
-    params: &[&[u8]],
-) -> Option<corvid_protocol::wire::ReportedDirectory> {
-    let [b"633", b"P", prop, ..] = params else {
-        return None;
-    };
-    let raw = prop.strip_prefix(b"Cwd=")?;
-    let value = std::str::from_utf8(raw).ok()?;
-    corvid_protocol::reported_directory::parse_osc7_or_pwd(value)
-}
-
-fn is_continuation_prompt(rest: &[&[u8]]) -> bool {
-    rest.iter().any(|param| {
-        param
-            .split(|&byte| byte == b':')
-            .any(|part| matches!(part, b"k=c" | b"k=s"))
-    })
+pub(crate) fn parse_osc633(rest: &[u8]) -> Option<Osc633Action> {
+    let mut parts = rest.split(|&byte| byte == b';');
+    match parts.next()? {
+        b"A" => {
+            let continuation = parts.any(|param| {
+                param
+                    .split(|&byte| byte == b':')
+                    .any(|part| matches!(part, b"k=c" | b"k=s"))
+            });
+            Some(Osc633Action::Marker(ShellMarker::PromptStart {
+                continuation,
+            }))
+        }
+        b"B" => Some(Osc633Action::Marker(ShellMarker::PromptEnd)),
+        b"C" => Some(Osc633Action::Marker(ShellMarker::CommandStart)),
+        b"D" => Some(Osc633Action::Marker(ShellMarker::CommandEnd)),
+        b"P" => {
+            let raw = parts.next()?.strip_prefix(b"Cwd=")?;
+            let value = std::str::from_utf8(raw).ok()?;
+            corvid_protocol::reported_directory::parse_osc7_or_pwd(value)
+                .map(Osc633Action::Directory)
+        }
+        _ => None,
+    }
 }
 
 fn sanitize_annotation(raw: &[u8]) -> Option<String> {

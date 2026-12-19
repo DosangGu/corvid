@@ -101,7 +101,7 @@ impl CommandTracker {
                     finished: false,
                 });
             }
-            ShellMarker::PromptEnd | ShellMarker::Reset => {}
+            ShellMarker::PromptEnd => {}
             ShellMarker::Mark { label } => {
                 let Some(grid) = track(terminal) else {
                     return;
