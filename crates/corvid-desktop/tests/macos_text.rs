@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/error_format.rs"]
 mod error_format;
 
