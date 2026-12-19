@@ -167,9 +167,12 @@ pub enum CursorStyle {
 /// A render hold callback. See [`Terminal::set_render_hold`].
 pub type RenderHoldFn = Box<dyn FnMut(&Terminal, bool)>;
 
+type EventObserver = dyn FnMut(&Terminal, Event) + 'static;
+
 /// State shared between the terminal handle and the C callbacks.
 struct Shared {
     events: Vec<Event>,
+    observer: Option<*mut EventObserver>,
     device_attributes: Option<ffi::DeviceAttributes>,
     xtversion: Option<String>,
     enquiry: Option<Vec<u8>>,
@@ -208,6 +211,7 @@ impl Terminal {
         let inner = NonNull::new(raw).ok_or(Error::OutOfMemory)?;
         let shared = Box::new(Shared {
             events: Vec::new(),
+            observer: None,
             device_attributes: Some(DeviceAttributes::default().into()),
             xtversion: None,
             enquiry: None,
@@ -255,6 +259,21 @@ impl Terminal {
         unsafe { ffi::ghostty_terminal_vt_write(self.inner.as_ptr(), data.as_ptr(), data.len()) }
     }
 
+    /// Write VT-encoded data while delivering each [`Event`] synchronously
+    /// to `observer` at the exact byte offset where the terminal produced it.
+    ///
+    /// The observer receives a read-only [`Terminal`] view so it can inspect
+    /// cursor position, scrollback rows, or tracked grid references before
+    /// subsequent bytes advance the stream.
+    pub fn vt_write_with_observer<F>(&mut self, data: &[u8], observer: F)
+    where
+        F: FnMut(&Terminal, Event),
+    {
+        self.with_observer(observer, |raw| unsafe {
+            ffi::ghostty_terminal_vt_write(raw, data.as_ptr(), data.len());
+        });
+    }
+
     /// Write VT-encoded data, but only the shortest prefix needed to reach ground.
     ///
     /// Ground is when the stream isn't in the middle of any type of sequence:
@@ -280,6 +299,56 @@ impl Terminal {
             )
         };
         crate::error::from_optional_result_with_len(result, stop.consumed)
+    }
+
+    /// Like [`Terminal::vt_write_until_ground`], but delivers each emitted
+    /// [`Event`] synchronously to `observer`.
+    pub fn vt_write_until_ground_with_observer<F>(
+        &mut self,
+        data: &[u8],
+        observer: F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(&Terminal, Event),
+    {
+        let mut stop = ffi::TerminalWriteStop {
+            size: std::mem::size_of::<ffi::TerminalWriteStop>(),
+            ..Default::default()
+        };
+        let result = self.with_observer(observer, |raw| unsafe {
+            ffi::ghostty_terminal_vt_write_until(
+                raw,
+                data.as_ptr(),
+                data.len(),
+                ffi::TerminalBoundary::GROUND as u32,
+                &raw mut stop,
+            )
+        });
+        crate::error::from_optional_result_with_len(result, stop.consumed)
+    }
+
+    fn with_observer<F, R>(&mut self, mut observer: F, f: impl FnOnce(ffi::Terminal) -> R) -> R
+    where
+        F: FnMut(&Terminal, Event),
+    {
+        struct ClearObserver(*mut Shared);
+        impl Drop for ClearObserver {
+            fn drop(&mut self) {
+                unsafe { (*self.0).observer = None };
+            }
+        }
+        let dyn_ref: &mut dyn FnMut(&Terminal, Event) = &mut observer;
+        let raw_ptr = std::ptr::from_mut(dyn_ref);
+        // SAFETY: `ClearObserver` clears `shared.observer` before this stack
+        // frame returns, so the erased pointer is never dereferenced after
+        // `observer` drops.
+        let erased = unsafe {
+            std::mem::transmute::<*mut dyn FnMut(&Terminal, Event), *mut EventObserver>(raw_ptr)
+        };
+        let shared_ptr = self.shared.as_ptr();
+        unsafe { (*shared_ptr).observer = Some(erased) };
+        let _guard = ClearObserver(shared_ptr);
+        f(self.inner.as_ptr())
     }
 
     /// Drain the events queued since the last drain.
@@ -795,6 +864,15 @@ impl Terminal {
         self.get_optional(Data::SCROLLBACK_MAX_LINES)
     }
 
+    /// Set the maximum number of bytes retained for each unsupported OSC or APC
+    /// sequence delivered through [`Event::UnknownSequence`].
+    ///
+    /// Zero disables unknown sequence reporting.
+    pub fn set_unknown_max_bytes(&mut self, max_bytes: usize) -> Result<&mut Self> {
+        self.set(Opt::UNKNOWN_MAX_BYTES, &max_bytes)?;
+        Ok(self)
+    }
+
     /// Set the maximum decoded bytes a single Kitty clipboard protocol
     /// (OSC 5522) write transaction may accumulate.
     ///
@@ -1001,6 +1079,22 @@ impl Terminal {
             ffi::TerminalProgressReportFn,
             cb_progress_report
         );
+        install!(
+            PROGRAM_STATUS,
+            ffi::TerminalProgramStatusFn,
+            cb_program_status
+        );
+        install!(
+            SEMANTIC_PROMPT,
+            ffi::TerminalSemanticPromptFn,
+            cb_semantic_prompt
+        );
+        install!(RESET, ffi::TerminalResetFn, cb_reset);
+        install!(
+            UNKNOWN_SEQUENCE,
+            ffi::TerminalUnknownSequenceFn,
+            cb_unknown_sequence
+        );
         install!(RENDER_HOLD, ffi::TerminalRenderHoldFn, cb_render_hold);
         Ok(())
     }
@@ -1039,31 +1133,55 @@ unsafe fn string_from_terminal(t: ffi::Terminal, tag: ffi::TerminalData::Type) -
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-unsafe extern "C" fn cb_write_pty(_t: ffi::Terminal, ud: *mut c_void, data: *const u8, len: usize) {
-    let shared = unsafe { shared_from_userdata(ud) };
+unsafe fn emit_event(t: ffi::Terminal, ud: *mut c_void, event: Event) {
+    let observer = {
+        let shared = unsafe { shared_from_userdata(ud) };
+        match shared.observer.take() {
+            Some(ptr) => ptr,
+            None => {
+                shared.events.push(event);
+                return;
+            }
+        }
+    };
+    struct RestoreObserver {
+        ud: *mut c_void,
+        ptr: *mut EventObserver,
+    }
+    impl Drop for RestoreObserver {
+        fn drop(&mut self) {
+            unsafe { shared_from_userdata(self.ud) }.observer = Some(self.ptr);
+        }
+    }
+    let _guard = RestoreObserver { ud, ptr: observer };
+    let view = ManuallyDrop::new(Terminal {
+        inner: unsafe { NonNull::new_unchecked(t) },
+        shared: unsafe { NonNull::new_unchecked(ud.cast::<Shared>()) },
+    });
+    unsafe { (*observer)(&view, event) };
+}
+
+unsafe extern "C" fn cb_write_pty(t: ffi::Terminal, ud: *mut c_void, data: *const u8, len: usize) {
     let data = if data.is_null() || len == 0 {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    shared.events.push(Event::PtyWrite(data));
+    unsafe { emit_event(t, ud, Event::PtyWrite(data)) };
 }
 
-unsafe extern "C" fn cb_bell(_t: ffi::Terminal, ud: *mut c_void) {
-    let shared = unsafe { shared_from_userdata(ud) };
-    shared.events.push(Event::Bell);
+unsafe extern "C" fn cb_bell(t: ffi::Terminal, ud: *mut c_void) {
+    unsafe { emit_event(t, ud, Event::Bell) };
 }
 
 unsafe extern "C" fn cb_title_changed(t: ffi::Terminal, ud: *mut c_void) {
-    let shared = unsafe { shared_from_userdata(ud) };
     let title = unsafe { string_from_terminal(t, Data::TITLE) };
-    shared.events.push(Event::TitleChanged(title));
+    unsafe { emit_event(t, ud, Event::TitleChanged(title)) };
 }
 
 unsafe extern "C" fn cb_pwd_changed(t: ffi::Terminal, ud: *mut c_void) {
-    let shared = unsafe { shared_from_userdata(ud) };
     let pwd = unsafe { string_from_terminal(t, Data::PWD) };
-    shared.events.push(Event::PwdChanged(pwd));
+    unsafe { emit_event(t, ud, Event::PwdChanged(pwd)) };
 }
 
 unsafe extern "C" fn cb_enquiry(_t: ffi::Terminal, ud: *mut c_void) -> ffi::String {
@@ -1137,14 +1255,14 @@ unsafe extern "C" fn cb_device_attributes(
 }
 
 unsafe extern "C" fn cb_clipboard_write(
-    _t: ffi::Terminal,
+    t: ffi::Terminal,
     ud: *mut c_void,
     write: *const ffi::ClipboardWrite,
 ) {
-    let shared = unsafe { shared_from_userdata(ud) };
+    let policy = unsafe { shared_from_userdata(ud) }.clipboard_write_policy;
     // SAFETY: libghostty guarantees a valid request for the callback duration.
     let raw = unsafe { &*write };
-    let result = match shared.clipboard_write_policy {
+    let result = match policy {
         ClipboardWritePolicy::Allow => {
             let contents: &[ffi::ClipboardContent] = if raw.contents.is_null() {
                 &[]
@@ -1160,7 +1278,7 @@ unsafe extern "C" fn cb_clipboard_write(
                     }
                 })
                 .collect();
-            shared.events.push(Event::ClipboardWrite(ClipboardWrite {
+            let event = Event::ClipboardWrite(ClipboardWrite {
                 location: raw
                     .location
                     .try_into()
@@ -1169,7 +1287,8 @@ unsafe extern "C" fn cb_clipboard_write(
                 name: String::from_utf8_lossy(unsafe { raw.name.to_bytes() }).into_owned(),
                 granted: raw.granted,
                 can_remember: raw.can_remember,
-            }));
+            });
+            unsafe { emit_event(t, ud, event) };
             ffi::ClipboardWriteResult::SUCCESS
         }
         ClipboardWritePolicy::Deny => ffi::ClipboardWriteResult::DENIED,
@@ -1185,34 +1304,109 @@ unsafe extern "C" fn cb_clipboard_write(
 }
 
 unsafe extern "C" fn cb_desktop_notification(
-    _t: ffi::Terminal,
+    t: ffi::Terminal,
     ud: *mut c_void,
     notification: *const ffi::TerminalDesktopNotification,
 ) {
-    let shared = unsafe { shared_from_userdata(ud) };
     let raw = unsafe { &*notification };
-    shared.events.push(Event::DesktopNotification {
+    let event = Event::DesktopNotification {
         title: String::from_utf8_lossy(unsafe { raw.title.to_bytes() }).into_owned(),
         body: String::from_utf8_lossy(unsafe { raw.body.to_bytes() }).into_owned(),
-    });
+    };
+    unsafe { emit_event(t, ud, event) };
 }
 
 unsafe extern "C" fn cb_progress_report(
-    _t: ffi::Terminal,
+    t: ffi::Terminal,
     ud: *mut c_void,
     report: *const ffi::TerminalProgressReport,
 ) {
-    let shared = unsafe { shared_from_userdata(ud) };
     let raw = unsafe { &*report };
-    shared.events.push(Event::ProgressReport {
+    let event = Event::ProgressReport {
         state: raw.state.try_into().unwrap_or(ProgressState::Remove),
         progress: u8::try_from(raw.progress).ok(),
+    };
+    unsafe { emit_event(t, ud, event) };
+}
+
+unsafe extern "C" fn cb_program_status(
+    t: ffi::Terminal,
+    ud: *mut c_void,
+    report: *const ffi::TerminalProgramStatus,
+) {
+    let raw = unsafe { &*report };
+    let Ok(state) = ProgramStatusState::try_from(raw.state) else {
+        return;
+    };
+    let kind = ProgramStatusKind::try_from(raw.kind).unwrap_or(ProgramStatusKind::None);
+    let progress = u8::try_from(raw.progress).ok().filter(|&p| p <= 100);
+    let event = Event::ProgramStatus(ProgramStatusReport {
+        state,
+        kind,
+        progress,
+        id: String::from_utf8_lossy(unsafe { raw.id.to_bytes() }).into_owned(),
+        app: String::from_utf8_lossy(unsafe { raw.app.to_bytes() }).into_owned(),
+        title: String::from_utf8_lossy(unsafe { raw.title.to_bytes() }).into_owned(),
+        message: String::from_utf8_lossy(unsafe { raw.message.to_bytes() }).into_owned(),
     });
+    unsafe { emit_event(t, ud, event) };
+}
+
+unsafe extern "C" fn cb_semantic_prompt(
+    t: ffi::Terminal,
+    ud: *mut c_void,
+    prompt: *const ffi::TerminalSemanticPrompt,
+) {
+    let raw = unsafe { &*prompt };
+    let Ok(kind) = SemanticPromptKind::try_from(raw.kind) else {
+        return;
+    };
+    let prompt_kind = SemanticPromptPromptKind::try_from(raw.prompt_kind)
+        .unwrap_or(SemanticPromptPromptKind::Primary);
+    let event = Event::SemanticPrompt(SemanticPromptEvent {
+        kind,
+        prompt_kind,
+        exit_code: raw.has_exit_code.then_some(raw.exit_code),
+        command: String::from_utf8_lossy(unsafe { raw.command.to_bytes() }).into_owned(),
+        error: String::from_utf8_lossy(unsafe { raw.error.to_bytes() }).into_owned(),
+    });
+    unsafe { emit_event(t, ud, event) };
+}
+
+unsafe extern "C" fn cb_reset(t: ffi::Terminal, ud: *mut c_void) {
+    unsafe { emit_event(t, ud, Event::Reset) };
+}
+
+unsafe extern "C" fn cb_unknown_sequence(
+    t: ffi::Terminal,
+    ud: *mut c_void,
+    sequence: *const ffi::TerminalUnknownSequence,
+) {
+    let raw = unsafe { &*sequence };
+    let event = match raw.tag {
+        ffi::TerminalUnknownSequenceTag::APC => {
+            let apc = unsafe { raw.value.apc };
+            UnknownSequence::Apc {
+                truncated: apc.truncated,
+                content: unsafe { apc.content.to_bytes() }.to_vec(),
+            }
+        }
+        ffi::TerminalUnknownSequenceTag::OSC => {
+            let osc = unsafe { raw.value.osc };
+            UnknownSequence::Osc {
+                truncated: osc.truncated,
+                content: unsafe { osc.content.to_bytes() }.to_vec(),
+                terminator: OscTerminator::try_from(osc.terminator).unwrap_or(OscTerminator::St),
+            }
+        }
+        _ => return,
+    };
+    unsafe { emit_event(t, ud, Event::UnknownSequence(event)) };
 }
 
 unsafe extern "C" fn cb_render_hold(t: ffi::Terminal, ud: *mut c_void, held: bool) {
+    unsafe { emit_event(t, ud, Event::RenderHold(held)) };
     let shared = unsafe { shared_from_userdata(ud) };
-    shared.events.push(Event::RenderHold(held));
     let Some(mut callback) = shared.render_hold.take() else {
         return;
     };
@@ -1269,9 +1463,143 @@ pub enum Event {
         /// Progress from 0 through 100, or `None` when omitted.
         progress: Option<u8>,
     },
+    /// The running program reported status via OSC 7501.
+    ProgramStatus(ProgramStatusReport),
+    /// The shell reported a semantic prompt step via OSC 133.
+    SemanticPrompt(SemanticPromptEvent),
+    /// The running program performed a full terminal reset (RIS, `ESC c`).
+    Reset,
+    /// An unsupported OSC or APC sequence completed.
+    UnknownSequence(UnknownSequence),
     /// Synchronized output (mode 2026) began (`true`) or ended (`false`).
     /// See [`Terminal::set_render_hold`].
     RenderHold(bool),
+}
+
+/// State of a program status report (OSC 7501).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
+#[repr(i32)]
+pub enum ProgramStatusState {
+    /// Program is idle at rest.
+    Idle = ffi::ProgramStatusState::IDLE,
+    /// Program is actively working.
+    Working = ffi::ProgramStatusState::WORKING,
+    /// Program finished a unit of work.
+    Done = ffi::ProgramStatusState::DONE,
+    /// Program is blocked waiting on the user.
+    Blocked = ffi::ProgramStatusState::BLOCKED,
+    /// Program failed and stopped.
+    Error = ffi::ProgramStatusState::ERROR,
+    /// Clear the record matching `id` (or all records when `id` is empty).
+    Clear = ffi::ProgramStatusState::CLEAR,
+}
+
+/// What a blocked program needs from the user (OSC 7501).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
+#[repr(i32)]
+pub enum ProgramStatusKind {
+    /// No wait kind specified.
+    None = ffi::ProgramStatusKind::NONE,
+    /// Approval or permission prompt.
+    Permission = ffi::ProgramStatusKind::PERMISSION,
+    /// User input question.
+    Question = ffi::ProgramStatusKind::QUESTION,
+    /// Authentication or credential prompt.
+    Auth = ffi::ProgramStatusKind::AUTH,
+}
+
+/// A validated program status report from OSC 7501.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramStatusReport {
+    /// Reported program state.
+    pub state: ProgramStatusState,
+    /// Wait kind when `state` is [`ProgramStatusState::Blocked`].
+    pub kind: ProgramStatusKind,
+    /// Optional progress percentage from 0 through 100.
+    pub progress: Option<u8>,
+    /// Record identifier (empty for root record).
+    pub id: String,
+    /// Machine-matchable application identifier.
+    pub app: String,
+    /// Decoded human-readable record title.
+    pub title: String,
+    /// Decoded human-readable status message.
+    pub message: String,
+}
+
+/// Step of a command reported by shell integration (OSC 133).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
+#[repr(i32)]
+pub enum SemanticPromptKind {
+    /// Prompt drawing started.
+    PromptStart = ffi::SemanticPromptKind::PROMPT_START,
+    /// Prompt finished and user input began.
+    InputStart = ffi::SemanticPromptKind::INPUT_START,
+    /// Command submitted and output began.
+    OutputStart = ffi::SemanticPromptKind::OUTPUT_START,
+    /// Command execution finished.
+    CommandEnd = ffi::SemanticPromptKind::COMMAND_END,
+}
+
+/// Which prompt is starting in [`SemanticPromptKind::PromptStart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
+#[repr(i32)]
+pub enum SemanticPromptPromptKind {
+    /// Primary prompt.
+    Primary = ffi::SemanticPromptPromptKind::PRIMARY,
+    /// Right-aligned prompt (such as zsh RPROMPT).
+    Right = ffi::SemanticPromptPromptKind::RIGHT,
+    /// Continuation prompt for multi-line commands.
+    Continuation = ffi::SemanticPromptPromptKind::CONTINUATION,
+    /// Secondary prompt (such as bash PS2).
+    Secondary = ffi::SemanticPromptPromptKind::SECONDARY,
+}
+
+/// A shell integration event from OSC 133.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticPromptEvent {
+    /// Command step kind.
+    pub kind: SemanticPromptKind,
+    /// Prompt kind when `kind` is [`SemanticPromptKind::PromptStart`].
+    pub prompt_kind: SemanticPromptPromptKind,
+    /// Optional exit code when `kind` is [`SemanticPromptKind::CommandEnd`].
+    pub exit_code: Option<i32>,
+    /// Decoded command line when `kind` is [`SemanticPromptKind::OutputStart`].
+    pub command: String,
+    /// Error description when `kind` is [`SemanticPromptKind::CommandEnd`].
+    pub error: String,
+}
+
+/// Terminator that ended an OSC sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
+#[repr(i32)]
+pub enum OscTerminator {
+    /// String terminator (`ESC \`).
+    St = ffi::OscTerminator::ST,
+    /// Bell character (`0x07`).
+    Bel = ffi::OscTerminator::BEL,
+}
+
+/// An unsupported terminal sequence reported when
+/// [`Terminal::set_unknown_max_bytes`] is nonzero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnknownSequence {
+    /// Application Program Command (APC).
+    Apc {
+        /// Whether `content` was truncated by the byte limit or OOM.
+        truncated: bool,
+        /// Sequence bytes between the introducer and terminator.
+        content: Vec<u8>,
+    },
+    /// Operating System Command (OSC).
+    Osc {
+        /// Whether `content` was truncated by the byte limit or OOM.
+        truncated: bool,
+        /// Sequence bytes between `ESC ]` and the terminator.
+        content: Vec<u8>,
+        /// Terminator that closed the sequence.
+        terminator: OscTerminator,
+    },
 }
 
 /// Policy for clipboard writes by the running program.

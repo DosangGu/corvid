@@ -14,8 +14,9 @@ use corvid_ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_de
 use corvid_ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
 use corvid_ghostty_vt::style::{Palette, RgbColor};
 use corvid_ghostty_vt::terminal::{
-    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options, Point,
-    PointCoordinate, Terminal,
+    ClipboardLocation, ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options,
+    OscTerminator, Point, PointCoordinate, SemanticPromptKind, SemanticPromptPromptKind, Terminal,
+    UnknownSequence,
 };
 #[cfg(target_os = "linux")]
 use corvid_ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
@@ -25,8 +26,9 @@ use corvid_protocol::wire::{
     TerminalImagePlacement, WheelEncoding,
 };
 use corvid_protocol::{
-    DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB, TERMINAL_HISTORY_MAX_ROWS,
-    TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
+    CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
+    TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
+    valid_clipboard_text,
 };
 
 pub use self::cold_snapshot::ColdSnapshotExport;
@@ -36,13 +38,18 @@ use self::cold_snapshot::{
 use self::commands::{CommandTracker, ResolvedCommand};
 use self::projection::{Projection, cell_style, read_hyperlink};
 use super::MAX_REPLY_BYTES;
-use super::sgr::ShellMarker;
 use super::sgr::colors::ColorSnapshot;
+use super::sgr::program_resume::{
+    ProgramResumeEvent, ProgramResumeHandoff, ProgramResumeRecord, ProgramResumes,
+};
+use super::sgr::program_status::Programs;
+use super::sgr::shell_markers::{Osc633Action, ShellMarker, parse_osc633};
 use history::{HistoryBuilder, HistoryLine};
 use reply_filter::profile_reply;
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
+const UNKNOWN_MAX_BYTES: usize = 4096;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -68,6 +75,8 @@ pub(super) struct Ghostty {
     // TrackedGridRefs hold non-owning pointers to `terminal` and must drop first.
     commands: CommandTracker,
     terminal: Terminal,
+    programs: Programs,
+    program_resumes: ProgramResumes,
     surface: OnceCell<Screen>,
     projection: RefCell<Option<Projection>>,
     #[cfg(target_os = "linux")]
@@ -77,6 +86,10 @@ pub(super) struct Ghostty {
     pending_bell: bool,
     last_bell: Option<Instant>,
     pending_notifications: Vec<(String, String)>,
+    clipboard_enabled: bool,
+    discard_inflight_clipboard: bool,
+    pending_clipboard: Option<String>,
+    pending_session_hint: Option<String>,
     pub(super) kitty_graphics_policy: crate::KittyGraphicsPolicy,
     current_dark_mode: Option<bool>,
     base_colors: Option<TerminalColors>,
@@ -103,6 +116,8 @@ impl Ghostty {
         Ok(Self {
             commands: CommandTracker::default(),
             terminal,
+            programs: Programs::default(),
+            program_resumes: ProgramResumes::default(),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
             #[cfg(target_os = "linux")]
@@ -112,6 +127,10 @@ impl Ghostty {
             pending_bell: false,
             last_bell: None,
             pending_notifications: Vec::new(),
+            clipboard_enabled: false,
+            discard_inflight_clipboard: false,
+            pending_clipboard: None,
+            pending_session_hint: None,
             kitty_graphics_policy,
             current_dark_mode: Some(true),
             base_colors: None,
@@ -144,6 +163,8 @@ impl Ghostty {
     pub(super) fn from_snapshot(
         reader: impl std::io::Read,
         meta: GhosttyHandoffMeta,
+        program_status: Option<corvid_protocol::wire::ProgramStatus>,
+        program_resume: ProgramResumeHandoff,
     ) -> Result<Self> {
         let mut decoder = corvid_ghostty_vt::snapshot::Decoder::new(reader)?;
         decoder.set_max_continuation_bytes(CONTINUATION_MAX_BYTES)?;
@@ -168,6 +189,8 @@ impl Ghostty {
         Ok(Self {
             commands: CommandTracker::default(),
             terminal,
+            programs: Programs::from_summary(program_status),
+            program_resumes: ProgramResumes::from_handoff(program_resume),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
             #[cfg(target_os = "linux")]
@@ -177,6 +200,10 @@ impl Ghostty {
             pending_bell: false,
             last_bell: None,
             pending_notifications: Vec::new(),
+            clipboard_enabled: false,
+            discard_inflight_clipboard: false,
+            pending_clipboard: None,
+            pending_session_hint: None,
             kitty_graphics_policy: meta.kitty_graphics_policy,
             current_dark_mode: meta.current_dark_mode,
             base_colors: meta.base_colors,
@@ -242,6 +269,8 @@ impl Ghostty {
         Ok(Self {
             commands: CommandTracker::default(),
             terminal,
+            programs: Programs::default(),
+            program_resumes: ProgramResumes::default(),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
             #[cfg(target_os = "linux")]
@@ -251,6 +280,10 @@ impl Ghostty {
             pending_bell: false,
             last_bell: None,
             pending_notifications: Vec::new(),
+            clipboard_enabled: false,
+            discard_inflight_clipboard: false,
+            pending_clipboard: None,
+            pending_session_hint: None,
             kitty_graphics_policy,
             current_dark_mode: Some(true),
             base_colors: None,
@@ -403,87 +436,158 @@ impl Ghostty {
         self.drain_events(&mut Vec::new())
     }
 
+    pub(super) fn configure_clipboard(&mut self, enabled: bool, reset: bool) {
+        if !enabled || reset {
+            self.pending_clipboard = None;
+        }
+        if reset || !enabled || !self.clipboard_enabled {
+            self.discard_inflight_clipboard = !self.terminal.is_vt_ground().unwrap_or(true);
+        }
+        self.clipboard_enabled = enabled;
+        self.terminal.set_clipboard_write_policy(if enabled {
+            ClipboardWritePolicy::Allow
+        } else {
+            ClipboardWritePolicy::Deny
+        });
+    }
+
+    pub(super) fn take_clipboard(&mut self) -> Option<String> {
+        self.pending_clipboard.take()
+    }
+
+    pub(super) fn set_program_session_hint(&mut self, session_id: String) {
+        self.pending_session_hint = Some(session_id);
+    }
+
+    pub(super) fn program_status(&self) -> Option<corvid_protocol::wire::ProgramStatus> {
+        self.programs.summary()
+    }
+
+    pub(super) fn take_program_status_transitions(
+        &mut self,
+    ) -> Vec<Option<corvid_protocol::wire::ProgramStatus>> {
+        self.programs.take_transitions()
+    }
+
+    pub(super) fn expire_program_status(&mut self) {
+        self.programs.expire_active();
+    }
+
+    pub(super) fn set_program_resume_token(&mut self, token: Option<String>) {
+        self.program_resumes.set_token(token);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_program_resume_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
+        self.program_resumes.set_clock_for_test(now_unix_secs);
+    }
+
+    pub(super) fn program_resume_records(&self) -> Vec<ProgramResumeRecord> {
+        self.program_resumes.records()
+    }
+
+    pub(super) fn take_program_resume_events(&mut self) -> Vec<ProgramResumeEvent> {
+        self.program_resumes.take_events()
+    }
+
+    pub(super) fn export_program_resume_handoff(&self) -> ProgramResumeHandoff {
+        self.program_resumes.export_handoff()
+    }
+
     pub(super) fn process(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> Result<()> {
         self.surface.take();
         #[cfg(target_os = "linux")]
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
-        self.terminal.vt_write(bytes);
-        self.drain_events(replies)
-    }
-
-    pub(super) fn set_reported_directory(&mut self, dir: ReportedDirectory) {
-        self.reported_directory = Some(dir);
+        let mut remaining = bytes;
+        let mut error = None;
+        let mut sink = EventSink {
+            commands: &mut self.commands,
+            programs: &mut self.programs,
+            program_resumes: &mut self.program_resumes,
+            prompt_phase: &mut self.prompt_phase,
+            render_hold_since: &mut self.render_hold_since,
+            pending_bell: &mut self.pending_bell,
+            last_bell: &mut self.last_bell,
+            pending_notifications: &mut self.pending_notifications,
+            pending_clipboard: &mut self.pending_clipboard,
+            pending_session_hint: &mut self.pending_session_hint,
+            clipboard_enabled: self.clipboard_enabled,
+            viewport: self.viewport,
+            title: &mut self.title,
+            reported_directory: &mut self.reported_directory,
+        };
+        if self.discard_inflight_clipboard && !remaining.is_empty() {
+            let consumed =
+                self.terminal
+                    .vt_write_until_ground_with_observer(remaining, |term, event| {
+                        if error.is_none()
+                            && let Err(err) = sink.handle(term, event, false, replies)
+                        {
+                            error = Some(err);
+                        }
+                    })?;
+            if let Some(err) = error {
+                self.pending_session_hint = None;
+                return Err(err);
+            }
+            if let Some(consumed) = consumed {
+                self.discard_inflight_clipboard = false;
+                remaining = &remaining[consumed..];
+            } else {
+                remaining = &[];
+            }
+        }
+        if !remaining.is_empty() {
+            self.terminal
+                .vt_write_with_observer(remaining, |term, event| {
+                    if error.is_none()
+                        && let Err(err) = sink.handle(term, event, true, replies)
+                    {
+                        error = Some(err);
+                    }
+                });
+        }
+        self.pending_session_hint = None;
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn drain_events(&mut self, replies: &mut Vec<u8>) -> Result<()> {
-        for event in self.terminal.events() {
-            match event {
-                Event::TitleChanged(title) => self.title = corvid_core::layout::clean_title(&title),
-                Event::PwdChanged(pwd) => {
-                    if pwd.is_empty() {
-                        self.reported_directory = None;
-                    } else if let Some(dir) =
-                        corvid_protocol::reported_directory::parse_osc7_or_pwd(&pwd)
-                    {
-                        self.reported_directory = Some(dir);
-                    }
-                }
-                Event::PtyWrite(bytes) => {
-                    if let Some(reply) = profile_reply(&bytes) {
-                        ensure!(
-                            replies.len() + reply.len() <= MAX_REPLY_BYTES,
-                            "terminal query reply limit exceeded"
-                        );
-                        replies.extend_from_slice(reply);
-                    }
-                }
-                Event::DesktopNotification { title, body } => {
-                    self.pending_notifications.push((title, body));
-                }
-                Event::RenderHold(held) => {
-                    self.render_hold_since = held.then(Instant::now);
-                }
-                Event::Bell => {
-                    let now = Instant::now();
-                    if self
-                        .last_bell
-                        .is_none_or(|last| now.saturating_duration_since(last) >= BELL_COOLDOWN)
-                    {
-                        self.pending_bell = true;
-                        self.last_bell = Some(now);
-                    }
-                }
-                _ => {}
-            }
+        let events: Vec<Event> = self.terminal.events().collect();
+        let mut sink = EventSink {
+            commands: &mut self.commands,
+            programs: &mut self.programs,
+            program_resumes: &mut self.program_resumes,
+            prompt_phase: &mut self.prompt_phase,
+            render_hold_since: &mut self.render_hold_since,
+            pending_bell: &mut self.pending_bell,
+            last_bell: &mut self.last_bell,
+            pending_notifications: &mut self.pending_notifications,
+            pending_clipboard: &mut self.pending_clipboard,
+            pending_session_hint: &mut self.pending_session_hint,
+            clipboard_enabled: self.clipboard_enabled,
+            viewport: self.viewport,
+            title: &mut self.title,
+            reported_directory: &mut self.reported_directory,
+        };
+        for event in events {
+            sink.handle(&self.terminal, event, true, replies)?;
         }
         Ok(())
     }
 
     pub(super) fn record_marker(&mut self, marker: ShellMarker) {
-        match marker {
-            ShellMarker::PromptStart { .. } | ShellMarker::PromptEnd => {
-                self.prompt_phase = Some(true);
-            }
-            ShellMarker::CommandStart => {
-                self.prompt_phase = Some(false);
-            }
-            ShellMarker::CommandEnd | ShellMarker::Reset => {
-                self.prompt_phase = None;
-            }
-            ShellMarker::Mark { .. } => {}
-        }
-        if matches!(marker, ShellMarker::Reset) {
-            self.commands.clear();
-            self.reported_directory = None;
-            return;
-        }
-        if self.alternate_screen() {
-            return;
-        }
-        self.commands
-            .record_marker(&self.terminal, self.viewport, marker);
+        record_marker_with_terminal(
+            &self.terminal,
+            &mut self.commands,
+            &mut self.prompt_phase,
+            self.viewport,
+            marker,
+        );
     }
 
     pub(super) fn set_kitty_graphics_policy(
@@ -960,6 +1064,189 @@ fn apply_default_colors(terminal: &mut Terminal) -> Result<()> {
     Ok(())
 }
 
+struct EventSink<'a> {
+    commands: &'a mut CommandTracker,
+    programs: &'a mut Programs,
+    program_resumes: &'a mut ProgramResumes,
+    prompt_phase: &'a mut Option<bool>,
+    render_hold_since: &'a mut Option<Instant>,
+    pending_bell: &'a mut bool,
+    last_bell: &'a mut Option<Instant>,
+    pending_notifications: &'a mut Vec<(String, String)>,
+    pending_clipboard: &'a mut Option<String>,
+    pending_session_hint: &'a mut Option<String>,
+    clipboard_enabled: bool,
+    viewport: Viewport,
+    title: &'a mut String,
+    reported_directory: &'a mut Option<ReportedDirectory>,
+}
+
+impl EventSink<'_> {
+    fn handle(
+        &mut self,
+        terminal: &Terminal,
+        event: Event,
+        allow_clipboard: bool,
+        replies: &mut Vec<u8>,
+    ) -> Result<()> {
+        match event {
+            Event::TitleChanged(title) => {
+                *self.title = corvid_core::layout::clean_title(&title);
+            }
+            Event::PwdChanged(pwd) => {
+                if pwd.is_empty() {
+                    *self.reported_directory = None;
+                } else if let Some(dir) =
+                    corvid_protocol::reported_directory::parse_osc7_or_pwd(&pwd)
+                {
+                    *self.reported_directory = Some(dir);
+                }
+            }
+            Event::PtyWrite(bytes) => {
+                if let Some(reply) = profile_reply(&bytes) {
+                    ensure!(
+                        replies.len() + reply.len() <= MAX_REPLY_BYTES,
+                        "terminal query reply limit exceeded"
+                    );
+                    replies.extend_from_slice(reply);
+                }
+            }
+            Event::DesktopNotification { title, body } => {
+                self.pending_notifications.push((title, body));
+            }
+            Event::ClipboardWrite(write) => {
+                if allow_clipboard
+                    && self.clipboard_enabled
+                    && write.location == ClipboardLocation::Standard
+                    && write.contents.len() == 1
+                {
+                    let data = &write.contents[0].data;
+                    if !data.is_empty()
+                        && data.len() <= CLIPBOARD_WRITE_MAX_BYTES
+                        && let Ok(text) = std::str::from_utf8(data)
+                        && valid_clipboard_text(text)
+                    {
+                        *self.pending_clipboard = Some(text.to_owned());
+                    }
+                }
+            }
+            Event::ProgressReport { state, progress } => {
+                self.programs.apply_progress(state, progress);
+            }
+            Event::ProgramStatus(report) => {
+                let session_hint = self.pending_session_hint.take();
+                self.programs.apply_program_status(report, session_hint);
+            }
+            Event::SemanticPrompt(prompt) => {
+                let marker = match prompt.kind {
+                    SemanticPromptKind::PromptStart => ShellMarker::PromptStart {
+                        continuation: matches!(
+                            prompt.prompt_kind,
+                            SemanticPromptPromptKind::Continuation
+                                | SemanticPromptPromptKind::Secondary
+                        ),
+                    },
+                    SemanticPromptKind::InputStart => ShellMarker::PromptEnd,
+                    SemanticPromptKind::OutputStart => ShellMarker::CommandStart,
+                    SemanticPromptKind::CommandEnd => ShellMarker::CommandEnd,
+                };
+                let is_prompt_start = matches!(marker, ShellMarker::PromptStart { .. });
+                record_marker_with_terminal(
+                    terminal,
+                    self.commands,
+                    self.prompt_phase,
+                    self.viewport,
+                    marker,
+                );
+                if is_prompt_start {
+                    self.programs.expire_active();
+                }
+            }
+            Event::UnknownSequence(UnknownSequence::Osc {
+                content,
+                truncated: false,
+                terminator,
+            }) => {
+                if let Some(rest) = content.strip_prefix(b"633;") {
+                    match parse_osc633(rest) {
+                        Some(Osc633Action::Marker(marker)) => {
+                            let is_prompt_start = matches!(marker, ShellMarker::PromptStart { .. });
+                            record_marker_with_terminal(
+                                terminal,
+                                self.commands,
+                                self.prompt_phase,
+                                self.viewport,
+                                marker,
+                            );
+                            if is_prompt_start {
+                                self.programs.expire_active();
+                            }
+                        }
+                        Some(Osc633Action::Directory(dir)) => {
+                            *self.reported_directory = Some(dir);
+                        }
+                        None => {}
+                    }
+                } else if let Some(rest) = content.strip_prefix(b"7577;") {
+                    let overhead = match terminator {
+                        OscTerminator::Bel => 3,
+                        OscTerminator::St => 4,
+                    };
+                    self.program_resumes
+                        .apply_osc(rest, content.len() + overhead);
+                }
+            }
+            Event::Reset => {
+                self.title.clear();
+                *self.reported_directory = None;
+                *self.prompt_phase = None;
+                self.commands.clear();
+                self.programs.reset();
+            }
+            Event::RenderHold(held) => {
+                *self.render_hold_since = held.then(Instant::now);
+            }
+            Event::Bell => {
+                let now = Instant::now();
+                if self
+                    .last_bell
+                    .is_none_or(|last| now.saturating_duration_since(last) >= BELL_COOLDOWN)
+                {
+                    *self.pending_bell = true;
+                    *self.last_bell = Some(now);
+                }
+            }
+            Event::UnknownSequence(_) => {}
+        }
+        Ok(())
+    }
+}
+
+fn record_marker_with_terminal(
+    terminal: &Terminal,
+    commands: &mut CommandTracker,
+    prompt_phase: &mut Option<bool>,
+    viewport: Viewport,
+    marker: ShellMarker,
+) {
+    match marker {
+        ShellMarker::PromptStart { .. } | ShellMarker::PromptEnd => {
+            *prompt_phase = Some(true);
+        }
+        ShellMarker::CommandStart => {
+            *prompt_phase = Some(false);
+        }
+        ShellMarker::CommandEnd => {
+            *prompt_phase = None;
+        }
+        ShellMarker::Mark { .. } => {}
+    }
+    if matches!(terminal.active_screen(), Ok(ActiveScreen::Alternate)) {
+        return;
+    }
+    commands.record_marker(terminal, viewport, marker);
+}
+
 fn configure_terminal_runtime(
     terminal: &mut Terminal,
     policy: crate::KittyGraphicsPolicy,
@@ -973,6 +1260,7 @@ fn configure_terminal_runtime(
     terminal.set_default_cursor_style(Some(corvid_ghostty_vt::terminal::CursorStyle::Bar))?;
     terminal.set_glyph_protocol_enabled(false)?;
     terminal.set_apc_max_bytes(Some(4096))?;
+    terminal.set_unknown_max_bytes(UNKNOWN_MAX_BYTES)?;
     terminal.set_clipboard_write_max_bytes(Some(0))?;
     terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
     if cfg!(windows) {

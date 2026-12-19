@@ -111,4 +111,160 @@ mod tests {
         kitty::graphics::set_png_decoder(Some(Box::new(kitty::graphics::RustPngDecoder::new())))
             .unwrap();
     }
+
+    #[test]
+    fn emits_native_program_status_query_report_and_reset_events() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.vt_write(
+            b"\x1b]7501;?\x1b\\\x1b]7501;?\x07\x1b]7501;state=blocked:kind=permission:app=claude:msg=QXBwbHk/\x07\x1bc",
+        );
+        let events: Vec<Event> = terminal.events().collect();
+        assert_eq!(
+            events,
+            vec![
+                Event::PtyWrite(
+                    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\".to_vec()
+                ),
+                Event::PtyWrite(
+                    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07".to_vec()
+                ),
+                Event::ProgramStatus(terminal::ProgramStatusReport {
+                    state: terminal::ProgramStatusState::Blocked,
+                    kind: terminal::ProgramStatusKind::Permission,
+                    progress: None,
+                    id: String::new(),
+                    app: "claude".into(),
+                    title: String::new(),
+                    message: "Apply?".into(),
+                }),
+                Event::ProgressReport {
+                    state: terminal::ProgressState::Remove,
+                    progress: None,
+                },
+                Event::ProgramStatus(terminal::ProgramStatusReport {
+                    state: terminal::ProgramStatusState::Clear,
+                    kind: terminal::ProgramStatusKind::None,
+                    progress: None,
+                    id: String::new(),
+                    app: String::new(),
+                    title: String::new(),
+                    message: String::new(),
+                }),
+                Event::Reset,
+            ]
+        );
+    }
+
+    #[test]
+    fn emits_semantic_prompt_and_unknown_sequence_events() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.set_unknown_max_bytes(16).unwrap();
+        terminal.vt_write(
+            b"\x1b]133;A\x07\x1b]133;A;k=c\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;7\x07\
+              \x1b]633;P;Cwd=/tmp\x07\
+              \x1b]7577;pid=123:time=456:argv=bHM=\x1b\\\
+              \x1b]633;cancelled\x18",
+        );
+        let events: Vec<Event> = terminal.events().collect();
+        assert_eq!(
+            events,
+            vec![
+                Event::SemanticPrompt(terminal::SemanticPromptEvent {
+                    kind: terminal::SemanticPromptKind::PromptStart,
+                    prompt_kind: terminal::SemanticPromptPromptKind::Primary,
+                    exit_code: None,
+                    command: String::new(),
+                    error: String::new(),
+                }),
+                Event::SemanticPrompt(terminal::SemanticPromptEvent {
+                    kind: terminal::SemanticPromptKind::PromptStart,
+                    prompt_kind: terminal::SemanticPromptPromptKind::Continuation,
+                    exit_code: None,
+                    command: String::new(),
+                    error: String::new(),
+                }),
+                Event::SemanticPrompt(terminal::SemanticPromptEvent {
+                    kind: terminal::SemanticPromptKind::InputStart,
+                    prompt_kind: terminal::SemanticPromptPromptKind::Primary,
+                    exit_code: None,
+                    command: String::new(),
+                    error: String::new(),
+                }),
+                Event::SemanticPrompt(terminal::SemanticPromptEvent {
+                    kind: terminal::SemanticPromptKind::OutputStart,
+                    prompt_kind: terminal::SemanticPromptPromptKind::Primary,
+                    exit_code: None,
+                    command: String::new(),
+                    error: String::new(),
+                }),
+                Event::SemanticPrompt(terminal::SemanticPromptEvent {
+                    kind: terminal::SemanticPromptKind::CommandEnd,
+                    prompt_kind: terminal::SemanticPromptPromptKind::Primary,
+                    exit_code: Some(7),
+                    command: String::new(),
+                    error: String::new(),
+                }),
+                Event::UnknownSequence(terminal::UnknownSequence::Osc {
+                    truncated: false,
+                    content: b"633;P;Cwd=/tmp".to_vec(),
+                    terminator: terminal::OscTerminator::Bel,
+                }),
+                Event::UnknownSequence(terminal::UnknownSequence::Osc {
+                    truncated: true,
+                    content: b"7577;pid=123:tim".to_vec(),
+                    terminator: terminal::OscTerminator::St,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn observer_reads_mid_burst_cursor_and_tracked_grid_refs() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 6,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut captured = Vec::new();
+        terminal.vt_write_with_observer(
+            b"\x1b]133;A\x07$ \x1b]133;C\x07\r\nout\r\n\x1b]133;D;0\x07",
+            |view, event| {
+                if let Event::SemanticPrompt(sp) = event {
+                    let x = view.cursor_x().unwrap();
+                    let y = view.cursor_y().unwrap();
+                    let tracked = view
+                        .track_grid_ref(terminal::Point::Active(terminal::PointCoordinate {
+                            x,
+                            y: u32::from(y),
+                        }))
+                        .unwrap();
+                    let point = tracked
+                        .point(terminal::PointSpace::Screen)
+                        .unwrap()
+                        .unwrap();
+                    captured.push((sp.kind, point.x, point.y));
+                }
+            },
+        );
+        assert_eq!(
+            captured,
+            vec![
+                (terminal::SemanticPromptKind::PromptStart, 0, 0),
+                (terminal::SemanticPromptKind::OutputStart, 2, 0),
+                (terminal::SemanticPromptKind::CommandEnd, 0, 2),
+            ]
+        );
+        assert!(!terminal.has_events());
+    }
 }

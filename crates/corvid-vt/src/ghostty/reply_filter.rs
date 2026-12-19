@@ -26,6 +26,9 @@ pub(super) fn profile_reply(bytes: &[u8]) -> Option<&[u8]> {
         {
             return Some(bytes);
         }
+        if body == b"7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth" {
+            return Some(bytes);
+        }
         return None;
     }
 
@@ -209,5 +212,19 @@ mod tests {
                 .join(";")
         );
         assert_eq!(profile_reply(too_many.as_bytes()), None);
+    }
+
+    #[test]
+    fn allows_valid_osc7501_query_replies_and_rejects_variants() {
+        let st =
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+        assert_eq!(profile_reply(st), Some(st.as_slice()));
+
+        let bel =
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07";
+        assert_eq!(profile_reply(bel), Some(bel.as_slice()));
+
+        assert_eq!(profile_reply(b"\x1b]7501;state=working\x07"), None);
+        assert_eq!(profile_reply(b"\x1b]7501;?\x1b\\"), None);
     }
 }

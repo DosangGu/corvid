@@ -90,7 +90,7 @@ fn tracks_osc_133_and_633_command_boundaries_across_wrapping_reflow_and_eviction
         "\x1b]633;A;k=c\x07",
         "\x1b]633;E;secret-cmd\x07",
         "\x1b]633;P;Nonce=secret\x07",
-        "\x1b]133;A\x1b[0m", // cancelled OSC must not record a prompt
+        "\x1b]133;A\x18", // cancelled OSC must not record a prompt
         "\x1b]633;B\x07",
         "printf x",
         "\x1b]633;C\x07\r\n",

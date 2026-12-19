@@ -5,8 +5,6 @@ use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use sha2::{Digest, Sha256};
 
-use super::framer::OscFramer;
-
 /// Environment variable set by Corvid for each PTY supporting OSC 7577.
 pub const PROGRAM_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
 
@@ -27,12 +25,6 @@ const B64_INDIFFERENT: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::Indifferent)
         .with_decode_allow_trailing_bits(false),
 );
-
-#[derive(Clone, Copy)]
-pub(super) enum Event {
-    Osc,
-    Reset,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramResumeRecord {
@@ -62,8 +54,8 @@ enum Parsed {
     Reject { pid: u32, time: u64 },
 }
 
-pub(super) struct ProgramResumes {
-    framer: OscFramer<Vec<u8>>,
+#[derive(Default)]
+pub(crate) struct ProgramResumes {
     token: Option<String>,
     records: Vec<ProgramResumeRecord>,
     last_times: BTreeMap<u32, u64>,
@@ -74,29 +66,13 @@ pub(super) struct ProgramResumes {
     windows_override: Option<bool>,
 }
 
-impl Default for ProgramResumes {
-    fn default() -> Self {
-        Self {
-            framer: OscFramer::with_limit(FRAME_LIMIT),
-            token: None,
-            records: Vec::new(),
-            last_times: BTreeMap::new(),
-            events: VecDeque::new(),
-            #[cfg(test)]
-            now_override: None,
-            #[cfg(test)]
-            windows_override: None,
-        }
-    }
-}
-
 impl ProgramResumes {
-    pub(super) fn set_token(&mut self, token: Option<String>) {
+    pub(crate) fn set_token(&mut self, token: Option<String>) {
         self.token = token.filter(|value| valid_program_resume_token(value));
     }
 
     #[cfg(test)]
-    pub(super) fn set_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
+    pub(crate) fn set_clock_for_test(&mut self, now_unix_secs: Option<u64>) {
         self.now_override = now_unix_secs;
     }
 
@@ -113,34 +89,24 @@ impl ProgramResumes {
         cfg!(windows)
     }
 
-    pub(super) fn advance(&mut self, bytes: &[u8], event: Option<Event>) {
-        let osc = matches!(event, Some(Event::Osc));
-        let (prefix, suffix) = self.framer.advance(bytes, osc, |body| {
-            body.strip_prefix(b"7577;").map(|rest| rest.to_vec())
-        });
-        if let Some(raw) = prefix {
-            self.apply_raw(&raw);
+    /// Process an `OSC 7577;<rest>` payload already framed by `libghostty-vt`.
+    /// `total_len` includes the `ESC ]` introducer and terminator overhead.
+    pub(crate) fn apply_osc(&mut self, rest: &[u8], total_len: usize) {
+        if total_len > FRAME_LIMIT {
+            return;
         }
-        if let Some(raw) = suffix {
-            self.apply_raw(&raw);
-        }
-        // Per OSC 7577 rev 0.6, terminal resets (RIS, DECSTR, etc.) are not
-        // token-protected and MUST NOT remove accepted resume records.
-        // Only clear the partial OSC frame buffer.
-        if matches!(event, Some(Event::Reset)) {
-            self.framer.reset();
-        }
+        self.apply_raw(rest);
     }
 
-    pub(super) fn records(&self) -> Vec<ProgramResumeRecord> {
+    pub(crate) fn records(&self) -> Vec<ProgramResumeRecord> {
         self.records.clone()
     }
 
-    pub(super) fn take_events(&mut self) -> Vec<ProgramResumeEvent> {
+    pub(crate) fn take_events(&mut self) -> Vec<ProgramResumeEvent> {
         self.events.drain(..).collect()
     }
 
-    pub(super) fn export_handoff(&self) -> ProgramResumeHandoff {
+    pub(crate) fn export_handoff(&self) -> ProgramResumeHandoff {
         ProgramResumeHandoff {
             token: self.token.clone(),
             records: self.records.clone(),
@@ -152,7 +118,7 @@ impl ProgramResumes {
         }
     }
 
-    pub(super) fn from_handoff(handoff: ProgramResumeHandoff) -> Self {
+    pub(crate) fn from_handoff(handoff: ProgramResumeHandoff) -> Self {
         let mut resumes = Self::default();
         resumes.set_token(handoff.token);
         resumes.records = handoff.records.into_iter().take(MAX_RECORDS).collect();
@@ -566,6 +532,17 @@ mod tests {
         resumes
     }
 
+    fn apply_seq_for_test(resumes: &mut ProgramResumes, seq: &[u8]) {
+        let body = seq
+            .strip_prefix(b"\x1b]7577;")
+            .and_then(|rest| {
+                rest.strip_suffix(b"\x1b\\")
+                    .or_else(|| rest.strip_suffix(b"\x07"))
+            })
+            .expect("valid OSC 7577 framing");
+        resumes.apply_osc(body, seq.len());
+    }
+
     #[test]
     fn validates_all_published_rev_0_6_spec_vectors() {
         let mut resumes = make_resumes(SPEC_TOKEN, SPEC_TIME);
@@ -573,9 +550,7 @@ mod tests {
 
         // Spec Example 1: Neovim report
         let nvim = b"\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\";
-        let (head, tail) = nvim.split_at(nvim.len() - 1);
-        resumes.advance(head, Some(Event::Osc));
-        resumes.advance(tail, None);
+        apply_seq_for_test(&mut resumes, nvim);
         assert_eq!(
             resumes.records(),
             vec![ProgramResumeRecord {
@@ -592,16 +567,12 @@ mod tests {
 
         // Spec Example 1b: Neovim clear
         let clear = b"\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\";
-        let (head, tail) = clear.split_at(clear.len() - 1);
-        resumes.advance(head, Some(Event::Osc));
-        resumes.advance(tail, None);
+        apply_seq_for_test(&mut resumes, clear);
         assert!(resumes.records().is_empty());
 
         // Spec Example 2: lazygit with cwd
         let lazygit = b"\x1b]7577;pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\";
-        let (head, tail) = lazygit.split_at(lazygit.len() - 1);
-        resumes.advance(head, Some(Event::Osc));
-        resumes.advance(tail, None);
+        apply_seq_for_test(&mut resumes, lazygit);
         assert_eq!(
             resumes.records(),
             vec![ProgramResumeRecord {
@@ -614,9 +585,7 @@ mod tests {
 
         // Spec Example 3: resume-wrap ssh devbox
         let wrap = b"\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\";
-        let (head, tail) = wrap.split_at(wrap.len() - 1);
-        resumes.advance(head, Some(Event::Osc));
-        resumes.advance(tail, None);
+        apply_seq_for_test(&mut resumes, wrap);
         assert_eq!(resumes.records().len(), 2);
         assert_eq!(
             resumes.records()[1],
@@ -635,9 +604,7 @@ mod tests {
 
         // Seed valid record for pid 74877 at SPEC_TIME.
         let valid = sign_for_test("pid=74877:time=1795543200:argv=bnZpbQ==", SPEC_TOKEN);
-        let bytes = valid.as_bytes();
-        resumes.advance(&bytes[..bytes.len() - 1], Some(Event::Osc));
-        resumes.advance(&bytes[bytes.len() - 1..], None);
+        apply_seq_for_test(&mut resumes, valid.as_bytes());
         assert_eq!(resumes.records().len(), 1);
         assert_eq!(resumes.take_events().len(), 1);
 
@@ -646,7 +613,7 @@ mod tests {
             "\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==:mac={}\x07",
             "0".repeat(64)
         );
-        resumes.advance(bad_mac.as_bytes(), Some(Event::Osc));
+        apply_seq_for_test(&mut resumes, bad_mac.as_bytes());
         assert_eq!(resumes.records().len(), 1);
         assert!(resumes.take_events().is_empty());
 
@@ -657,9 +624,7 @@ mod tests {
             "pid=74877:time=1795543199:argv=bnZpbQ==",
         ] {
             let seq = sign_for_test(head, SPEC_TOKEN);
-            let b = seq.as_bytes();
-            resumes.advance(&b[..b.len() - 1], Some(Event::Osc));
-            resumes.advance(&b[b.len() - 1..], None);
+            apply_seq_for_test(&mut resumes, seq.as_bytes());
             assert_eq!(resumes.records().len(), 1, "expected ignored for {head}");
             assert!(resumes.take_events().is_empty());
         }
@@ -674,16 +639,12 @@ mod tests {
         ] {
             // Re-seed valid record first.
             let seed = sign_for_test("pid=74877:time=1795543200:argv=bnZpbQ==", SPEC_TOKEN);
-            let sb = seed.as_bytes();
-            resumes.advance(&sb[..sb.len() - 1], Some(Event::Osc));
-            resumes.advance(&sb[sb.len() - 1..], None);
+            apply_seq_for_test(&mut resumes, seed.as_bytes());
             let _ = resumes.take_events();
             assert_eq!(resumes.records().len(), 1);
 
             let bad = sign_for_test(head, SPEC_TOKEN);
-            let bb = bad.as_bytes();
-            resumes.advance(&bb[..bb.len() - 1], Some(Event::Osc));
-            resumes.advance(&bb[bb.len() - 1..], None);
+            apply_seq_for_test(&mut resumes, bad.as_bytes());
             assert!(
                 resumes.records().is_empty(),
                 "expected rejected (record removed) for {head}"
@@ -742,15 +703,17 @@ mod tests {
     }
 
     #[test]
-    fn ris_reset_preserves_accepted_records_and_token() {
+    fn enforces_frame_limit_and_preserves_token_on_handoff() {
         let mut resumes = make_resumes(SPEC_TOKEN, SPEC_TIME);
         let valid = sign_for_test("pid=74877:time=1795543200:argv=bnZpbQ==", SPEC_TOKEN);
-        let bytes = valid.as_bytes();
-        resumes.advance(&bytes[..bytes.len() - 1], Some(Event::Osc));
-        resumes.advance(&bytes[bytes.len() - 1..], None);
+        apply_seq_for_test(&mut resumes, valid.as_bytes());
         assert_eq!(resumes.records().len(), 1);
 
-        resumes.advance(b"\x1bc", Some(Event::Reset));
+        let oversized = sign_for_test(
+            &format!("pid=74877:time=1795543201:argv={}", "A".repeat(FRAME_LIMIT)),
+            SPEC_TOKEN,
+        );
+        apply_seq_for_test(&mut resumes, oversized.as_bytes());
         assert_eq!(resumes.records().len(), 1);
         assert_eq!(resumes.export_handoff().token.as_deref(), Some(SPEC_TOKEN));
     }
