@@ -150,6 +150,15 @@ pub(crate) enum PlatformCommand {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=2000))]
         escape_delay_ms: u64,
+        /// Outer TTY keyboard protocol mode (auto, kitty, or legacy).
+        #[arg(long)]
+        keyboard_protocol: Option<corvid_client::KeyboardProtocolMode>,
+        /// Custom leader keybinding (e.g. ctrl+b, ctrl+a, ctrl+]).
+        #[arg(long)]
+        leader_key: Option<corvid_client::KeyBinding>,
+        /// Command palette shortcut (repeatable; pass 'none' to disable direct shortcuts).
+        #[arg(long = "palette-key")]
+        palette_keys: Vec<String>,
     },
     /// Send a read-only command or relay the control protocol over stdio.
     Control {
@@ -333,7 +342,20 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
             restore_cwd,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             escape_delay_ms,
+            keyboard_protocol,
+            leader_key,
+            palette_keys,
         } => {
+            let palette_override = if palette_keys.is_empty() {
+                None
+            } else {
+                Some(corvid_client::parse_palette_key_args(&palette_keys)?)
+            };
+            let keybindings = corvid_client::TuiKeybindingOverrides {
+                keyboard_protocol,
+                leader_key,
+                palette_keys: palette_override,
+            };
             let workspace = crate::cli::workspace::attach_target(
                 &runtime,
                 common.target.take(),
@@ -356,10 +378,15 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
                 options.restore_cwd = restore_cwd;
                 options.escape_delay = Duration::from_millis(escape_delay_ms);
                 options.move_tab = move_tab.zip(to_workspace);
+                options.keybindings = keybindings;
                 options
             };
             #[cfg(windows)]
-            let options = common.into_attach_options(workspace, workspace_directory);
+            let options = {
+                let mut options = common.into_attach_options(workspace, workspace_directory);
+                options.keybindings = keybindings;
+                options
+            };
             crate::cli::workspace::attach_existing(&runtime, options).await
         }
         PlatformCommand::Control { request, .. } => match request.unwrap_or(ControlRequest::Host) {

@@ -15,9 +15,11 @@ use crate::view_state;
 use crate::{AttachRecovery, ControlEndpoint};
 use tty::Tty;
 
+mod config;
 mod keys;
 mod kitty_dnd;
 mod kitty_graphics;
+mod kitty_keyboard;
 mod negotiate;
 mod pump;
 mod recovery;
@@ -25,6 +27,12 @@ mod route;
 mod tty;
 mod tty_ui;
 
+use config::KeyboardProtocolMode as Mode;
+pub use config::{
+    KeyBinding, KeyboardProtocolMode, TuiKeybindingOverrides, TuiKeybindings,
+    parse_palette_key_args,
+};
+use kitty_keyboard::KeyTranslator;
 use negotiate::{request_attach, workspace_ui};
 use pump::Interactive;
 use recovery::{
@@ -80,6 +88,8 @@ pub struct AttachOptions {
     pub new_tab: Option<String>,
     /// The tab ID and its destination workspace ID.
     pub move_tab: Option<(Uuid, Uuid)>,
+    /// Optional CLI overrides for keyboard protocol and keybindings.
+    pub keybindings: config::TuiKeybindingOverrides,
 }
 
 impl Default for AttachOptions {
@@ -98,6 +108,7 @@ impl Default for AttachOptions {
             workspace_directory: None,
             new_tab: None,
             move_tab: None,
+            keybindings: config::TuiKeybindingOverrides::default(),
         }
     }
 }
@@ -143,6 +154,7 @@ where
 
 async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u32> {
     Tty::check()?;
+    let keybindings = TuiKeybindings::load(&options.keybindings)?;
     let (viewport, mut cell_width_px, mut cell_height_px) = Tty::viewport_with_cell_size()?;
     let mut required = vec!["attach.v1".into(), "render.v1".into(), "paste.v1".into()];
     if options.take_over {
@@ -239,6 +251,13 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
         cell_height_px = h;
     }
     let cell_size = (cell_width_px, cell_height_px);
+    let (kitty_keyboard_supported, client_disambiguate) = match keybindings.keyboard_protocol {
+        Mode::Auto => (probe.kitty_keyboard, probe.kitty_keyboard),
+        Mode::Kitty => (true, true),
+        Mode::Legacy => (false, false),
+    };
+    let enhanced_keyboard = client_disambiguate || cfg!(windows);
+    let palette_shortcut_hint = keybindings.active_palette_hint(enhanced_keyboard);
     let mut attached = timeout(
         COMMAND_TIMEOUT,
         request_attach(
@@ -249,6 +268,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             initial,
             offer_recovery,
             true,
+            palette_shortcut_hint.clone(),
         ),
     )
     .await?;
@@ -271,6 +291,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                         options.clone(),
                         false,
                         true,
+                        palette_shortcut_hint.clone(),
                     ),
                 )
                 .await?;
@@ -320,7 +341,14 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             let attached = timeout(
                 COMMAND_TIMEOUT,
                 request_attach(
-                    connection, viewport, cell_size, &probe, options, false, false,
+                    connection,
+                    viewport,
+                    cell_size,
+                    &probe,
+                    options,
+                    false,
+                    false,
+                    palette_shortcut_hint.clone(),
                 ),
             )
             .await??;
@@ -358,6 +386,11 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             .capabilities
             .iter()
             .any(|name| name == corvid_protocol::KITTY_DND_CAPABILITY);
+    let palette_v2 = connection
+        .session()
+        .capabilities
+        .iter()
+        .any(|name| name == corvid_protocol::TUI_PALETTE_V2_CAPABILITY);
     corvid_async::select! {
         // Register signals before entering raw mode. A signal can interrupt a
         // partial write, so drop the connection to fence the route on EOF.
@@ -374,6 +407,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             }
             tty.set_alternate_screen_active(true);
             timeout(COMMAND_TIMEOUT, tty.write_all(b"\x1b[?1049h\x1b[?2004h")).await??;
+            let translator = KeyTranslator::new(keybindings, enhanced_keyboard);
             let mut client = Interactive::new(
                 connection,
                 viewport,
@@ -382,10 +416,18 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
                 notification,
                 kitty_graphics_enabled,
                 kitty_dnd_enabled,
-                probe.kitty_keyboard,
+                kitty_keyboard_supported,
+                client_disambiguate,
+                translator,
+                palette_v2,
                 initial_pane,
                 cell_size,
             );
+            let initial_modes = client.terminal_modes.initial_bytes();
+            if !initial_modes.is_empty() {
+                tty.set_kitty_keyboard_active(client.terminal_modes.outer_kitty_flags != 0);
+                timeout(COMMAND_TIMEOUT, tty.write_all(&initial_modes)).await??;
+            }
             client.saved_view = recorder.map(|recorder| (recorder, saved_target));
             client.configure_layout(&tty, move_tab).await?;
             client.run(&tty).await
@@ -500,6 +542,9 @@ mod restore_tests {
                 false,
                 false,
                 false,
+                false,
+                KeyTranslator::new(TuiKeybindings::default(), false),
+                false,
                 String::new(),
                 (0, 0),
             );
@@ -590,6 +635,9 @@ mod restore_tests {
                 false,
                 false,
                 false,
+                false,
+                KeyTranslator::new(TuiKeybindings::default(), false),
+                false,
                 String::new(),
                 (0, 0),
             );
@@ -666,22 +714,39 @@ mod restore_tests {
 
     #[test]
     fn tui_terminal_modes_sync_and_clear_idempotently() {
-        let mut modes = super::tty_ui::TuiTerminalModes::new(true);
+        let mut modes = super::tty_ui::TuiTerminalModes::new(true, true);
+        assert_eq!(modes.initial_bytes(), b"\x1b[=1;1u");
+        assert_eq!(modes.outer_kitty_flags, 1);
+
         let mut header = corvid_protocol::wire::RenderHeader {
             kitty_keyboard_flags: Some(5),
             focus_events: Some(true),
             pointer_shape: Some(corvid_protocol::wire::PointerShape::Pointer.into()),
+            tui_overlay_active: Some(true),
             ..Default::default()
         };
         let sync1 = String::from_utf8(modes.sync(&header)).unwrap();
         assert_eq!(sync1, "\x1b[=5;1u\x1b[?1004h\x1b]22;pointer\x1b\\");
+        assert!(modes.tui_overlay_active);
+        assert_eq!(modes.inner_kitty_flags, 5);
         assert!(modes.sync(&header).is_empty());
 
         header.pointer_shape = Some(corvid_protocol::wire::PointerShape::Unspecified.into());
         assert_eq!(modes.sync(&header), b"\x1b]22;\x1b\\");
 
-        let cleared = String::from_utf8(modes.clear()).unwrap();
-        assert_eq!(cleared, "\x1b[=0;1u\x1b[?1004l");
-        assert!(modes.clear().is_empty());
+        // View change keeps client disambiguate baseline (flag 1) active.
+        let cleared = String::from_utf8(modes.clear_for_view_change()).unwrap();
+        assert_eq!(cleared, "\x1b[=1;1u\x1b[?1004l");
+        assert!(!modes.tui_overlay_active);
+        assert_eq!(modes.inner_kitty_flags, 0);
+        assert_eq!(modes.outer_kitty_flags, 1);
+        assert!(modes.clear_for_view_change().is_empty());
+
+        // Legacy mode never enables outer Kitty keyboard flags.
+        let mut legacy = super::tty_ui::TuiTerminalModes::new(false, false);
+        assert!(legacy.initial_bytes().is_empty());
+        let legacy_sync = String::from_utf8(legacy.sync(&header)).unwrap();
+        assert!(!legacy_sync.contains("\x1b[="));
+        assert_eq!(legacy.outer_kitty_flags, 0);
     }
 }

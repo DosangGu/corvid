@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
-use super::keys::{KeyCommand, Keymap, TabCommand, shortcut_keys};
+use super::keys::{KeyCommand, Keymap, TabCommand, normalize_overlay_key, shortcut_keys};
 use super::title_motion::{TitleMotion, TitleTarget, window};
 use crate::plugins::PluginCommand;
 
@@ -46,6 +46,7 @@ pub(in crate::terminal) enum ListKind {
 #[derive(Clone, Copy)]
 enum Choice {
     Command(u8),
+    NewTab,
     PreviousTab,
     NextTab,
     RenameTab,
@@ -91,6 +92,11 @@ impl Overlay {
         mut record_recent: impl FnMut(&str),
         reorder: impl FnMut(Uuid, TabPlacement) -> Option<Arc<Layout>>,
     ) -> (Option<Self>, Option<KeyCommand>) {
+        let normalized = normalize_overlay_key(bytes);
+        if normalized.is_empty() {
+            return (Some(self), None);
+        }
+        let bytes = normalized.as_ref();
         if matches!(bytes, b"\x1b" | b"\x03") {
             return (None, None);
         }
@@ -134,73 +140,60 @@ impl Overlay {
                                     return unfocused(KeyCommand::Tab(TabCommand::Workspace(*id)));
                                 }
                                 ListChoice::Command(ranked) => {
-                                    let cmd = &ranked.item;
-                                    match cmd.choice {
-                                        Choice::Command(key) => {
-                                            if let Some(command) = keymap.command(&[key]) {
-                                                record_recent(&cmd.id);
-                                                return (None, Some(command));
-                                            }
-                                            return (None, None);
-                                        }
-                                        Choice::PreviousTab => {
-                                            record_recent(&cmd.id);
-                                            return (
-                                                None,
-                                                Some(KeyCommand::Tab(TabCommand::Previous)),
-                                            );
-                                        }
-                                        Choice::NextTab => {
-                                            record_recent(&cmd.id);
-                                            return (None, Some(KeyCommand::Tab(TabCommand::Next)));
-                                        }
-                                        Choice::RenameTab => {
-                                            record_recent(&cmd.id);
-                                            return (
-                                                None,
-                                                Some(KeyCommand::BeginRename(Some(location.tab))),
-                                            );
-                                        }
-                                        Choice::Plugin(idx) => {
-                                            if let Some(plugin) = plugin_commands.get(idx) {
-                                                record_recent(&cmd.id);
-                                                return (
-                                                    None,
-                                                    Some(KeyCommand::InvokePlugin {
-                                                        plugin_id: plugin.plugin_id.clone(),
-                                                        action_id: plugin.action_id.clone(),
-                                                        title: plugin.title.clone(),
-                                                    }),
-                                                );
-                                            }
-                                            return (None, None);
-                                        }
-                                        Choice::PreviousCommand => {
-                                            record_recent(&cmd.id);
-                                            return (None, Some(KeyCommand::PreviousCommand));
-                                        }
-                                        Choice::CopyLastOutput => {
-                                            record_recent(&cmd.id);
-                                            return (None, Some(KeyCommand::CopyLastOutput));
-                                        }
-                                        Choice::EndWorkspace => {
-                                            return (
-                                                Some(Self::ConfirmWorkspace(location.workspace)),
-                                                None,
-                                            );
-                                        }
-                                    }
+                                    return execute_palette_choice(
+                                        &ranked.item,
+                                        location,
+                                        keymap,
+                                        plugin_commands,
+                                        &mut record_recent,
+                                    );
                                 }
                             }
                         }
                     }
-                    b"\x1b[A" | b"\x1bOA" => {
-                        index = index.saturating_sub(1);
+                    b"\x1b[A" | b"\x1bOA" | b"\x10" => {
+                        if !items.is_empty() {
+                            index = if index == 0 {
+                                items.len() - 1
+                            } else {
+                                index - 1
+                            };
+                        }
                         moved = true;
                     }
-                    b"\x1b[B" | b"\x1bOB" => {
-                        index = (index + 1).min(items.len().saturating_sub(1));
+                    b"\x1b[B" | b"\x1bOB" | b"\x0e" => {
+                        if !items.is_empty() {
+                            index = if index + 1 >= items.len() {
+                                0
+                            } else {
+                                index + 1
+                            };
+                        }
                         moved = true;
+                    }
+                    b"\x1b[5~" => {
+                        index = index.saturating_sub(6);
+                        moved = true;
+                    }
+                    b"\x1b[6~" => {
+                        index = (index + 6).min(items.len().saturating_sub(1));
+                        moved = true;
+                    }
+                    b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => {
+                        index = 0;
+                        moved = true;
+                    }
+                    b"\x1b[F" | b"\x1b[4~" | b"\x1bOF" => {
+                        index = items.len().saturating_sub(1);
+                        moved = true;
+                    }
+                    b"\x15" => {
+                        query.clear();
+                        index = 0;
+                    }
+                    b"\x17" | b"\x1b\x7f" => {
+                        pop_word(&mut query);
+                        index = 0;
                     }
                     b"\x7f" | b"\x08" => {
                         query.pop();
@@ -244,6 +237,90 @@ impl Overlay {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
+    pub(in crate::terminal) fn mouse(
+        self,
+        mouse: Mouse,
+        outer: Viewport,
+        location: Location,
+        keymap: Keymap,
+        plugin_commands: &[PluginCommand],
+        recent_commands: &[String],
+        mut record_recent: impl FnMut(&str),
+    ) -> (Option<Self>, Option<KeyCommand>) {
+        if !mouse.press {
+            return (Some(self), None);
+        }
+        let Self::List {
+            kind: ListKind::Commands,
+            mut index,
+            query,
+            selected,
+        } = self
+        else {
+            return (Some(self), None);
+        };
+        let items = ranked_palette_commands(&query, keymap, plugin_commands, recent_commands);
+        let geom = palette_geometry(outer);
+        if mouse.is_wheel_up() && geom.box_rect.contains(mouse.x, mouse.y) {
+            index = index.saturating_sub(1);
+            return (
+                Some(Self::List {
+                    kind: ListKind::Commands,
+                    index,
+                    query,
+                    selected,
+                }),
+                None,
+            );
+        }
+        if mouse.is_wheel_down() && geom.box_rect.contains(mouse.x, mouse.y) {
+            index = (index + 1).min(items.len().saturating_sub(1));
+            return (
+                Some(Self::List {
+                    kind: ListKind::Commands,
+                    index,
+                    query,
+                    selected,
+                }),
+                None,
+            );
+        }
+        if mouse.is_primary() {
+            if !geom.compact && !geom.box_rect.contains(mouse.x, mouse.y) {
+                return (None, None);
+            }
+            if mouse.y >= geom.list_start_row
+                && mouse.y < geom.list_start_row.saturating_add(geom.list_rows as u16)
+            {
+                let rows = build_palette_rows(&items, &query);
+                let clamped = index.min(items.len().saturating_sub(1));
+                let (scroll_start, _) = palette_visible_window(&rows, clamped, geom.list_rows);
+                let row_idx = scroll_start + usize::from(mouse.y - geom.list_start_row);
+                if let Some(PaletteRow::CommandItem { item_index, .. }) = rows.get(row_idx)
+                    && let Some(entry) = items.get(*item_index)
+                {
+                    return execute_palette_choice(
+                        &entry.item,
+                        location,
+                        keymap,
+                        plugin_commands,
+                        &mut record_recent,
+                    );
+                }
+            }
+        }
+        (
+            Some(Self::List {
+                kind: ListKind::Commands,
+                index,
+                query,
+                selected,
+            }),
+            None,
+        )
+    }
+
     pub(in crate::terminal) fn title_target<'a>(
         &self,
         layout: &'a Layout,
@@ -283,6 +360,7 @@ impl Overlay {
         layout: &Layout,
         location: Location,
         keymap: Keymap,
+        palette_shortcut: Option<&str>,
         plugin_commands: &[PluginCommand],
         recent_commands: &[String],
         outer: Viewport,
@@ -296,48 +374,17 @@ impl Overlay {
                 query,
                 ..
             } => {
-                let mut all_lines = vec![
-                    StyledLine::inverted("CORVID COMMANDS · ↑/↓ Choose · Enter Run · Esc Cancel"),
-                    StyledLine::plain(format!("Search: {query}")),
-                ];
                 let items =
                     ranked_palette_commands(query, keymap, plugin_commands, recent_commands);
-                let recent_count = items
-                    .iter()
-                    .take_while(|entry| entry.matched.recent)
-                    .count();
-                let show_sections = query.trim().is_empty() && recent_count > 0;
-                let clamped_index = (*index).min(items.len().saturating_sub(1));
-                let mut body_lines = Vec::new();
-                let mut selected_visual_row = 0;
-                if items.is_empty() {
-                    body_lines.push(StyledLine::dim("  No matching commands"));
-                } else {
-                    if show_sections {
-                        body_lines.push(StyledLine::dim("  Recently used"));
-                    }
-                    for (row, entry) in items.iter().enumerate() {
-                        if show_sections && row == recent_count {
-                            body_lines.push(StyledLine::dim("  Other commands"));
-                        }
-                        if row == clamped_index {
-                            selected_visual_row = body_lines.len();
-                        }
-                        body_lines.push(command_styled_line(entry, row == clamped_index));
-                    }
-                }
-                let visible = usize::from(outer.rows.get()).saturating_sub(all_lines.len() + 1);
-                if visible > 0 && !body_lines.is_empty() {
-                    let start = if clamped_index == 0 && selected_visual_row < visible {
-                        0
-                    } else {
-                        selected_visual_row
-                            .saturating_sub(visible / 2)
-                            .min(body_lines.len().saturating_sub(visible))
-                    };
-                    all_lines.extend(body_lines.into_iter().skip(start).take(visible));
-                }
-                return paint_styled_lines(outer, &all_lines);
+                let total = palette_commands(keymap, plugin_commands).len();
+                return paint_command_palette(
+                    outer,
+                    query,
+                    *index,
+                    &items,
+                    total,
+                    palette_shortcut,
+                );
             }
             Self::List {
                 kind: ListKind::Workspaces,
@@ -587,6 +634,13 @@ fn palette_commands(keymap: Keymap, plugin_commands: &[PluginCommand]) -> Vec<Pa
     if keymap.tabs {
         commands.extend([
             PaletteCommand {
+                id: "core:new-tab".into(),
+                category: "Tab".into(),
+                label: "New tab".into(),
+                shortcut: (!keymap.workspace_ui).then_some('t'),
+                choice: Choice::NewTab,
+            },
+            PaletteCommand {
                 id: "core:previous-tab".into(),
                 category: "Tab".into(),
                 label: "Previous tab".into(),
@@ -628,6 +682,13 @@ fn palette_commands(keymap: Keymap, plugin_commands: &[PluginCommand]) -> Vec<Pa
     if keymap.panes {
         commands.extend([
             PaletteCommand {
+                id: "core:o".into(),
+                category: "Pane".into(),
+                label: "Next pane".into(),
+                shortcut: Some('o'),
+                choice: Choice::Command(b'o'),
+            },
+            PaletteCommand {
                 id: "core:split-right".into(),
                 category: "Pane".into(),
                 label: "Split right".into(),
@@ -662,13 +723,22 @@ fn palette_commands(keymap: Keymap, plugin_commands: &[PluginCommand]) -> Vec<Pa
         ]);
     }
     if keymap.close {
-        commands.push(PaletteCommand {
-            id: "core:end-workspace".into(),
-            category: "Workspace".into(),
-            label: "End workspace…".into(),
-            shortcut: None,
-            choice: Choice::EndWorkspace,
-        });
+        commands.extend([
+            PaletteCommand {
+                id: "core:R".into(),
+                category: "Pane".into(),
+                label: "Restart pane".into(),
+                shortcut: Some('R'),
+                choice: Choice::Command(b'R'),
+            },
+            PaletteCommand {
+                id: "core:end-workspace".into(),
+                category: "Workspace".into(),
+                label: "End workspace…".into(),
+                shortcut: None,
+                choice: Choice::EndWorkspace,
+            },
+        ]);
     }
     if keymap.disconnect {
         commands.push(PaletteCommand {
@@ -788,23 +858,247 @@ fn push_highlighted_spans(
     }
 }
 
-fn command_styled_line(entry: &RankedCommand<PaletteCommand>, selected: bool) -> StyledLine {
+fn execute_palette_choice(
+    cmd: &PaletteCommand,
+    location: Location,
+    keymap: Keymap,
+    plugin_commands: &[PluginCommand],
+    record_recent: &mut impl FnMut(&str),
+) -> (Option<Overlay>, Option<KeyCommand>) {
+    match cmd.choice {
+        Choice::Command(key) => {
+            if let Some(command) = keymap.command(&[key]) {
+                record_recent(&cmd.id);
+                (None, Some(command))
+            } else {
+                (None, None)
+            }
+        }
+        Choice::NewTab => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::Tab(TabCommand::Create)))
+        }
+        Choice::PreviousTab => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::Tab(TabCommand::Previous)))
+        }
+        Choice::NextTab => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::Tab(TabCommand::Next)))
+        }
+        Choice::RenameTab => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::BeginRename(Some(location.tab))))
+        }
+        Choice::Plugin(idx) => {
+            if let Some(plugin) = plugin_commands.get(idx) {
+                record_recent(&cmd.id);
+                (
+                    None,
+                    Some(KeyCommand::InvokePlugin {
+                        plugin_id: plugin.plugin_id.clone(),
+                        action_id: plugin.action_id.clone(),
+                        title: plugin.title.clone(),
+                    }),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        Choice::PreviousCommand => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::PreviousCommand))
+        }
+        Choice::CopyLastOutput => {
+            record_recent(&cmd.id);
+            (None, Some(KeyCommand::CopyLastOutput))
+        }
+        Choice::EndWorkspace => (Some(Overlay::ConfirmWorkspace(location.workspace)), None),
+    }
+}
+
+fn pop_word(query: &mut String) {
+    while query.ends_with(char::is_whitespace) {
+        query.pop();
+    }
+    while query
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        query.pop();
+    }
+}
+
+struct PaletteLayout {
+    box_rect: Rect,
+    list_start_row: u16,
+    list_rows: usize,
+    inner_width: usize,
+    compact: bool,
+}
+
+fn palette_geometry(outer: Viewport) -> PaletteLayout {
+    let cols = outer.cols.get();
+    let rows = outer.rows.get();
+    if cols < 36 || rows < 8 {
+        let list_rows = usize::from(rows).saturating_sub(3);
+        let list_start_row = rows.saturating_sub(list_rows as u16 + 1);
+        return PaletteLayout {
+            box_rect: Rect {
+                x: 0,
+                y: 0,
+                width: cols,
+                height: rows,
+            },
+            list_start_row,
+            list_rows,
+            inner_width: usize::from(cols),
+            compact: true,
+        };
+    }
+    let width = cols.saturating_sub(4).clamp(34, 74);
+    let height = rows.saturating_sub(4).clamp(7, 18);
+    let x = (cols - width) / 2;
+    let mut y = (rows - height) / 3;
+    if rows > height + 1 && y == 0 {
+        y = 1;
+    }
+    PaletteLayout {
+        box_rect: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        list_start_row: y + 3,
+        list_rows: usize::from(height - 4),
+        inner_width: usize::from(width - 2),
+        compact: false,
+    }
+}
+
+enum PaletteRow {
+    SectionHeader(String),
+    CommandItem {
+        item_index: usize,
+        show_category_prefix: bool,
+    },
+}
+
+fn build_palette_rows(items: &[RankedCommand<PaletteCommand>], query: &str) -> Vec<PaletteRow> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if !query.trim().is_empty() {
+        return (0..items.len())
+            .map(|item_index| PaletteRow::CommandItem {
+                item_index,
+                show_category_prefix: true,
+            })
+            .collect();
+    }
+
+    let mut rows = Vec::new();
+    let recent_count = items
+        .iter()
+        .take_while(|entry| entry.matched.recent)
+        .count();
+    if recent_count > 0 {
+        rows.push(PaletteRow::SectionHeader("Recently used".to_owned()));
+        for item_index in 0..recent_count {
+            rows.push(PaletteRow::CommandItem {
+                item_index,
+                show_category_prefix: true,
+            });
+        }
+    }
+
+    let mut current_header: Option<String> = None;
+    for (item_index, entry) in items.iter().enumerate().skip(recent_count) {
+        let header = if matches!(entry.item.choice, Choice::Plugin(_)) {
+            format!("Plugin · {}", entry.item.category)
+        } else {
+            entry.item.category.clone()
+        };
+        if current_header.as_deref() != Some(header.as_str()) {
+            rows.push(PaletteRow::SectionHeader(header.clone()));
+            current_header = Some(header);
+        }
+        rows.push(PaletteRow::CommandItem {
+            item_index,
+            show_category_prefix: false,
+        });
+    }
+    rows
+}
+
+fn palette_visible_window(
+    rows: &[PaletteRow],
+    selected_item_index: usize,
+    visible_rows: usize,
+) -> (usize, usize) {
+    if visible_rows == 0 || rows.is_empty() {
+        return (0, 0);
+    }
+    let selected_visual = rows
+        .iter()
+        .position(|row| {
+            matches!(
+                row,
+                PaletteRow::CommandItem { item_index, .. } if *item_index == selected_item_index
+            )
+        })
+        .unwrap_or(0);
+    let max_start = rows.len().saturating_sub(visible_rows);
+    let start = if selected_item_index == 0 && selected_visual < visible_rows {
+        0
+    } else {
+        selected_visual
+            .saturating_sub(visible_rows / 2)
+            .min(max_start)
+    };
+    (start, (start + visible_rows).min(rows.len()))
+}
+
+fn command_styled_line(
+    entry: &RankedCommand<PaletteCommand>,
+    selected: bool,
+    show_category_prefix: bool,
+    max_width: usize,
+) -> StyledLine {
     let cmd = &entry.item;
+    let badge = cmd.shortcut.map(|key| {
+        if max_width >= 48 {
+            format!("[Ctrl+] {key}]")
+        } else {
+            format!("[{key}]")
+        }
+    });
+    let badge_width = badge.as_deref().map_or(0, |text| text.width() + 2);
+    let content_budget = max_width.saturating_sub(badge_width);
+
     let mut spans = vec![StyledSpan {
-        text: if selected { "> " } else { "  " }.to_owned(),
+        text: if selected { "▸ " } else { "  " }.to_owned(),
         style: SpanStyle::Normal,
     }];
-    if !cmd.category.is_empty() {
-        push_highlighted_spans(
-            &mut spans,
-            &cmd.category,
-            &entry.matched.category_matches,
-            SpanStyle::Dim,
-        );
-        spans.push(StyledSpan {
-            text: ": ".to_owned(),
-            style: SpanStyle::Dim,
-        });
+    let mut used = 2usize;
+
+    if show_category_prefix && !cmd.category.is_empty() {
+        let cat_width = cmd.category.width() + 2;
+        if used + cat_width < content_budget {
+            push_highlighted_spans(
+                &mut spans,
+                &cmd.category,
+                &entry.matched.category_matches,
+                SpanStyle::Dim,
+            );
+            spans.push(StyledSpan {
+                text: ": ".to_owned(),
+                style: SpanStyle::Dim,
+            });
+            used += cat_width;
+        }
     }
     push_highlighted_spans(
         &mut spans,
@@ -812,16 +1106,257 @@ fn command_styled_line(entry: &RankedCommand<PaletteCommand>, selected: bool) ->
         &entry.matched.label_matches,
         SpanStyle::Normal,
     );
-    if let Some(key) = cmd.shortcut {
+    used += cmd.label.width();
+
+    if let Some(badge) = badge {
+        if used < content_budget {
+            let pad = content_budget - used;
+            spans.push(StyledSpan {
+                text: " ".repeat(pad),
+                style: SpanStyle::Normal,
+            });
+        } else {
+            spans.push(StyledSpan {
+                text: "  ".to_owned(),
+                style: SpanStyle::Normal,
+            });
+        }
         spans.push(StyledSpan {
-            text: format!("  [{key}]"),
+            text: badge,
             style: SpanStyle::Dim,
         });
     }
     StyledLine {
-        invert_line: false,
+        invert_line: selected,
         spans,
     }
+}
+
+fn paint_command_palette(
+    outer: Viewport,
+    query: &str,
+    index: usize,
+    items: &[RankedCommand<PaletteCommand>],
+    total: usize,
+    palette_shortcut: Option<&str>,
+) -> String {
+    let geom = palette_geometry(outer);
+    let rows = build_palette_rows(items, query);
+    let clamped_index = index.min(items.len().saturating_sub(1));
+    let (scroll_start, scroll_end) = palette_visible_window(&rows, clamped_index, geom.list_rows);
+
+    if geom.compact {
+        let mut all_lines = vec![
+            StyledLine::inverted("CORVID COMMANDS"),
+            StyledLine::plain(format!("/ {query}▌")),
+        ];
+        if items.is_empty() {
+            all_lines.push(StyledLine::dim("  No matching commands"));
+        } else {
+            for row in &rows[scroll_start..scroll_end] {
+                match row {
+                    PaletteRow::SectionHeader(header) => {
+                        all_lines.push(StyledLine::dim(format!("  {header}")));
+                    }
+                    PaletteRow::CommandItem {
+                        item_index,
+                        show_category_prefix,
+                    } => {
+                        all_lines.push(command_styled_line(
+                            &items[*item_index],
+                            *item_index == clamped_index,
+                            *show_category_prefix,
+                            geom.inner_width,
+                        ));
+                    }
+                }
+            }
+        }
+        return paint_styled_lines(outer, &all_lines);
+    }
+
+    let inner_w = geom.inner_width;
+    let x = geom.box_rect.x + 1;
+    let y = geom.box_rect.y + 1;
+    let mut frame = String::from("\x1b[?25l\x1b[?7l\x1b[0m");
+
+    // Top border with title and active shortcut badge.
+    let title = " Command Palette ";
+    let badge = format!(" [{}] ", palette_shortcut.unwrap_or("Ctrl+] ?"));
+    let dash_total = inner_w.saturating_sub(title.width() + badge.width() + 1);
+    let top_border = format!(
+        "╭─{title}{}{}╮",
+        "─".repeat(dash_total),
+        if title.width() + badge.width() < inner_w {
+            badge.as_str()
+        } else {
+            ""
+        }
+    );
+    let _ = write!(
+        frame,
+        "\x1b[{y};{x}H\x1b[0;2m{}\x1b[0m",
+        window(&top_border, usize::from(geom.box_rect.width), 0)
+    );
+
+    // Search row with cursor and right-aligned match count.
+    let count_text = format!("{} / {total} ", items.len());
+    let search_budget = inner_w.saturating_sub(count_text.width() + 2);
+    let mut search_spans = vec![StyledSpan {
+        text: " / ".to_owned(),
+        style: SpanStyle::Dim,
+    }];
+    if query.is_empty() {
+        search_spans.push(StyledSpan {
+            text: "Type to filter commands…".to_owned(),
+            style: SpanStyle::Dim,
+        });
+    } else {
+        search_spans.push(StyledSpan {
+            text: format!("{query}▌"),
+            style: SpanStyle::Normal,
+        });
+    }
+    let search_used: usize = search_spans.iter().map(|s| s.text.width()).sum();
+    let pad = (search_budget + 2).saturating_sub(search_used);
+    search_spans.push(StyledSpan {
+        text: " ".repeat(pad),
+        style: SpanStyle::Normal,
+    });
+    search_spans.push(StyledSpan {
+        text: count_text,
+        style: SpanStyle::Dim,
+    });
+    write_boxed_line(
+        &mut frame,
+        y + 1,
+        x,
+        inner_w,
+        &StyledLine {
+            invert_line: false,
+            spans: search_spans,
+        },
+        '│',
+    );
+
+    // Divider row.
+    let _ = write!(
+        frame,
+        "\x1b[{};{x}H\x1b[0;2m├{}┤\x1b[0m",
+        y + 2,
+        "─".repeat(inner_w)
+    );
+
+    // Scrollbar math.
+    let needs_scrollbar = rows.len() > geom.list_rows && geom.list_rows > 0;
+    let thumb_len = if needs_scrollbar {
+        ((geom.list_rows * geom.list_rows) / rows.len()).max(1)
+    } else {
+        0
+    };
+    let thumb_start = if needs_scrollbar && rows.len() > geom.list_rows {
+        let track = geom.list_rows.saturating_sub(thumb_len);
+        (scroll_start * track) / (rows.len() - geom.list_rows)
+    } else {
+        0
+    };
+
+    // Body rows.
+    for offset in 0..geom.list_rows {
+        let row_y = y + 3 + offset as u16;
+        let right_border =
+            if needs_scrollbar && offset >= thumb_start && offset < thumb_start + thumb_len {
+                '┃'
+            } else {
+                '│'
+            };
+        let styled = if items.is_empty() && offset == 0 {
+            StyledLine::dim("  No matching commands")
+        } else if let Some(row) = rows.get(scroll_start + offset) {
+            match row {
+                PaletteRow::SectionHeader(header) => StyledLine::dim(format!("  {header}")),
+                PaletteRow::CommandItem {
+                    item_index,
+                    show_category_prefix,
+                } => command_styled_line(
+                    &items[*item_index],
+                    *item_index == clamped_index,
+                    *show_category_prefix,
+                    inner_w,
+                ),
+            }
+        } else {
+            StyledLine::plain("")
+        };
+        write_boxed_line(&mut frame, row_y, x, inner_w, &styled, right_border);
+    }
+
+    // Footer border.
+    let footer_hint = if inner_w >= 44 {
+        " ↑/↓ · Ctrl+P/N · Enter Run · Esc Cancel "
+    } else {
+        " ↑/↓ · Enter · Esc "
+    };
+    let footer_dashes = inner_w.saturating_sub(footer_hint.width() + 1);
+    let bottom = format!("╰─{footer_hint}{}╯", "─".repeat(footer_dashes));
+    let bottom_y = y + geom.box_rect.height - 1;
+    let _ = write!(
+        frame,
+        "\x1b[{bottom_y};{x}H\x1b[0;2m{}\x1b[0m\x1b[?7h",
+        window(&bottom, usize::from(geom.box_rect.width), 0)
+    );
+    frame
+}
+
+fn write_boxed_line(
+    frame: &mut String,
+    row: u16,
+    x: u16,
+    inner_width: usize,
+    line: &StyledLine,
+    right_border: char,
+) {
+    let base_sgr = SpanStyle::Normal.sgr(line.invert_line);
+    let _ = write!(frame, "\x1b[{row};{x}H\x1b[0;2m│{base_sgr}");
+    let mut remaining = inner_width;
+    let mut current_style = SpanStyle::Normal;
+    for span in &line.spans {
+        if remaining == 0 {
+            break;
+        }
+        let mut clipped = String::new();
+        for grapheme in span.text.graphemes(true) {
+            if grapheme
+                .chars()
+                .any(|ch| ch.is_control() || super::super::screen::is_bidi_control(ch))
+            {
+                continue;
+            }
+            let cells = grapheme.width();
+            if cells > remaining {
+                remaining = 0;
+                break;
+            }
+            clipped.push_str(grapheme);
+            remaining -= cells;
+        }
+        if !clipped.is_empty() {
+            if span.style != current_style {
+                frame.push_str(span.style.sgr(line.invert_line));
+                current_style = span.style;
+            }
+            frame.push_str(&clipped);
+        }
+    }
+    if remaining > 0 {
+        if current_style != SpanStyle::Normal {
+            frame.push_str(base_sgr);
+        }
+        for _ in 0..remaining {
+            frame.push(' ');
+        }
+    }
+    let _ = write!(frame, "\x1b[0;2m{right_border}\x1b[0m");
 }
 
 fn paint_styled_lines(outer: Viewport, lines: &[StyledLine]) -> String {
@@ -959,6 +1494,14 @@ impl Mouse {
 
     pub(in crate::terminal) fn is_primary(self) -> bool {
         self.button == 0 && self.press
+    }
+
+    pub(in crate::terminal) fn is_wheel_up(self) -> bool {
+        self.press && (self.button & 64) != 0 && (self.button & 1) == 0
+    }
+
+    pub(in crate::terminal) fn is_wheel_down(self) -> bool {
+        self.press && (self.button & 64) != 0 && (self.button & 1) != 0
     }
 
     pub(in crate::terminal) fn is_button_press(self) -> bool {
@@ -1139,9 +1682,12 @@ mod tests {
             ordered,
             vec![
                 "Agent Deck: Agents",
+                "Pane: Next pane",
                 "Pane: Panes",
+                "Pane: Restart pane",
                 "Pane: Split down",
                 "Pane: Split right",
+                "Tab: New tab",
                 "Tab: Next tab",
                 "Tab: Previous tab",
                 "Tab: Rename tab",
@@ -1173,28 +1719,33 @@ mod tests {
             &layout,
             location,
             keymap,
+            Some("Ctrl+Shift+P"),
             &plugins,
             &[],
             viewport,
             &TitleMotion::default(),
         );
-        // Must contain SGR highlight sequences and never leak raw "[1;4m" text without ESC.
-        assert!(ansi.contains("\x1b[0;1;4m"));
+        // Selected row uses inverted background + bold/underline fuzzy match highlight.
+        assert!(ansi.contains("\x1b[0;7;1;4m"));
         assert!(!ansi.contains("Recently used"));
         let mut parser = vt100::Parser::new(viewport.rows, viewport.cols, 0);
         parser.process(ansi.as_bytes());
         let screen = parser.screen().contents();
+        assert!(screen.contains("╭"));
+        assert!(screen.contains("╰"));
+        assert!(screen.contains("[Ctrl+Shift+P]"));
         assert!(screen.contains("Agent Deck: Agents"));
         assert!(!screen.contains("[1;4m"));
 
-        // Empty query with MRU shows "Recently used" and "Other commands" sections.
+        // Empty query with MRU shows "Recently used" and grouped category/plugin headers.
         let recent = vec!["core:previous-prompt".to_owned()];
         let empty_palette = Overlay::open(Kind::Commands, &layout, location);
-        let empty_viewport = Viewport::new(80, 14).unwrap();
+        let empty_viewport = Viewport::new(80, 22).unwrap();
         let empty_ansi = empty_palette.paint(
             &layout,
             location,
             keymap,
+            None,
             &plugins,
             &recent,
             empty_viewport,
@@ -1204,8 +1755,10 @@ mod tests {
         parser.process(empty_ansi.as_bytes());
         let screen = parser.screen().contents();
         assert!(screen.contains("Recently used"));
-        assert!(screen.contains("Other commands"));
-        assert!(screen.contains("> Terminal: Previous command"));
+        assert!(screen.contains("Plugin · Agent Deck"));
+        assert!(screen.contains("Pane"));
+        assert!(screen.contains("[Ctrl+] ?]"));
+        assert!(screen.contains("▸ Terminal: Previous command"));
 
         // End workspace records MRU only when confirmed, not when canceled.
         let mut recorded = Vec::new();
@@ -1281,6 +1834,206 @@ mod tests {
         assert!(closed.is_none());
         assert!(matches!(cmd, Some(KeyCommand::End(_))));
         assert_eq!(recorded, vec!["core:end-workspace"]);
+    }
+
+    #[test]
+    fn command_palette_supports_new_tab_compact_mode_navigation_mouse_and_csi_u() {
+        let (layout, location) = test_layout();
+        let keymap = Keymap {
+            naming: true,
+            command_history: true,
+            close: true,
+            ..workspace_keymap()
+        };
+
+        // "New tab" dispatches TabCommand::Create (not Tabs overlay) in workspace_ui mode.
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, _) = palette.key(
+            b"New tab",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        let (next, cmd) = palette.unwrap().key(
+            b"\x1b[13;1u", // CSI-u Enter
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        assert!(next.is_none());
+        assert!(matches!(cmd, Some(KeyCommand::Tab(TabCommand::Create))));
+
+        // Compact viewport renders safely without box overflow.
+        let tiny = Viewport::new(30, 6).unwrap();
+        let tiny_ansi = Overlay::open(Kind::Commands, &layout, location).paint(
+            &layout,
+            location,
+            keymap,
+            Some("Alt+P"),
+            &[],
+            &[],
+            tiny,
+            &TitleMotion::default(),
+        );
+        assert!(!tiny_ansi.contains('╭'));
+        let mut parser = vt100::Parser::new(tiny.rows, tiny.cols, 0);
+        parser.process(tiny_ansi.as_bytes());
+        assert!(parser.screen().contents().contains("CORVID COMMANDS"));
+
+        // Ctrl+P wraps from 0 to last item, Ctrl+N wraps back to 0; Ctrl+W/Ctrl+U edit query.
+        let count = ranked_palette_commands("", keymap, &[], &[]).len();
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let (palette, _) = palette.key(
+            b"\x1b[112;5u", // CSI-u Ctrl+P
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        match palette.as_ref().unwrap() {
+            Overlay::List { index, .. } => assert_eq!(*index, count - 1),
+            _ => panic!("expected list overlay"),
+        }
+        let (palette, _) = palette.unwrap().key(
+            b"\x1b[110;5u", // CSI-u Ctrl+N
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        match palette.as_ref().unwrap() {
+            Overlay::List { index, .. } => assert_eq!(*index, 0),
+            _ => panic!("expected list overlay"),
+        }
+        let (palette, _) = palette.unwrap().key(
+            b"split right",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        let (palette, _) = palette.unwrap().key(
+            b"\x1b[127;3u", // CSI-u Alt+Backspace
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        match palette.as_ref().unwrap() {
+            Overlay::List { query, .. } => assert_eq!(query, "split "),
+            _ => panic!("expected list overlay"),
+        }
+        let (palette, _) = palette.unwrap().key(
+            b"\x1b[117;5u", // CSI-u Ctrl+U
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        match palette.as_ref().unwrap() {
+            Overlay::List { query, .. } => assert!(query.is_empty()),
+            _ => panic!("expected list overlay"),
+        }
+
+        // Key-release CSI-u events are ignored; CSI-u Esc closes palette.
+        let (palette, _) = palette.unwrap().key(
+            b"\x1b[27;1:3u",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        assert!(palette.is_some());
+        let (closed, _) = palette.unwrap().key(
+            b"\x1b[27u",
+            &layout,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+            |_, _| None,
+        );
+        assert!(closed.is_none());
+
+        // Mouse wheel scrolls selection; click on command row executes it; click outside closes.
+        let viewport = Viewport::new(80, 24).unwrap();
+        let geom = palette_geometry(viewport);
+        let palette = Overlay::open(Kind::Commands, &layout, location);
+        let wheel_down = Mouse {
+            x: geom.box_rect.x + 2,
+            y: geom.list_start_row,
+            button: 65,
+            press: true,
+        };
+        let (palette, _) = palette.mouse(wheel_down, viewport, location, keymap, &[], &[], |_| {});
+        match palette.as_ref().unwrap() {
+            Overlay::List { index, .. } => assert_eq!(*index, 1),
+            _ => panic!("expected list overlay"),
+        }
+
+        let click_first_item = Mouse {
+            x: geom.box_rect.x + 4,
+            // Row 0 is the "Pane" section header; row 1 is "Next pane".
+            y: geom.list_start_row + 1,
+            button: 0,
+            press: true,
+        };
+        let (next, cmd) = palette.unwrap().mouse(
+            click_first_item,
+            viewport,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+        );
+        assert!(next.is_none());
+        assert!(matches!(cmd, Some(KeyCommand::Tab(TabCommand::NextPane))));
+
+        let outside = Mouse {
+            x: 0,
+            y: 0,
+            button: 0,
+            press: true,
+        };
+        let (closed, cmd) = Overlay::open(Kind::Commands, &layout, location).mouse(
+            outside,
+            viewport,
+            location,
+            keymap,
+            &[],
+            &[],
+            |_| {},
+        );
+        assert!(closed.is_none());
+        assert!(cmd.is_none());
     }
 
     #[test]

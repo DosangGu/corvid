@@ -1482,6 +1482,7 @@ impl Client<'_> {
             sgr_pixels_mouse,
             image_placements: header.image_placements,
             dnd_accept_mimes: header.dnd_accept_mimes,
+            tui_overlay_active: header.tui_overlay_active.unwrap_or(false),
         };
         if let Some(deferred) = self.deferred_view_publish.take() {
             self.parser.process(&frame.ansi);

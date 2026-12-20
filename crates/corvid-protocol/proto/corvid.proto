@@ -84,6 +84,7 @@ message Envelope {
     SetSnapshotPolicy set_snapshot_policy = 155;
     ClearSnapshots clear_snapshots = 156;
     SnapshotsCleared snapshots_cleared = 157;
+    TuiAction tui_action = 158;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -578,6 +579,8 @@ message Attach {
   // Optional client terminal foreground/background/ANSI palette for OSC 10/11/4 queries.
   optional TerminalColors terminal_colors = 16;
   optional string terminal_id = 17;
+  // Optional active command palette shortcut hint (e.g. "Ctrl+Shift+P") for TUI UI hints.
+  optional string palette_shortcut_hint = 18;
 }
 
 message PaletteOverride {
@@ -686,6 +689,16 @@ message InputChunk {
   RouteToken route_token = 1;
   uint64 input_sequence = 2;
   bytes data = 3;
+}
+
+enum TuiActionKind {
+  TUI_ACTION_KIND_UNSPECIFIED = 0;
+  TUI_ACTION_KIND_TOGGLE_COMMAND_PALETTE = 1;
+}
+
+message TuiAction {
+  RouteToken route_token = 1;
+  TuiActionKind kind = 2;
 }
 
 message PasteBegin {
@@ -929,6 +942,8 @@ message RenderHeader {
   optional bool sgr_pixels_mouse = 19;
   // Sorted 0-based visible row indices that soft-wrapped into the next row.
   repeated uint32 wrapped_rows = 20;
+  // Whether a TUI command overlay, leader, or prompt is active for this rendered frame.
+  optional bool tui_overlay_active = 21;
 }
 
 message TerminalDndRequest {

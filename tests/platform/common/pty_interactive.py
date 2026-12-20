@@ -261,12 +261,12 @@ def verify(command, directory):
 def verify_command_menu(outer, progress, pid):
     outer.output.clear()
     outer.send(b"\x1d?")
-    outer.expect(b"CORVID COMMANDS")
+    outer.expect(b"Command Palette")
     outer.send(b"QQQ" + PASTE_START + b"q\n" + PASTE_END)
     time.sleep(2.2)
     outer.output.clear()
     outer.send(b"?")
-    outer.expect(b"CORVID COMMANDS")
+    outer.expect(b"Command Palette")
     outer.output.clear()
     outer.send(b"\x1b")
     restored = outer.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
@@ -726,7 +726,7 @@ def verify_workspace_ui(command, directory):
     with OuterTerminal(launch, cols=100, rows=30) as terminal:
         terminal.expect(rb"Ctrl\+\] commands")
         terminal.send(b"\x1d?")
-        terminal.expect(b"CORVID COMMANDS")
+        terminal.expect(b"Command Palette")
         terminal.output.clear()
         terminal.send(b"\x1b")
         time.sleep(0.15)

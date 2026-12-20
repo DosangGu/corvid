@@ -18,9 +18,13 @@ use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite};
 use corvid_async::time::{sleep, timeout};
 #[cfg(unix)]
+use corvid_protocol::TUI_PALETTE_V2_CAPABILITY;
+#[cfg(unix)]
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 #[cfg(windows)]
 use corvid_protocol::windows::{DaemonPipe, StateDirectory};
+#[cfg(unix)]
+use corvid_protocol::wire::TuiActionKind;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Attached, ClipboardWrite, RenderHeader, RouteToken, TerminalExited};
 use corvid_protocol::{
@@ -60,6 +64,18 @@ async fn tui_relays_clipboard_writes_by_default_for_the_active_route() -> Result
 #[compio::test]
 async fn tui_relays_user_initiated_command_copy_when_osc52_disabled() -> Result<()> {
     scripted_attach(false, true).await
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn tui_negotiates_kitty_disambiguate_and_sends_toggle_palette_action() -> Result<()> {
+    scripted_palette_attach(true).await
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn tui_falls_back_to_leader_palette_shortcut_without_palette_v2() -> Result<()> {
+    scripted_palette_attach(false).await
 }
 
 async fn scripted_attach(allow_clipboard: bool, user_initiated_copy: bool) -> Result<()> {
@@ -273,6 +289,16 @@ impl TtyHandle {
 
 #[cfg(unix)]
 fn spawn_tui(runtime: &Path, views: &Path, allow_clipboard: bool) -> Result<(Child, TtyHandle)> {
+    spawn_tui_with_args(runtime, views, allow_clipboard, &[])
+}
+
+#[cfg(unix)]
+fn spawn_tui_with_args(
+    runtime: &Path,
+    views: &Path,
+    allow_clipboard: bool,
+    extra_args: &[&str],
+) -> Result<(Child, TtyHandle)> {
     let size = Winsize {
         ws_row: 24,
         ws_col: 80,
@@ -290,6 +316,7 @@ fn spawn_tui(runtime: &Path, views: &Path, allow_clipboard: bool) -> Result<(Chi
         .arg("--runtime-dir")
         .arg(runtime)
         .arg("attach")
+        .args(extra_args)
         .env("CORVID_VIEW_STATE_DIR", views);
     if allow_clipboard {
         command.env_remove("CORVID_ALLOW_CLIPBOARD_WRITE");
@@ -537,6 +564,167 @@ async fn serve(
         let saw_osc52 = output.windows(OSC52.len()).any(|b| b == OSC52)
             || output.windows(OSC52_BEL.len()).any(|b| b == OSC52_BEL);
         ensure!(saw_osc52 == (allow_clipboard || user_initiated_copy));
+    }
+
+    writer
+        .envelope(&session.envelope(
+            None,
+            Body::TerminalExited(TerminalExited {
+                terminal_id: route.terminal_id,
+                exit_code: 7,
+                signal: None,
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn scripted_palette_attach(palette_v2: bool) -> Result<()> {
+    let home = std::env::home_dir().context("fixture needs a private home directory")?;
+    let fixture = tempfile::tempdir_in(home)?;
+    let runtime_path = fixture.path().join("runtime");
+    let runtime = RuntimeDir::create_all(&runtime_path)?;
+    let _instance = runtime.lock_instance()?;
+    let listener = _instance.bind(SocketRole::Client).await?;
+
+    let (mut child, mut terminal) = spawn_tui_with_args(
+        &runtime_path,
+        &fixture.path().join("views"),
+        false,
+        &["--keyboard-protocol", "kitty"],
+    )?;
+
+    timeout(WAIT, async {
+        let stream = listener.accept().await?.context("rejected TUI peer")?;
+        let (read, write) = stream.split();
+        serve_palette(read, write, &mut terminal, palette_v2).await?;
+        let status = child.status().await?;
+        ensure!(status.code() == Some(7), "unexpected TUI status: {status}");
+        Ok(())
+    })
+    .await
+    .context("waiting for scripted palette TUI attachment")?
+}
+
+#[cfg(unix)]
+async fn serve_palette(
+    read: impl AsyncRead,
+    write: impl AsyncWrite,
+    terminal: &mut TtyHandle,
+    palette_v2: bool,
+) -> Result<()> {
+    let mut writer = CompioFrameWriter::start(write, FrameRole::TuiOutput).await?;
+    let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+    let hello = reader.next_envelope().await?.context("missing Hello")?;
+    let mut capabilities = vec![
+        "attach.v1",
+        "render.v1",
+        "paste.v1",
+        CLIPBOARD_WRITE_CAPABILITY,
+        COMMAND_HISTORY_CAPABILITY,
+    ];
+    if palette_v2 {
+        capabilities.push(TUI_PALETTE_V2_CAPABILITY);
+    }
+    let (session, hello_reply) = accept_hello(
+        &hello,
+        PeerRole::Tui,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        &capabilities,
+    )?;
+    writer.envelope(&hello_reply).await?;
+
+    let request = reader.next_envelope().await?.context("missing Attach")?;
+    let Body::Attach(attach) = session.validate_request(&request)? else {
+        bail!("TUI did not send Attach");
+    };
+    ensure!(
+        attach.palette_shortcut_hint.as_deref() == Some("Ctrl+Shift+P"),
+        "unexpected palette_shortcut_hint: {:?}",
+        attach.palette_shortcut_hint
+    );
+    let route = RouteToken {
+        client_id: Uuid::new_v4().to_string(),
+        connection_generation: 1,
+        view_revision: 1,
+        terminal_id: Uuid::new_v4().to_string(),
+        writer_lease_generation: 1,
+    };
+    let attached = Attached {
+        client_id: route.client_id.clone(),
+        connection_generation: route.connection_generation,
+        route_token: Some(route.clone()),
+        ..Default::default()
+    };
+    writer
+        .envelope(&session.envelope(request.request_id, Body::Attached(attached)))
+        .await?;
+    writer
+        .render(RenderFrame {
+            header: RenderHeader {
+                host_id: session.host_id.clone(),
+                server_epoch: session.server_epoch.clone(),
+                client_id: route.client_id.clone(),
+                view_revision: route.view_revision,
+                render_generation: 1,
+                frame_id: 1,
+                ansi_bytes: OUTPUT.len() as u32,
+                ..Default::default()
+            },
+            ansi: OUTPUT.to_vec(),
+        })
+        .await?;
+
+    let ack = reader
+        .next_envelope()
+        .await?
+        .context("missing FrameApplied")?;
+    ensure!(matches!(
+        session.validate_request(&ack)?,
+        Body::FrameApplied(applied) if applied.frame_id == 1 && applied.render_generation == 1
+    ));
+    let output = terminal.output_until(OUTPUT).await?;
+    ensure!(
+        output
+            .windows(b"\x1b[=1;1u".len())
+            .any(|w| w == b"\x1b[=1;1u"),
+        "missing Kitty keyboard disambiguate sequence in TTY output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    terminal
+        .write_all(b"\x1b[112;6u")
+        .context("writing CSI-u Ctrl+Shift+P")?;
+    if palette_v2 {
+        let request = reader.next_envelope().await?.context("missing TuiAction")?;
+        ensure!(matches!(
+            session.validate_request(&request)?,
+            Body::TuiAction(action)
+                if action.route_token.as_ref() == Some(&route)
+                    && action.kind == TuiActionKind::ToggleCommandPalette as i32
+        ));
+    } else {
+        let first = reader
+            .next_envelope()
+            .await?
+            .context("missing fallback leader chunk")?;
+        ensure!(matches!(
+            session.validate_request(&first)?,
+            Body::InputChunk(chunk)
+                if chunk.data == [corvid_core::KEY_LEADER]
+                    && chunk.route_token.as_ref() == Some(&route)
+        ));
+        let second = reader
+            .next_envelope()
+            .await?
+            .context("missing fallback question-mark chunk")?;
+        ensure!(matches!(
+            session.validate_request(&second)?,
+            Body::InputChunk(chunk)
+                if chunk.data == b"?" && chunk.route_token.as_ref() == Some(&route)
+        ));
     }
 
     writer

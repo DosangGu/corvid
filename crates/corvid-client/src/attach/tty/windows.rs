@@ -18,7 +18,8 @@ use windows_sys::Win32::System::Console::{
     ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     FROM_LEFT_1ST_BUTTON_PRESSED, FlushConsoleInputBuffer, GetConsoleMode,
     GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents, INPUT_RECORD, KEY_EVENT,
-    KEY_EVENT_RECORD, MOUSE_EVENT, MOUSE_EVENT_RECORD, ReadConsoleInputW, SetConsoleMode,
+    KEY_EVENT_RECORD, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, MOUSE_EVENT, MOUSE_EVENT_RECORD,
+    RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED, SetConsoleMode,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 
@@ -254,6 +255,22 @@ impl ConsoleInput {
     }
 
     fn key(&mut self, key: KEY_EVENT_RECORD) {
+        let ctrl = (key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        let alt = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+        let shift = (key.dwControlKeyState & SHIFT_PRESSED) != 0;
+        if key.bKeyDown != 0
+            && ctrl
+            && shift
+            && !alt
+            && (0x41..=0x5a).contains(&key.wVirtualKeyCode)
+        {
+            let lower = (key.wVirtualKeyCode as u8) + 32;
+            let seq = format!("\x1b[{lower};6u");
+            for _ in 0..key.wRepeatCount {
+                self.pending.extend(seq.bytes());
+            }
+            return;
+        }
         // ReadConsoleInputW supplies the Unicode member of this union.
         let unit = unsafe { key.uChar.UnicodeChar };
         // ConPTY can deliver non-BMP text as Alt-code key-up events.
@@ -438,5 +455,32 @@ mod tests {
 
         let bytes: Vec<u8> = input.pending.into_iter().collect();
         assert_eq!(bytes, b"\x1b[<0;3;4M\x1b[<0;5;5M\x1b[<0;5;5m");
+    }
+
+    #[test]
+    fn emits_csi_u_for_ctrl_shift_letters_and_preserves_plain_ctrl_letters() {
+        let mut input = ConsoleInput::default();
+        let mut ctrl_shift_p = KEY_EVENT_RECORD {
+            bKeyDown: 1,
+            wRepeatCount: 1,
+            wVirtualKeyCode: u16::from(b'P'),
+            dwControlKeyState: LEFT_CTRL_PRESSED | SHIFT_PRESSED,
+            ..Default::default()
+        };
+        ctrl_shift_p.uChar.UnicodeChar = 0x10;
+        input.key(ctrl_shift_p);
+
+        let mut ctrl_p = KEY_EVENT_RECORD {
+            bKeyDown: 1,
+            wRepeatCount: 1,
+            wVirtualKeyCode: u16::from(b'P'),
+            dwControlKeyState: LEFT_CTRL_PRESSED,
+            ..Default::default()
+        };
+        ctrl_p.uChar.UnicodeChar = 0x10;
+        input.key(ctrl_p);
+
+        let bytes: Vec<u8> = input.pending.into_iter().collect();
+        assert_eq!(bytes, b"\x1b[112;6u\x10");
     }
 }

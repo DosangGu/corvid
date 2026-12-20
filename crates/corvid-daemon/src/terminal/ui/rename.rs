@@ -37,7 +37,11 @@ impl NameEditor {
     }
 
     pub(in crate::terminal) fn key(&mut self, bytes: &[u8]) -> Edit {
-        match bytes {
+        let normalized = super::keys::normalize_overlay_key(bytes);
+        if normalized.is_empty() {
+            return Edit::Keep;
+        }
+        match normalized.as_ref() {
             b"\x1b" | b"\x03" => return Edit::Cancel,
             b"\r" | b"\n" => {
                 return match self.state.submit() {
@@ -118,5 +122,16 @@ mod tests {
 
         let mut automatic = NameEditor::new("Pane 1", None);
         assert!(matches!(automatic.key(b"\r"), Edit::Cancel));
+    }
+
+    #[test]
+    fn editor_handles_defensive_csi_u_keys_and_ignores_releases() {
+        let mut editor = NameEditor::new("Old", Some("Old"));
+        assert!(matches!(editor.key(b"\x1b[117;5u"), Edit::Keep)); // Ctrl+U
+        editor.append("New");
+        assert!(matches!(editor.key(b"\x1b[127;1u"), Edit::Keep)); // Backspace
+        assert!(matches!(editor.key(b"\x1b[13;1:3u"), Edit::Keep)); // Enter release ignored
+        assert!(matches!(editor.key(b"\x1b[13;1u"), Edit::Save(name) if name == "Ne"));
+        assert!(matches!(editor.key(b"\x1b[27u"), Edit::Cancel)); // Esc
     }
 }

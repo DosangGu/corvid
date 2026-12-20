@@ -10,7 +10,10 @@ mod transport;
 pub mod view_state;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use attach::{AttachOptions, ViewRestoreFailed, attach, check_tty};
+pub use attach::{
+    AttachOptions, KeyBinding, KeyboardProtocolMode, TuiKeybindingOverrides, TuiKeybindings,
+    ViewRestoreFailed, attach, check_tty, parse_palette_key_args,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use compio_connection::compio_ping;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

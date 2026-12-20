@@ -1,12 +1,16 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+use corvid_core::KEY_LEADER;
 use corvid_protocol::COMMAND_TIMEOUT;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{InputChunk, PasteBegin, PasteChunk, PasteEnd, ResizeViewport};
+use corvid_protocol::wire::{
+    InputChunk, PasteBegin, PasteChunk, PasteEnd, ResizeViewport, TuiAction, TuiActionKind,
+};
 use uuid::Uuid;
 
 use super::INPUT_CHUNK;
+use super::kitty_keyboard::TranslatedAction;
 use super::negotiate::wire_viewport;
 use super::pump::Interactive;
 use super::tty_ui::PendingResize;
@@ -21,13 +25,43 @@ impl Interactive {
         for event in events {
             match event {
                 Input::Keys(data) => {
-                    let sequence = self.next_input_sequence()?;
-                    self.send(Body::InputChunk(InputChunk {
-                        route_token: Some(self.route.clone()),
-                        input_sequence: sequence,
+                    let actions = self.translator.translate(
                         data,
-                    }))
-                    .await?;
+                        self.terminal_modes.inner_kitty_flags,
+                        self.terminal_modes.tui_overlay_active,
+                    );
+                    for action in actions {
+                        match action {
+                            TranslatedAction::Keys(bytes) => {
+                                let sequence = self.next_input_sequence()?;
+                                self.send(Body::InputChunk(InputChunk {
+                                    route_token: Some(self.route.clone()),
+                                    input_sequence: sequence,
+                                    data: bytes,
+                                }))
+                                .await?;
+                            }
+                            TranslatedAction::TogglePalette => {
+                                if self.palette_v2 {
+                                    self.send(Body::TuiAction(TuiAction {
+                                        route_token: Some(self.route.clone()),
+                                        kind: TuiActionKind::ToggleCommandPalette as i32,
+                                    }))
+                                    .await?;
+                                } else {
+                                    for bytes in [vec![KEY_LEADER], b"?".to_vec()] {
+                                        let sequence = self.next_input_sequence()?;
+                                        self.send(Body::InputChunk(InputChunk {
+                                            route_token: Some(self.route.clone()),
+                                            input_sequence: sequence,
+                                            data: bytes,
+                                        }))
+                                        .await?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Input::Paste(bytes) => {
                     let sequence = self.next_input_sequence()?;

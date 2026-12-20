@@ -108,6 +108,50 @@ pub(in crate::terminal) fn shortcut_keys(bytes: &[u8]) -> &[u8] {
         .map_or(bytes, str::as_bytes)
 }
 
+/// Defensively normalize Kitty CSI-u sequences for daemon-side overlays
+/// (and drop key-release events) so overlays stay responsive even if an outer
+/// terminal emits extended key sequences while an inner app enabled Kitty mode.
+pub(in crate::terminal) fn normalize_overlay_key(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+
+    if let Some(body) = bytes.strip_prefix(b"\x1b[")
+        && let Some((&final_byte, params)) = body.split_last()
+        && matches!(
+            final_byte,
+            b'u' | b'~' | b'A' | b'B' | b'C' | b'D' | b'H' | b'F'
+        )
+        && let Ok(text) = std::str::from_utf8(params)
+        && text
+            .split(';')
+            .nth(1)
+            .and_then(|mod_field| mod_field.split(':').nth(1))
+            == Some("3")
+    {
+        return Cow::Borrowed(b"");
+    }
+
+    match bytes {
+        b"\x1b[27u" | b"\x1b[27;1u" => Cow::Borrowed(b"\x1b"),
+        b"\x1b[13u" | b"\x1b[13;1u" => Cow::Borrowed(b"\r"),
+        b"\x1b[9u" | b"\x1b[9;1u" => Cow::Borrowed(b"\t"),
+        b"\x1b[127u" | b"\x1b[127;1u" => Cow::Borrowed(b"\x7f"),
+        b"\x1b[127;3u" => Cow::Borrowed(b"\x1b\x7f"),
+        b"\x1b[99;5u" => Cow::Borrowed(b"\x03"),
+        b"\x1b[112;5u" => Cow::Borrowed(b"\x10"),
+        b"\x1b[110;5u" => Cow::Borrowed(b"\x0e"),
+        b"\x1b[117;5u" => Cow::Borrowed(b"\x15"),
+        b"\x1b[119;5u" => Cow::Borrowed(b"\x17"),
+        b"\x1b[93;5u" => Cow::Borrowed(&[corvid_core::KEY_LEADER]),
+        b"\x1b[1;1A" => Cow::Borrowed(b"\x1b[A"),
+        b"\x1b[1;1B" => Cow::Borrowed(b"\x1b[B"),
+        b"\x1b[1;1C" => Cow::Borrowed(b"\x1b[C"),
+        b"\x1b[1;1D" => Cow::Borrowed(b"\x1b[D"),
+        b"\x1b[1;1H" => Cow::Borrowed(b"\x1b[H"),
+        b"\x1b[1;1F" => Cow::Borrowed(b"\x1b[F"),
+        _ => Cow::Borrowed(bytes),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

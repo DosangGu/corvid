@@ -14,6 +14,7 @@ use corvid_protocol::{
 
 use uuid::Uuid;
 
+use super::kitty_keyboard::KeyTranslator;
 use super::tty_ui::{
     PendingResize, TerminalNotificationMode, TuiTerminalModes, clipboard_write_enabled,
     format_tty_notification, wrap_synchronized_frame,
@@ -41,6 +42,8 @@ pub(super) struct Interactive {
     pub(super) kitty_graphics: Option<crate::attach::kitty_graphics::TuiKittyGraphics>,
     pub(super) kitty_dnd: Option<crate::attach::kitty_dnd::TuiKittyDnd>,
     pub(super) terminal_modes: TuiTerminalModes,
+    pub(super) translator: KeyTranslator,
+    pub(super) palette_v2: bool,
     pub(super) current_pane: String,
     pub(super) fallback_cell_size: (u32, u32),
 }
@@ -55,7 +58,10 @@ impl Interactive {
         notification: Option<TerminalNotificationMode>,
         kitty_graphics: bool,
         kitty_dnd: bool,
-        kitty_keyboard: bool,
+        kitty_keyboard_supported: bool,
+        client_disambiguate: bool,
+        translator: KeyTranslator,
+        palette_v2: bool,
         current_pane: String,
         fallback_cell_size: (u32, u32),
     ) -> Self {
@@ -85,7 +91,9 @@ impl Interactive {
                 kg
             }),
             kitty_dnd: kitty_dnd.then(crate::attach::kitty_dnd::TuiKittyDnd::default),
-            terminal_modes: TuiTerminalModes::new(kitty_keyboard),
+            terminal_modes: TuiTerminalModes::new(kitty_keyboard_supported, client_disambiguate),
+            translator,
+            palette_v2,
             current_pane,
             fallback_cell_size,
         }
@@ -402,7 +410,7 @@ impl Interactive {
                 timeout(COMMAND_TIMEOUT, tty.write_all(&bytes)).await??;
             }
             let mode_bytes = self.terminal_modes.sync(&header);
-            tty.set_kitty_keyboard_active(self.terminal_modes.kitty_keyboard_flags != 0);
+            tty.set_kitty_keyboard_active(self.terminal_modes.outer_kitty_flags != 0);
             tty.set_focus_events_active(self.terminal_modes.focus_events);
             tty.set_pointer_shape_active(self.terminal_modes.pointer_shape.is_some());
             if !mode_bytes.is_empty() {
@@ -453,8 +461,8 @@ impl Interactive {
         if let Some(dnd) = &mut self.kitty_dnd {
             clear_bytes.extend_from_slice(dnd.clear());
         }
-        clear_bytes.extend_from_slice(&self.terminal_modes.clear());
-        tty.set_kitty_keyboard_active(false);
+        clear_bytes.extend_from_slice(&self.terminal_modes.clear_for_view_change());
+        tty.set_kitty_keyboard_active(self.terminal_modes.outer_kitty_flags != 0);
         tty.set_focus_events_active(false);
         tty.set_pointer_shape_active(false);
         if let (Some((recorder, target)), Some(selection)) = (&self.saved_view, &view.selection) {

@@ -77,6 +77,7 @@ pub(crate) struct AttachTarget {
     pub(crate) issue_resume_token: bool,
     pub(crate) offer_recovery: bool,
     pub(crate) terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
+    pub(crate) palette_shortcut_hint: Option<String>,
 }
 
 #[derive(Debug)]
@@ -178,6 +179,7 @@ struct Client {
     keymap: Keymap,
     resume_token: Option<Uuid>,
     terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
+    palette_shortcut_hint: Option<String>,
     view: Option<ClientView>,
     tabs: HashMap<Uuid, Location>,
     workspaces: HashMap<Uuid, Location>,
@@ -505,6 +507,7 @@ impl Workspaces {
         };
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
         let terminal_colors = target.terminal_colors.clone();
+        let palette_shortcut_hint = target.palette_shortcut_hint.clone();
         let spec = AttachSpec {
             location,
             client_id: client,
@@ -516,6 +519,7 @@ impl Workspaces {
             viewport: target.viewport,
             launch: target.launch,
             terminal_colors: target.terminal_colors,
+            palette_shortcut_hint: target.palette_shortcut_hint,
             events,
         };
         let opened = if let Some(route) = previous {
@@ -574,6 +578,7 @@ impl Workspaces {
                                 keymap: target.keymap,
                                 resume_token,
                                 terminal_colors: active.terminal_colors.clone(),
+                                palette_shortcut_hint,
                                 view: None,
                                 tabs: HashMap::new(),
                                 workspaces: HashMap::new(),
@@ -2270,6 +2275,7 @@ mod restart_tests {
                     issue_resume_token: true,
                     offer_recovery: false,
                     terminal_colors: None,
+                    palette_shortcut_hint: None,
                 },
                 None,
             )

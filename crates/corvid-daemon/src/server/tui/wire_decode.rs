@@ -197,6 +197,20 @@ pub(super) fn command(client: Uuid, body: &Body) -> Result<Action, ProtocolFault
             generation: frame.render_generation,
             frame_id: frame.frame_id,
         }),
+        Body::TuiAction(action) => {
+            let route = action
+                .route_token
+                .as_ref()
+                .ok_or_else(|| invalid("missing TUI action route"))?;
+            match corvid_protocol::wire::TuiActionKind::try_from(action.kind) {
+                Ok(corvid_protocol::wire::TuiActionKind::ToggleCommandPalette) => {
+                    Ok(Action::ToggleCommandPalette {
+                        route: parse_route(route)?,
+                    })
+                }
+                _ => Err(invalid("unsupported TUI action")),
+            }
+        }
         Body::RedrawView(redraw) => Ok(Action::Redraw {
             view_revision: redraw
                 .view_revision
@@ -341,6 +355,7 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         resume_token,
         issue_resume_token,
         terminal_colors: attach.terminal_colors.clone().map(Box::new),
+        palette_shortcut_hint: sanitize_shortcut_hint(attach.palette_shortcut_hint.as_deref()),
         keymap: Keymap {
             clipboard_write: attach
                 .terminal_capabilities
@@ -501,6 +516,16 @@ pub(super) fn parse_route(route: &RouteToken) -> Result<InputRoute, ProtocolFaul
 
 pub(super) fn invalid(message: &str) -> ProtocolFault {
     ProtocolFault::new("InvalidMessage", message)
+}
+
+fn sanitize_shortcut_hint(raw: Option<&str>) -> Option<String> {
+    let cleaned = corvid_core::layout::clean_title(raw?);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(24).collect();
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 pub(super) fn paste_id(id: &str) -> Result<Uuid, ProtocolFault> {

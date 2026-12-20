@@ -107,6 +107,7 @@ impl super::TuiConnection<'_> {
             dnd_accept_mimes: render.meta.dnd_accept_mimes,
             sgr_pixels_mouse: Some(render.meta.sgr_pixels_mouse),
             wrapped_rows: render.wrapped_rows,
+            tui_overlay_active: Some(render.meta.tui_overlay_active),
         };
         let frame = RenderFrame {
             header,
@@ -180,6 +181,7 @@ impl super::TuiConnection<'_> {
             dnd_accept_mimes: Vec::new(),
             sgr_pixels_mouse: None,
             wrapped_rows,
+            tui_overlay_active: None,
             preview: Some(PanePreviewFrame {
                 pane_id: pane_id.to_string(),
                 viewport: Some(WireViewport {

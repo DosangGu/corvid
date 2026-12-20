@@ -53,6 +53,7 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::REORDER_TAB_CAPABILITY,
     STATUS_BAR_CAPABILITY,
     corvid_protocol::WORKSPACE_UI_CAPABILITY,
+    corvid_protocol::TUI_PALETTE_V2_CAPABILITY,
     corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
     corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
