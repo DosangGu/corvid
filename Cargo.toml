@@ -123,7 +123,7 @@ vte = { version = "=0.15.0", default-features = false }
 windows-sys = "=0.61.2"
 windows = "=0.62.2"
 embed-resource = "=3.0.12"
-cc = "=1.12.0"
+cc = "=1.13.0"
 x11rb = "=0.14.0"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
