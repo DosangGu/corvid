@@ -1,6 +1,6 @@
 use super::super::*;
 use super::banners::{active_outdated_terminal, outdated_locations_in_workspace};
-use gpui::{Anchor, MouseButton, anchored, deferred, px};
+use gpui::{Anchor, MouseButton, Pixels, anchored, deferred, px};
 
 #[cfg(windows)]
 use super::window_controls::{self, window_drag_region};
@@ -605,6 +605,7 @@ impl WorkspaceView {
                         }),
                 ))
             }),
+            hidden_tab_leading_spacer(window),
             theme,
         )
     }
@@ -674,6 +675,15 @@ fn toolbar_title(destination: Option<&Destination>, workspace_label: Option<&str
         format!("{} · Direct", corvid_core::layout::clean_title(location))
     } else {
         workspace_header_title(location, workspace_label)
+    }
+}
+
+fn hidden_tab_leading_spacer(window: &Window) -> Pixels {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        // AppKit's traffic-light controls use unscaled points.
+        px(10.)
+    } else {
+        px(0.)
     }
 }
 
