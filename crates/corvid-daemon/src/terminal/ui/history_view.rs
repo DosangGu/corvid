@@ -37,6 +37,11 @@ impl HistoryView {
     }
 
     pub(in crate::terminal) fn key(&mut self, bytes: &[u8], rows: usize) -> HistoryAction {
+        let normalized = super::keys::normalize_overlay_key(bytes);
+        if normalized.is_empty() {
+            return HistoryAction::Keep;
+        }
+        let bytes = normalized.as_ref();
         let body_rows = rows.saturating_sub(1).max(1);
         match bytes {
             b"\x1b" | b"\x03" => return HistoryAction::Close,

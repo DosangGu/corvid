@@ -275,7 +275,7 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
             .await?;
 
         pty.write_all(b"\x1d?")?;
-        pty.wait_for_screen("CORVID COMMANDS", "waiting for command palette on TUI PTY")
+        pty.wait_for_screen("Command Palette", "waiting for command palette on TUI PTY")
             .await?;
         pty.write_all(b"Previous command\r")?;
         pty.wait_for_screen("Command 2/2", "waiting for Command 2/2 on TUI PTY")
@@ -299,7 +299,7 @@ async fn live_pty_tracks_osc_133_commands_across_reflow_reattach_and_tui_copy() 
 
         pty.write_all(b"\x1d?")?;
         pty.wait_for_screen(
-            "CORVID COMMANDS",
+            "Command Palette",
             "waiting for command palette for copy on TUI PTY",
         )
         .await?;

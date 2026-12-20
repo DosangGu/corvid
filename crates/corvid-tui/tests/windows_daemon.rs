@@ -259,16 +259,16 @@ async fn command_menu_consumes_input_and_paste_without_resizing_the_terminal() -
     tui.send(b"[Console]::WriteLine(('BEFORE_' + [Console]::WindowHeight + 'x' + [Console]::WindowWidth))\r")?;
     tui.wait_for("BEFORE_29x100")?;
     tui.send(b"\x1d?")?;
-    tui.wait_for("CORVID COMMANDS")?;
-    tui.wait_for("Search:")?;
+    tui.wait_for("Command Palette")?;
+    tui.wait_for("Type to filter commands")?;
     tui.send(b"QQQ")?;
     tui.send(b"\x1b[200~$env:CORVID_MENU_LEAK='yes'\r\x1b[201~")?;
     corvid_async::time::sleep(Duration::from_millis(2200)).await;
     tui.send(b"?")?;
-    tui.wait_for("CORVID COMMANDS")?;
+    tui.wait_for("Command Palette")?;
     tui.send(b"\x1b")?;
     // A ConPTY repaint can erase the menu before it finishes redrawing it.
-    tui.wait_without("CORVID COMMANDS")?;
+    tui.wait_without("Command Palette")?;
     tui.wait_for("[1 ")?;
     tui.send(b"if (!$env:CORVID_MENU_LEAK) { [Console]::WriteLine(('MENU_' + 'CLEAN')) }; [Console]::WriteLine(('AFTER_' + [Console]::WindowHeight + 'x' + [Console]::WindowWidth))\r")?;
     tui.wait_for("MENU_CLEAN")?;

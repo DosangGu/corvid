@@ -57,6 +57,7 @@ pub(super) struct Lease {
     pub(super) switch_pending: bool,
     pub(super) swallow_release: Option<u8>,
     pub(super) keymap: Keymap,
+    pub(super) palette_shortcut_hint: Option<String>,
     pub(super) viewport: TuiViewport,
     pub(super) location: Location,
     pub(super) status: Option<Status>,
@@ -97,6 +98,7 @@ impl Lease {
         keymap: Keymap,
         viewport: TuiViewport,
         location: Location,
+        palette_shortcut_hint: Option<String>,
     ) -> Self {
         Self {
             route,
@@ -123,6 +125,7 @@ impl Lease {
             switch_pending: false,
             swallow_release: None,
             keymap,
+            palette_shortcut_hint,
             viewport,
             location,
             status: None,
@@ -141,6 +144,16 @@ impl Lease {
     pub(super) fn notifications_route(&self) -> Option<InputRoute> {
         (self.keymap.terminal_notifications && self.armed && !self.frozen && !self.switch_pending)
             .then_some(self.route)
+    }
+
+    pub(super) fn is_command_palette_open(&self) -> bool {
+        matches!(
+            &self.overlay,
+            Some(Overlay::List {
+                kind: navigation::ListKind::Commands,
+                ..
+            })
+        )
     }
 
     pub(super) fn input_mode(&self) -> InputMode {
@@ -246,25 +259,37 @@ impl Lease {
                 let mut result = Ok(());
                 let plugin_commands = scope.plugin_commands();
                 let recent_commands = scope.metadata.recent_commands();
-                let (next, command) = overlay.key(
-                    &bytes,
-                    layout,
-                    self.location,
-                    self.keymap,
-                    &plugin_commands,
-                    &recent_commands,
-                    |id| scope.metadata.record_recent_command(id),
-                    |tab, placement| {
-                        result = scope
-                            .registry
-                            .request(move |registry| {
-                                registry.reorder_tab(route, workspace, tab, placement)
-                            })
-                            .ok_or_else(terminal_fault)
-                            .and_then(|result| result.map(|_| ()));
-                        result.as_ref().ok().map(|()| scope.metadata.layout())
-                    },
-                );
+                let (next, command) = if let Some(mouse) = Mouse::parse(&bytes) {
+                    overlay.mouse(
+                        mouse,
+                        self.viewport.outer,
+                        self.location,
+                        self.keymap,
+                        &plugin_commands,
+                        &recent_commands,
+                        |id| scope.metadata.record_recent_command(id),
+                    )
+                } else {
+                    overlay.key(
+                        &bytes,
+                        layout,
+                        self.location,
+                        self.keymap,
+                        &plugin_commands,
+                        &recent_commands,
+                        |id| scope.metadata.record_recent_command(id),
+                        |tab, placement| {
+                            result = scope
+                                .registry
+                                .request(move |registry| {
+                                    registry.reorder_tab(route, workspace, tab, placement)
+                                })
+                                .ok_or_else(terminal_fault)
+                                .and_then(|result| result.map(|_| ()));
+                            result.as_ref().ok().map(|()| scope.metadata.layout())
+                        },
+                    )
+                };
                 self.overlay = next;
                 return result.map(|()| command);
             }
@@ -321,16 +346,21 @@ impl Lease {
                 return Ok(None);
             }
             self.swallow_release = None;
+            let normalized_leader = super::ui::keys::normalize_overlay_key(&bytes);
+            if normalized_leader.is_empty() {
+                return Ok(None);
+            }
+            let leader_bytes = normalized_leader.as_ref();
             if self
                 .leader
                 .is_some_and(|started| started.elapsed() < LEADER_TIMEOUT)
             {
-                if bytes == b"?" {
+                if leader_bytes == b"?" {
                     self.leader = None;
                     self.input_sequence = sequence;
                     return Ok(Some(KeyCommand::Browse(navigation::Kind::Commands)));
                 }
-                if let Some(direction) = navigation::direction(&bytes) {
+                if let Some(direction) = navigation::direction(leader_bytes) {
                     self.leader = None;
                     self.input_sequence = sequence;
                     return Ok(navigation::neighbor(
@@ -531,6 +561,7 @@ impl Lease {
             pane.as_deref(),
             self.host_outdated,
             exited,
+            self.palette_shortcut_hint.as_deref(),
         );
         let changed = self
             .status
@@ -669,6 +700,7 @@ impl Lease {
         if !self.keymap.kitty_dnd {
             meta.dnd_accept_mimes.clear();
         }
+        meta.tui_overlay_active = self.input_mode() == InputMode::Command;
 
         anyhow::ensure!(ansi.len() <= MAX_ANSI, "render payload exceeds frame limit");
         let wrapped_rows = match &painted {

@@ -6,27 +6,45 @@ use corvid_protocol::{CLIPBOARD_WRITE_CAPABILITY, Session, TERMINAL_NOTIFICATION
 #[derive(Default)]
 pub(super) struct TuiTerminalModes {
     pub(super) kitty_keyboard_supported: bool,
-    pub(super) kitty_keyboard_flags: u32,
+    pub(super) client_disambiguate: bool,
+    pub(super) inner_kitty_flags: u32,
+    pub(super) outer_kitty_flags: u32,
+    pub(super) tui_overlay_active: bool,
     pub(super) focus_events: bool,
     pub(super) pointer_shape: Option<corvid_protocol::wire::PointerShape>,
 }
 
 impl TuiTerminalModes {
-    pub(super) fn new(kitty_keyboard_supported: bool) -> Self {
+    pub(super) fn new(kitty_keyboard_supported: bool, client_disambiguate: bool) -> Self {
         Self {
             kitty_keyboard_supported,
+            client_disambiguate,
             ..Self::default()
         }
     }
 
+    pub(super) fn initial_bytes(&mut self) -> Vec<u8> {
+        if self.client_disambiguate {
+            self.outer_kitty_flags = super::kitty_keyboard::KITTY_DISAMBIGUATE;
+            return b"\x1b[=1;1u".to_vec();
+        }
+        Vec::new()
+    }
+
     pub(super) fn sync(&mut self, header: &corvid_protocol::wire::RenderHeader) -> Vec<u8> {
         let mut out = Vec::new();
-        if self.kitty_keyboard_supported {
-            let flags = header.kitty_keyboard_flags.unwrap_or(0);
-            if flags != self.kitty_keyboard_flags {
-                self.kitty_keyboard_flags = flags;
-                let _ = std::io::Write::write_fmt(&mut out, format_args!("\x1b[={flags};1u"));
-            }
+        self.tui_overlay_active = header.tui_overlay_active.unwrap_or(false);
+        self.inner_kitty_flags = header.kitty_keyboard_flags.unwrap_or(0);
+        let desired_outer = if self.client_disambiguate {
+            self.inner_kitty_flags | super::kitty_keyboard::KITTY_DISAMBIGUATE
+        } else if self.kitty_keyboard_supported {
+            self.inner_kitty_flags
+        } else {
+            0
+        };
+        if desired_outer != self.outer_kitty_flags {
+            self.outer_kitty_flags = desired_outer;
+            let _ = std::io::Write::write_fmt(&mut out, format_args!("\x1b[={desired_outer};1u"));
         }
         let focus = header.focus_events.unwrap_or(false);
         if focus != self.focus_events {
@@ -52,11 +70,18 @@ impl TuiTerminalModes {
         out
     }
 
-    pub(super) fn clear(&mut self) -> Vec<u8> {
+    pub(super) fn clear_for_view_change(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        if self.kitty_keyboard_flags != 0 {
-            self.kitty_keyboard_flags = 0;
-            out.extend_from_slice(b"\x1b[=0;1u");
+        self.inner_kitty_flags = 0;
+        self.tui_overlay_active = false;
+        let baseline = if self.client_disambiguate {
+            super::kitty_keyboard::KITTY_DISAMBIGUATE
+        } else {
+            0
+        };
+        if self.outer_kitty_flags != baseline {
+            self.outer_kitty_flags = baseline;
+            let _ = std::io::Write::write_fmt(&mut out, format_args!("\x1b[={baseline};1u"));
         }
         if self.focus_events {
             self.focus_events = false;

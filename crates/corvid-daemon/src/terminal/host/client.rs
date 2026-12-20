@@ -563,6 +563,7 @@ impl Client {
             sgr_pixels_mouse: response.sgr_pixels_mouse.unwrap_or(false),
             image_placements: response.image_placements,
             dnd_accept_mimes: response.dnd_accept_mimes,
+            tui_overlay_active: false,
         };
         self.rendered_wrapped_rows = response.wrapped_rows;
         Ok(String::from_utf8(response.bytes)?)

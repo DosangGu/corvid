@@ -136,6 +136,9 @@ impl Workspaces {
         let terminal_colors = registry.clients[&old.route.client_id]
             .terminal_colors
             .clone();
+        let palette_shortcut_hint = registry.clients[&old.route.client_id]
+            .palette_shortcut_hint
+            .clone();
         registry.check_not_closing(location)?;
         let terminal = self.reserve_slot(registry, location, launch.is_some())?;
         registry.insert_claim(location, old.route.client_id, lease_generation);
@@ -151,6 +154,7 @@ impl Workspaces {
             viewport: old.viewport,
             launch,
             terminal_colors,
+            palette_shortcut_hint,
             events,
         };
         Ok(ReservedSwitch {

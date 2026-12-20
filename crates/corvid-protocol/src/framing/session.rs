@@ -343,6 +343,7 @@ impl Session {
             (
                 PeerRole::Tui,
                 Body::InputChunk(_)
+                | Body::TuiAction(_)
                 | Body::BrowseDirectories(_)
                 | Body::PasteBegin(_)
                 | Body::PasteChunk(_)

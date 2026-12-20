@@ -32,6 +32,7 @@ pub(crate) struct AttachSpec {
     pub(crate) viewport: TuiViewport,
     pub(crate) launch: Option<Launch>,
     pub(crate) terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
+    pub(crate) palette_shortcut_hint: Option<String>,
     pub(crate) events: mpsc::Sender<Event>,
 }
 
@@ -40,6 +41,9 @@ pub(crate) enum Action {
         route: InputRoute,
         sequence: u64,
         bytes: Vec<u8>,
+    },
+    ToggleCommandPalette {
+        route: InputRoute,
     },
     MouseClick {
         route: InputRoute,

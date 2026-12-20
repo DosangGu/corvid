@@ -1137,6 +1137,7 @@ mod tests {
                 issue_resume_token: false,
                 offer_recovery: false,
                 terminal_colors: None,
+                palette_shortcut_hint: None,
             }
         }
 

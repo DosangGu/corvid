@@ -405,6 +405,7 @@ impl TerminalScreen {
             sgr_pixels_mouse: self.sgr_pixels_mouse(),
             image_placements: self.image_placements().unwrap_or_default(),
             dnd_accept_mimes: self.dnd_accept_mimes(),
+            tui_overlay_active: false,
         }
     }
 

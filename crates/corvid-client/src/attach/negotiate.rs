@@ -34,6 +34,7 @@ pub(super) async fn request_attach(
     options: AttachOptions,
     offer_recovery: bool,
     implicit_takeover: bool,
+    palette_shortcut_hint: Option<String>,
 ) -> Result<(
     TuiConnection,
     RouteToken,
@@ -57,6 +58,14 @@ pub(super) async fn request_attach(
     }
     if workspace_ui(&connection) {
         terminal_capabilities.push(corvid_protocol::WORKSPACE_UI_CAPABILITY.into());
+    }
+    if connection
+        .session()
+        .capabilities
+        .iter()
+        .any(|name| name == corvid_protocol::TUI_PALETTE_V2_CAPABILITY)
+    {
+        terminal_capabilities.push(corvid_protocol::TUI_PALETTE_V2_CAPABILITY.into());
     }
     if clipboard_write_enabled(connection.session()) {
         terminal_capabilities.push(CLIPBOARD_WRITE_CAPABILITY.into());
@@ -163,6 +172,7 @@ pub(super) async fn request_attach(
         requested_role: AttachRole::Writer as i32,
         launch,
         terminal_colors,
+        palette_shortcut_hint,
     };
     let recovery_requested =
         offer_recovery && AttachRecovery::request(connection.session(), &mut attach);

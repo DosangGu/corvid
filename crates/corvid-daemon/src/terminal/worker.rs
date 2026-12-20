@@ -605,6 +605,7 @@ impl Worker {
             spec.keymap,
             spec.viewport,
             spec.location,
+            spec.palette_shortcut_hint,
         ));
         self.viewing.store(true, Ordering::Release);
         Ok(route)
@@ -672,6 +673,7 @@ impl Worker {
             spec.keymap,
             spec.viewport,
             spec.location,
+            spec.palette_shortcut_hint,
         );
         self.lease = Some(lease);
         terminal.dirty = true;
@@ -986,6 +988,34 @@ impl Worker {
                     }
                     Some(KeyCommand::DisconnectOthers) => {}
                 }
+            }
+            Action::ToggleCommandPalette { route } => {
+                if route != lease.route || terminal.is_clean_exit() {
+                    return Err(stale_route());
+                }
+                if lease.paste.is_some() {
+                    return Err(input_busy());
+                }
+                if lease.leader.is_some() {
+                    let exited = terminal.is_held_exit();
+                    lease.leader = None;
+                    let _ = exited;
+                }
+                lease.command_help = false;
+                lease.confirm_restart = false;
+                lease.notice = None;
+                lease.naming = None;
+                if lease.is_command_palette_open() {
+                    lease.overlay = None;
+                } else if lease.keymap.workspace_ui {
+                    let display = self.scope.metadata.display();
+                    lease.overlay = Some(super::ui::navigation::Overlay::open(
+                        super::ui::navigation::Kind::Commands,
+                        &display.layout,
+                        lease.location,
+                    ));
+                }
+                lease.navigation_dirty = true;
             }
             Action::MouseClick { route, mouse } => {
                 if route != lease.route || !lease.keymap.workspace_ui {

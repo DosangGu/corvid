@@ -206,7 +206,24 @@ Ctrl-C is passed as input to the PTY, not treated as daemon shutdown. Use a conf
 legacy Esc disambiguation delay (initial 100 ms) and document the Esc-versus-Alt ambiguity
 under delayed SSH input. Unknown/incomplete sequences remain buffered within bounds,
 then take the documented literal path; they never become speculative navigation commands.
-Negotiated extended keyboard protocols and automatic remapping are later work.
+Negotiated extended keyboard protocols use Kitty keyboard disambiguation
+(`CSI = 1 ; 1 u`) on capable outer TTYs in `auto` (default) or `kitty` mode,
+eliminating the legacy `Esc` delay while downgrading CSI-u back to legacy VT
+bytes whenever the inner PTY has not enabled Kitty keyboard mode or a TUI
+overlay is active (`RenderHeader.tui_overlay_active`). In `legacy` mode (or
+against daemons without `tui_palette.v2`), `Ctrl+]` then `?` remains the
+universal fallback. On Windows, `ConsoleInput` emits CSI-u for
+`Ctrl+Shift+<letter>` without interfering with plain `Ctrl+<letter>`.
+
+TUI keyboard protocol and bindings can be customized via
+`tui-config.json` under the `TuiViews` state directory, environment variables
+(`CORVID_TUI_KEYBOARD_PROTOCOL`, `CORVID_TUI_LEADER_KEY`,
+`CORVID_TUI_PALETTE_KEYS`), or `corvid attach` flags (`--keyboard-protocol`,
+`--leader-key`, `--palette-key`, repeatable or `none` to disable direct palette
+shortcuts). Precedence is CLI flags > environment variables > `tui-config.json`
+> defaults (`auto`, `Ctrl+]`, `Ctrl+Shift+P`). Shortcuts requiring enhanced
+keyboard disambiguation (such as `Ctrl+Shift+P`) are disabled automatically in
+legacy VT mode so plain `Ctrl+P` stays intact.
 
 In command mode, 1–9 selects a live tab by its displayed position.
 The shared workspace commands use `w` for the workspace picker, `t` for

@@ -28,6 +28,7 @@ impl TuiViewport {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(in crate::terminal) fn line(
     layout: &Layout,
     location: Location,
@@ -36,18 +37,47 @@ pub(in crate::terminal) fn line(
     pane: Option<&str>,
     host_outdated: bool,
     exited: bool,
+    palette_shortcut: Option<&str>,
 ) -> String {
     let width = usize::from(cols - 1);
-    let (style, title, help) = match mode {
-        InputMode::Passthrough if exited => ("\x1b[0;33m", "CORVID", " | Ctrl-] p x close"),
-        InputMode::Passthrough => ("\x1b[0;2m", "CORVID", " | Ctrl-] commands"),
-        InputMode::Command => ("\x1b[0;1m", "CORVID CMD", " | ? all commands · Esc return"),
+    let passthrough_help = palette_shortcut
+        .filter(|hint| !hint.is_empty())
+        .map_or_else(
+            || " | Ctrl-] commands".to_owned(),
+            |hint| format!(" | {hint} commands"),
+        );
+    let passthrough_help_short = palette_shortcut
+        .filter(|hint| !hint.is_empty())
+        .map(|hint| format!(" | {hint}"));
+    let (style, title, help_owned, help_short) = match mode {
+        InputMode::Passthrough if exited => (
+            "\x1b[0;33m",
+            "CORVID",
+            " | Ctrl-] p x close".to_owned(),
+            None,
+        ),
+        InputMode::Passthrough => (
+            "\x1b[0;2m",
+            "CORVID",
+            passthrough_help,
+            passthrough_help_short,
+        ),
+        InputMode::Command => (
+            "\x1b[0;1m",
+            "CORVID CMD",
+            " | ? all commands · Esc return".to_owned(),
+            None,
+        ),
     };
     let title = clip(title, width);
     let mut text = format!("{style}\x1b[2K{title}");
     let mut remaining = width - title.len();
-    let help = if remaining >= help.width() + 24 {
-        help
+    let help = if remaining >= help_owned.width() + 24 {
+        help_owned.as_str()
+    } else if let Some(short) = help_short.as_deref()
+        && remaining >= short.width() + 18
+    {
+        short
     } else {
         ""
     };
@@ -185,6 +215,7 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
         assert!(wide.contains("[legacy host · Ctrl-] R]"), "wide: {wide:?}");
 
@@ -196,6 +227,7 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
         assert!(medium.contains("[legacy host]"), "medium: {medium:?}");
 
@@ -207,6 +239,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         );
         assert!(!current.contains("legacy host"), "current: {current:?}");
 
@@ -218,8 +251,33 @@ mod tests {
             Some("Exited (7)"),
             false,
             true,
+            Some("Ctrl+Shift+P"),
         );
         assert!(exited.contains("Exited (7)"), "exited: {exited:?}");
         assert!(exited.contains("Ctrl-] p x close"), "exited: {exited:?}");
+
+        let custom_wide = line(
+            &layout,
+            location,
+            120,
+            InputMode::Passthrough,
+            None,
+            false,
+            false,
+            Some("Ctrl+Shift+P"),
+        );
+        assert!(custom_wide.contains("Ctrl+Shift+P commands"));
+
+        let custom_narrow = line(
+            &layout,
+            location,
+            40,
+            InputMode::Passthrough,
+            None,
+            false,
+            false,
+            Some("Alt+P"),
+        );
+        assert!(custom_narrow.contains(" | Alt+P"));
     }
 }

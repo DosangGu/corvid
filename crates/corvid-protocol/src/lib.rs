@@ -82,6 +82,7 @@ pub const MOVE_TAB_CAPABILITY: &str = "move_tab.v1";
 pub const REORDER_TAB_CAPABILITY: &str = "reorder_tab.v1";
 pub const WORKSPACE_UI_CAPABILITY: &str = "workspace_ui.v1";
 pub const STATUS_BAR_CAPABILITY: &str = "status_bar.v1";
+pub const TUI_PALETTE_V2_CAPABILITY: &str = "tui_palette.v2";
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
 pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
@@ -122,6 +123,7 @@ pub struct TerminalFrameMeta {
     pub sgr_pixels_mouse: bool,
     pub image_placements: Vec<wire::TerminalImagePlacement>,
     pub dnd_accept_mimes: Vec<String>,
+    pub tui_overlay_active: bool,
 }
 pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
 pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;

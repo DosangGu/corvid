@@ -2644,7 +2644,7 @@ async fn launch_from_command_palette(
         seq += 1;
         tui.input(tui.route.clone(), seq, b"?").await;
         seq += 1;
-        wait_for_text(tui, output, "CORVID COMMANDS").await;
+        wait_for_text(tui, output, "Command Palette").await;
         if String::from_utf8_lossy(output).contains(command_label) {
             tui.input(tui.route.clone(), seq, command_label.as_bytes())
                 .await;

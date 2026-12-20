@@ -41,6 +41,7 @@ fn render() -> RenderFrame {
             dnd_accept_mimes: Vec::new(),
             sgr_pixels_mouse: None,
             wrapped_rows: Vec::new(),
+            tui_overlay_active: Some(true),
         },
         ansi,
     }
@@ -239,6 +240,32 @@ fn round_trips_exact_sequences_and_opaque_bytes() {
         request.sequence = Some(sequence);
         assert_eq!(decode_envelope(&request.encode_to_vec()).unwrap(), request);
     }
+
+    let tui_action = Envelope {
+        protocol_major: 1,
+        body: Some(Body::TuiAction(corvid_protocol::wire::TuiAction {
+            route_token: None,
+            kind: corvid_protocol::wire::TuiActionKind::ToggleCommandPalette as i32,
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_envelope(&tui_action.encode_to_vec()).unwrap(),
+        tui_action
+    );
+
+    let attach_with_hint = Envelope {
+        protocol_major: 1,
+        body: Some(Body::Attach(Attach {
+            palette_shortcut_hint: Some("Ctrl+Shift+P".into()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_envelope(&attach_with_hint.encode_to_vec()).unwrap(),
+        attach_with_hint
+    );
 }
 
 #[test]
