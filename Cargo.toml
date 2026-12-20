@@ -116,6 +116,7 @@ tempfile = "3.27"
 thiserror = "2.0"
 unicode-segmentation = "=1.13.3"
 unicode-width = "0.2"
+ureq = { version = "=3.6.0", default-features = false }
 url = "=2.5.9"
 uuid = { version = "1.29", features = ["v4", "serde"] }
 vt100 = { version = "=0.18.1", default-features = false }
