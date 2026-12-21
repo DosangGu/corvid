@@ -51,22 +51,24 @@ impl SettingsView {
         } else {
             "Zoom active pane"
         };
+        let zoom_button = button("toggle-zoom-pane", zoom_label, zoomed, theme);
+        let zoom_button = if origin.is_some() {
+            zoom_button.on_click(cx.listener(|view, _, _, cx| {
+                let Some(origin) = view.live_origin() else {
+                    return;
+                };
+                let terminal = origin.window;
+                cx.defer(move |cx| {
+                    let _ = terminal.update(cx, |ws, window, cx| {
+                        ws.toggle_zoom(window, cx);
+                    });
+                });
+            }))
+        } else {
+            zoom_button.opacity(0.45).cursor_default()
+        };
         settings_page("Terminal")
-            .child(
-                button("toggle-zoom-pane", zoom_label, zoomed, theme).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        let Some(origin) = view.live_origin() else {
-                            return;
-                        };
-                        let terminal = origin.window;
-                        cx.defer(move |cx| {
-                            let _ = terminal.update(cx, |ws, window, cx| {
-                                ws.toggle_zoom(window, cx);
-                            });
-                        });
-                    },
-                )),
-            )
+            .child(zoom_button)
             .child(terminal_clipboard_settings(theme, cx))
             .child(terminal_font_settings(theme, cx))
             .child(self.cold_snapshot_settings_card(theme, cx))

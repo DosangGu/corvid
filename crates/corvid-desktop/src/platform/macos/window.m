@@ -13,3 +13,28 @@ void corvid_desktop_drag_window(void *view) {
         }
     });
 }
+
+void corvid_desktop_bring_all_to_front(void) {
+    [NSApp arrangeInFront:nil];
+}
+
+void corvid_desktop_configure_macos_menus(void) {
+    NSMenu *mainMenu = NSApp.mainMenu;
+    if (!mainMenu) return;
+
+    NSMenuItem *helpItem = [mainMenu itemWithTitle:@"Help"];
+    if (helpItem.submenu) {
+        [NSApp setHelpMenu:helpItem.submenu];
+    }
+
+    NSMenuItem *viewItem = [mainMenu itemWithTitle:@"View"];
+    if (viewItem.submenu) {
+        NSMenuItem *fullScreenItem = [viewItem.submenu itemWithTitle:@"Enter Full Screen"];
+        if (fullScreenItem) {
+            // Routing through AppKit's responder chain suppresses duplicate
+            // automatic Full Screen entries and toggles the localized title.
+            fullScreenItem.target = nil;
+            fullScreenItem.action = @selector(toggleFullScreen:);
+        }
+    }
+}

@@ -32,13 +32,15 @@ impl PluginsView {
             PluginPage::Browse => self.plugins_browse_panel(window, cx),
         };
 
-        div()
+        let root = div()
             .id("plugins-window")
             .font(crate::config::desktop_font::with_symbols(".SystemUIFont"))
             .track_focus(&self.focus)
             .tab_group()
-            .capture_key_down(cx.listener(Self::plugins_key_down))
-            .flex()
+            .capture_key_down(cx.listener(Self::plugins_key_down));
+        #[cfg(target_os = "macos")]
+        let root = crate::platform::macos::attach_window_actions(root, self.windows.clone());
+        root.flex()
             .size_full()
             .bg(rgb(theme.background))
             .text_color(rgb(theme.text))

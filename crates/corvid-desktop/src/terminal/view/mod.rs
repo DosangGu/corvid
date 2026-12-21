@@ -739,6 +739,53 @@ impl TerminalView {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    fn can_paste_from_menu(&self) -> bool {
+        self.marked.is_empty() && !self.explicit_history_browse()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_copy_action(&mut self, cx: &mut Context<Self>) {
+        self.cancel_link();
+        if self.pending_wheel_back > 0 && self.marked.is_empty() {
+            self.pending_wheel_copy = true;
+            return;
+        }
+        self.cancel_pending_wheel();
+        if !self.marked.is_empty() {
+            return;
+        }
+        self.copy_visible(cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_paste_action(&mut self, cx: &mut Context<Self>) {
+        self.cancel_link();
+        self.cancel_pending_wheel();
+        if !self.marked.is_empty() {
+            return;
+        }
+        if let Some(history) = &mut self.history {
+            if history.search.is_some() {
+                if let Some(text) = read_clipboard_text(cx) {
+                    history.edit_query(Some(&text));
+                    self.clear_selection();
+                    cx.notify();
+                }
+                return;
+            }
+            if !self.wheel_browse() {
+                return;
+            }
+            self.clear_history();
+            self.clear_selection();
+            cx.notify();
+        }
+        self.clear_selection();
+        self.paste(cx);
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.cancel_link();
         if self.notice.take().is_some() {
@@ -971,7 +1018,7 @@ impl Render for TerminalView {
                 .and_then(mouse::pointer_cursor_style)
         };
 
-        terminal_surface(effective_bg)
+        let root = terminal_surface(effective_bg)
             .id("daemon-terminal")
             .when_some(cursor_style, |this, style| this.cursor(style))
             .track_focus(&self.focus)
@@ -981,140 +1028,163 @@ impl Render for TerminalView {
             .on_drop::<gpui::ExternalPaths>(cx.listener(|view, paths, window, cx| {
                 view.handle_external_drop(paths, window, cx);
             }))
-            .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_down(MouseButton::Left, event, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_down(MouseButton::Middle, event, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_down(MouseButton::Right, event, window, cx);
-                }),
-            )
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                if !*hovered {
-                    view.clear_link_hover(cx);
-                }
-            }))
-            .on_scroll(cx.listener(Self::scroll_history))
-            .on_key_up(cx.listener(Self::key_up))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Left, event, true, window, cx);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Middle, event, true, window, cx);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Right, event, true, window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Left, event, false, window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Middle,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Middle, event, false, window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Right,
-                cx.listener(|view, event, window, cx| {
-                    view.mouse_up(MouseButton::Right, event, false, window, cx);
-                }),
-            )
-            .when_some(self.history.as_ref(), |this, history| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(ui_px(8.))
-                        .py(ui_px(4.))
-                        .bg(rgb(palette.panel))
-                        .border_b_1()
-                        .border_color(rgb(palette.border))
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .overflow_hidden()
-                        .child(history.title(&self.marked)),
+            .on_key_down(cx.listener(Self::key_down));
+        #[cfg(target_os = "macos")]
+        let root = root
+            .when(self.marked.is_empty(), |this| {
+                this.on_action(
+                    cx.listener(|view, _: &crate::platform::macos::Copy, _, cx| {
+                        view.handle_copy_action(cx);
+                    }),
                 )
             })
-            .child(
+            .when(self.can_paste_from_menu(), |this| {
+                this.on_action(
+                    cx.listener(|view, _: &crate::platform::macos::Paste, _, cx| {
+                        view.handle_paste_action(cx);
+                    }),
+                )
+            })
+            .when(self.marked.is_empty() && self.can_select_all(), |this| {
+                this.on_action(
+                    cx.listener(|view, _: &crate::platform::macos::SelectAll, _, cx| {
+                        view.select_all(cx);
+                    }),
+                )
+            });
+        root.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_down(MouseButton::Left, event, window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_down(MouseButton::Middle, event, window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_down(MouseButton::Right, event, window, cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(Self::mouse_move))
+        .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+            if !*hovered {
+                view.clear_link_hover(cx);
+            }
+        }))
+        .on_scroll(cx.listener(Self::scroll_history))
+        .on_key_up(cx.listener(Self::key_up))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Left, event, true, window, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Middle, event, true, window, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Right,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Right, event, true, window, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Left, event, false, window, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Middle,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Middle, event, false, window, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Right,
+            cx.listener(|view, event, window, cx| {
+                view.mouse_up(MouseButton::Right, event, false, window, cx);
+            }),
+        )
+        .when_some(self.history.as_ref(), |this, history| {
+            this.child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .p(ui_px(TERMINAL_PADDING))
-                    .child(surface)
-                    .when_some(link_preview, |this, preview| {
+                    .flex_shrink_0()
+                    .px(ui_px(8.))
+                    .py(ui_px(4.))
+                    .bg(rgb(palette.panel))
+                    .border_b_1()
+                    .border_color(rgb(palette.border))
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .overflow_hidden()
+                    .child(history.title(&self.marked)),
+            )
+        })
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .p(ui_px(TERMINAL_PADDING))
+                .child(surface)
+                .when_some(link_preview, |this, preview| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(ui_px(4.))
+                            .bottom(ui_px(4.))
+                            .max_w_full()
+                            .px(ui_px(8.))
+                            .py(ui_px(3.))
+                            .rounded(ui_px(4.))
+                            .bg(rgb(0x18181b))
+                            .border_1()
+                            .border_color(rgb(0x38383f))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(preview),
+                    )
+                })
+                .when(self.history.is_none(), |this| {
+                    this.when_some(self.notice.as_ref(), |this, notice| {
                         this.child(
                             div()
+                                .id("terminal-notice")
+                                .occlude()
                                 .absolute()
-                                .left(ui_px(4.))
+                                .right(ui_px(4.))
                                 .bottom(ui_px(4.))
                                 .max_w_full()
                                 .px(ui_px(8.))
-                                .py(ui_px(3.))
+                                .py(ui_px(4.))
                                 .rounded(ui_px(4.))
-                                .bg(rgb(0x18181b))
+                                .bg(rgb(palette.active_surface))
                                 .border_1()
-                                .border_color(rgb(0x38383f))
+                                .border_color(rgb(palette.active_border))
+                                .shadow_md()
                                 .text_xs()
-                                .text_color(rgb(0xd4d4d8))
+                                .text_color(rgb(palette.text))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .child(preview),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(notice.clone()),
                         )
                     })
-                    .when(self.history.is_none(), |this| {
-                        this.when_some(self.notice.as_ref(), |this, notice| {
-                            this.child(
-                                div()
-                                    .id("terminal-notice")
-                                    .occlude()
-                                    .absolute()
-                                    .right(ui_px(4.))
-                                    .bottom(ui_px(4.))
-                                    .max_w_full()
-                                    .px(ui_px(8.))
-                                    .py(ui_px(4.))
-                                    .rounded(ui_px(4.))
-                                    .bg(rgb(palette.active_surface))
-                                    .border_1()
-                                    .border_color(rgb(palette.active_border))
-                                    .shadow_md()
-                                    .text_xs()
-                                    .text_color(rgb(palette.text))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(notice.clone()),
-                            )
-                        })
-                    }),
-            )
+                }),
+        )
     }
 }
 

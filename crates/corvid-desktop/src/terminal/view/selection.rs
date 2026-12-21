@@ -259,6 +259,27 @@ impl Selection {
     pub(super) fn is_dragging(&self) -> bool {
         self.dragging
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn select_all_live(displayed: DisplayedScreen) -> Option<Self> {
+        let (rows, cols) = displayed.screen.size();
+        let last = (rows.get().checked_sub(1)?, cols.get().checked_sub(1)?);
+        let mut selection = Self::live(displayed, (0, 0), None);
+        selection.dragging = false;
+        selection.drag_to_live(last, true);
+        Some(selection)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn select_all_history(snapshot: Arc<TerminalHistory>) -> Option<Self> {
+        let last_row = snapshot.lines.len().checked_sub(1)?;
+        let cols = snapshot.columns.clamp(1, u32::from(u16::MAX)) as u16;
+        let last_col = cols.checked_sub(1)?;
+        let mut selection = Self::history(snapshot, (0, 0), None);
+        selection.dragging = false;
+        selection.drag_to_history((last_row, last_col), true);
+        Some(selection)
+    }
 }
 
 impl TerminalView {
@@ -277,6 +298,40 @@ impl TerminalView {
     pub(super) fn clear_selection(&mut self) {
         self.selection = None;
         self.stop_autoscroll();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn can_select_all(&self) -> bool {
+        if let Some(history) = &self.history {
+            return history
+                .snapshot_arc()
+                .is_some_and(|snapshot| !snapshot.lines.is_empty());
+        }
+        self.session.screen_snapshot(&self.pane).is_some() || self.displayed.borrow().is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
+        let selection = if let Some(history) = &self.history {
+            history
+                .snapshot_arc()
+                .and_then(Selection::select_all_history)
+        } else {
+            let screen = self
+                .session
+                .screen_snapshot(&self.pane)
+                .map(|screen| DisplayedScreen {
+                    screen,
+                    history: false,
+                })
+                .or_else(|| self.displayed.borrow().clone());
+            screen.and_then(Selection::select_all_live)
+        };
+        if let Some(selection) = selection {
+            self.stop_autoscroll();
+            self.selection = Some(selection);
+            cx.notify();
+        }
     }
 
     pub(super) fn update_drag_autoscroll(
@@ -604,5 +659,36 @@ mod tests {
 
         parser.set_wrapped_rows(&[]);
         assert_eq!(select_span(&parser, 1), "https://ex\nample.com/");
+    }
+
+    #[test]
+    fn select_all_covers_live_screen_and_history_snapshot() {
+        let grid = Grid::new(4, 8);
+        let mut parser = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
+        parser.process("한글AB\r\nwrapped12\r\nend".as_bytes());
+        let displayed = DisplayedScreen {
+            screen: Arc::new(parser.screen().clone()),
+            history: false,
+        };
+        let live = Selection::select_all_live(displayed).expect("live select_all succeeds");
+        assert!(!live.is_dragging());
+        assert_eq!(live.text(), "한글AB\nwrapped12\nend");
+
+        let snapshot = Arc::new(TerminalHistory {
+            columns: 8,
+            lines: vec!["first".into(), "second".into(), "third".into()],
+            ..Default::default()
+        });
+        let history =
+            Selection::select_all_history(Arc::clone(&snapshot)).expect("history select_all");
+        assert!(!history.is_dragging());
+        assert_eq!(history.text(), "first\nsecond\nthird");
+
+        let empty = Arc::new(TerminalHistory {
+            columns: 8,
+            lines: Vec::new(),
+            ..Default::default()
+        });
+        assert!(Selection::select_all_history(empty).is_none());
     }
 }

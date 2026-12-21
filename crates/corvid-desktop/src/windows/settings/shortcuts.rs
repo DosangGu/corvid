@@ -15,11 +15,20 @@ pub(super) fn shortcuts(theme: ThemePalette) -> Div {
         .chain([
             ("Ctrl+] → t → r".into(), "Rename tab"),
             ("Ctrl+] → Arrow".into(), "Focus a neighboring pane"),
-            ("Ctrl+Shift+C / Ctrl+Shift+V".into(), "Copy / paste"),
+            (
+                if cfg!(target_os = "macos") {
+                    "Cmd+C / Cmd+V".into()
+                } else {
+                    "Ctrl+Shift+C / Ctrl+Shift+V".into()
+                },
+                "Copy / paste",
+            ),
             (
                 TERMINAL_SHORTCUTS.into(),
                 "Adjust / reset terminal font size",
             ),
+            #[cfg(target_os = "macos")]
+            ("Cmd+,".into(), "Open settings"),
             ("Esc".into(), "Close a menu or settings"),
         ]);
     settings_page("Shortcuts").children(keys.into_iter().map(|(key, label)| {
