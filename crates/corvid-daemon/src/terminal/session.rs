@@ -141,7 +141,6 @@ impl TerminalSession {
                     output = true;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    #[cfg(target_os = "linux")]
                     if !output && self.input.is_idle() {
                         self.screen.compress_idle(std::time::Instant::now());
                     }

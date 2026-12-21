@@ -267,4 +267,39 @@ mod tests {
         );
         assert!(!terminal.has_events());
     }
+
+    #[test]
+    fn reports_memory_usage_and_scrollback_compression() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 100,
+            rows: 30,
+            max_scrollback: 8 * 1024 * 1024,
+        })
+        .unwrap();
+        let line = b"a repeated line in the scrollback buffer\r\n".repeat(2600);
+        terminal.vt_write(&line);
+
+        let before = terminal.memory_usage().unwrap();
+        assert!(before.primary_pages > 1);
+        assert!(before.primary_virtual_bytes >= before.primary_resident_bytes);
+
+        #[cfg(all(
+            target_pointer_width = "64",
+            any(target_os = "linux", target_os = "macos", windows)
+        ))]
+        assert!(before.compression_supported);
+
+        let result = terminal.compress(terminal::CompressionMode::Full).unwrap();
+        let after = terminal.memory_usage().unwrap();
+        if before.compression_supported {
+            assert_eq!(result, terminal::CompressionResult::Complete);
+            assert!(after.primary_compressed_pages > 0);
+            assert!(after.primary_compressed_bytes > 0);
+            assert!(after.primary_resident_bytes < before.primary_resident_bytes);
+            assert!(after.primary_resident_bytes < after.primary_virtual_bytes);
+        } else {
+            assert_eq!(result, terminal::CompressionResult::Unsupported);
+            assert_eq!(after.primary_compressed_pages, 0);
+        }
+    }
 }

@@ -14,12 +14,10 @@ use corvid_ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_de
 use corvid_ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
 use corvid_ghostty_vt::style::{Palette, RgbColor};
 use corvid_ghostty_vt::terminal::{
-    ClipboardLocation, ClipboardWritePolicy, ColorScheme, DeviceAttributes, Event, Mode, Options,
-    OscTerminator, Point, PointCoordinate, SemanticPromptKind, SemanticPromptPromptKind, Terminal,
-    UnknownSequence,
+    ClipboardLocation, ClipboardWritePolicy, ColorScheme, CompressionActivity, CompressionMode,
+    CompressionResult, DeviceAttributes, Event, Mode, Options, OscTerminator, Point,
+    PointCoordinate, SemanticPromptKind, SemanticPromptPromptKind, Terminal, UnknownSequence,
 };
-#[cfg(target_os = "linux")]
-use corvid_ghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 use corvid_protocol::ansi_screen::{Cell as FrameCell, Hyperlink, Screen, Width};
 use corvid_protocol::wire::{
     MouseTrackingMode, PaletteOverride, ReportedDirectory, TerminalColors, TerminalHistory,
@@ -53,9 +51,7 @@ const UNKNOWN_MAX_BYTES: usize = 4096;
 const MAX_CELL_CODEPOINTS: usize = 24;
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
-#[cfg(target_os = "linux")]
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
-#[cfg(target_os = "linux")]
 const COMPRESSION_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +75,6 @@ pub(super) struct Ghostty {
     program_resumes: ProgramResumes,
     surface: OnceCell<Screen>,
     projection: RefCell<Option<Projection>>,
-    #[cfg(target_os = "linux")]
     compression: Option<IdleCompression>,
     prompt_phase: Option<bool>,
     render_hold_since: Option<Instant>,
@@ -120,7 +115,6 @@ impl Ghostty {
             program_resumes: ProgramResumes::default(),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
-            #[cfg(target_os = "linux")]
             compression: Some(IdleCompression::new(Instant::now())),
             prompt_phase: None,
             render_hold_since: None,
@@ -193,7 +187,6 @@ impl Ghostty {
             program_resumes: ProgramResumes::from_handoff(program_resume),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
-            #[cfg(target_os = "linux")]
             compression: Some(IdleCompression::new(Instant::now())),
             prompt_phase: meta.prompt_phase,
             render_hold_since: None,
@@ -273,7 +266,6 @@ impl Ghostty {
             program_resumes: ProgramResumes::default(),
             surface: OnceCell::new(),
             projection: RefCell::new(None),
-            #[cfg(target_os = "linux")]
             compression: Some(IdleCompression::new(Instant::now())),
             prompt_phase: None,
             render_hold_since: None,
@@ -496,7 +488,6 @@ impl Ghostty {
 
     pub(super) fn process(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> Result<()> {
         self.surface.take();
-        #[cfg(target_os = "linux")]
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
@@ -639,7 +630,6 @@ impl Ghostty {
         self.cell_height_px = cell_height_px;
         self.surface.take();
         self.projection.get_mut().take();
-        #[cfg(target_os = "linux")]
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
@@ -655,7 +645,12 @@ impl Ghostty {
         Ok(next)
     }
 
-    #[cfg(target_os = "linux")]
+    pub(super) fn next_compression_deadline(&self) -> Option<Instant> {
+        self.compression
+            .as_ref()
+            .and_then(IdleCompression::next_deadline)
+    }
+
     pub(super) fn compress_idle(&mut self, now: Instant) {
         if let Some(scheduler) = &mut self.compression
             && !scheduler.poll(&mut self.terminal, now)
@@ -844,7 +839,6 @@ impl Ghostty {
     }
 
     pub(super) fn history(&mut self) -> Result<TerminalHistory> {
-        #[cfg(target_os = "linux")]
         if let Some(compression) = &mut self.compression {
             compression.defer(Instant::now());
         }
@@ -929,25 +923,30 @@ impl Ghostty {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct IdleCompression {
     activity: Option<CompressionActivity>,
     next: Instant,
     complete: bool,
+    pending_check: bool,
 }
 
-#[cfg(target_os = "linux")]
 impl IdleCompression {
     fn new(now: Instant) -> Self {
         Self {
             activity: None,
             next: now + COMPRESSION_IDLE,
             complete: false,
+            pending_check: true,
         }
     }
 
     fn defer(&mut self, now: Instant) {
         self.next = now + COMPRESSION_IDLE;
+        self.pending_check = true;
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        (!self.complete || self.pending_check).then_some(self.next)
     }
 
     fn poll(&mut self, terminal: &mut Terminal, now: Instant) -> bool {
@@ -955,6 +954,7 @@ impl IdleCompression {
             return true;
         }
         self.next = now + COMPRESSION_INTERVAL;
+        self.pending_check = false;
         let Ok(activity) = terminal.compression_activity() else {
             return false;
         };
@@ -975,34 +975,69 @@ impl IdleCompression {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn idle_compression_preserves_history_and_restarts_after_scroll() -> Result<()> {
     let mut engine = Ghostty::new(Viewport::new(100, 30).unwrap())?;
     let text = b"\x1b[36ma repeated line in the scrollback buffer\x1b[0m\r\n".repeat(2600);
     engine.process(&text, &mut Vec::new())?;
     let before = engine.history()?;
-    let first_deadline = engine.compression.as_ref().unwrap().next;
+    let usage_before = engine.terminal.memory_usage()?;
+    let first_deadline = engine
+        .next_compression_deadline()
+        .expect("idle compression starts scheduled");
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    assert!(
+        usage_before.compression_supported,
+        "64-bit Linux, macOS, and Windows support scrollback compression"
+    );
+
     engine.compress_idle(first_deadline - Duration::from_millis(1));
     assert!(engine.compression.as_ref().unwrap().activity.is_none());
+    assert_eq!(engine.next_compression_deadline(), Some(first_deadline));
+
+    if !usage_before.compression_supported {
+        engine.compress_idle(first_deadline);
+        assert!(engine.compression.is_none());
+        assert_eq!(engine.next_compression_deadline(), None);
+        let after = engine.history()?;
+        assert_eq!(after.lines, before.lines);
+        assert_eq!(after.styles, before.styles);
+        return Ok(());
+    }
+
     for step in 0..128 {
         engine.compress_idle(first_deadline + COMPRESSION_INTERVAL * step);
         let state = engine
             .compression
             .as_ref()
-            .expect("Linux supports incremental compression");
+            .expect("supported target keeps incremental compression enabled");
         if state.complete {
             break;
         }
     }
     assert!(engine.compression.as_ref().unwrap().complete);
+    assert_eq!(engine.next_compression_deadline(), None);
+
+    let usage_after = engine.terminal.memory_usage()?;
+    assert!(usage_after.primary_compressed_pages > 0);
+    assert!(usage_after.primary_compressed_bytes > 0);
+    assert!(usage_after.primary_resident_bytes < usage_before.primary_resident_bytes);
+    assert!(usage_after.primary_resident_bytes < usage_after.primary_virtual_bytes);
+
     let activity = engine.compression.as_ref().unwrap().activity;
     let after = engine.history()?;
     assert_eq!(after.lines, before.lines);
     assert_eq!(after.styles, before.styles);
+    assert!(engine.next_compression_deadline().is_some());
 
     engine.process(b"\x1b[31mnew row\x1b[0m\r\n", &mut Vec::new())?;
-    let deadline = engine.compression.as_ref().unwrap().next;
+    let deadline = engine
+        .next_compression_deadline()
+        .expect("new output reschedules idle compression");
     engine.compress_idle(deadline - Duration::from_millis(1));
     assert_eq!(engine.compression.as_ref().unwrap().activity, activity);
     engine.compress_idle(deadline);

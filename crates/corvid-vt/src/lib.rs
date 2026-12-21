@@ -330,7 +330,10 @@ impl TerminalScreen {
         self.engine.take_bell()
     }
 
-    #[cfg(target_os = "linux")]
+    pub fn next_compression_deadline(&self) -> Option<std::time::Instant> {
+        self.engine.next_compression_deadline()
+    }
+
     pub fn compress_idle(&mut self, now: std::time::Instant) {
         self.engine.compress_idle(now);
     }
