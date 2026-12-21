@@ -64,8 +64,8 @@ async fn relay(runtime: &Path, socket: SocketRole, output: FrameRole) -> Result<
             Err(error) => return Err(error.into()),
         };
 
-    let upload = forward(&mut incoming, &mut to_daemon);
-    let download = forward(&mut from_daemon, &mut outgoing);
+    let upload = forward(&mut incoming, &mut to_daemon, EofAction::CloseDaemon);
+    let download = forward(&mut from_daemon, &mut outgoing, EofAction::FlushStdout);
     let mut upload = std::pin::pin!(upload);
     let mut download = std::pin::pin!(download);
     corvid_async::select! {
@@ -77,9 +77,16 @@ async fn relay(runtime: &Path, socket: SocketRole, output: FrameRole) -> Result<
     }
 }
 
+#[derive(Clone, Copy)]
+enum EofAction {
+    CloseDaemon,
+    FlushStdout,
+}
+
 async fn forward(
     reader: &mut CompioFrameReader<impl AsyncRead>,
     writer: &mut CompioFrameWriter<impl AsyncWrite>,
+    eof: EofAction,
 ) -> Result<()> {
     while let Some(frame) = reader.next_frame().await? {
         timeout(COMMAND_TIMEOUT, async {
@@ -90,8 +97,39 @@ async fn forward(
         })
         .await??;
     }
-    writer.shutdown().await?;
+    match eof {
+        EofAction::FlushStdout => writer.shutdown().await?,
+        EofAction::CloseDaemon => {
+            #[cfg(windows)]
+            let result = writer.end_of_stream().await;
+            #[cfg(not(windows))]
+            let result = writer.shutdown().await;
+            match result {
+                Ok(()) => {}
+                Err(FrameError::Io(ref error)) if is_peer_closed(error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_peer_closed(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE
+                | windows_sys::Win32::Foundation::ERROR_NO_DATA
+                | windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED
+        )
+    }) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+    )
 }
 
 async fn bootstrap_fault(

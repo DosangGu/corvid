@@ -106,7 +106,8 @@ async fn rejects_bad_preamble_and_frame_lengths_before_reading_payload() {
             FrameError::TooLarge,
         ),
         (3, 2, FrameRole::StructuredOnly, FrameError::WrongRole),
-        (1, 3, FrameRole::StructuredOnly, FrameError::UnknownKind(3)),
+        (1, 4, FrameRole::StructuredOnly, FrameError::UnknownKind(4)),
+        (2, 3, FrameRole::StructuredOnly, FrameError::TooLarge),
         (3, 1, FrameRole::StructuredOnly, FrameError::Truncated),
     ];
     for (length, kind, role, expected) in cases {
@@ -118,6 +119,27 @@ async fn rejects_bad_preamble_and_frame_lengths_before_reading_payload() {
             .unwrap();
         let error = reader.next_frame().await.unwrap_err();
         assert_eq!(error.to_string(), expected.to_string());
+    }
+}
+
+#[compio::test]
+async fn end_of_stream_frame_signals_clean_eof_after_pipelined_frames() {
+    let payload = b"pipelined".to_vec();
+    for role in [FrameRole::StructuredOnly, FrameRole::TuiOutput] {
+        let mut bytes = Vec::new();
+        let mut writer = CompioFrameWriter::start(&mut bytes, role).await.unwrap();
+        writer.opaque_envelope(payload.clone()).await.unwrap();
+        writer.end_of_stream().await.unwrap();
+
+        let mut reader = CompioFrameReader::start(bytes.as_slice(), role)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.next_frame().await.unwrap(),
+            Some(Frame::Structured(payload.clone()))
+        );
+        assert_eq!(reader.next_frame().await.unwrap(), None);
+        assert_eq!(reader.next_frame().await.unwrap(), None);
     }
 }
 

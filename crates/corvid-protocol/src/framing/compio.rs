@@ -6,8 +6,8 @@ use ::compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 
 use super::{
-    COMMAND_TIMEOUT, CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER,
-    RENDER_HEADER_LIMIT, RenderFrame, STRUCTURED, as_envelope, check_render_header,
+    COMMAND_TIMEOUT, CONTROL_LIMIT, END_OF_STREAM, FRAME_PREAMBLE, Frame, FrameError, FrameRole,
+    RENDER, RENDER_HEADER_LIMIT, RenderFrame, STRUCTURED, as_envelope, check_render_header,
     decode_render_header, frame_body_length, frame_length, frame_prefix, render_header_length,
 };
 use crate::wire::Envelope;
@@ -22,6 +22,7 @@ pub struct CompioFrameReader<R> {
     role: FrameRole,
     buffered: Vec<u8>,
     offset: usize,
+    eof: bool,
 }
 
 impl<R: AsyncRead> CompioFrameReader<R> {
@@ -34,10 +35,14 @@ impl<R: AsyncRead> CompioFrameReader<R> {
             role,
             buffered: Vec::with_capacity(READ_AHEAD),
             offset: 0,
+            eof: false,
         })
     }
 
     pub async fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
+        if self.eof {
+            return Ok(None);
+        }
         if self.offset == self.buffered.len() {
             let mut buffer = std::mem::take(&mut self.buffered);
             buffer.clear();
@@ -45,31 +50,38 @@ impl<R: AsyncRead> CompioFrameReader<R> {
             self.buffered = buffer;
             self.offset = 0;
             if result? == 0 {
+                self.eof = true;
                 return Ok(None);
             }
         }
 
-        ::compio::time::timeout(COMMAND_TIMEOUT, self.complete_frame())
+        let frame = ::compio::time::timeout(COMMAND_TIMEOUT, self.complete_frame())
             .await
-            .map_err(|_| FrameError::Timeout)?
-            .map(Some)
+            .map_err(|_| FrameError::Timeout)??;
+        if frame.is_none() {
+            self.eof = true;
+        }
+        Ok(frame)
     }
 
     pub async fn next_envelope(&mut self) -> Result<Option<Envelope>, FrameError> {
         as_envelope(self.next_frame().await?)
     }
 
-    async fn complete_frame(&mut self) -> Result<Frame, FrameError> {
+    async fn complete_frame(&mut self) -> Result<Option<Frame>, FrameError> {
         let prefix = self.take_exact([0; 4]).await?;
         let length = frame_body_length(self.role, prefix)?;
         let [kind] = self.take_exact([0; 1]).await?;
         self.role.check(length, kind)?;
+        if kind == END_OF_STREAM {
+            return Ok(None);
+        }
         let body_len = length - 1;
         if kind == STRUCTURED {
             return self
                 .take_exact(vec![0; body_len])
                 .await
-                .map(Frame::Structured);
+                .map(|body| Some(Frame::Structured(body)));
         }
 
         let data_len = body_len.checked_sub(4).ok_or(FrameError::RenderHeader)?;
@@ -79,7 +91,7 @@ impl<R: AsyncRead> CompioFrameReader<R> {
         let ansi_len = data_len - header_len;
         let header = decode_render_header(&header, ansi_len)?;
         let ansi = self.take_exact(vec![0; ansi_len]).await?;
-        Ok(Frame::Render(RenderFrame { header, ansi }))
+        Ok(Some(Frame::Render(RenderFrame { header, ansi })))
     }
 
     async fn take_exact<B: IoBufMut>(&mut self, bytes: B) -> Result<B, FrameError> {
@@ -165,6 +177,16 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
             .0?;
         self.writer.write_all(frame.ansi).await.0?;
         self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Signal logical write-half EOF in-band for transports without OS half-close
+    /// (such as Windows duplex Named Pipes), then shut down the underlying writer.
+    pub async fn end_of_stream(&mut self) -> Result<(), FrameError> {
+        let prefix = frame_prefix(self.role, 1, END_OF_STREAM)?;
+        self.writer.write_all(prefix).await.0?;
+        self.writer.flush().await?;
+        self.writer.shutdown().await?;
         Ok(())
     }
 
