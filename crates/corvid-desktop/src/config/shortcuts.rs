@@ -17,6 +17,21 @@ pub fn is_command_palette_shortcut(stroke: &Keystroke) -> bool {
     primary_shift && key(stroke).eq_ignore_ascii_case("p")
 }
 
+/// Return true when the keystroke is the Windows window-close shortcut (`Alt+F4`).
+pub fn is_windows_close_shortcut(stroke: &Keystroke) -> bool {
+    cfg!(windows) && is_alt_f4(stroke)
+}
+
+fn is_alt_f4(stroke: &Keystroke) -> bool {
+    let mods = stroke.modifiers;
+    mods.alt
+        && !mods.control
+        && !mods.shift
+        && !mods.platform
+        && !mods.function
+        && stroke.key.eq_ignore_ascii_case("f4")
+}
+
 /// Use GPUI's key identity for shortcuts, with a fallback for layouts that report jamo.
 pub fn key(stroke: &Keystroke) -> &str {
     dubeolsik_key(&stroke.key).unwrap_or(&stroke.key)
@@ -106,6 +121,31 @@ mod tests {
             assert!(
                 !is_command_palette_shortcut(&Keystroke::parse(non_match).unwrap()),
                 "{non_match} should not trigger command palette"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_close_shortcut_matches_only_bare_alt_f4() {
+        let alt_f4 = Keystroke::parse("alt-f4").unwrap();
+        assert!(is_alt_f4(&alt_f4));
+        assert_eq!(is_windows_close_shortcut(&alt_f4), cfg!(windows));
+
+        for non_match in [
+            "f4",
+            "ctrl-f4",
+            "shift-f4",
+            "shift-alt-f4",
+            "ctrl-alt-f4",
+            "super-alt-f4",
+            "alt-f3",
+            "alt-f5",
+        ] {
+            let stroke = Keystroke::parse(non_match).unwrap();
+            assert!(!is_alt_f4(&stroke), "{non_match} should not match alt-f4");
+            assert!(
+                !is_windows_close_shortcut(&stroke),
+                "{non_match} should not trigger Windows close shortcut"
             );
         }
     }

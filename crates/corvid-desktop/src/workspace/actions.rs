@@ -393,6 +393,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if shortcuts::is_windows_close_shortcut(&event.keystroke) {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.windows.close_window(window, cx);
+            }
+            return;
+        }
         if self.creation.is_some() {
             self.creation_key(event, window, cx);
             return;

@@ -173,6 +173,14 @@ impl SettingsView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::config::shortcuts::is_windows_close_shortcut(&event.keystroke) {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.windows
+                    .close_auxiliary_window(window, self.live_origin(), cx);
+            }
+            return;
+        }
         if appearance::terminal_shortcut(event, window, cx) {
             return;
         }

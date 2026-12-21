@@ -11,6 +11,9 @@ pub(super) fn encode(
     keypad: bool,
     kitty_flags: u32,
 ) -> Option<Vec<u8>> {
+    if crate::config::shortcuts::is_windows_close_shortcut(stroke) {
+        return None;
+    }
     let modifiers = stroke.modifiers;
     let name = stroke.key.as_str();
     let character = match name {
@@ -88,6 +91,9 @@ pub(super) fn encode_release(
     kitty_flags: u32,
 ) -> Option<Vec<u8>> {
     if kitty_flags & 2 == 0 {
+        return None;
+    }
+    if crate::config::shortcuts::is_windows_close_shortcut(stroke) {
         return None;
     }
     let modifiers = stroke.modifiers;
@@ -271,5 +277,22 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alt_f4_is_not_encoded_as_terminal_input() {
+        let alt_f4 = Keystroke::parse("alt-f4").unwrap();
+        assert_eq!(encode(&alt_f4, false, false, 0), None);
+        assert_eq!(encode(&alt_f4, false, false, 1 | 2 | 8), None);
+        assert_eq!(encode_release(&alt_f4, false, false, 1 | 2), None);
+
+        for allowed in ["f4", "ctrl-f4", "shift-alt-f4", "ctrl-alt-f4"] {
+            let stroke = Keystroke::parse(allowed).unwrap();
+            assert!(
+                encode(&stroke, false, false, 0).is_some(),
+                "{allowed} should still encode as terminal input"
+            );
+        }
     }
 }

@@ -474,6 +474,23 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
                  ),
                  desktop)
 
+    ui.run_command(window, "Settings")
+    wait_for("Corvid Settings window for Alt+F4",
+             lambda: (
+                 len(ui.windows(desktop.pid)) == 2
+                 and "Corvid Settings" in ui.window_titles(desktop.pid)
+             ),
+             desktop)
+    sub = next(h for h in ui.windows(desktop.pid) if h != window)
+    ui.keys(sub, "alt-f4")
+    wait_for("Corvid Settings window closed with Alt+F4",
+             lambda: (
+                 len(ui.windows(desktop.pid)) == 1
+                 and "Corvid Settings" not in ui.window_titles(desktop.pid)
+                 and ui.foreground_window() == window
+             ),
+             desktop)
+
     print("CHECK Quit & relaunch shell continuity", flush=True)
     wait_for_saved_windows(1)
     ui.run_command(window, "Quit Corvid Desktop")
@@ -491,14 +508,13 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     expect_pid("relaunch-1-pid", pid1, app=app2, win=window2)
     expect("relaunch-1", mark("relaunch-1"), "preserved", app=app2, win=window2, probe=True)
 
-    print("CHECK New window, SC_CLOSE, and 2-window quit/relaunch preservation", flush=True)
-    # TODO: allow Alt+F4 to close Corvid Desktop windows on Windows
+    print("CHECK New window, Alt+F4, SC_CLOSE, and 2-window quit/relaunch preservation", flush=True)
     ui.run_command(window2, "New window")
     wait_for("two Desktop windows", lambda: len(ui.windows(app2.pid)) == 2, app2)
     wait_for_saved_windows(2)
     extra = next(h for h in ui.windows(app2.pid) if h != window2)
-    ui.syscommand(extra, 0xF060)  # SC_CLOSE
-    wait_for("one Desktop window after SC_CLOSE on extra", lambda: len(ui.windows(app2.pid)) == 1, app2)
+    ui.keys(extra, "alt-f4")
+    wait_for("one Desktop window after Alt+F4 on extra", lambda: len(ui.windows(app2.pid)) == 1, app2)
     wait_for_saved_windows(1)
     time.sleep(0.3)
 
@@ -534,5 +550,5 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     expect_pid("relaunch-2-pid", pid1, app=app3, win=window3)
     expect("relaunch-2", mark("relaunch-2"), "preserved", app=app3, win=window3, probe=True)
 
-    ui.syscommand(window3, 0xF060)  # SC_CLOSE
-    assert app3.wait(timeout=30) == 0, "Windows Desktop failed closing its last window with SC_CLOSE"
+    ui.keys(window3, "alt-f4")
+    assert app3.wait(timeout=30) == 0, "Windows Desktop failed closing its last window with Alt+F4"
