@@ -209,6 +209,34 @@ impl TextInput {
         }
     }
 
+    fn select_all_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.select_all();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(selected) = self.buffer.copy_selection() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        }
+    }
+
+    fn cut_selection_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.buffer.cut_selection() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.emit_change(window, cx, false);
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && self.buffer.paste(&text)
+        {
+            self.emit_change(window, cx, false);
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.options.read_only || self.buffer.is_composing() {
             return;
@@ -220,34 +248,22 @@ impl TextInput {
         if primary && !mods.shift {
             match key {
                 "a" => {
-                    self.buffer.select_all();
-                    window.invalidate_character_coordinates();
-                    cx.notify();
+                    self.select_all_with_window(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "c" => {
-                    if let Some(selected) = self.buffer.copy_selection() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                    }
+                    self.copy_selection_to_clipboard(cx);
                     cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    if let Some(selected) = self.buffer.cut_selection() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                        self.emit_change(window, cx, false);
-                    }
+                    self.cut_selection_to_clipboard(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                        && self.buffer.paste(&text)
-                    {
-                        self.emit_change(window, cx, false);
-                    }
+                    self.paste_from_clipboard(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -456,7 +472,7 @@ impl Render for TextInput {
         let show_clear =
             self.options.clearable && !self.buffer.text().is_empty() && !self.options.read_only;
 
-        div()
+        let input = div()
             .flex()
             .items_center()
             .gap(ui_px(6.))
@@ -474,7 +490,49 @@ impl Render for TextInput {
             .track_focus(&self.focus_handle)
             .when(self.options.tab_stop, |el| el.tab_index(0))
             .cursor_text()
-            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_down(cx.listener(Self::on_key_down));
+        #[cfg(target_os = "macos")]
+        let input = input
+            .when(
+                !self.options.read_only
+                    && !self.buffer.is_composing()
+                    && !self.buffer.selection().is_empty(),
+                |el| {
+                    el.on_action(cx.listener(
+                        |input, _: &crate::platform::macos::Cut, window, cx| {
+                            input.cut_selection_to_clipboard(window, cx);
+                        },
+                    ))
+                },
+            )
+            .when(
+                !self.buffer.is_composing() && !self.buffer.selection().is_empty(),
+                |el| {
+                    el.on_action(
+                        cx.listener(|input, _: &crate::platform::macos::Copy, _, cx| {
+                            input.copy_selection_to_clipboard(cx);
+                        }),
+                    )
+                },
+            )
+            .when(
+                !self.options.read_only && !self.buffer.is_composing(),
+                |el| {
+                    el.on_action(cx.listener(
+                        |input, _: &crate::platform::macos::Paste, window, cx| {
+                            input.paste_from_clipboard(window, cx);
+                        },
+                    ))
+                },
+            )
+            .when(!self.buffer.is_composing(), |el| {
+                el.on_action(cx.listener(
+                    |input, _: &crate::platform::macos::SelectAll, window, cx| {
+                        input.select_all_with_window(window, cx);
+                    },
+                ))
+            });
+        input
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

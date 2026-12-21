@@ -15,6 +15,10 @@ name = "macos_text"
 harness = false
 
 [[test]]
+name = "macos_menus"
+harness = false
+
+[[test]]
 name = "windows_text"
 harness = false
 

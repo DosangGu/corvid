@@ -31,7 +31,7 @@ impl DesktopUpdate {
         }
     }
 
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         if !self.state.start_check() {
             return;
         }

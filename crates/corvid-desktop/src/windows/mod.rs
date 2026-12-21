@@ -184,6 +184,11 @@ impl DesktopWindows {
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Plugins icon: {error}");
             }
+            let closing = windows.clone();
+            window.on_window_should_close(cx, move |_, _| {
+                *closing.0.plugins_window.borrow_mut() = None;
+                true
+            });
             cx.new(|cx| crate::windows::plugins::PluginsView::new(windows, origin, window, cx))
         });
         let windows = self.clone();
@@ -260,6 +265,11 @@ impl DesktopWindows {
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Settings icon: {error}");
             }
+            let closing = windows.clone();
+            window.on_window_should_close(cx, move |_, _| {
+                *closing.0.settings_window.borrow_mut() = None;
+                true
+            });
             cx.new(|cx| {
                 crate::windows::settings::SettingsView::new(
                     page, windows, update, origin, window, cx,
@@ -306,6 +316,38 @@ impl DesktopWindows {
         let entity = cx.new(|_| crate::windows::update::DesktopUpdate::new(windows));
         *self.0.update.borrow_mut() = Some(entity.clone());
         entity
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn focus_or_open_settings(
+        &self,
+        default_page: crate::windows::settings::SettingsPage,
+        origin: Option<WorkspaceOrigin>,
+        cx: &mut App,
+    ) -> Result<()> {
+        if let Some(handle) = *self.0.settings_window.borrow()
+            && handle
+                .update(cx, |view, window, cx| {
+                    view.set_target(view.page, origin.clone(), cx);
+                    window.activate_window();
+                })
+                .is_ok()
+        {
+            return Ok(());
+        }
+        self.open_settings(default_page, origin, cx)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_for_updates(
+        &self,
+        origin: Option<WorkspaceOrigin>,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.open_settings(crate::windows::settings::SettingsPage::About, origin, cx)?;
+        let update = self.update_entity(cx);
+        update.update(cx, |view, cx| view.check_for_updates(cx));
+        Ok(())
     }
 
     pub(crate) fn set_theme(
@@ -566,6 +608,29 @@ impl DesktopWindows {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_workspace_origin(&self, cx: &App) -> Option<WorkspaceOrigin> {
+        let active_id = cx.active_window().map(|window| window.window_id());
+        if let Some(active_id) = active_id {
+            let entry = self
+                .0
+                .entries
+                .borrow()
+                .values()
+                .find(|entry| {
+                    entry.handle.window_id() == active_id && entry.view.upgrade().is_some()
+                })
+                .map(|entry| WorkspaceOrigin {
+                    view: entry.view.clone(),
+                    window: entry.handle,
+                });
+            if entry.is_some() {
+                return entry;
+            }
+        }
+        self.fallback_workspace_origin()
+    }
+
     pub(crate) fn fallback_workspace_origin(&self) -> Option<WorkspaceOrigin> {
         self.0
             .entries
@@ -626,16 +691,6 @@ impl DesktopWindows {
     fn quit_after_shutdown(&self, cx: &App) {
         self.0.ready_to_quit.set(true);
         cx.quit();
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn close_active(&self, cx: &mut App) {
-        if let Some(active) = cx.active_window() {
-            let windows = self.clone();
-            cx.defer(move |cx| {
-                let _ = active.update(cx, |_, window, cx| windows.close_window(window, cx));
-            });
-        }
     }
 
     pub fn close_window(&self, window: &mut Window, cx: &mut App) {

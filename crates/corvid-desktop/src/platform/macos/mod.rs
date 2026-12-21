@@ -1,12 +1,13 @@
 use std::ffi::c_void;
 
-use crate::windows::DesktopWindows;
-use gpui::{
-    App, Div, KeyBinding, Menu, MenuItem, MouseButton, SystemMenuType, actions, prelude::*,
-};
+use gpui::{Div, MouseButton, prelude::*};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-actions!(corvid_macos, [Quit, NewWindow, CloseWindow]);
+mod menu_spec;
+mod menus;
+
+pub use menu_spec::*;
+pub use menus::*;
 
 unsafe extern "C" {
     fn corvid_desktop_drag_window(view: *mut c_void);
@@ -26,35 +27,6 @@ pub(crate) fn window_drag_region(region: Div) -> Div {
             unsafe { corvid_desktop_drag_window(handle.ns_view.as_ptr()) };
         }
     })
-}
-
-pub fn menus(windows: &DesktopWindows, cx: &mut App) {
-    let manager = windows.clone();
-    cx.on_action(move |_: &Quit, cx| manager.quit(cx));
-    let manager = windows.clone();
-    cx.on_action(move |_: &CloseWindow, cx| manager.close_active(cx));
-    let manager = windows.clone();
-    cx.on_action(move |_: &NewWindow, cx| {
-        manager.new_window(cx, |error, _| {
-            eprintln!("Could not open Desktop window: {error:#}");
-        });
-    });
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-shift-n", NewWindow, None),
-    ]);
-    cx.set_menus(vec![
-        Menu::new("Corvid").items([
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Quit Corvid", Quit),
-        ]),
-        Menu::new("File").items([
-            MenuItem::action("New Window", NewWindow),
-            MenuItem::action("Close Window", CloseWindow),
-        ]),
-    ]);
 }
 
 /// # Safety
