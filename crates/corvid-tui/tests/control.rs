@@ -35,13 +35,10 @@ async fn relays_daemon_terminal_frames_without_an_outer_tty() {
     timeout(WAIT, async {
         let mut relay_cmd = command(&runtime);
         relay_cmd.arg("terminal-relay");
-        let (mut relay, mut writer, mut reader) = spawn_relay(
-            relay_cmd,
-            FrameRole::StructuredOnly,
-            FrameRole::TuiOutput,
-        )
-        .await
-        .unwrap();
+        let (mut relay, mut writer, mut reader) =
+            spawn_relay(relay_cmd, FrameRole::StructuredOnly, FrameRole::TuiOutput)
+                .await
+                .unwrap();
         let greeting = hello(
             "greeting".into(),
             None,
@@ -259,11 +256,7 @@ async fn relays_real_control_session_over_binary_stdio() {
     daemon_command
         .env("PATH", temporary.path())
         .env("CORVID_TEST_PROBE", &probe);
-    #[cfg(not(windows))]
     let _daemon = start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
-    #[cfg(windows)]
-    let mut daemon_child =
-        start_daemon(daemon_command, &runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
         let mut relay_cmd = command(&runtime);
@@ -296,11 +289,8 @@ async fn relays_real_control_session_over_binary_stdio() {
 
         let request = session.envelope(Some("host".into()), Body::GetHost(GetHost {}));
         writer.envelope(&request).await.unwrap();
-        #[cfg(not(windows))]
-        {
-            writer.shutdown().await.unwrap();
-            drop(writer);
-        }
+        writer.shutdown().await.unwrap();
+        drop(writer);
         let reply = reader.next_envelope().await.unwrap().unwrap();
         assert_eq!(reply.request_id.as_deref(), Some("host"));
         assert_eq!(
@@ -310,11 +300,8 @@ async fn relays_real_control_session_over_binary_stdio() {
                 server_epoch: session.server_epoch,
             }))
         );
-        #[cfg(not(windows))]
-        {
-            assert!(reader.next_envelope().await.unwrap().is_none());
-            assert!(relay.status().await.unwrap().success());
-        }
+        assert!(reader.next_envelope().await.unwrap().is_none());
+        assert!(relay.status().await.unwrap().success());
 
         #[cfg(not(windows))]
         let output = command(&runtime)
@@ -339,16 +326,6 @@ async fn relays_real_control_session_over_binary_stdio() {
             !probe.exists(),
             "capability discovery launched a provider executable"
         );
-
-        #[cfg(windows)]
-        {
-            // TODO: Support clean client-initiated EOF shutdown on Windows Named Pipe stdio relays without drain timeout
-            daemon_child.kill().unwrap();
-            daemon_child.status().await.unwrap();
-            drop(writer);
-            assert!(reader.next_envelope().await.unwrap().is_none());
-            assert!(relay.status().await.unwrap().success());
-        }
     })
     .await
     .unwrap();
@@ -358,10 +335,7 @@ async fn relays_real_control_session_over_binary_stdio() {
 async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
     let temporary = temp_fixture_dir().unwrap();
     let runtime = temporary.path().join("runtime");
-    #[cfg(not(windows))]
     let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
-    #[cfg(windows)]
-    let mut daemon_child = daemon(&runtime, &temporary.path().join("state")).await;
 
     timeout(WAIT, async {
         let mut relay_cmd = command(&runtime);
@@ -405,20 +379,52 @@ async fn relays_a_complete_watch_setup_and_heartbeat_over_stdio() {
         assert_eq!(pong.request_id, ping.request_id);
         assert!(pong.subscription_id.is_none());
 
-        #[cfg(not(windows))]
-        {
-            writer.shutdown().await.unwrap();
-            drop(writer);
-        }
-        #[cfg(windows)]
-        {
-            // TODO: Support clean client-initiated EOF shutdown on Windows Named Pipe stdio relays without drain timeout
-            daemon_child.kill().unwrap();
-            daemon_child.status().await.unwrap();
-            drop(writer);
-        }
+        writer.shutdown().await.unwrap();
+        drop(writer);
         assert!(reader.next_envelope().await.unwrap().is_none());
         assert!(relay.status().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn terminal_relay_exits_cleanly_on_client_eof() {
+    let temporary = temp_fixture_dir().unwrap();
+    let runtime = temporary.path().join("runtime");
+    let _daemon = daemon(&runtime, &temporary.path().join("state")).await;
+
+    timeout(WAIT, async {
+        let mut relay_cmd = command(&runtime);
+        relay_cmd.arg("terminal-relay");
+        let (mut relay, mut writer, mut reader) =
+            spawn_relay(relay_cmd, FrameRole::StructuredOnly, FrameRole::TuiOutput)
+                .await
+                .unwrap();
+        let greeting = hello("tui-eof".into(), None, vec!["attach.v1".into()]);
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().unwrap();
+        let session = check_hello_result(&greeting, &reply, PeerRole::Tui).unwrap();
+
+        let browse = session.envelope(
+            Some("browse".into()),
+            Body::BrowseDirectories(corvid_protocol::wire::BrowseDirectories {
+                path: temporary.path().to_string_lossy().into_owned(),
+                complete: false,
+                show_hidden: false,
+                validate_only: true,
+            }),
+        );
+        writer.envelope(&browse).await.unwrap();
+        let listing = reader.next_envelope().await.unwrap().unwrap();
+        assert!(matches!(listing.body, Some(Body::DirectoryListing(_))));
+        assert_eq!(listing.request_id, browse.request_id);
+
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        assert!(reader.next_envelope().await.unwrap().is_none());
+        assert!(relay.status().await.unwrap().success());
+        assert!(corvid_client::ping(&runtime).await.is_ok());
     })
     .await
     .unwrap();

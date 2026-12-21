@@ -16,6 +16,8 @@ const STRUCTURED: u8 = 1;
 #[cfg(feature = "compio")]
 const RENDER: u8 = 2;
 #[cfg(feature = "compio")]
+const END_OF_STREAM: u8 = 3;
+#[cfg(feature = "compio")]
 const RENDER_HEADER_LIMIT: usize = 16 * 1024;
 
 #[cfg(feature = "compio")]
@@ -45,6 +47,8 @@ impl FrameRole {
             RENDER if self != Self::TuiOutput => Err(FrameError::WrongRole),
             RENDER if length > RENDER_LIMIT => Err(FrameError::TooLarge),
             RENDER => Ok(()),
+            END_OF_STREAM if length != 1 => Err(FrameError::TooLarge),
+            END_OF_STREAM => Ok(()),
             _ => Err(FrameError::UnknownKind(kind)),
         }
     }
