@@ -25,22 +25,38 @@ fn program_status_prefers_a_blocked_child_and_restores_progress_after_reset() {
         terminal.process(bytes).unwrap();
     }
     let blocked = terminal.program_status().unwrap();
-    assert_eq!(blocked.label(), "App waiting for login");
+    assert_eq!(
+        blocked.phase(),
+        corvid_protocol::wire::ProgramPhase::Blocked
+    );
+    assert_eq!(
+        blocked.wait_kind(),
+        corvid_protocol::wire::ProgramWaitKind::Auth
+    );
     assert_eq!(blocked.message, "sign in");
     assert_eq!(blocked.app, "build");
     terminal
         .process(b"\x1b]9;4;1;80\x07\x1b]7501;state=clear:id=check\x07")
         .unwrap();
-    assert_eq!(terminal.program_status().unwrap().label(), "App idle");
+    assert_eq!(
+        terminal.program_status().unwrap().phase(),
+        corvid_protocol::wire::ProgramPhase::Idle
+    );
 
     terminal
         .process(b"\x1b]7501;state=working:id=test\x07\x1b]133;A\x07")
         .unwrap();
-    assert_eq!(terminal.program_status().unwrap().label(), "App idle");
+    assert_eq!(
+        terminal.program_status().unwrap().phase(),
+        corvid_protocol::wire::ProgramPhase::Idle
+    );
     terminal
         .process(b"\x1b]7501;state=done:id=test\x07\x1b]133;A\x07")
         .unwrap();
-    assert_eq!(terminal.program_status().unwrap().label(), "App finished");
+    assert_eq!(
+        terminal.program_status().unwrap().phase(),
+        corvid_protocol::wire::ProgramPhase::Done
+    );
     terminal.process(b"\x1bc\x1b]9;4;1;80\x07").unwrap();
     assert_eq!(terminal.program_status().unwrap().progress, Some(80));
 }
@@ -71,7 +87,10 @@ fn program_status_rejects_invalid_reports_and_replies_once_on_complete_queries()
     terminal.process(b"\x1b]7501;state=blocked\x1a").unwrap();
     let oversized = format!("\x1b]7501;state=blocked:msg={}\x07", "A".repeat(4096));
     terminal.process(oversized.as_bytes()).unwrap();
-    assert_eq!(terminal.program_status().unwrap().label(), "App finished");
+    assert_eq!(
+        terminal.program_status().unwrap().phase(),
+        corvid_protocol::wire::ProgramPhase::Done
+    );
 }
 
 #[test]

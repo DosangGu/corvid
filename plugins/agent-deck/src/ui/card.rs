@@ -299,7 +299,9 @@ impl Colors {
                 run.pending_requests, run.unverified_requests, run.unseen_attention
             )));
         if let Some(status) = &run.program_status {
-            view = view.child(self.muted(sanitize_display_text(&status.detail())));
+            view = view.child(self.muted(sanitize_display_text(
+                &corvid_agent_deck_ui::deck_core::status::program_status_detail(status),
+            )));
         }
         if let Some(age) = run.last_observed_unix_ms.and_then(observation_age) {
             view = view.child(self.muted(format!("Observed {age} ago")));

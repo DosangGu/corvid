@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use corvid_ai_agents::intelligence::AgentBadge;
-use corvid_protocol::wire::ProgramPhase;
+use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ProgramWaitKind};
 use uuid::Uuid;
 
 use crate::deck_core::model::{ConnectionState, DeckRun, DeckSlot, Display, Link, RunAvailability};
@@ -35,6 +35,44 @@ pub fn availability_label(availability: RunAvailability, cached: bool) -> Option
     }
 }
 
+pub fn program_status_label(status: &ProgramStatus) -> &'static str {
+    match (status.phase(), status.wait_kind()) {
+        (ProgramPhase::Idle, _) => "App idle",
+        (ProgramPhase::Working, _) => "App working",
+        (ProgramPhase::Blocked, ProgramWaitKind::Permission) => "App waiting for permission",
+        (ProgramPhase::Blocked, ProgramWaitKind::Question) => "App waiting for an answer",
+        (ProgramPhase::Blocked, ProgramWaitKind::Auth) => "App waiting for login",
+        (ProgramPhase::Blocked, _) => "App waiting",
+        (ProgramPhase::Done, _) => "App finished",
+        (ProgramPhase::Error, _) => "App error",
+        (ProgramPhase::Unspecified, _) => "App status",
+    }
+}
+
+pub fn program_status_summary(status: &ProgramStatus) -> String {
+    let mut text = program_status_label(status).to_owned();
+    if let Some(progress) = status.progress.filter(|progress| *progress <= 100) {
+        use std::fmt::Write as _;
+        let _ = write!(text, " {progress}%");
+    }
+    text
+}
+
+pub fn program_status_detail(status: &ProgramStatus) -> String {
+    let mut text = program_status_summary(status);
+    for part in [&status.title, &status.message] {
+        if !part.is_empty() {
+            text.push_str(" · ");
+            text.push_str(part);
+        }
+    }
+    if status.title.is_empty() && !status.app.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&status.app);
+    }
+    text
+}
+
 pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
     if let Some(label) = availability_label(run.availability, cached) {
         return (label, StatusColor::Muted);
@@ -48,7 +86,7 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
             .as_ref()
             .filter(|status| status.phase() == ProgramPhase::Blocked)
     {
-        return (status.label(), StatusColor::Attention);
+        return (program_status_label(status), StatusColor::Attention);
     }
     badge(run.last_badge)
 }
@@ -135,7 +173,6 @@ pub fn short_id(id: &str) -> String {
 mod tests {
     use super::*;
     use crate::deck_core::model::{DeckSlots, Snapshot};
-    use corvid_protocol::wire::{ProgramStatus, ProgramWaitKind};
 
     fn available(last_badge: AgentBadge) -> DeckRun {
         DeckRun {
