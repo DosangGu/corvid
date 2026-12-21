@@ -7,10 +7,8 @@ use crate::runtime::platform::{FrameReader, FrameWriter, ReadHalf, Stream, Write
 use crate::server::incoming::Incoming;
 use crate::sync::metadata::{MetadataView, Recovery, SaveState};
 use crate::sync::snapshot::{self, LiveWatch};
-use crate::workspaces::{ControllerCommand, Workspaces};
+use crate::workspaces::Workspaces;
 use anyhow::{Context, Result};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::snapshot::{SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
@@ -38,8 +36,6 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     REMOTE_SERVICE_BUS_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    ACK_CAPABILITY,
 ];
 
 #[derive(Clone, Copy)]
@@ -159,12 +155,6 @@ impl Control<'_> {
                     Err(_) => Body::Error(
                         ProtocolFault::new("InvalidMessage", "invalid pane_id").into_wire(),
                     ),
-                }
-            }
-            Ok(body @ Body::AcknowledgeAttention(_)) => {
-                match self.controller(&request, body).await {
-                    Ok(body) => body,
-                    Err(fault) => Body::Error(fault.into_wire()),
                 }
             }
             Ok(Body::WorkspaceReadFileRequest(req)) => {
@@ -297,22 +287,6 @@ impl Control<'_> {
         let reply = self.session.envelope(request_id, body);
         timeout(COMMAND_TIMEOUT, self.writer.envelope(&reply)).await??;
         Ok(())
-    }
-
-    async fn controller(&self, request: &Envelope, body: &Body) -> Result<Body, ProtocolFault> {
-        let command = ControllerCommand::parse(&self.session, body)?;
-        let controller = self
-            .session
-            .controller_id
-            .as_deref()
-            .expect("control handshake has controller");
-        let id = request
-            .request_id
-            .as_deref()
-            .expect("validated request has ID");
-        self.workspaces
-            .controller_command(controller, id, command)
-            .await
     }
 
     async fn watch(mut self, reader: FrameReader<ReadHalf>, mut live: LiveWatch) -> Result<()> {

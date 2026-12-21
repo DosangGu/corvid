@@ -13,12 +13,8 @@ pub enum PluginPermission {
     ReadTerminals,
     #[serde(rename = "read.user_vars")]
     ReadUserVars,
-    #[serde(rename = "read.attention")]
-    ReadAttention,
     #[serde(rename = "action.focus")]
     ActionFocus,
-    #[serde(rename = "action.ack_attention")]
-    ActionAckAttention,
     #[serde(rename = "action.launch_pane")]
     ActionLaunchPane,
     #[serde(rename = "action.restore_session")]
@@ -80,9 +76,7 @@ impl PluginPermission {
         Self::ReadHosts,
         Self::ReadTerminals,
         Self::ReadUserVars,
-        Self::ReadAttention,
         Self::ActionFocus,
-        Self::ActionAckAttention,
         Self::ActionLaunchPane,
         Self::ActionRestoreSession,
         Self::ReadWorkspaceFiles,
@@ -102,9 +96,7 @@ impl PluginPermission {
             Self::ReadHosts => "read.hosts",
             Self::ReadTerminals => "read.terminals",
             Self::ReadUserVars => "read.user_vars",
-            Self::ReadAttention => "read.attention",
             Self::ActionFocus => "action.focus",
-            Self::ActionAckAttention => "action.ack_attention",
             Self::ActionLaunchPane => "action.launch_pane",
             Self::ActionRestoreSession => "action.restore_session",
             Self::ReadWorkspaceFiles => "read.workspace_files",
@@ -125,9 +117,7 @@ impl PluginPermission {
             "read.hosts" => Some(Self::ReadHosts),
             "read.terminals" => Some(Self::ReadTerminals),
             "read.user_vars" => Some(Self::ReadUserVars),
-            "read.attention" => Some(Self::ReadAttention),
             "action.focus" => Some(Self::ActionFocus),
-            "action.ack_attention" => Some(Self::ActionAckAttention),
             "action.launch_pane" => Some(Self::ActionLaunchPane),
             "action.restore_session" => Some(Self::ActionRestoreSession),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
@@ -147,13 +137,12 @@ impl PluginPermission {
     /// Returns the target scope axis for this permission.
     pub const fn target_scope(self) -> PermissionTargetScope {
         match self {
-            Self::ReadHosts | Self::ReadTerminals | Self::ReadUserVars | Self::ReadAttention => {
+            Self::ReadHosts | Self::ReadTerminals | Self::ReadUserVars => {
                 PermissionTargetScope::HostSet
             }
-            Self::ActionFocus
-            | Self::ActionAckAttention
-            | Self::ActionLaunchPane
-            | Self::ActionRestoreSession => PermissionTargetScope::Daemon,
+            Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
+                PermissionTargetScope::Daemon
+            }
             Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit => PermissionTargetScope::Workspace,
             Self::StoragePrivate
             | Self::NetHttp
@@ -172,13 +161,11 @@ impl PluginPermission {
             Self::ReadHosts
             | Self::ReadTerminals
             | Self::ReadUserVars
-            | Self::ReadAttention
             | Self::ReadWorkspaceFiles
             | Self::ReadWorkspaceGit => CapabilityBoundary::ReadOnly,
-            Self::ActionFocus
-            | Self::ActionAckAttention
-            | Self::ActionLaunchPane
-            | Self::ActionRestoreSession => CapabilityBoundary::Mutating,
+            Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
+                CapabilityBoundary::Mutating
+            }
             Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
                 CapabilityBoundary::ExternalIo
             }

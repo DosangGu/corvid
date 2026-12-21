@@ -23,12 +23,12 @@
   "requires": [],
   "permissions": [
     "read.hosts",
-    "read.attention",
     "read.terminals",
     "read.user_vars",
     "storage.private",
     "service.provide",
     "action.launch_pane",
-    "ui.commands"
+    "ui.commands",
+    "ui.notifications"
   ]
 }

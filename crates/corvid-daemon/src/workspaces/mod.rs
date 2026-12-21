@@ -1,6 +1,5 @@
 mod actor;
 mod close;
-mod controllers;
 pub(crate) mod directories;
 mod focus;
 pub(crate) mod io;
@@ -22,7 +21,8 @@ use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
     ClientKeymap, ClientList, ClientState, PaneWriterView, TabMoved, TerminalExitStatus,
-    TerminalState, TuiInputMode, Viewport as WireViewport,
+    TerminalNotificationAction, TerminalNotificationObservation, TerminalState, TuiInputMode,
+    Viewport as WireViewport,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -30,7 +30,6 @@ use uuid::Uuid;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::ProbeBudget;
-use crate::programs::attention::TerminalAttentionTracker;
 use crate::programs::resume::ProgramResumeTracker;
 use crate::sync::metadata::MetadataUpdates;
 use crate::sync::projection;
@@ -43,8 +42,6 @@ use crate::terminal::{
 use actor::RegistryActor;
 pub(crate) use actor::WeakRegistry;
 pub(crate) use close::Closed;
-pub(crate) use controllers::ControllerCommand;
-use controllers::Controllers;
 pub(crate) use focus::FocusRecovery;
 use leases::{Claim, Slot, SlotReservation};
 pub(crate) use resolver::Destination;
@@ -152,16 +149,23 @@ pub(crate) struct Workspaces {
     snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
 }
 
+#[derive(Default)]
+pub(crate) struct TerminalObservation {
+    pub(crate) program_status_observed_unix_ms: Option<u64>,
+    pub(crate) last_input_unix_ms: Option<u64>,
+    pub(crate) last_notification: Option<TerminalNotificationObservation>,
+    pub(crate) next_notification_seq: u64,
+}
+
 pub(crate) struct Registry {
-    pub(crate) attention: TerminalAttentionTracker,
     metadata: MetadataUpdates,
     publication: Publication,
     titles: Arc<HashMap<Uuid, String>>,
     terminals: HashMap<Uuid, Location>,
+    terminal_observations: HashMap<Uuid, TerminalObservation>,
     terminal_hosts: HashMap<Uuid, (Option<String>, bool)>,
     terminal_exits: HashMap<Uuid, TerminalExitStatus>,
     clients: HashMap<Uuid, Client>,
-    controllers: Controllers,
     generation: u64,
     pane_claims: HashMap<Uuid, Claim>,
     pending_exit_closes: HashMap<Uuid, (Uuid, Location)>,
@@ -283,15 +287,14 @@ impl Workspaces {
         ));
         Self {
             registry: RegistryActor::start(Registry {
-                attention: TerminalAttentionTracker::default(),
                 metadata: metadata.clone(),
                 publication,
                 titles: Arc::default(),
                 terminals: HashMap::new(),
+                terminal_observations: HashMap::new(),
                 terminal_hosts: HashMap::new(),
                 terminal_exits: HashMap::new(),
                 clients: HashMap::new(),
-                controllers: Controllers::default(),
                 generation: 0,
                 pane_claims: HashMap::new(),
                 pending_exit_closes: HashMap::new(),
@@ -785,7 +788,6 @@ impl Workspaces {
                     .expect("validated terminal slot")
                     .workspace = destination;
                 registry.terminals.insert(terminal, location);
-                registry.attention.relocate_terminal(terminal, location);
                 let terminal_proj = registry
                     .terminal_projection_for(terminal)
                     .into_iter()
@@ -1410,7 +1412,7 @@ impl Registry {
         self.commit(projections, Some(layout));
     }
 
-    fn commit(&mut self, mut projections: Vec<Projection>, layout: Option<Arc<Layout>>) {
+    fn commit(&mut self, projections: Vec<Projection>, layout: Option<Arc<Layout>>) {
         let layout_changed = layout.is_some();
         if let Some(layout) = layout {
             self.metadata.update(layout);
@@ -1418,28 +1420,18 @@ impl Registry {
         if layout_changed {
             self.metadata.publish_display(&self.titles);
         }
-        let dirty = self.attention.take_dirty_terminals();
-        let attention_changed = !dirty.is_empty();
-        for tid in dirty {
-            let already_projected = projections
-                .iter()
-                .any(|(group, _)| *group == Group::Terminal(tid));
-            if !already_projected
-                && self.terminals.contains_key(&tid)
-                && let Some(projection) = self.terminal_projection_for(tid)
-            {
-                projections.push(projection);
-            }
-        }
-        if attention_changed
-            || projections
-                .iter()
-                .any(|(group, _)| matches!(group, Group::Terminal(_)))
-        {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
         self.publication.commit(projections);
+    }
+
+    pub(super) fn require_publication(&self) -> Reply<()> {
+        if self.publication.sequence()? == u64::MAX {
+            Err(ProtocolFault::new(
+                "LimitExceeded",
+                "publication sequence exhausted",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn register_program_resume_terminal(&mut self, id: Uuid, pty_root_pid: Option<u32>) {
@@ -1496,11 +1488,9 @@ impl Registry {
         }
 
         if !obs.program_status_transitions.is_empty() {
-            for item in &obs.program_status_transitions {
-                self.attention
-                    .record_program_status(id, location, item.as_ref());
-            }
             let status = obs.program_status_transitions.into_iter().last().flatten();
+            let entry = self.terminal_observations.entry(id).or_default();
+            entry.program_status_observed_unix_ms = status.as_ref().map(|_| unix_ms());
             self.metadata.publish_program_status(location.pane, status);
             emit_terminal = true;
         }
@@ -1576,26 +1566,30 @@ impl Registry {
             }
         }
 
-        let notif_changed = !obs.notifications.is_empty()
-            && self
-                .attention
-                .record_terminal_notifications(id, location, &obs.notifications);
+        if let Some(last) = obs.notifications.into_iter().last() {
+            let entry = self.terminal_observations.entry(id).or_default();
+            entry.next_notification_seq = entry.next_notification_seq.saturating_add(1);
+            entry.last_notification = Some(TerminalNotificationObservation {
+                sequence: entry.next_notification_seq,
+                observed_unix_ms: unix_ms(),
+                id: last.id,
+                title: last.title,
+                body: last.body,
+                action: last.action,
+            });
+            emit_terminal = true;
+        }
 
-        let mut retired_attention = false;
         if let Some(exit_status) = obs.exit_status {
-            retired_attention = self.attention.retire_terminal(id);
+            self.terminal_observations.remove(&id);
             self.metadata.publish_program_status(location.pane, None);
             self.terminal_exits.insert(id, exit_status.clone());
             self.metadata
                 .publish_exit_status(location.pane, Some(exit_status));
             emit_terminal = true;
         }
-        if retired_attention {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
 
-        if emit_layout || emit_terminal || notif_changed || retired_attention {
+        if emit_layout || emit_terminal {
             let mut projections = Vec::new();
             if emit_layout {
                 projections.push(self.layout_projection());
@@ -1628,11 +1622,9 @@ impl Registry {
         let Some(&location) = self.terminals.get(&id) else {
             return;
         };
-        for status in &transitions {
-            self.attention
-                .record_program_status(id, location, status.as_ref());
-        }
         let final_status = transitions.into_iter().last().flatten();
+        let entry = self.terminal_observations.entry(id).or_default();
+        entry.program_status_observed_unix_ms = final_status.as_ref().map(|_| unix_ms());
         self.metadata
             .publish_program_status(location.pane, final_status);
         if let Some(projection) = self.terminal_projection_for(id) {
@@ -1641,8 +1633,31 @@ impl Registry {
     }
 
     pub(crate) fn record_terminal_input(&mut self, id: Uuid) {
-        if self.terminals.contains_key(&id) && self.attention.record_terminal_input(id) {
-            self.publish(Vec::new());
+        if !self.terminals.contains_key(&id) {
+            return;
+        }
+        let should_publish = self
+            .terminal_observations
+            .get_mut(&id)
+            .is_some_and(|entry| {
+                let Some(notif) = entry.last_notification.as_ref() else {
+                    return false;
+                };
+                let is_show = notif.action == TerminalNotificationAction::Show as i32;
+                if !is_show {
+                    return false;
+                }
+                let already_recorded = entry
+                    .last_input_unix_ms
+                    .is_some_and(|ts| ts >= notif.observed_unix_ms);
+                if already_recorded {
+                    return false;
+                }
+                entry.last_input_unix_ms = Some(unix_ms().max(notif.observed_unix_ms));
+                true
+            });
+        if should_publish && let Some(projection) = self.terminal_projection_for(id) {
+            self.publish(vec![projection]);
         }
     }
 
@@ -1704,7 +1719,7 @@ impl Registry {
         clean_exit: bool,
         notified_client: Option<Uuid>,
     ) {
-        let any_retired = self.attention.retire_terminal(id);
+        self.terminal_observations.remove(&id);
         let clear_resume = self.program_resumes.terminal_closed(id, clean_exit);
         self.terminal_hosts.remove(&id);
         self.terminal_exits.remove(&id);
@@ -1775,10 +1790,6 @@ impl Registry {
             }
         }
 
-        if any_retired {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
         if let Some(layout) = closed_layout {
             projections.retain(|(group, _)| !matches!(group, Group::Layout));
             self.publish_layout(layout, projections);
@@ -1933,8 +1944,7 @@ impl Registry {
         let display = self.metadata.display();
         let (host_version, host_outdated) =
             self.terminal_hosts.get(&id).cloned().unwrap_or_default();
-        let (program_observed_unix_ms, response_observed_unix_ms, response_pending) =
-            self.attention.observation(id);
+        let obs = self.terminal_observations.get(&id);
         let state = TerminalState {
             terminal_id: id.to_string(),
             location: Some(projection::selection(location)),
@@ -1949,21 +1959,31 @@ impl Registry {
                 .unwrap_or_default(),
             host_version,
             host_outdated,
-            program_observed_unix_ms,
-            response_observed_unix_ms,
-            response_pending,
             exit_status: self.terminal_exits.get(&id).cloned(),
+            program_status_observed_unix_ms: obs.and_then(|o| o.program_status_observed_unix_ms),
+            last_input_unix_ms: obs.and_then(|o| o.last_input_unix_ms),
+            last_notification: obs.and_then(|o| o.last_notification.clone()),
         };
-        let attention_records = self.attention.attention_records(id);
-        let mut entities = Vec::with_capacity(1 + attention_records.len());
-        entities.push(projection::entry(EntityBody::Terminal(state)));
-        for record in &attention_records {
-            entities.push(projection::entry(EntityBody::Attention(
-                projection::attention(record, id),
-            )));
-        }
-        Some((Group::Terminal(id), entities))
+        Some((
+            Group::Terminal(id),
+            vec![projection::entry(EntityBody::Terminal(state))],
+        ))
     }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+pub(super) fn no_client() -> ProtocolFault {
+    ProtocolFault::new(
+        "NoAttachedClient",
+        "requested terminal client is unavailable",
+    )
 }
 
 async fn open_pane(
@@ -2075,8 +2095,8 @@ mod observation_tests {
     use uuid::Uuid;
 
     use super::{
-        Controllers, MetadataUpdates, ProgramResumeTracker, Publication, Registry,
-        RegistryObservation, TerminalAttentionTracker, projection,
+        MetadataUpdates, ProgramResumeTracker, Publication, Registry, RegistryObservation,
+        projection,
     };
 
     #[test]
@@ -2085,15 +2105,14 @@ mod observation_tests {
         let location = layout.primary().expect("primary");
         let metadata = MetadataUpdates::in_memory(layout.clone());
         let mut registry = Registry {
-            attention: TerminalAttentionTracker::default(),
             metadata: metadata.clone(),
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_observations: HashMap::new(),
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
-            controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),
@@ -2181,10 +2200,7 @@ mod restart_tests {
     use corvid_core::layout::Layout;
     use uuid::Uuid;
 
-    use super::{
-        Controllers, MetadataUpdates, ProgramResumeTracker, Publication, Registry,
-        TerminalAttentionTracker, projection,
-    };
+    use super::{MetadataUpdates, ProgramResumeTracker, Publication, Registry, projection};
 
     #[test]
     fn registry_terminal_started_projects_host_version_and_outdated_flag() {
@@ -2192,15 +2208,14 @@ mod restart_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory(layout.clone());
         let mut registry = Registry {
-            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_observations: HashMap::new(),
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
-            controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),

@@ -160,18 +160,9 @@ pub(crate) enum WatchCommand {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct AttentionObservation {
-    pub(crate) host_id: Uuid,
-    pub(crate) epoch: Uuid,
-    pub(crate) label: String,
-    pub(crate) inventory: Arc<Inventory>,
-}
-
 #[derive(Default)]
 pub(crate) struct RegistryEffects {
     pub(crate) watch_commands: Vec<WatchCommand>,
-    pub(crate) attention: Option<AttentionObservation>,
     pub(crate) ui_changed: bool,
 }
 
@@ -298,12 +289,6 @@ impl<W: Copy + Eq + Hash> HostRegistryCore<W> {
                 hub.upsert_host_snapshot(host_id, record.label.clone(), snapshot);
             }
             if inventory_changed || prev_epoch != Some(epoch) {
-                effects.attention = Some(AttentionObservation {
-                    host_id,
-                    epoch,
-                    label: record.label.clone(),
-                    inventory,
-                });
                 effects.ui_changed = true;
             }
         }
@@ -367,14 +352,6 @@ impl<W: Copy + Eq + Hash> HostRegistryCore<W> {
                 if let (Some(hub), Some(snapshot)) = (hub, inventory.hub_snapshot.clone()) {
                     hub.upsert_host_snapshot(host_id, record.label.clone(), snapshot);
                 }
-                if let Some(epoch) = record.epoch {
-                    effects.attention = Some(AttentionObservation {
-                        host_id,
-                        epoch,
-                        label: record.label.clone(),
-                        inventory,
-                    });
-                }
                 effects.ui_changed = true;
             }
         } else if record.inventory.is_none() {
@@ -435,14 +412,6 @@ impl<W: Copy + Eq + Hash> HostRegistryCore<W> {
                     );
                     if let (Some(hub), Some(snapshot)) = (hub, inventory.hub_snapshot.clone()) {
                         hub.upsert_host_snapshot(host_id, record.label.clone(), snapshot);
-                    }
-                    if inventory_changed || epoch_changed {
-                        effects.attention = Some(AttentionObservation {
-                            host_id,
-                            epoch,
-                            label: record.label.clone(),
-                            inventory,
-                        });
                     }
                     effects.ui_changed = true;
                 }
@@ -652,7 +621,7 @@ impl WatcherHandle {
 }
 
 /// App-level coordinator managing shared `snapshot_hub` subscriptions on background threads
-/// and routing updates into `HostRegistryCore`, `HubHandle`, `NotificationService`, and UI views.
+/// and routing updates into `HostRegistryCore`, `HubHandle`, and UI views.
 pub(crate) struct DesktopHostRegistry {
     core: HostRegistryCore<WindowId>,
     watchers: HashMap<(Destination, Uuid), WatcherHandle>,
@@ -864,20 +833,18 @@ mod tests {
     use corvid_client::SshAlias;
     use corvid_hub::{HostSnapshot, HubTerminalKey, HubTerminalRecord};
     use corvid_protocol::wire::{
-        AttentionReason, AttentionState, LayoutNodeState, ProgramPhase, ProgramStatus,
-        ProgramWaitKind, TabState, TerminalState,
+        LayoutNodeState, ProgramPhase, ProgramStatus, ProgramWaitKind, TabState, TerminalState,
     };
 
     use super::*;
 
-    fn make_inventory_with_attention(
+    fn make_inventory(
         host_id: Uuid,
         epoch: Uuid,
         ws_id: Uuid,
         tab_id: Uuid,
         pane_id: Uuid,
         terminal_id: Uuid,
-        attention: Vec<AttentionState>,
     ) -> Arc<Inventory> {
         let mut terminals = BTreeMap::new();
         terminals.insert(
@@ -909,9 +876,9 @@ mod tests {
                 reported_directory: None,
                 execution_context: None,
                 user_vars: Vec::new(),
-                program_observed_unix_ms: Some(1_000),
-                response_observed_unix_ms: None,
-                response_pending: false,
+                program_status_observed_unix_ms: Some(1_000),
+                last_input_unix_ms: None,
+                last_notification: None,
             },
         );
         Arc::new(Inventory {
@@ -948,11 +915,9 @@ mod tests {
                 ..Default::default()
             }],
             clients: Vec::new(),
-            attention,
             hub_snapshot: Some(HostSnapshot {
                 epoch,
                 sequence: 1,
-                attention: BTreeMap::new(),
                 terminals,
             }),
         })
@@ -963,15 +928,7 @@ mod tests {
         let tab_id = Uuid::new_v4();
         let pane_id = Uuid::new_v4();
         let terminal_id = Uuid::new_v4();
-        let inv = make_inventory_with_attention(
-            host_id,
-            epoch,
-            ws_id,
-            tab_id,
-            pane_id,
-            terminal_id,
-            Vec::new(),
-        );
+        let inv = make_inventory(host_id, epoch, ws_id, tab_id, pane_id, terminal_id);
         (ws_id, tab_id, pane_id, terminal_id, inv)
     }
 
@@ -1110,7 +1067,7 @@ mod tests {
             },
             Some(&hub),
         );
-        assert!(effects.attention.is_some());
+        assert!(effects.ui_changed);
         let ready_host = hub
             .hosts()
             .into_iter()
@@ -1329,150 +1286,6 @@ mod tests {
         assert!(router.contains_host(new_id));
         assert_eq!(hub.hosts().len(), 1);
         assert_eq!(hub.hosts()[0].host_id, new_id);
-    }
-
-    #[test]
-    fn emits_attention_for_background_hosts_and_suppresses_only_active_terminal() {
-        let (mut service, sent) = crate::platform::notifications::test_service();
-        let router = HostRouter::default();
-        let mut core = HostRegistryCore::<u64>::new(router);
-        let hub = HubHandle::new();
-
-        let host_a = Uuid::new_v4();
-        let epoch_a = Uuid::new_v4();
-        let (ws_a, tab_a, pane_a, term_a, inv_a0) = simple_inventory(host_a, epoch_a);
-
-        let host_b = Uuid::new_v4();
-        let epoch_b = Uuid::new_v4();
-        let (ws_b, tab_b, pane_b, term_b, inv_b0) = simple_inventory(host_b, epoch_b);
-        let alias_b = SshAlias::new("remote-a".into()).unwrap();
-
-        let active_terminal = Some((host_a, epoch_a, term_a));
-        let now_ms = 1_700_000_000_000_u64;
-        let now_inst = Instant::now();
-
-        let eff_a0 = core.record_active_host(
-            1,
-            Destination::Local,
-            host_a,
-            epoch_a,
-            ControlEndpoint::Local(PathBuf::from("/tmp/local")),
-            inv_a0,
-            now_inst,
-            Some(&hub),
-        );
-        if let Some(obs) = eff_a0.attention {
-            service.observe_inventory(
-                obs.host_id,
-                obs.epoch,
-                &obs.label,
-                &obs.inventory,
-                active_terminal,
-                now_ms,
-                now_inst,
-            );
-        }
-
-        let eff_b0 = core.register_discovered_host(
-            Destination::Ssh(alias_b.clone()),
-            host_b,
-            Some(epoch_b),
-            ControlEndpoint::Ssh(alias_b.clone()),
-            Some(inv_b0),
-            now_inst,
-            Some(&hub),
-        );
-        if let Some(obs) = eff_b0.attention {
-            service.observe_inventory(
-                obs.host_id,
-                obs.epoch,
-                &obs.label,
-                &obs.inventory,
-                active_terminal,
-                now_ms,
-                now_inst,
-            );
-        }
-        assert!(sent.lock().unwrap().is_empty());
-
-        // Background host gets a new attention item while Window 1 stays on host_a/term_a.
-        let inv_b1 = make_inventory_with_attention(
-            host_b,
-            epoch_b,
-            ws_b,
-            tab_b,
-            pane_b,
-            term_b,
-            vec![AttentionState {
-                terminal_id: term_b.to_string(),
-                attention_id: Uuid::new_v4().to_string(),
-                reason: AttentionReason::Input as i32,
-                created_unix_ms: now_ms,
-                acknowledged_unix_ms: None,
-            }],
-        );
-        let eff_b1 = core.apply_watch_update(
-            &Destination::Ssh(alias_b),
-            host_b,
-            SnapshotUpdate {
-                epoch: Some(epoch_b.to_string()),
-                inventory: Some(inv_b1),
-                status: WatchStatus::Ready,
-                manual_reconnect_required: false,
-            },
-            Some(&hub),
-        );
-        let obs_b1 = eff_b1
-            .attention
-            .expect("background update must emit attention");
-        service.observe_inventory(
-            obs_b1.host_id,
-            obs_b1.epoch,
-            &obs_b1.label,
-            &obs_b1.inventory,
-            active_terminal,
-            now_ms,
-            now_inst,
-        );
-        assert_eq!(sent.lock().unwrap().len(), 1);
-
-        // Active focused terminal on host_a is still suppressed.
-        let inv_a1 = make_inventory_with_attention(
-            host_a,
-            epoch_a,
-            ws_a,
-            tab_a,
-            pane_a,
-            term_a,
-            vec![AttentionState {
-                terminal_id: term_a.to_string(),
-                attention_id: Uuid::new_v4().to_string(),
-                reason: AttentionReason::Input as i32,
-                created_unix_ms: now_ms,
-                acknowledged_unix_ms: None,
-            }],
-        );
-        let eff_a1 = core.record_active_host(
-            1,
-            Destination::Local,
-            host_a,
-            epoch_a,
-            ControlEndpoint::Local(PathBuf::from("/tmp/local")),
-            inv_a1,
-            now_inst,
-            Some(&hub),
-        );
-        let obs_a1 = eff_a1.attention.expect("active update must emit attention");
-        service.observe_inventory(
-            obs_a1.host_id,
-            obs_a1.epoch,
-            &obs_a1.label,
-            &obs_a1.inventory,
-            active_terminal,
-            now_ms,
-            now_inst,
-        );
-        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 
     #[test]

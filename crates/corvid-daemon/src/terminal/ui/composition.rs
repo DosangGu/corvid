@@ -504,31 +504,21 @@ fn top_row(
                         .filter(|location| location.tab == tab.id)
                 };
                 let focused = active || Some(tab.id) == selected_tab;
-                let pending =
-                    panes().find(|location| display.pending_input_panes.contains(&location.pane));
-                let status = if let Some(pending) = pending {
-                    if focused {
-                        pane_status(display, pending.pane)
-                    } else {
-                        Some("Needs input".to_owned())
-                    }
-                } else {
-                    panes()
-                        .filter_map(|location| display.program_statuses.get(&location.pane))
-                        .max_by_key(|status| status.summary_priority())
-                        .map(|status| {
-                            if focused {
-                                status.detail()
-                            } else {
-                                status.summary()
-                            }
-                        })
-                        .or_else(|| {
-                            panes()
-                                .find_map(|location| display.exit_statuses.get(&location.pane))
-                                .map(corvid_protocol::format_exit_badge)
-                        })
-                };
+                let status = panes()
+                    .filter_map(|location| display.program_statuses.get(&location.pane))
+                    .max_by_key(|status| status.summary_priority())
+                    .map(|status| {
+                        if focused {
+                            status.detail()
+                        } else {
+                            status.summary()
+                        }
+                    })
+                    .or_else(|| {
+                        panes()
+                            .find_map(|location| display.exit_statuses.get(&location.pane))
+                            .map(corvid_protocol::format_exit_badge)
+                    });
                 if let Some(status) = status {
                     title = format!("{status} · {title}");
                 }
@@ -584,14 +574,10 @@ pub(in crate::terminal) fn pane_status(display: &DisplayLayout, pane: Uuid) -> O
     if let Some(exit) = display.exit_statuses.get(&pane) {
         return Some(corvid_protocol::format_exit_badge(exit));
     }
-    let status = display.program_statuses.get(&pane);
-    if display.pending_input_panes.contains(&pane) {
-        return Some(status.map_or_else(
-            || "Needs input".to_owned(),
-            |status| format!("Needs input · {}", status.detail()),
-        ));
-    }
-    status.map(|status| status.detail())
+    display
+        .program_statuses
+        .get(&pane)
+        .map(|status| status.detail())
 }
 
 fn right_header_hint(
@@ -888,7 +874,6 @@ impl super::super::lease::Lease {
             !Arc::ptr_eq(&old.layout, &display.layout)
                 || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
                 || !Arc::ptr_eq(&old.exit_statuses, &display.exit_statuses)
-                || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
                 || (matches!(self.overlay, Some(super::navigation::Overlay::Panes(_)))
                     && !Arc::ptr_eq(&old.titles, &display.titles))
         });
@@ -1141,7 +1126,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
@@ -1177,7 +1161,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let view = Composition::new(outer, &layout, second, None, Some(&display));
@@ -1352,7 +1335,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let view = Composition::new(outer, &layout, top_right, None, Some(&display));
         let ansi = view.paint(
@@ -1399,7 +1381,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
 

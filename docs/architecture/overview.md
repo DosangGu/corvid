@@ -13,7 +13,7 @@
 - [Terminal Runtime](terminal-runtime.md) — PTY/screen pipeline, rendering, writer ownership, input protocols, overload bounds
 - [Native OSC Policy & OSC 7577](osc-policy.md) — Four-tier OSC trust model, native-vs-plugin consumption boundary, and token-authenticated program resume (`OSC 7577`)
 - [Plugin Access & Multi-Host Routing](plugins.md) — Two-axis plugin access model, security boundaries, and Desktop multi-host routing
-- [Providers & Focus](providers-and-focus.md) — Terminal OSC observation (`TerminalAttentionTracker`), exact terminal focus & WezTerm registration
+- [Providers & Focus](providers-and-focus.md) — Passive terminal OSC observation, `corvid.ai-agents` attention synthesis, exact terminal focus & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
 - [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract
 
@@ -84,7 +84,7 @@ disproves it. It does not mean a feature is built or compatibility is establishe
 | PTY size | One canonical size per PTY, derived from its workspace writer | Client viewport is separate; last size survives writer departure |
 | Input path | Modal controls plus byte-preserving passthrough first | Legacy bytes do not always identify unambiguous keys |
 | Rendering | Server composition and per-client frame state | Ratatui is a composition/diff tool, not a VT engine or recovery protocol |
-| Program / terminal observation | Terminal OSC signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`) | Unified per-PTY observation in `TerminalAttentionTracker` without provider hooks |
+| Program / terminal observation | Terminal OSC signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`) | Passive per-PTY observation on `TerminalState`; attention synthesis and OS notifications live in `corvid.ai-agents` |
 | Public control format | Protobuf with explicit application versions and capabilities | Shared schema and generated types across daemon, TUI, and companion; independent of Rust domain enums |
 | Internal structured messages | The same Protobuf schema family in bounded length-prefixed frames | One structured wire format; Rust evaluation baseline is `prost` / `prost-build` 0.14.4 |
 | Render payload | Small Protobuf header plus raw ANSI bytes in a separate frame kind | Custom encoding is limited to framing; no bulk terminal data over the control subscription |
@@ -260,11 +260,11 @@ ambiguous; do not guess from arrival time or route it to the newest run.
 The daemon is authoritative about **what Corvid has observed**. That does not guarantee
 that the provider exposed every event or that a monitoring channel never lost one.
 
-The daemon projects live `TerminalState` and `AttentionState` via
-`GetControlSnapshot` and `WatchControlEvents` (while AI-provider resolution and
-historical agent sessions live in `corvid.ai-agents`). The control snapshot and its change feed
-project requests and attention as separate entries. The outline below describes
-the domain fields.
+The daemon projects live `TerminalState` (including passive `program_status`,
+`program_status_observed_unix_ms`, `last_notification`, and `last_input_unix_ms`) via
+`GetControlSnapshot` and `WatchControlEvents`, while attention synthesis, OS
+notification dispatch, AI-provider resolution, and historical agent sessions live in
+`corvid.ai-agents`. The outline below describes the conceptual domain fields.
 
 ```rust
 struct AgentObservationState {

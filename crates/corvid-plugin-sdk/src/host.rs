@@ -7,13 +7,12 @@ use compio::time::timeout;
 use corvid_extension_host::{ENV_PLUGIN_AUTH_TOKEN, PluginPermission};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    CallService, DismissPluginNotification, FocusDesktopTarget, HubAcknowledgeAttention,
-    LaunchPluginPane, ListHubAttention, ListHubHosts, ListHubTerminals, PluginCommandContribution,
-    PluginHttpHeader, PluginHttpRequest, PluginLaunchTarget as WireLaunchTarget, PluginRetired,
-    PluginStorageDelete, PluginStorageGet, PluginStorageSet, PublishServiceEvent, RegisterPlugin,
-    RegisterPluginCommands, RegisterService, RequestSessionRestore, SendPluginNotification,
-    ServiceResponse, SessionRestoreMode, SubscribeHubEvents, SubscribeService,
-    WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    CallService, DismissPluginNotification, FocusDesktopTarget, LaunchPluginPane, ListHubHosts,
+    ListHubTerminals, PluginCommandContribution, PluginHttpHeader, PluginHttpRequest,
+    PluginLaunchTarget as WireLaunchTarget, PluginRetired, PluginStorageDelete, PluginStorageGet,
+    PluginStorageSet, PublishServiceEvent, RegisterPlugin, RegisterPluginCommands, RegisterService,
+    RequestSessionRestore, SendPluginNotification, ServiceResponse, SessionRestoreMode,
+    SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
 };
@@ -27,12 +26,11 @@ use uuid::Uuid;
 use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
-    AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
-    HttpResponse, HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget, PluginCommand,
-    PluginNotification, PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest,
-    ServiceCall, ServiceEvent, TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest,
-    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
+    PaneLaunchRequest, PaneLaunchTarget, PluginCommand, PluginNotification,
+    PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
+    TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -910,28 +908,6 @@ impl HostClient {
             .await
     }
 
-    pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_rpc_sync(
-            Body::ListHubAttention(ListHubAttention {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_attention,
-        )
-    }
-
-    pub async fn list_attention_async(
-        &self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_rpc_async(
-            Body::ListHubAttention(ListHubAttention {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_attention,
-        )
-        .await
-    }
-
     pub fn list_terminals(&self, host_id: Option<Uuid>) -> Result<Vec<TerminalInfo>, SdkError> {
         self.call_rpc_sync(
             Body::ListHubTerminals(ListHubTerminals {
@@ -984,25 +960,6 @@ impl HostClient {
         self.call_rpc_async(
             Self::subscribe_hub_events_body(topics, replay_initial),
             decode_hub_events,
-        )
-        .await
-    }
-
-    pub fn hub_acknowledge_attention(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_rpc_sync(
-            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
-            }),
-            decode_unit,
-        )
-    }
-
-    pub async fn hub_acknowledge_attention_async(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_rpc_async(
-            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
-            }),
-            decode_unit,
         )
         .await
     }
@@ -1139,19 +1096,6 @@ pub(crate) fn decode_hub_hosts(body: Body) -> Result<Vec<HostInfo>, SdkError> {
             .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(SdkError::from_anyhow),
         other => Err(unexpected_reply("HubHostList", other)),
-    }
-}
-
-pub(crate) fn decode_hub_attention(body: Body) -> Result<Vec<AttentionInfo>, SdkError> {
-    match body {
-        Body::HubAttentionList(list) => list
-            .attention
-            .iter()
-            .map(corvid_hub::wire::attention_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubAttentionList", other)),
     }
 }
 

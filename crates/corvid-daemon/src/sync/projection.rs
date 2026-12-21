@@ -1,10 +1,8 @@
-use corvid_core::attention::{Attention, AttentionCause};
 use corvid_core::layout::{Axis, Layout, Location, Node};
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body;
 use corvid_protocol::wire::{
-    AttentionReason, AttentionState, LayoutNodeState, SnapshotEntity, SplitAxis, SplitState,
-    TabState, ViewSelection, WorkspaceState,
+    LayoutNodeState, SnapshotEntity, SplitAxis, SplitState, TabState, ViewSelection, WorkspaceState,
 };
 use uuid::Uuid;
 
@@ -120,20 +118,5 @@ pub(crate) fn selection(location: Location) -> ViewSelection {
         workspace_id: location.workspace.to_string(),
         tab_id: location.tab.to_string(),
         pane_id: location.pane.to_string(),
-    }
-}
-
-pub(crate) fn attention(record: &Attention, terminal_id: Uuid) -> AttentionState {
-    let reason = match record.cause {
-        AttentionCause::Input => AttentionReason::Input,
-        AttentionCause::Response => AttentionReason::Response,
-        AttentionCause::Failure => AttentionReason::Failure,
-    };
-    AttentionState {
-        terminal_id: terminal_id.to_string(),
-        attention_id: record.id.to_string(),
-        reason: reason as i32,
-        created_unix_ms: record.created_unix_ms,
-        acknowledged_unix_ms: record.acknowledged_unix_ms,
     }
 }

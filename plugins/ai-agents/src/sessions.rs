@@ -508,9 +508,9 @@ mod tests {
                 arg_count: 3,
                 osc_7577: true,
             }),
-            program_observed_unix_ms: None,
-            response_observed_unix_ms: None,
-            response_pending: false,
+            program_status_observed_unix_ms: None,
+            last_input_unix_ms: None,
+            last_notification: None,
             reported_directory: cwd.map(|path| ReportedDirectorySummary {
                 host: None,
                 path: path.to_owned(),

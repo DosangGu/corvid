@@ -883,7 +883,15 @@ impl DesktopWindows {
         body: &str,
         sound: bool,
         target: crate::platform::notifications::ActivationTarget,
+        cx: &App,
     ) {
+        let active_terminal = cx.active_window().and_then(|active_window| {
+            self.0
+                .window_terminal_runs
+                .borrow()
+                .get(&active_window.window_id())
+                .copied()
+        });
         if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
             service.send_plugin_notification(
                 plugin_id,
@@ -892,6 +900,7 @@ impl DesktopWindows {
                 body,
                 sound,
                 target,
+                active_terminal,
                 crate::platform::notifications::now_ms(),
             );
         }
@@ -918,34 +927,6 @@ impl DesktopWindows {
 
     pub(crate) fn clear_window_terminal_run(&self, window_id: WindowId) {
         self.0.window_terminal_runs.borrow_mut().remove(&window_id);
-    }
-
-    pub(crate) fn observe_host_attention(
-        &self,
-        host_id: Uuid,
-        epoch: Uuid,
-        host_label: &str,
-        inventory: &Inventory,
-        cx: &App,
-    ) {
-        let active_terminal = cx.active_window().and_then(|active_window| {
-            self.0
-                .window_terminal_runs
-                .borrow()
-                .get(&active_window.window_id())
-                .copied()
-        });
-        if let Some(service) = self.0.notifications.borrow_mut().as_mut() {
-            service.observe_inventory(
-                host_id,
-                epoch,
-                host_label,
-                inventory,
-                active_terminal,
-                crate::platform::notifications::now_ms(),
-                std::time::Instant::now(),
-            );
-        }
     }
 
     pub(crate) fn hydrate_hub_from_host_registry(&self) {
@@ -1131,9 +1112,6 @@ impl DesktopWindows {
             let mut registry = self.0.host_registry.borrow_mut();
             registry.ensure_event_loop(self, cx);
             registry.apply_watch_commands(effects.watch_commands, cx);
-        }
-        if let Some(obs) = effects.attention {
-            self.observe_host_attention(obs.host_id, obs.epoch, &obs.label, &obs.inventory, cx);
         }
         if effects.ui_changed {
             self.notify_workspace_views(cx);

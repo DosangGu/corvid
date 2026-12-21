@@ -5,10 +5,10 @@ pub use corvid_extension_host::{
     CapabilityBoundary, PermissionTargetScope, PluginManifest, PluginPermission, PluginTrust,
 };
 pub use corvid_hub::dto::{
-    AttentionInfo, AttentionKey, AttentionReason, ExecutionContextEntrySummary, HostConnection,
-    HostInfo, HubEvent, HubTopic, ProgramPhase, ProgramResumeSummary, ProgramStatusSummary,
-    ProgramWaitKind, ReportedDirectorySummary, TerminalInfo, TerminalKey, TerminalTarget,
-    UserVarSummary,
+    ExecutionContextEntrySummary, HostConnection, HostInfo, HubEvent, HubTopic, ProgramPhase,
+    ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind, ReportedDirectorySummary,
+    TerminalInfo, TerminalKey, TerminalNotificationActionSummary,
+    TerminalNotificationObservationSummary, TerminalTarget, UserVarSummary,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

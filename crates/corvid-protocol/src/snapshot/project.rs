@@ -7,7 +7,8 @@ use crate::snapshot::SynchronizedSnapshot;
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
-    ExecutionContext, ProgramResumeInfo, ProgramStatus, ReportedDirectory, SnapshotEntity, UserVar,
+    ExecutionContext, ProgramResumeInfo, ProgramStatus, ReportedDirectory, SnapshotEntity,
+    TerminalNotificationObservation, UserVar,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,17 +16,6 @@ pub struct ProjectedLocation {
     pub workspace_id: Uuid,
     pub tab_id: Uuid,
     pub pane_id: Uuid,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectedAttention {
-    pub terminal_id: Uuid,
-    pub attention_id: String,
-    pub reason: i32,
-    pub created_unix_ms: u64,
-    pub acknowledged_unix_ms: Option<u64>,
-    pub app_id: Option<String>,
-    pub session_title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,9 +29,9 @@ pub struct ProjectedTerminal {
     pub reported_directory: Option<ReportedDirectory>,
     pub execution_context: Option<ExecutionContext>,
     pub user_vars: Vec<UserVar>,
-    pub program_observed_unix_ms: Option<u64>,
-    pub response_observed_unix_ms: Option<u64>,
-    pub response_pending: bool,
+    pub program_status_observed_unix_ms: Option<u64>,
+    pub last_input_unix_ms: Option<u64>,
+    pub last_notification: Option<TerminalNotificationObservation>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,7 +42,6 @@ pub struct SnapshotProjection {
     pub panes: BTreeSet<Uuid>,
     pub pane_titles: BTreeMap<Uuid, String>,
     pub terminals: BTreeMap<Uuid, ProjectedTerminal>,
-    pub attention: Vec<ProjectedAttention>,
 }
 
 pub fn project_snapshot(cache: &SynchronizedSnapshot) -> Result<SnapshotProjection, ProtocolFault> {
@@ -74,7 +63,6 @@ pub fn project_entities<'a>(
     let mut pane_locations: BTreeMap<Uuid, ProjectedLocation> = BTreeMap::new();
     let mut persisted_resumes: BTreeMap<Uuid, ProgramResumeInfo> = BTreeMap::new();
     let mut terminals: BTreeMap<Uuid, ProjectedTerminal> = BTreeMap::new();
-    let mut terminal_meta: BTreeMap<Uuid, (Option<Uuid>, Option<String>)> = BTreeMap::new();
 
     for entry in &entities {
         match &entry.body {
@@ -111,16 +99,11 @@ pub fn project_entities<'a>(
             }
             Some(Body::Terminal(terminal)) => {
                 let terminal_id = parse_id(&terminal.terminal_id)?;
-                let app_id = terminal
-                    .program_status
-                    .as_ref()
-                    .and_then(|status| normalize_app_id(&status.app));
                 let pane_id = terminal
                     .location
                     .as_ref()
                     .map(|loc| parse_id(&loc.pane_id))
                     .transpose()?;
-                terminal_meta.insert(terminal_id, (pane_id, app_id));
                 if let Some(loc) = &terminal.location
                     && let Some(pane_id) = pane_id
                 {
@@ -141,9 +124,10 @@ pub fn project_entities<'a>(
                             reported_directory: terminal.reported_directory.clone(),
                             execution_context: terminal.execution_context.clone(),
                             user_vars: terminal.user_vars.clone(),
-                            program_observed_unix_ms: terminal.program_observed_unix_ms,
-                            response_observed_unix_ms: terminal.response_observed_unix_ms,
-                            response_pending: terminal.response_pending,
+                            program_status_observed_unix_ms: terminal
+                                .program_status_observed_unix_ms,
+                            last_input_unix_ms: terminal.last_input_unix_ms,
+                            last_notification: terminal.last_notification.clone(),
                         },
                     );
                 }
@@ -176,31 +160,11 @@ pub fn project_entities<'a>(
                     reported_directory: None,
                     execution_context: None,
                     user_vars: Vec::new(),
-                    program_observed_unix_ms: None,
-                    response_observed_unix_ms: None,
-                    response_pending: false,
+                    program_status_observed_unix_ms: None,
+                    last_input_unix_ms: None,
+                    last_notification: None,
                 },
             );
-        }
-    }
-
-    let mut attention = Vec::new();
-    for entry in entities {
-        if let Some(Body::Attention(alert)) = &entry.body {
-            let terminal_id = parse_id(&alert.terminal_id)?;
-            let Some((pane_id, app_id)) = terminal_meta.get(&terminal_id) else {
-                continue;
-            };
-            let session_title = pane_id.and_then(|pane| pane_titles.get(&pane).cloned());
-            attention.push(ProjectedAttention {
-                terminal_id,
-                attention_id: alert.attention_id.clone(),
-                reason: alert.reason,
-                created_unix_ms: alert.created_unix_ms,
-                acknowledged_unix_ms: alert.acknowledged_unix_ms,
-                app_id: app_id.clone(),
-                session_title,
-            });
         }
     }
 
@@ -211,18 +175,7 @@ pub fn project_entities<'a>(
         panes,
         pane_titles,
         terminals,
-        attention,
     })
-}
-
-fn normalize_app_id(raw: &str) -> Option<String> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    (!normalized.is_empty()
-        && normalized.len() <= 64
-        && normalized
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
-    .then_some(normalized)
 }
 
 fn parse_id(raw: &str) -> Result<Uuid, ProtocolFault> {
@@ -240,12 +193,12 @@ fn invalid() -> ProtocolFault {
 mod tests {
     use super::*;
     use crate::wire::{
-        AttentionReason, AttentionState, LayoutNodeState, ProgramPhase, ProgramStatus, TabState,
-        TerminalState, ViewSelection, WorkspaceState,
+        LayoutNodeState, ProgramPhase, ProgramStatus, TabState, TerminalNotificationAction,
+        TerminalNotificationObservation, TerminalState, ViewSelection, WorkspaceState,
     };
 
     #[test]
-    fn projects_workspace_titles_program_status_and_attention() {
+    fn projects_workspace_titles_program_status_and_raw_observations() {
         let host = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let ws_id = Uuid::new_v4();
@@ -305,28 +258,17 @@ mod tests {
                         title: "working".into(),
                         ..Default::default()
                     }),
-                    program_observed_unix_ms: Some(100),
-                    response_observed_unix_ms: Some(200),
-                    response_pending: true,
+                    program_status_observed_unix_ms: Some(100),
+                    last_input_unix_ms: Some(200),
+                    last_notification: Some(TerminalNotificationObservation {
+                        sequence: 3,
+                        observed_unix_ms: 150,
+                        id: "n-1".into(),
+                        title: "Done".into(),
+                        body: "Finished".into(),
+                        action: TerminalNotificationAction::Show as i32,
+                    }),
                     ..Default::default()
-                })),
-            },
-            SnapshotEntity {
-                body: Some(Body::Attention(AttentionState {
-                    terminal_id: term1.to_string(),
-                    attention_id: "att-1".into(),
-                    reason: AttentionReason::Input as i32,
-                    created_unix_ms: 100,
-                    acknowledged_unix_ms: None,
-                })),
-            },
-            SnapshotEntity {
-                body: Some(Body::Attention(AttentionState {
-                    terminal_id: term1.to_string(),
-                    attention_id: "att-2".into(),
-                    reason: AttentionReason::Response as i32,
-                    created_unix_ms: 200,
-                    acknowledged_unix_ms: Some(210),
                 })),
             },
         ];
@@ -345,17 +287,9 @@ mod tests {
             term.program_status.as_ref().map(|s| s.title.as_str()),
             Some("working")
         );
-        assert_eq!(term.program_observed_unix_ms, Some(100));
-        assert_eq!(term.response_observed_unix_ms, Some(200));
-        assert!(term.response_pending);
-        assert_eq!(projected.attention.len(), 2);
-        assert_eq!(projected.attention[0].app_id.as_deref(), Some("claude"));
-        assert_eq!(
-            projected.attention[0].session_title.as_deref(),
-            Some("Pinned Tab")
-        );
-        assert!(projected.attention[0].acknowledged_unix_ms.is_none());
-        assert_eq!(projected.attention[1].acknowledged_unix_ms, Some(210));
+        assert_eq!(term.program_status_observed_unix_ms, Some(100));
+        assert_eq!(term.last_input_unix_ms, Some(200));
+        assert_eq!(term.last_notification.as_ref().map(|n| n.sequence), Some(3));
     }
 
     #[test]

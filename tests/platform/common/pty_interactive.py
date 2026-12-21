@@ -712,12 +712,12 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
             terminal.send(b"printf '\\033]7501;state=done:app=claude\\007DONE-osc\\n'\n")
             terminal.expect(b"DONE-osc")
             terminal.expect(rb"DONE-osc[\s\S]*NOTIFY-SHELL>")
-            attention = subprocess.check_output([*command, "control", "attention"], timeout=3)
-            responses = [
-                line for line in attention.splitlines()
-                if b"terminal_id=" + term_ids[0] + b" " in line and b"reason=Response " in line
+            terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
+            done_lines = [
+                line for line in terminals.splitlines()
+                if line.startswith(term_ids[0] + b" ") and b"app=claude phase=Done" in line
             ]
-            assert responses, attention
+            assert done_lines, terminals
             terminal.send(b"exit\n")
             terminal.wait(0)
     finally:

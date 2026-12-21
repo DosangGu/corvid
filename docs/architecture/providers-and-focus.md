@@ -4,33 +4,37 @@
 > [Terminal OSC Agent Integration](../guides/providers.md) for supported OSC sequences, and
 > [Provider Qualification](../qualification/providers.md) for verification coverage.
 
-## 6. Terminal OSC Observation (`TerminalAttentionTracker`)
+## 6. Terminal OSC Observation & Plugin Attention Synthesis
 
 ### 6.1 Unified OSC-first observation model
 
-Corvid observes AI coding agents and interactive terminal programs through
-terminal **OSC escape sequences** parsed by the daemon's terminal runtime on
-every live PTY. There is no separate provider hook subsystem or shell wrapper.
+Corvid observes interactive terminal programs through terminal **OSC escape
+sequences** parsed passively by the daemon's terminal runtime on every live PTY.
+There is no separate provider hook subsystem or shell wrapper. Higher-level
+attention state machines, acknowledgment, and agent OS notifications live in the
+bundled `corvid.ai-agents` plugin rather than the terminal core.
 
 1. **Primary (`OSC 7501` `ProgramStatus`)**:
-   - Parsed by `terminal/worker.rs` and forwarded to `TerminalAttentionTracker` (`programs/attention.rs`).
-   - First-class transitions (`Working`, `Blocked`, `Done`, `Error`, `Idle`)
-     update `TerminalState.program_status` on that PTY (`ProgramStatus`).
-   - `Blocked` raises `AttentionReason::Input`; `Done` (from `Working` or
-     `Blocked`) raises `AttentionReason::Response`; `Error` raises
-     `AttentionReason::Error`.
+   - Parsed by `corvid-vt` / `terminal/worker.rs` and projected passively onto
+     `TerminalState.program_status` and `program_status_observed_unix_ms`.
+   - `corvid.ai-agents` subscribes to `HubTopic::Terminals` and synthesizes
+     attention transitions: `Blocked` raises `AttentionReason::Input`; `Done`
+     (from `Working` or `Blocked`) raises `AttentionReason::Response`; `Error`
+     raises `AttentionReason::Failure`.
 2. **Progress Fallback (`OSC 9;4`)**:
    - Tracked as a fallback `ProgramStatus` until an explicit `OSC 7501` report
      arrives on that PTY (and restored on full terminal reset).
 3. **Notification Supplement (`OSC 9`, `OSC 777;notify`, `OSC 99`)**:
-   - Emits `TerminalNotification` events to `TerminalAttentionTracker` when `OSC 7501` is not
-     active on the PTY.
-   - Updates `TerminalState` / `AttentionState` response observations
-     and clears transient notifications on user keyboard input or `OSC 99` close.
+   - Recorded passively on `TerminalState.last_notification` (alongside
+     non-spamming `last_input_unix_ms` when a notification is active) and
+     delivered to attached clients as `TerminalNotification`.
+   - `corvid.ai-agents` synthesizes transient response attention when `OSC 7501`
+     is not active on the PTY and clears it on user input (`last_input_unix_ms`)
+     or an `OSC 99` close observation.
 
 Every live PTY that emits supported OSC signals automatically surfaces in
-`Snapshot`, Agent Deck, Desktop, and the TUI without
-per-CLI hook configuration.
+`Snapshot` and plugin surfaces such as Agent Deck without per-CLI hook
+configuration.
 
 ### 6.2 Trust and provenance boundaries
 

@@ -253,7 +253,7 @@ The retained child handle supplies exit evidence, including the normal exit code
 
 A managed launch detects the provider release and starts it cleanly inside a
 dedicated pane. `corvid control terminals` shows observed `app`, `phase`,
-and `response_pending` state.
+and passive OSC observation metadata.
 Claude Code and Codex can run in separate tabs of the same workspace. Detach
 between the following commands, then use Ctrl-] followed by n or p to switch tabs.
 
@@ -295,7 +295,7 @@ messages through `control.sock`.
 Run `corvid control capabilities` to list the negotiated control features,
 command limits, writer policy, and the daemon build's exact provider profiles.
 The profiles include adapter schema revisions, event and correlation fields,
-and qualification levels with their reasons. Run `corvid control terminals` to inspect active OSC-observed terminals and `corvid control attention` for pending attention records.
+and qualification levels with their reasons. Run `corvid control terminals` to inspect active OSC-observed terminals.
 
 The Unix socket checks both filesystem ownership and peer UID. A rejected
 peer is dropped before the handshake. Frame assembly has a five-second
@@ -328,10 +328,7 @@ corvid controller --controller-id ID --host-id HOST --server-epoch EPOCH pair
 
 `corvid control clients` shows the registered client and binding revision.
 `controller ... unpair --client-id CLIENT --binding-revision REVISION` revokes
-that registration. `corvid control attention` lists alert IDs and the IDs,
-kinds, and statuses of associated requests.
-Use `controller ... ack --terminal-id TERMINAL --attention-id ALERT` to acknowledge one
-alert. Its attention record clears or marks acknowledged until a new episode arrives.
+that registration.
 
 Use `corvid control terminals` to find the terminal ID, then select it in the paired TUI.
 
@@ -363,9 +360,9 @@ preserves bounded corrupt primary bytes in
 `state.json.corrupt`, then loads a valid backup or opens an empty layout. Newer
 schemas require a compatible binary. The status command reports the recovery source.
 
-Run `corvid control terminals` and `corvid control attention` against a live daemon
-to inspect current terminal/program observations and attention records; historical AI
-agent sessions and provider metadata are retained by the `corvid.ai-agents` plugin.
+Run `corvid control terminals` against a live daemon to inspect current passive
+terminal/program observations; attention synthesis, historical AI agent sessions,
+and provider metadata are managed by the `corvid.ai-agents` plugin.
 
 The next terminal is created by an explicit launch. Use `attach --new --restore-cwd`
 to choose the recorded directory when it still exists. The daemon records the

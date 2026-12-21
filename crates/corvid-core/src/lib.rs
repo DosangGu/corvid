@@ -3,7 +3,6 @@ use std::num::NonZeroU16;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub mod attention;
 pub mod layout;
 pub mod navigation;
 pub mod rename;

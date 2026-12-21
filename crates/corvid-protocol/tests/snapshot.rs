@@ -5,13 +5,11 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AttentionReason, AttentionState, ClientKeymap, ClientState, Envelope, LayoutNodeState,
-    PaneWriterView, SnapshotBegin, SnapshotChunk, SnapshotDelta, SnapshotEnd, SnapshotEntity,
-    TabState, TerminalExitStatus, TerminalState, TuiInputMode, ViewSelection, Viewport, WatchReady,
-    WorkspaceState,
+    ClientKeymap, ClientState, Envelope, LayoutNodeState, PaneWriterView, SnapshotBegin,
+    SnapshotChunk, SnapshotDelta, SnapshotEnd, SnapshotEntity, TabState, TerminalExitStatus,
+    TerminalState, TuiInputMode, ViewSelection, Viewport, WatchReady, WorkspaceState,
 };
-use corvid_protocol::{PeerRole, Session, accept_hello, decode_envelope, hello};
-use prost::Message;
+use corvid_protocol::{PeerRole, Session, accept_hello, hello};
 
 const BASE: u64 = (1 << 53) + 40;
 
@@ -81,16 +79,6 @@ fn terminal() -> SnapshotEntity {
             location: Some(location()),
             ..Default::default()
         })),
-    }
-}
-
-fn live_attention() -> AttentionState {
-    AttentionState {
-        terminal_id: "terminal".into(),
-        attention_id: "attention-1".into(),
-        reason: AttentionReason::Input as i32,
-        created_unix_ms: 100,
-        acknowledged_unix_ms: None,
     }
 }
 
@@ -219,46 +207,6 @@ fn duplicate_sequences_are_idempotent_and_gaps_invalidate_the_watch() {
 }
 
 #[test]
-fn unknown_attention_reason_invalidates_watch_and_rolls_back_the_transaction() {
-    let session = session();
-    let mut cache = ready(&session);
-    let mut attention = live_attention();
-    let initial = SnapshotDelta {
-        upsert: vec![
-            terminal(),
-            SnapshotEntity {
-                body: Some(EntityBody::Attention(attention.clone())),
-            },
-        ],
-        remove: Vec::new(),
-    };
-    assert!(
-        cache
-            .apply(event(&session, BASE + 1, Body::SnapshotDelta(initial)))
-            .unwrap()
-    );
-    let before: Vec<_> = cache.snapshot().entities().cloned().collect();
-
-    attention.reason = 999;
-    let incompatible = SnapshotDelta {
-        upsert: vec![
-            client(),
-            SnapshotEntity {
-                body: Some(EntityBody::Attention(attention)),
-            },
-        ],
-        remove: Vec::new(),
-    };
-    let frame = event(&session, BASE + 2, Body::SnapshotDelta(incompatible));
-    let decoded = decode_envelope(&frame.encode_to_vec()).unwrap();
-    let fault = cache.apply(decoded).unwrap_err();
-    assert_eq!(fault.code, "ResyncRequired");
-    assert!(!cache.is_valid());
-    assert_eq!(cache.snapshot().sequence(), BASE + 1);
-    assert!(cache.snapshot().entities().eq(&before));
-}
-
-#[test]
 fn a_delta_cannot_remove_a_terminal_still_referenced_by_a_client() {
     let session = session();
     let mut cache = ready(&session);
@@ -292,22 +240,6 @@ fn events_from_another_epoch_leave_the_previous_cache_intact() {
     assert!(!cache.is_valid());
     assert_eq!(cache.snapshot().sequence(), BASE);
     assert_eq!(cache.snapshot().entities().count(), 1);
-}
-
-#[test]
-fn attention_requires_an_owning_live_terminal_in_snapshot() {
-    let session = session();
-    let mut cache = ready(&session);
-    let orphan = SnapshotDelta {
-        upsert: vec![SnapshotEntity {
-            body: Some(EntityBody::Attention(live_attention())),
-        }],
-        remove: Vec::new(),
-    };
-    let fault = cache
-        .apply(event(&session, BASE + 1, Body::SnapshotDelta(orphan)))
-        .unwrap_err();
-    assert_eq!(fault.code, "ResyncRequired");
 }
 
 #[test]
